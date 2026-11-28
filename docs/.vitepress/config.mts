@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitepress';
-import { reviewComments } from './review-comments';
 
 const base = process.env.BALLISTA_DOCS_BASE ?? '/ballista/';
 const origin = process.env.BALLISTA_DOCS_ORIGIN ?? 'https://jac0xb.github.io';
@@ -69,16 +68,25 @@ function numberChips(state: { tokens: MdToken[]; Token: new (type: string, tag: 
     token.children = out;
   }
 }
-const summary =
-  'Zero-deploy, zero-audit trust compression for Solana. Compile bounded BVM2 workflows, isolate delegated execution in PolicyVaults & Grants, and bound outcomes with Lighthouse v2 post-conditions.';
 
-// Examples live in the guide's sidebar: patterns first, then each protocol's templates in a group
-// of their own.
+const summary =
+  'Compile bounded Solana workflows into verifiable BVM2 bytecode, delegate scoped authority with PolicyVaults and Grants, and check outcomes with Lighthouse post-condition trailers.';
+
 const examplesSidebar = [
   {
     text: 'Examples',
     items: [
       { text: 'All examples', link: '/examples/' },
+      {
+        text: 'Policy vaults',
+        link: '/examples/policy-vaults',
+        collapsed: false,
+        items: [
+          { text: 'AI agent payment vault', link: '/examples/policy-vaults#ai-agent-payment-vault' },
+          { text: 'Deferred Squads swap', link: '/examples/policy-vaults#deferred-squads-swap' },
+          { text: 'Pyth stop-loss intent', link: '/examples/policy-vaults#pyth-stop-loss-intent' },
+        ],
+      },
       {
         text: 'Payment patterns',
         link: '/examples/payments',
@@ -172,42 +180,26 @@ const guideSidebar = [
     ],
   },
   {
-    text: 'What templates can do',
+    text: 'Build & run templates',
     items: [
-      { text: 'Amounts read at run time', link: '/guide/runtime-values' },
-      { text: 'Conditional calls & branches', link: '/guide/conditional' },
-      { text: 'Loops over rows and counts', link: '/guide/loops' },
-      { text: 'Stateless Merkle allowlists', link: '/guide/merkle-allowlists' },
-      { text: 'Safety guardrails', link: '/guide/guardrails' },
-      { text: 'Capabilities & RunChecked', link: '/guide/capabilities' },
+      { text: 'Expressions & branching', link: '/guide/expressions' },
+      { text: 'Loops & batching', link: '/guide/loops' },
+      { text: 'Accounts, CPIs & composition', link: '/guide/accounts-and-cpis' },
+      { text: 'Guards & assertions', link: '/guide/guardrails' },
+      { text: 'Lifecycle, RunInline & trailers', link: '/guide/template-lifecycle' },
       { text: 'Policy vaults & grants', link: '/guide/policy-vaults' },
-      { text: 'RunInline & Lighthouse trailers', link: '/guide/inline-and-trailers' },
-      { text: 'Compile-time composition', link: '/guide/composition' },
-    ],
-  },
-  {
-    text: 'Build templates',
-    items: [
-      { text: 'Template lifecycle', link: '/guide/template-lifecycle' },
-      { text: 'Inputs and expressions', link: '/guide/expressions' },
-      { text: 'Accounts and CPIs', link: '/guide/accounts-and-cpis' },
-      { text: 'Batch execution', link: '/guide/batching' },
-      { text: 'Assertions and snapshots', link: '/guide/assertions' },
-      { text: 'PDA and ATA assertions', link: '/guide/pda-assertions' },
-      { text: 'Errors and events', link: '/guide/errors-and-events' },
+      { text: 'Errors & events', link: '/guide/errors-and-events' },
     ],
   },
   ...examplesSidebar,
   {
     text: 'Security',
     items: [
-      { text: 'Trust model', link: '/guide/trust-model' },
-      { text: 'Security posture', link: '/guide/security' },
-      { text: 'Failure modes and recovery', link: '/guide/failure-modes' },
+      { text: 'Trust & capabilities', link: '/guide/trust-model' },
+      { text: 'Security & failure modes', link: '/guide/security' },
     ],
   },
 ];
-
 
 const referenceSidebar = [
   {
@@ -241,11 +233,7 @@ export default defineConfig({
   description: summary,
   base,
   cleanUrls: true,
-  // Working notes for contributors, not pages for readers.
-  srcExclude: ['README.md', 'implementation-plan.md', 'superpowers/**'],
-  // Highlight-and-comment review on the dev server; see review-comments.ts.
   vite: {
-    plugins: [reviewComments()],
     resolve: {
       // The default search box is replaced by SearchPalette, which reads the same index.
       alias: [{ find: /^.*\/VPLocalSearchBox\.vue$/, replacement: fileURLToPath(new URL('./theme/SearchPalette.vue', import.meta.url)) }],

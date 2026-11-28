@@ -132,7 +132,7 @@ const examples: Example[] = [
   {
     name: 'Send whatever a token account holds',
     title: 'The amount is read when the transaction runs',
-    href: '/guide/runtime-values#forward-the-whole-token-balance',
+    href: '/guide/expressions#forward-the-whole-token-balance',
     code: source(`
       import {
         TOKEN_PROGRAM_ADDRESS_BYTES,
@@ -203,7 +203,7 @@ const examples: Example[] = [
   {
     name: 'Liquidate only if the position is unhealthy',
     title: 'If someone got there first, nothing happens',
-    href: '/guide/conditional#liquidate-only-when-unhealthy',
+    href: '/guide/expressions#liquidate-only-when-unhealthy',
     code: source(`
       import {
         account,

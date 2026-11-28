@@ -1,8 +1,8 @@
 # Template language
 
-Complete reference for everything a `BVM2` + Phase 2 template can declare and execute. Function names use the TypeScript SDK (`@jac0xb/ballista`); Rust's `ballista_sdk::template` mirrors every feature in `snake_case` and compiles to byte-identical `BVM2` bytecode. See [Rust SDK](/reference/rust), [Policy vaults](/guide/policy-vaults), and [Limits](/reference/limits).
+Complete reference for everything a `BVM2` template can declare and execute. Function names use the TypeScript SDK (`@jac0xb/ballista`); Rust's `ballista_sdk::template` mirrors every feature in `snake_case` and compiles to byte-identical `BVM2` bytecode. See [Rust SDK](/reference/rust), [Policy vaults](/guide/policy-vaults), and [Limits](/reference/limits).
 
-When a template is stored (`CreateTemplate` / `FinalizeTemplate`) or run ephemerally (`RunInline`), Ballista's linear-time verifier checks the bytecode once: confirming bounded termination, typed 4-bank register safety, zero dead table records, static worst-case CPI (`<= 64`) and VM CU (`<= 400,000`) limits, the Strict Vault Gate (`CAP_VAULT_ELIGIBLE`) when Phase 2 vault/grant features are used, and computing its 48-byte [`CapabilityManifest`](/guide/capabilities).
+When a template is stored (`CreateTemplate` / `FinalizeTemplate`) or run ephemerally (`RunInline`), Ballista's linear-time verifier checks the bytecode once: confirming bounded termination, typed 4-bank register safety, zero dead table records, static worst-case CPI (`<= 64`) and VM CU (`<= 400,000`) limits, the Strict Vault Gate (`CAP_VAULT_ELIGIBLE`) when vault or grant features are used, and computing its 48-byte [`CapabilityManifest`](/guide/trust-model#capability-manifest).
 
 ## Values & typed register banks
 
@@ -93,7 +93,7 @@ All arithmetic is checked (no silent wrap or truncation):
 
 - **Binary numeric:** `add`, `subtract`, `multiply`, `divide`, `remainder`, `min`, `max` (matching `u64`, `i64`, `u128`, or `i128`).
 - **Unary numeric:** `neg(x)` (checked on `i64`/`i128`), `abs(x)` (`i64 -> u64`, `i128 -> u128`).
-- **Exact wide math:** `multiplyDivide(a, b, divisor, 'down' | 'up')` (`u64` or `u128`, exact double-width product via native `mul64`), `powerOfTen(exp, 'u128' | 'u64')` (`<= 38` for `u128`, `<= 19` for `u64`), `dutchBounty(min, max, duration, readySlot?)` (native `mul64` + `divlu`, zero `__multi3`/`__udivti3`).
+- **Exact wide math:** `multiplyDivide(a, b, divisor, 'down' | 'up')` (`u64` or `u128`, exact double-width product via native `mul64`), `powerOfTen(exp, 'u128' | 'u64')` (`<= 38` for `u128`, `<= 19` for `u64`), `dutchBounty(min, max, duration, readySlot?)` (overflow-free native `mul64` + `divlu`).
 - **Exact signed delta:** `signedDelta(after, before, target?)` (`u64 -> i64`, `u64 -> i128`, `i64 -> i128`, `u128 -> i128`).
 - **Unsigned bit ops (`u64` / `u128`):** `shiftLeft` (checked), `shiftRight` (floors; `>= width => 0`), `bitAnd`, `bitOr`, `bitXor`.
 - **Comparisons & logic:** `equal`, `notEqual` (any matching type), `lessThan`..`greaterThanOrEqual` (matching numeric), `and`, `or`, `not`, `select(cond, ifTrue, ifFalse)` (eager — evaluates both operands; use `select` for branchless clock logic under `CAP_NO_CLOCK_BRANCH`, and `step.if` for lazy branching).
@@ -117,7 +117,7 @@ All arithmetic is checked (no silent wrap or truncation):
 | `step.writeGrantState(offset, type, value, label?)` | `RunAsGrant` only (`OP_WRITE_GRANT_STATE`): writes scalar/pubkey at `offset` (`off + width <= 128`), flushed before post-conditions; propagates clock taint |
 | `step.emit(parts, label?)` | Log 2-slice attributed `Program data:` record (`[origin, payload]`) |
 | `step.setReturnData(parts, label?)` | Set up to 1,024 B return data (at most once per path, outside loops, no later CPI) |
-| `step.inline(module, options?)` | Compile-time splice of a `TemplateModule` (0 extra SVM CPI frames; supports Phase 2 steps & expressions) |
+| `step.inline(module, options?)` | Compile-time splice of a `TemplateModule` (0 extra SVM CPI frames; supports vault and grant steps/expressions) |
 
 ### Data parts
 
@@ -141,5 +141,5 @@ CPI data (`<= 4,096` B), `sha256` (`<= 1,024` B), `emit` (`<= 1,024` B), and `se
 ## What the language excludes
 
 - **No arbitrary jumps, recursion, or nested loops:** Every template halts with a statically computed `worst_case_vm_cu <= 400,000` and `max_expanded_cpis <= 64`.
-- **No mutable or unpinned vault policies:** Any template using Phase 2 vault signing, grant state, or `OP_DUTCH_BOUNTY` must satisfy all six `CAP_VAULT_ELIGIBLE` requirements (including `CAP_IMMUTABLE` and `CAP_NO_CLOCK_BRANCH`) or verification fails with `VaultPolicyNotEligible` (`6138`).
+- **No mutable or unpinned vault policies:** Any template using vault signing, grant state, or `OP_DUTCH_BOUNTY` must satisfy all six `CAP_VAULT_ELIGIBLE` requirements (including `CAP_IMMUTABLE` and `CAP_NO_CLOCK_BRANCH`) or verification fails with `VaultPolicyNotEligible` (`6138`).
 - **No unguarded account discovery:** Group members cannot be read arbitrarily and never sign; use `step.guardSignerGroup` whenever forwarding a group alongside an external signer or `vaultSigner`.

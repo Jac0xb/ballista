@@ -2,9 +2,7 @@
 
 <p class="protocol-line">pump.fun</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **626 bytes** (down from 712 B in `BVM1`—uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against pump.fun's bonding-curve program and live curves copied from mainnet.
-
-**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 4,925 of 71,505 [compute units](/reference/glossary#compute-units); pump.fun took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **626 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against pump.fun's bonding-curve program and live curves copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 

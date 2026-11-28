@@ -2,9 +2,7 @@
 
 <p class="protocol-line">Jupiter · Pyth</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **920 bytes** (down from 1,592 B in `BVM1`—now uploads in a single transaction!). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet.
-
-**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 9,770 of 82,854 [compute units](/reference/glossary#compute-units); protocols took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **920 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -58,7 +56,7 @@ The Run tabs pass:
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **920 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`, down 42.2% from `BVM1`'s 1,592 B), fits in a single `CreateTemplate` upload transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **920 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), fits in a single `CreateTemplate` upload transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/oracle_checked_swap.rs` swaps 1 SOL for USDC through Jupiter and Meteora valued against Pyth's SOL/USD price, matching Jupiter's standalone fill to the last base unit.
 - **Failures.** Rejects an oracle 5% above market (`fillBeatTheOracle`), decoy token accounts (`soldTheRouteInput`), foreign source/destination owners (`sellsTheTradersOwnTokens`, `proceedsGoToTheTrader`), wrong Pyth feed (`priceIsTheExpectedFeed`), wrong mint pin, nonzero platform fees (`platformFeeWithinCap`), and unauthorized writable signer accounts in `routeAccounts` (`guardRouteAccounts`).
 - An opt-in devnet test verifies the Pyth offsets against live accounts.

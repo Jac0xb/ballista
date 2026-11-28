@@ -1,11 +1,11 @@
-### Phase 2: Ballista Capabilities (`PolicyVault` + `Grant` + `VaultOwnerInvoke` + `OP_DUTCH_BOUNTY`, `refactor/bvm2`)
+### Current `BVM2` + Policy Vaults SBF build
 
-Phase 2 stacks 100% additively on Commit 1 (`BVM2` + Lighthouse v2): instructions `9..=13` (`CreateGrant`, `RevokeGrant`, `CloseGrant`, `RunAsGrant`, `VaultOwnerInvoke`), opcodes `38..=42` (`OP_INVOKE_VAULT_SIGNED`, `OP_READ_BOUND_PARAM`, `OP_READ_GRANT_STATE`, `OP_WRITE_GRANT_STATE`, native `mul64+divlu` `OP_DUTCH_BOUNTY`), `META_GRANT_*` (`8..=14`), `ACCOUNT_VAULT_SIGNER`, and the Strict Vault Gate (`CAP_VAULT_ELIGIBLE`). Phase 2 opcodes live in an isolated `#[cold] #[inline(never)] exec_phase2` handler, and hot `IX_RUN` / `IX_RUN_CHECKED` bypass the 14-variant instruction dispatcher so existing hot-path CUs stay flat or improve.
+Measures the current on-chain build covering all 14 instructions (`0..=13`), 42 opcodes, Lighthouse post-condition trailers, `PolicyVault` + `GrantAccount` delegation, and `OP_DUTCH_BOUNTY`. Vault and grant opcodes live in an isolated `#[cold] #[inline(never)]` handler, and hot `IX_RUN` / `IX_RUN_CHECKED` paths bypass the full dispatcher so direct-run CU costs stay flat.
 
 - **Stripped SBF binary (`target/deploy/ballista.so`):** `308,696` bytes (`sha256: c3b7fa88ffd9bd855ea546427569bca30da09a02bb06e3cced4d736048c725d1`), **0** compiler warnings, **0** LLVM stack-frame overflow warnings, **0** `__multi3` / `__udivti3` / `__divti3` call sites.
-- **Measured Phase 2 Mollusk & mainnet CU benchmarks (`fixtures/cu-ceilings.json`, Agave 4.1 / platform-tools v1.54):**
+- **Measured Policy Vault & Grant Mollusk and mainnet CU benchmarks (`fixtures/cu-ceilings.json`, Agave 4.1 / platform-tools v1.54):**
 
-| Phase 2 benchmark case | Measured CU | Notes |
+| Policy Vault benchmark case | Measured CU | Notes |
 | --- | ---: | --- |
 | `create grant, ai agent vault` | **4,648** | 16 B inline `grant.state`, 216 B PDA creation |
 | `run as grant, ai agent payment vault` | **8,606** | `ai-agent-payment-vault.hex`: 24 h `OP_SELECT` cap + 16 B state + `OP_INVOKE_VAULT_SIGNED` + `BEV2` |
@@ -15,9 +15,9 @@ Phase 2 stacks 100% additively on Commit 1 (`BVM2` + Lighthouse v2): instruction
 | `close grant, owner` | **1,226** | Zeroes 216 B + full rent refund |
 | `deferred-squads-swap.hex` *(live mainnet, `tests/protocols`)* | **60,528** | `RunAsGrant` + Jupiter v6 (`40,982` CU) + Meteora DLMM + Pyth `PriceUpdateV2` + Lighthouse trailer + auto-close (`868 B` tx; `60,828` CU total tx) |
 
-- **Measured marginal Phase 2 ops (`fixtures/cu-profile.json`):**
+- **Measured marginal Policy Vault & Grant ops (`fixtures/cu-profile.json`):**
 
-| Group | Feature | Phase 2 CU | Notes |
+| Group | Feature | Measured CU | Notes |
 | --- | --- | ---: | --- |
 | Run | `RunAsGrant`, empty vault template | **2,545** | Grant auth, PDA verification, bound-params check, state buffer |
 | Invocations | Vault-signed invocation (`OP_INVOKE_VAULT_SIGNED`) | **1,984** | System transfer signed with `PolicyVault` seeds |
@@ -26,14 +26,14 @@ Phase 2 stacks 100% additively on Commit 1 (`BVM2` + Lighthouse v2): instruction
 | Instructions | `OP_WRITE_GRANT_STATE` (`u64`) | **194** | Inline `grant.state` write (flushed before post-conditions) |
 | Instructions | `OP_READ_GRANT_STATE` (`u64`) | **180** | Inline `grant.state` read |
 
-- **Measured Commit 1 hot-path Mollusk CU comparison (Commit 1 vs Phase 2, `fixtures/cu-ceilings.json` & `fixtures/cu-phases.json`):**
+- **Measured hot-path Mollusk CU ceilings (`fixtures/cu-ceilings.json` & `fixtures/cu-phases.json`):**
 
-| Benchmark case | Commit 1 `BVM2` CU | Phase 2 CU | Delta |
+| Benchmark case | Baseline `BVM2` CU | Current CU | Delta |
 | --- | ---: | ---: | --- |
 | `run, empty template` | 653 | **642** | **−11** |
 | `run, one system transfer` | 2,851 | **2,881** | +30 |
 | `run, one system transfer with post-condition` | 3,376 | **3,399** | +23 |
-| `run, inline empty template` | 2,066 | **2,205** | +139 (Phase 2 verifier checks) |
+| `run, inline empty template` | 2,066 | **2,205** | +139 (vault/grant verifier checks) |
 | `run, inline one system transfer` | 5,443 | **5,702** | +259 |
 | `run, payroll 8 rows` | 13,472 | **13,520** | +48 |
 | `run, payroll 30 rows` | 46,110 | **46,158** | +48 fixed (**0.00 CU/row** delta) |
@@ -47,11 +47,11 @@ Phase 2 stacks 100% additively on Commit 1 (`BVM2` + Lighthouse v2): instruction
 | `run, log and return 16 bytes` | 2,069 | **2,058** | **−11** |
 | `run, math opcodes, no cpi` | 3,544 | **3,397** | **−147** |
 | `run, introspection, no cpi` | 4,622 | **4,399** | **−223** |
-| `create template, payroll 30 rows` | 8,317 | **8,516** | +199 (Strict Vault Gate + Phase 2 verifier checks) |
+| `create template, payroll 30 rows` | 8,317 | **8,516** | +199 (Strict Vault Gate + verifier checks) |
 
-- **Flagship Phase 2 template sizes (all 3/3 `CAP_VAULT_ELIGIBLE`, all < 958 B 1-tx create):**
+- **Flagship Policy Vault template sizes (all 3/3 `CAP_VAULT_ELIGIBLE`, all < 958 B 1-tx create):**
 
-| Phase 2 flagship template | Payload bytes | Instructions | CPIs | Static WC-CU | Measured CU |
+| Flagship Policy Vault template | Payload bytes | Instructions | CPIs | Static WC-CU | Measured CU |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `ai-agent-payment-vault` | **336 B** | 31 | 1 | 3,970 | **8,606 CU** (`RunAsGrant` w/ 16 B state + `BEV2`) |
 | `deferred-squads-swap` | **840 B** | 85 | 1 | 13,250 | **60,528 CU** Ballista / **40,982 CU** Jupiter (live mainnet, `868 B` tx; auto-closes & refunds `2,282,880` lamports to Squads `owner`) |

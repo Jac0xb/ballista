@@ -2,9 +2,7 @@
 
 <p class="protocol-line">Kamino · Jupiter</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **630 bytes** (down from 722 B in `BVM1`—uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Kamino programs and accounts copied from mainnet.
-
-**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 8,345 of 141,830 [compute units](/reference/glossary#compute-units); protocols took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **630 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Kamino programs and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 

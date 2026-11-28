@@ -2,9 +2,9 @@
 
 <p class="protocol-line">Jupiter · Stateless Merkle Allowlist</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **566 bytes** (down from 1,014 B in `BVM1`—uploads in one transaction) and is verified by the on-chain verifier, semantic suite, and TypeScript/Rust byte-identity tests; protocol LiteSVM tests run locally against mainnet snapshots.
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **566 bytes** (uploads in one transaction) and is verified by the on-chain verifier, semantic suite, and TypeScript/Rust byte-identity tests; protocol LiteSVM tests run locally against mainnet snapshots.
 
-**Rent:** **0 lamports** per caller. `BVM2` replaced `BVM1`'s permanent rent-bearing `RegistryEntry` accounts with a stateless SHA-256 Merkle allowlist (`OP_SHA256` + `OP_VERIFY_MERKLE`).
+**Rent:** **0 lamports** per caller. Authorization uses a stateless SHA-256 Merkle allowlist (`OP_SHA256` + `OP_VERIFY_MERKLE`).
 
 ## What it does
 
@@ -52,11 +52,11 @@ The Run tabs pass:
 - **3 inputs:** `routeArgs` (`splitJupiterRoute(routeData).args` / `RouteQuote::split(route_data).args`), `callerCap` (`u64`), and `allowlistProof` (concatenated 32-byte sibling hashes, 0–256 bytes).
 - **1 account group:** `actionAccounts`.
 
-Use `buildMerkleTree` and `getMerkleProof` from `@jac0xb/ballista` to build the root and per-caller proofs off chain; see [Stateless Merkle allowlists](/guide/merkle-allowlists). [Getting a Jupiter route](/examples/protocols/#jupiter-routes) explains how to request a `route` instruction from Jupiter's Swap API.
+Use `buildMerkleTree` and `getMerkleProof` from `@jac0xb/ballista` to build the root and per-caller proofs off chain; see [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists). [Getting a Jupiter route](/examples/protocols/#jupiter-routes) explains how to request a `route` instruction from Jupiter's Swap API.
 
 ## What has been tested
 
 - **Compile, verify, and byte identity.** Compiles to **566 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), passes `common/src/verify.rs` and `protocol-semantics.test.ts` (confirming `ALLOWLIST_ROOT`, `guardSignerGroup`, `readBytes` tail offsets, and pinned Jupiter v6 CPI), and uploads in one transaction.
 - **In-VM enforcement.** Rejects non-wSOL sources (`spendsWrappedSol`), foreign source owners (`sourceBelongsToTheCaller`), forged proofs or inflated `callerCap` values (`callerInAllowlist`), nonzero platform fees (`platformFeeWithinCap`), amounts above `min(callerCap, MAX_SWAP_CAP)` (`withinSwapCap`), unauthorized writable signer accounts in `actionAccounts` (`guardActionAccounts`), and routes that debit an unexpected amount (`soldWhatTheCapCharged`).
 
-[All protocol templates](/examples/protocols/) · [Stateless Merkle allowlists](/guide/merkle-allowlists) · [What has been tested](/examples/protocols/#what-has-been-tested)
+[All protocol templates](/examples/protocols/) · [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists) · [What has been tested](/examples/protocols/#what-has-been-tested)

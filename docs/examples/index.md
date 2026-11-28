@@ -1,24 +1,40 @@
+<script setup>
+import { data as facts } from '../.vitepress/theme/facts.data';
+</script>
+
 # Examples
 
-Complete `BVM2` templates you can copy, grouped by what they do. Each recipe shows the template and the code that runs it in TypeScript and Rust. Every flagship template compiles below the 959-byte single-transaction upload limit.
+Complete `BVM2` templates you can copy, grouped by what they do. Every flagship Policy Vault and protocol template compiles below the 959-byte single-transaction upload limit.
 
-New to Ballista? [Getting started](/guide/getting-started) walks through one template from definition to a run. To see what a template can do that a plain transaction can't, read the guide pages on [runtime values](/guide/runtime-values), [conditional execution](/guide/conditional), [loops](/guide/loops), [guardrails](/guide/guardrails), and [inline runs with post-condition trailers](/guide/inline-and-trailers). You can also inspect or modify built-in examples visually in [Ballista Studio](/guide/studio).
+New to Ballista? [Getting started](/guide/getting-started) walks through one template from definition to a run. To understand the building blocks, read [Expressions & branching](/guide/expressions), [Loops & batching](/guide/loops), [Guards & assertions](/guide/guardrails), [Lifecycle, `RunInline` & trailers](/guide/template-lifecycle), and [Policy vaults & grants](/guide/policy-vaults). You can also inspect and edit templates visually in [Ballista Studio](/guide/studio).
 
-The **Plain transaction?** column below says whether you can achieve the same result without Ballista:
+## Policy Vault templates {#policy-vaults}
 
-- **Yes**: ordinary instructions in one transaction do the same thing. A template adds a single instruction, on-chain static verification, a readable [Capability Manifest](/guide/capabilities), and optional zero-rent [`RunInline`](/guide/inline-and-trailers) execution.
-- **Yes, weaker**: you can send the same instructions, but an invariant the template enforces on chain is left to whoever builds the transaction.
-- **No**: no plain transaction can express it, because a branch, amount, or guard depends on account state read while the transaction runs.
+[Three flagship Policy Vault templates](/examples/policy-vaults) combine zero-rent `PolicyVault` PDAs, closable `GrantAccount`s, `CAP_VAULT_ELIGIBLE` safety guarantees, and an unconditional `VaultOwnerInvoke` escape hatch:
+
+| Recipe | Size | What it does | Plain transaction? |
+| --- | ---: | --- | --- |
+| [AI agent payment vault](/examples/policy-vaults#ai-agent-payment-vault) | {{ facts.vaultSizes.aiAgentPaymentVault }} B | Enforce per-tx cap, branchless rolling 24 h cap in 16 B `grant.state`, and pinned recipient | No |
+| [Deferred Squads swap](/examples/policy-vaults#deferred-squads-swap) | {{ facts.vaultSizes.deferredSquadsSwap }} B | Sign Monday in Squads, let any keeper run a Pyth-checked Jupiter swap Wednesday, auto-close grant | No |
+| [Pyth stop-loss intent](/examples/policy-vaults#pyth-stop-loss-intent) | {{ facts.vaultSizes.pythStopLossIntent }} B | Permissionless stop-loss DvP settlement with native linear `OP_DUTCH_BOUNTY` solver auction | No |
 
 ## Protocol templates {#live-protocols}
 
-[Twelve flagship protocol templates](/examples/protocols/) integrate Jupiter, Kamino, Orca, pump.fun, and Pyth, or settle a trade against an off-chain Ed25519 quote. Every template fits in **526–920 bytes** (one upload transaction), pins Anchor discriminators and dual `[SPL Token, Token-2022]` owners natively, and guards forwarded account groups with `guardSignerGroup`.
+[Twelve flagship protocol templates](/examples/protocols/) integrate Jupiter, Kamino, Orca, pump.fun, and Pyth, or settle a trade against an off-chain Ed25519 quote. Every template fits in **{{ facts.protocolMinBytes }}–{{ facts.protocolMaxBytes }} bytes** (one upload transaction), pins Anchor discriminators and dual `[SPL Token, Token-2022]` owners, and guards forwarded account groups with `guardSignerGroup`.
 
-They run locally in LiteSVM against protocol programs and accounts copied from mainnet. `BVM2` is a pre-release devnet/localnet build (`BLSTAm...`), unaudited, and not yet deployed to mainnet.
+They run locally in LiteSVM against protocol programs and accounts copied from mainnet. Ballista is a pre-release devnet/localnet build (`BLSTAm...`), unaudited, and not yet on mainnet.
 
-## Composition
+## Pattern cookbook
 
-Templates that call other programs in sequence, with runtime checks between calls, or compose reusable modules at compile time with zero extra CPI frames. Your client still finds routes, quotes, and accounts; the template locks in the call order and invariants.
+The **Plain transaction?** column shows whether ordinary instructions can achieve the same guarantee:
+
+- **Yes:** ordinary instructions in one transaction do the same work. A template adds static verification, a readable [`CapabilityManifest`](/guide/trust-model#capability-manifest), and optional zero-rent [`RunInline`](/guide/template-lifecycle#run-inline) execution.
+- **Yes, weaker:** plain instructions can send the same calls, but an invariant enforced on chain by the template is left to the transaction builder.
+- **No:** no plain transaction can express it, because a branch, amount, or guard depends on live account state read during execution.
+
+### Composition
+
+Templates that call multiple programs in sequence with runtime checks between calls, or inline reusable modules at compile time with zero extra CPI frames.
 
 | Recipe | What it does | Plain transaction? |
 | --- | --- | --- |
@@ -30,7 +46,7 @@ Templates that call other programs in sequence, with runtime checks between call
 | [Compile-time module inlining](/examples/composition#compile-time-module-inlining) | Reuse sub-workflows inside one template with zero extra CPI frames | No |
 | [Run another template](/examples/composition#run-another-template) | Invoke another template via CPI and read its return data | No |
 
-## Payments
+### Payments
 
 Templates that pay out SOL with enforced split math, deadlines, and reserve floors.
 
@@ -41,9 +57,9 @@ Templates that pay out SOL with enforced split math, deadlines, and reserve floo
 | [Deadline refund](/examples/payments#deadline-refund) | Refund only at or before a deadline | Yes, weaker |
 | [Reserve-preserving sweep](/examples/payments#reserve-preserving-sweep) | Move SOL up to a cap without dropping below a reserve | Yes, weaker |
 
-## Token accounts
+### Token accounts
 
-Templates that create, pay into, close, and check SPL Token and Token-2022 accounts. An [ATA](/reference/glossary#ata) (associated token account) is the standard token account for a given wallet and mint.
+Templates that create, pay into, close, and check SPL Token and Token-2022 accounts.
 
 | Recipe | What it does | Plain transaction? |
 | --- | --- | --- |

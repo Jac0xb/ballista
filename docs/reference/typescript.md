@@ -1,6 +1,6 @@
 # TypeScript SDK
 
-The `@jac0xb/ballista` package authors, composes, compiles, inspects, and disassembles `BVM2` + Phase 2 templates, encodes all **14 instructions (`0..=13`)**, `bound_params`, and Lighthouse v2 post-condition trailers, decodes `TemplateAccount`s and `GrantAccount`s, and decodes all **91 errors** and `BEV2` / 2-slice `OP_EMIT` logs. The core package has zero RPC dependency.
+The `@jac0xb/ballista` package authors, composes, compiles, inspects, and disassembles `BVM2` templates, encodes all **14 instructions (`0..=13`)**, `bound_params`, and Lighthouse post-condition trailers, decodes `TemplateAccount`s and `GrantAccount`s, and decodes all errors and `BEV2` / 2-slice `OP_EMIT` logs. The core package has zero RPC dependency.
 
 The Solana Kit adapter, `@jac0xb/ballista/kit`, wraps descriptors into Solana Kit instructions, derives template / `PolicyVault` / `GrantAccount` PDAs, fetches grant accounts, estimates compute units, and plans uploads.
 
@@ -9,10 +9,10 @@ The Solana Kit adapter, `@jac0xb/ballista/kit`, wraps descriptors into Solana Ki
 | API | Purpose |
 | --- | --- |
 | `defineTemplate(document)` | Validate a `BVM2` template document with Zod and fill defaults |
-| `defineModule(input)` / `inlineModule(mod, opts?)` | Define and instantiate reusable compile-time `TemplateModule`s (0 extra CPI frames; supports Phase 2 steps/expressions) |
+| `defineModule(input)` / `inlineModule(mod, opts?)` | Define and instantiate reusable compile-time `TemplateModule`s (0 extra CPI frames; supports vault and grant steps/expressions) |
 | `account.fixed(name)` / `account.iteration(name)` | Refer to a fixed account or a current batch-row account (`forEach` only) |
 | `account.systemProgram()` | Declare the System Program pinned by address |
-| `expression.*` | Literals (`bool`, `u64`, `i64`, `u128`, `i128`, `pubkey`, `bytes`), `input`, `rowInput`, `variable`, `snapshot`, `accountField`, `accountKey`, `accountData`, `accountDataBytes`, `readBytes`, `sliceBytes`, `bytesLength`, `returnData`, `sha256`, `verifyMerkle`, `pda`, `clockSlot`, `clockUnixTimestamp`, `clockEpoch`, `loopIndex`, `groupLength`, `signedDelta`, `neg`, `abs`, `multiplyDivide`, `powerOfTen`, checked math, bit ops, comparisons, casts, `select`, introspection, and Phase 2 grant expressions (`readBoundParam`, `readBoundParamBytes`, `readGrantState`, `dutchBounty`, `grantOwner`, `grantDelegate`, `grantCaller`, `grantReadySlot`, `grantExpiryTs`, `grantRunsUsed`, `grantMaxRuns`) |
+| `expression.*` | Literals (`bool`, `u64`, `i64`, `u128`, `i128`, `pubkey`, `bytes`), `input`, `rowInput`, `variable`, `snapshot`, `accountField`, `accountKey`, `accountData`, `accountDataBytes`, `readBytes`, `sliceBytes`, `bytesLength`, `returnData`, `sha256`, `verifyMerkle`, `pda`, `clockSlot`, `clockUnixTimestamp`, `clockEpoch`, `loopIndex`, `groupLength`, `signedDelta`, `neg`, `abs`, `multiplyDivide`, `powerOfTen`, checked math, bit ops, comparisons, casts, `select`, introspection, and grant expressions (`readBoundParam`, `readBoundParamBytes`, `readGrantState`, `dutchBounty`, `grantOwner`, `grantDelegate`, `grantCaller`, `grantReadySlot`, `grantExpiryTs`, `grantRunsUsed`, `grantMaxRuns`) |
 | `step.let` / `snapshot` / `assign` / `require` | Bind, reassign carried/branched vars, or assert invariants |
 | `step.if(cond, then, else?, label?)` | Structured conditional branch (`<= 4` nested deep) |
 | `step.forEach(steps, { carry?, label? })` / `step.repeat(count, steps, { max, carry?, label? })` | Bounded non-nested loops (`<= 8` per template) |
@@ -82,7 +82,7 @@ import {
 ```
 
 - `defineModule` / `inlineModule` / `step.inline` compose reusable modules into one flat `BVM2` template with **0 extra SVM CPI frames**.
-- Built-in adapters: `pythPriceAdapter({ feedId?, maxAgeSeconds?, requirePositive? })`, `orcaPositionAdapter()`, and `jupiterRouteAdapter({ maxPlatformFeeBps?, maxRouteArgsLength? })`. See [Compile-time composition](/guide/composition).
+- Built-in adapters: `pythPriceAdapter({ feedId?, maxAgeSeconds?, requirePositive? })`, `orcaPositionAdapter()`, and `jupiterRouteAdapter({ maxPlatformFeeBps?, maxRouteArgsLength? })`. See [Compile-time module composition](/guide/accounts-and-cpis#compile-time-composition).
 
 ## Protocol, crypto, Merkle & PolicyVault helpers
 

@@ -2,15 +2,13 @@
 
 <p class="protocol-line">Ed25519 · Instructions sysvar · SPL Token</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **802 bytes** (down from 1,362 B in `BVM1`—uploads in one transaction!). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against mainnet Token program/mints with Solana's Ed25519 precompile, and in Mollusk (`tests/ballista/`).
-
-**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 8,733 of 8,892 [compute units](/reference/glossary#compute-units); the two token transfers took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **802 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against mainnet Token program/mints with Solana's Ed25519 precompile, and in Mollusk (`tests/ballista/`). Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
 Settles an RFQ trade against a 128-byte quote the maker signed off chain, enforcing price, max size, taker identity, mints, expiry, and distinct payment accounts on chain.
 
-The maker signs the quote off chain and hands it to the taker. Settling transfers the maker's tokens, so the maker's signing service co-signs the transaction. Because this template enforces every quote term on chain, the maker's co-signer only needs to confirm that the transaction invokes this verified template (for example via [`RunChecked`](/guide/capabilities)) and nothing else that spends the maker's accounts.
+The maker signs the quote off chain and hands it to the taker. Settling transfers the maker's tokens, so the maker's signing service co-signs the transaction. Because this template enforces every quote term on chain, the maker's co-signer only needs to confirm that the transaction invokes this verified template (for example via [`RunChecked`](/guide/trust-model#run-checked)) and nothing else that spends the maker's accounts.
 
 The 128-byte quote layout (little-endian integers, 32-byte keys):
 
@@ -64,7 +62,7 @@ The template inspects `currentInstructionIndex − 1`. Putting nothing before th
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **802 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`, down 41.1% from `BVM1`'s 1,362 B), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **802 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM & Mollusk.** `tests/protocols/tests/signed_quote.rs` and `tests/ballista/` verify ceiling-rounded pricing, expiry/maxAmount boundaries, tampered signatures (rejected by Ed25519 precompile), misplaced instructions, wrong tags, wrong taker/mints/owner, and aliased quote accounts (`distinctQuoteAccounts`).
 - **Not tested.** Devnet and mainnet execution.
 

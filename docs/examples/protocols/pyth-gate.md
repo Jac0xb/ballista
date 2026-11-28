@@ -2,9 +2,7 @@
 
 <p class="protocol-line">Pyth · Jupiter</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **528 bytes** (down from 892 B in `BVM1`—uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet.
-
-**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 6,978 of 80,062 [compute units](/reference/glossary#compute-units); protocols took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **528 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -26,7 +24,7 @@ Pyth publishes `price × 10^exponent`. Supply `floorPrice`, `ceilingPrice`, and 
 
 It does not guard against:
 
-- **Swap fill quality or recipient ownership.** This template gates execution on the oracle rather than checking post-swap balances. Use [Swap checked against an oracle](/examples/protocols/jupiter-oracle-swap) to bind the fill directly to Pyth's valuation, or attach a [Lighthouse post-condition trailer](/guide/inline-and-trailers).
+- **Swap fill quality or recipient ownership.** This template gates execution on the oracle rather than checking post-swap balances. Use [Swap checked against an oracle](/examples/protocols/jupiter-oracle-swap) to bind the fill directly to Pyth's valuation, or attach a [Lighthouse post-condition trailer](/guide/template-lifecycle#post-condition-trailers).
 - **The run builder.** The feed, exponent, age, confidence, and band are run inputs, so they protect the builder from price movement between signing and landing rather than constraining an untrusted builder.
 - **Price choice within `maximumAge`.** Whoever posts the price update can submit any Pyth attestation inside that age window.
 
@@ -60,7 +58,7 @@ The Run tabs pass:
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **528 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`, down 40.8% from `BVM1`'s 892 B), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **528 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/pyth_fresh_price_gate.rs` gates a 1 SOL → USDC Jupiter/Meteora swap on Pyth's SOL/USD feed. Boundary values (`age == maximumAge`, `price == floorPrice`, `price == ceilingPrice`) pass.
 - **Failures.** Rejects stale prices (`priceIsFresh`), out-of-band prices (`priceAboveFloor` / `priceBelowCeiling`), wrong feed IDs (`priceIsTheExpectedFeed`), mismatched exponents (`priceExponentIsExpected`), nonzero platform fees (`platformFeeWithinCap`), and unauthorized writable signer accounts in `actionAccounts` (`guardActionAccounts`).
 - An opt-in devnet test verifies the Pyth offsets against live accounts.

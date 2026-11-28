@@ -1,6 +1,6 @@
 # Glossary
 
-Short definitions of Solana and Ballista `BVM2` + Phase 2 terms used throughout these docs.
+Short definitions of Solana and Ballista terms used throughout these docs.
 
 ## Solana terms
 
@@ -36,7 +36,7 @@ Leading bytes that identify an instruction or account type. Anchor uses 8 bytes 
 
 Read-only account `Sysvar1nstructions1111111111111111111111111` listing all instructions in the transaction; see [Introspection](/reference/language#introspection).
 
-## Ballista `BVM2` & Phase 2 terms
+## Ballista terms
 
 ### Template
 
@@ -68,11 +68,11 @@ Up to `1,024` bytes of little-endian policy parameters committed by `SHA-256` in
 
 ### Dutch bounty (`OP_DUTCH_BOUNTY`)
 
-Opcode `42`: deterministic linear solver bounty ramping from `min_bounty` at `ready_slot` (defaulting to `grant.ready_slot`) to `max_bounty` over `duration_slots`, implemented with overflow-free native 64-bit `mul64` + `divlu` (zero `__multi3`/`__udivti3`) and marked `clock_tainted`.
+Opcode `42`: deterministic linear solver bounty ramping from `min_bounty` at `ready_slot` (defaulting to `grant.ready_slot`) to `max_bounty` over `duration_slots`, implemented with overflow-free 64-bit `mul64` + `divlu` arithmetic and marked `clock_tainted`.
 
 ### CapabilityManifest
 
-A 48-byte deterministic summary computed by the on-chain verifier and stamped into bytes `80..128` of every finalized `TemplateAccountHeader` v3: `cap_flags`, `worst_case_vm_cu`, `max_expanded_cpis`, `max_cpi_accounts`, `max_signer_slots`, `max_writable_slots`, `pinned_callee_count`, `max_cpi_data_len`, and `callee_set_hash`. See [Capabilities & `RunChecked`](/guide/capabilities).
+A 48-byte deterministic summary computed by the on-chain verifier and stamped into bytes `80..128` of every finalized `TemplateAccountHeader`: `cap_flags`, `worst_case_vm_cu`, `max_expanded_cpis`, `max_cpi_accounts`, `max_signer_slots`, `max_writable_slots`, `pinned_callee_count`, `max_cpi_data_len`, and `callee_set_hash`. See [Trust & capabilities](/guide/trust-model#capability-manifest).
 
 ### `RunChecked`
 
@@ -84,11 +84,11 @@ Instruction `8`: verifies and executes ephemeral `BVM2` bytecode carried directl
 
 ### Post-condition trailer
 
-A compact caller-attached binary block (`1..=16` assertions, `<= 512 B`) appended after `run_inputs` when `RUN_FLAG_HAS_TRAILER` is set on `Run`, `RunChecked`, `RunInline`, or `RunAsGrant`. Ballista snapshots pre-state before instruction 0 and checks post-state after execution in Frame 1. See [`RunInline` & Lighthouse trailers](/guide/inline-and-trailers).
+A compact caller-attached binary block (`1..=16` assertions, `<= 512 B`) appended after `run_inputs` when `RUN_FLAG_HAS_TRAILER` is set on `Run`, `RunChecked`, `RunInline`, or `RunAsGrant`. Ballista snapshots pre-state before instruction 0 and checks post-state after execution in Frame 1. See [Lighthouse post-condition trailers](/guide/template-lifecycle#post-condition-trailers).
 
 ### Merkle allowlist
 
-A zero-rent, stateless membership and per-caller parameter check built from `OP_SHA256` and `OP_VERIFY_MERKLE` against a pinned 32-byte Merkle root (`merkleAllowlist`). Replaces `BVM1`'s removed `RegistryEntry` accounts.
+A zero-rent, stateless membership and per-caller parameter check built from `OP_SHA256` and `OP_VERIFY_MERKLE` against a pinned 32-byte Merkle root (`merkleAllowlist`). See [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists).
 
 ### TemplateModule
 

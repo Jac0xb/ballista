@@ -21,20 +21,20 @@ Thanks to `BVM2`'s 4-byte instruction encoding and whole-buffer `readBytes`/`sli
 | [Act only on a fresh price](/examples/protocols/pyth-gate) | Pyth → Jupiter | 528 B | Whether price is verified, fresh, tight, and in band |
 | [Settle at a signed quote](/examples/protocols/signed-quote) | Ed25519 → SPL Token | 802 B | Whether maker signed this quote for this taker before expiry |
 
-## What changed in `BVM2`
+## Key design features
 
-Every protocol template now takes advantage of `BVM2` primitives that eliminated `BVM1` compromises:
+Every protocol template uses the same core safety patterns:
 
-- **Single `routeArgs` input across all 6 Jupiter templates.** Instead of splitting Jupiter's `route` arguments across five separate run inputs, each template accepts the raw `routeArgs` byte slice (everything after the 8-byte `route` discriminator) and reads `platformFeeBps`, `inAmount`, and quote fields in-VM via `readBytes` and `sliceBytes`.
-- **Signer-group lockdown (`guardSignerGroup`).** Every template forwarding a dynamic account group (`routeAccounts`, `actionAccounts`, or `farmAccounts`) runs `step.guardSignerGroup`, blocking malicious builders from sneaking any other writable token account owned by (or delegated to) the signer into the forwarded group.
-- **Native 8-byte Anchor discriminators and dual `[SPL Token, Token-2022]` owner pins.** Pyth `PriceUpdateV2`, Orca `Position`, and pump.fun `BondingCurve` accounts pin their exact 8-byte Anchor discriminator in `AccountConstraint` v2. Token accounts accept both SPL Token and Token-2022 owners natively—zero `unsafeUnpinned` escape hatches anywhere in the suite.
-- **Zero-rent Merkle allowlist.** `jupiterDailyCapSwap` dropped `BVM1`'s permanent rent-bearing `RegistryEntry` completely, shrinking from 1,014 B to 566 B while authorizing `(actor, callerCap)` statelessly via `merkleAllowlist` (`OP_SHA256` + `OP_VERIFY_MERKLE`).
+- **Single `routeArgs` input across all 6 Jupiter templates.** Each template accepts Jupiter's raw `routeArgs` byte slice (after the 8-byte `route` discriminator) and reads `platformFeeBps`, `inAmount`, and quote fields in-VM via `readBytes` and `sliceBytes`.
+- **Signer-group lockdown (`guardSignerGroup`).** Every template forwarding a dynamic account group (`routeAccounts`, `actionAccounts`, or `farmAccounts`) runs `step.guardSignerGroup`, preventing a route builder from sneaking another writable token account owned by or delegated to the signer into the group.
+- **Native 8-byte Anchor discriminators and dual `[SPL Token, Token-2022]` owner pins.** Pyth `PriceUpdateV2`, Orca `Position`, and pump.fun `BondingCurve` accounts pin their 8-byte Anchor discriminator directly in `AccountConstraint`. Token accounts accept both SPL Token and Token-2022 owners natively with zero `unsafeUnpinned` overrides.
+- **Zero-rent Merkle allowlist.** `jupiterDailyCapSwap` authorizes `(actor, callerCap)` statelessly via `merkleAllowlist` (`OP_SHA256` + `OP_VERIFY_MERKLE`) with 0 rent per caller.
 
 ## What has been tested
 
 - **Byte-identical TypeScript & Rust compilation + on-chain verifier.** CI compiles every template in both TypeScript (`clients/js/src/protocol-examples.test.ts`) and Rust (`clients/rust/tests/protocol_templates.rs`), asserts byte-for-byte identity against `fixtures/protocol-examples.json`, and checks every payload with the on-chain verifier (`common/src/verify.rs`).
 - **Semantic inspection.** `clients/js/src/protocol-semantics.test.ts` decodes every compiled template and verifies its pinned programs, instruction discriminators, account order, data offsets, and `CapabilityManifest` flags.
-- **Local LiteSVM & Mollusk suites.** The protocol suite (`tests/protocols/`) runs signed transactions in LiteSVM against protocol programs and accounts copied from mainnet at a fixed slot (no network access). The signed-quote template also runs in Mollusk (`tests/ballista/`). Note: historical LiteSVM CU numbers shown on individual pages are `BVM1` reference baselines until `tests/protocols/` and `fixtures/cu-*.json` publish fresh `BVM2` runs.
+- **Local LiteSVM & Mollusk suites.** The protocol suite (`tests/protocols/`) runs signed transactions in LiteSVM against protocol programs and accounts copied from mainnet at a fixed slot (no network access). The signed-quote template also runs in Mollusk (`tests/ballista/`). See `benches/compute_units.md` for measured VM compute baselines.
 - **Account offsets.** An opt-in devnet script (`pnpm test:devnet`, `clients/js/src/devnet-offsets.test.ts`) checks Orca, Pyth, and SPL Token offsets against live devnet accounts.
 
 ## Reading offsets from an account

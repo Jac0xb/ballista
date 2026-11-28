@@ -2,7 +2,7 @@
 layout: home
 title: Ballista — execution, composed
 titleTemplate: false
-description: Zero-deploy, zero-audit trust compression for Solana. Compile bounded BVM2 workflows, delegate safely via PolicyVaults & Grants, verify capabilities on chain, and bound outcomes with Lighthouse v2 post-conditions.
+description: Compile bounded Solana workflows into verifiable BVM2 bytecode, delegate scoped authority with PolicyVaults and grants, and check outcomes with Lighthouse post-condition trailers.
 ---
 
 <!-- The front page is drawn by .vitepress/theme/FieldManual.vue: the cover with its status line, the

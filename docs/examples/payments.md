@@ -3,7 +3,7 @@
 Templates that pay out SOL: a revenue split, weighted rewards, a deadline refund, and a reserve-preserving sweep. Each example shows the template and the code that runs it in TypeScript and Rust.
 
 ::: warning Batching alone is not a reason
-A plain transaction can already send multiple transfers. Templates earn their place when an amount, guard, or branch depends on state read while the transaction runs—see [runtime values](/guide/runtime-values) and [loops](/guide/loops)—or when a wallet or multisig policy pins a reviewed workflow via [`RunChecked`](/guide/capabilities).
+A plain transaction can already send multiple transfers. Templates earn their place when an amount, guard, or branch depends on live chain state—see [Expressions & branching](/guide/expressions) and [Loops & batching](/guide/loops)—or when a wallet or multisig pins a reviewed workflow via [`RunChecked`](/guide/trust-model#run-checked).
 :::
 
 ## Basis-point revenue split
@@ -75,5 +75,5 @@ Move up to `cap` lamports from `payer` to `vault` without letting `payer` fall b
 :::
 
 ::: tip Allowing specific callers or per-caller caps without rent
-`BVM2` replaced permanent rent-bearing registries with stateless SHA-256 Merkle allowlists (`OP_SHA256` + `OP_VERIFY_MERKLE`). To gate payments or enforce per-caller spend ceilings with zero on-chain rent, see [Stateless Merkle allowlists](/guide/merkle-allowlists) and [Allowlisted capped swaps](/examples/protocols/daily-cap).
+Gate payments or enforce per-caller spend ceilings with zero on-chain rent using stateless SHA-256 Merkle proofs (`OP_SHA256` + `OP_VERIFY_MERKLE`). See [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists) and [Allowlisted capped swaps](/examples/protocols/daily-cap).
 :::

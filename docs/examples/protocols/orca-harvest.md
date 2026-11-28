@@ -2,9 +2,7 @@
 
 <p class="protocol-line">Orca</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **526 bytes** (smallest flagship template—uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Orca's Whirlpools program and a SOL/USDC pool copied from mainnet.
-
-**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 14,587 of 60,880 [compute units](/reference/glossary#compute-units) on a 4-row harvest; Whirlpools took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **526 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Orca's Whirlpools program and a SOL/USDC pool copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -38,7 +36,7 @@ Offsets come from Orca's `Position` layout and SPL Token / Token-2022; see [read
 
 ## Run it
 
-The positions form a [batch](/guide/batching) of 1 to 12 rows (the row count is inferred from the trailing accounts). Pass the 8 declared accounts (`whirlpoolProgram`, `tokenProgram`, `positionAuthority`, `whirlpool`, `tokenOwnerAccountA`, `tokenOwnerAccountB`, `tokenVaultA`, `tokenVaultB`), then 4 accounts per row (`position`, `positionTokenAccount`, `tickArrayLower`, `tickArrayUpper`), and the input `dustFloor`.
+The positions form a [batch](/guide/loops) of 1 to 12 rows (the row count is inferred from the trailing accounts). Pass the 8 declared accounts (`whirlpoolProgram`, `tokenProgram`, `positionAuthority`, `whirlpool`, `tokenOwnerAccountA`, `tokenOwnerAccountB`, `tokenVaultA`, `tokenVaultB`), then 4 accounts per row (`position`, `positionTokenAccount`, `tickArrayLower`, `tickArrayUpper`), and the input `dustFloor`.
 
 - `getOrcaTickArrayAddress` in the TypeScript runner derives the tick-array PDA for each tick bound.
 - `positionAuthority` may be the holder or an SPL delegate approved on each `positionTokenAccount` (no approval on fee accounts is needed because harvesting never spends from them).

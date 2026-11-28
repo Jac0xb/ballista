@@ -3,14 +3,14 @@
 In this walkthrough you upload a `BVM2` template to a local Solana validator and run it in TypeScript or Rust. The template sweeps a vault: it reads the vault's live balance, checks that it sits above `reserve`, and transfers the surplus to a destination account.
 
 ::: warning Pre-release & unaudited
-`BVM2` is a pre-release devnet and localnet build, **not yet deployed to mainnet**. No third party has audited the program or SDKs. [Details](/guide/security#audit-status)
+Ballista is a pre-release devnet and localnet build, not yet on mainnet. No third party has audited the program or SDKs. [Security details](/guide/security#audit-status)
 :::
 
 Each step appends to the same file. Pick TypeScript or Rust on any tab and the rest follow.
 
 ## Install {#install-the-workspace}
 
-Neither the program nor the SDKs are published yet, so build them from this repository. You need the [Solana CLI](https://solana.com/docs/intro/installation), Rust, and (for TypeScript) Node.js 22+ and pnpm.
+Neither the program nor the SDKs are published yet, so build them from the repository. You need the [Solana CLI](https://solana.com/docs/intro/installation), Rust, and (for TypeScript) Node.js 22+ and pnpm.
 
 ```bash
 git clone https://github.com/Jac0xb/ballista.git
@@ -67,7 +67,7 @@ When the file is complete, run it with `npx tsx sweep.mts` or `cargo run`.
 
 This template takes one input (`reserve`) and three accounts (`systemProgram`, `vault`, `destination`). Each account entry declares its constraints (`signer`, `writable`, `executable`, `address`). The steps read the vault's [lamports](/reference/glossary#lamports), require the balance to exceed `reserve` (labeled `aboveReserve`), and transfer the difference.
 
-Compilation is deterministic: the TypeScript and Rust definitions compile to the exact same **188-byte `BVM2` payload**. Both compilers enforce program address pins and account read pins by default.
+Compilation is deterministic: the TypeScript and Rust definitions compile to the same **188-byte `BVM2` payload**. Both compilers require program address pins and account read pins by default.
 
 ## 3. Upload
 
@@ -79,11 +79,11 @@ Compilation is deterministic: the TypeScript and Rust definitions compile to the
 
 :::
 
-Uploading creates a template PDA derived from `["template", creator, template_id_le]`, verifies the `BVM2` bytecode, stamps its 48-byte [`CapabilityManifest`](/guide/capabilities), and finalizes it. Here `7` is the template ID (`0..=65,535`).
+Uploading creates a template PDA derived from `["template", creator, template_id_le]`, verifies the bytecode, stamps its 48-byte [`CapabilityManifest`](/guide/trust-model#capability-manifest), and finalizes it. Here `7` is the template ID (`0..=65,535`).
 
-- By default, templates are **closable**: the creator can call `CloseTemplate` later to reclaim 100% of rent. Pass `immutable: true` (TypeScript) or `true` as the third argument to `create_template_instruction` (Rust) when third parties or multisigs require permanent lock-in.
-- A legacy transaction holds up to 1,232 bytes, fitting a one-shot `CreateTemplate` payload of up to **959 bytes** (957 bytes in v0). All 12 flagship protocol templates fit in one transaction; larger payloads upload in chunks via [Template lifecycle](/guide/template-lifecycle#upload).
-- For a 188-byte template like this sweep, you can also skip upload altogether and run it with zero rent via [`RunInline`](/guide/inline-and-trailers).
+- Templates default to **closable**: the creator can call `CloseTemplate` later to reclaim 100% of rent. Pass `immutable: true` (TypeScript) or `true` as the third argument to `create_template_instruction` (Rust) when third parties or multisigs require permanent lock-in.
+- A legacy transaction holds up to 1,232 bytes, fitting a one-shot `CreateTemplate` payload up to **959 bytes** (957 bytes in v0). Larger payloads upload in chunks via [Template lifecycle](/guide/template-lifecycle#upload).
+- For a small template like this 188-byte sweep, you can skip storage altogether and run it with zero rent via [`RunInline`](/guide/template-lifecycle#run-inline).
 
 ## 4. Run
 
@@ -98,7 +98,7 @@ Uploading creates a template PDA derived from `["template", creator, template_id
 Anyone can run a finalized template; the creator does not sign runs. The run instruction puts the read-only template account first, followed by the declared runtime accounts in order and the encoded inputs. Both SDKs bind accounts and inputs by name and validate them against `compiled`. The run leaves `vault` with exactly `2,000,000` lamports.
 
 ::: tip Production runs: prefer `RunChecked`
-When calling a stored template in production—especially a closable template or one published by someone else—use [`buildKitRunCheckedInstruction` / `compiled.run_checked(...)`](/guide/capabilities) to pin `expectedPayloadHash` and `requiredCapFlags` on chain before step 0 runs.
+When calling a stored template in production, especially a closable template or one published by someone else, use [`buildKitRunCheckedInstruction` / `compiled.run_checked(...)`](/guide/trust-model#run-checked) to pin `expectedPayloadHash` and `requiredCapFlags` on chain before step 0 runs.
 :::
 
 ## 5. Read a failure
@@ -130,7 +130,7 @@ To call a custom program, pass its 32-byte address and build its instruction dat
 
 :::
 
-`addressBytes` converts a base58 address into 32 raw bytes. `anchorDiscriminator('deposit')` (and `ballista_sdk::anchor_discriminator("deposit")`) computes the first 8 bytes of `sha256("global:deposit")`. For Anchor **account** type pinning in `AccountConstraint` v2, use `anchorAccountDiscriminator('MyAccount')` / `anchor_account_discriminator("MyAccount")`. See [Accounts and CPIs](/guide/accounts-and-cpis#generic-cpi).
+`addressBytes` converts a base58 address into 32 raw bytes. `anchorDiscriminator('deposit')` (and `ballista_sdk::anchor_discriminator("deposit")`) computes the first 8 bytes of `sha256("global:deposit")`. For Anchor **account** type pinning, use `anchorAccountDiscriminator('MyAccount')` / `anchor_account_discriminator("MyAccount")`. See [Accounts, CPIs & composition](/guide/accounts-and-cpis#generic-cpi).
 
 ## Run the shipped examples
 
@@ -141,7 +141,7 @@ pnpm --dir clients/js exec tsx examples/start/getting-started.ts
 cargo run --manifest-path clients/rust/examples/getting-started/Cargo.toml
 ```
 
-Or explore `BVM2` visually with zero validator setup in [Ballista Studio](/guide/studio):
+Or explore templates visually with zero validator setup in [Ballista Studio](/guide/studio):
 
 ```bash
 node studio/build.mjs && open studio/dist/index.html
@@ -149,6 +149,6 @@ node studio/build.mjs && open studio/dist/index.html
 
 ## Next
 
-- See [what templates can do](/guide/runtime-values) that plain transactions cannot.
-- Learn [Capability manifests & `RunChecked`](/guide/capabilities) and [`RunInline` & Lighthouse trailers](/guide/inline-and-trailers).
-- Understand the [template lifecycle](/guide/template-lifecycle) (including closable vs immutable templates).
+- Learn [Expressions & branching](/guide/expressions) and [Loops & batching](/guide/loops).
+- Read [Lifecycle, `RunInline` & trailers](/guide/template-lifecycle) and [Trust & capabilities](/guide/trust-model).
+- Try [Policy vaults & grants](/guide/policy-vaults) and the [Policy Vault examples](/examples/policy-vaults).

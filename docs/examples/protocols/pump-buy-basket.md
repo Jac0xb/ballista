@@ -2,9 +2,7 @@
 
 <p class="protocol-line">pump.fun</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **661 bytes** (down from 717 B in `BVM1`—uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against pump.fun's bonding-curve program and three live curves copied from mainnet.
-
-**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 13,226 of 255,496 [compute units](/reference/glossary#compute-units) on a 3-coin basket; pump.fun took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **661 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against pump.fun's bonding-curve program and three live curves copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -39,7 +37,7 @@ It does not guard against **another set of coins**: the run builder chooses the 
 
 ## Run it
 
-The coins form a [batch](/guide/batching) of 1 to 7 rows. Pass 11 declared accounts (`pumpProgram`, `global`, `buyer`, `systemProgram`, `tokenProgram`, `eventAuthority`, `globalVolumeAccumulator`, `userVolumeAccumulator`, `feeConfig`, `feeProgram`, `buybackFeeRecipient`), then 7 accounts per row (`mint`, `bondingCurve`, `curveTokenAccount`, `buyerTokenAccount`, `creatorVault`, `bondingCurveV2`, `feeRecipient`), the global `budget` input, and each row's `(amount, maxSolCost)`.
+The coins form a [batch](/guide/loops) of 1 to 7 rows. Pass 11 declared accounts (`pumpProgram`, `global`, `buyer`, `systemProgram`, `tokenProgram`, `eventAuthority`, `globalVolumeAccumulator`, `userVolumeAccumulator`, `feeConfig`, `feeProgram`, `buybackFeeRecipient`), then 7 accounts per row (`mint`, `bondingCurve`, `curveTokenAccount`, `buyerTokenAccount`, `creatorVault`, `bondingCurveV2`, `feeRecipient`), the global `budget` input, and each row's `(amount, maxSolCost)`.
 
 :::: details Deriving pump.fun's accounts
 ::: code-group
@@ -57,7 +55,7 @@ Practical scaling limits per transaction:
 - **Transaction size:** 2 coins fit without lookup tables; 4 fit with shared accounts in a lookup table; all 7 fit when per-coin accounts are also in lookup tables.
 - **Instruction trace:** each buy triggers 8 inner calls, so 7 coins use 60 of Solana's 64-instruction trace ceiling.
 
-This template pins Token-2022 (`create_v2` coins) and calls `buy` (SOL-paired curves). Note that `BVM2` doubled `MAX_BATCH_STRIDE` from 8 to **16**, so adapting a basket to `buy_v2` (which takes ~10 accounts per coin) is now well within the batch-stride limit.
+This template pins Token-2022 (`create_v2` coins) and calls `buy` (SOL-paired curves). Because `MAX_BATCH_STRIDE` is **16**, adapting a basket to `buy_v2` (which takes ~10 accounts per coin) fits within the batch-stride limit.
 
 ## What has been tested
 

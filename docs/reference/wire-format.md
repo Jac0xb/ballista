@@ -241,7 +241,7 @@ Bank tags: `0=w64`, `1=w128`, `2=pk`, `3=bytes`.
 | `3` | `OP_MOVE` | `1` | `B4` | `[3, bank, dst, src]`. Copies `src -> dst` in `bank (0..=3)`. |
 | `4` | `OP_ALU_64` | `1`/`2` | `R3` | `sub & 0x1F (0..=25)`: `0..6` `ADD..MAX_U64`, `7..11` `SHL/SHR/AND/OR/XOR_U64`, `12..18` `ADD..MAX_I64`, `19..21` `BOOL_AND/OR/NOT`, `22..23` `CAST_U64_I64/I64_U64`, `24..25` `NEG_I64/ABS_I64`. |
 | `5` | `OP_ALU_128` | `1`/`2` | `R3` | `sub & 0x1F (0..=30)`: `0..11` unsigned 128-bit ops, `12..18` signed `i128` ops, `19..28` checked casts between `w64`/`w128`, `29..30` `NEG_I128/ABS_I128`. |
-| `6` | `OP_MUL_DIV` | `2` | `B4` | `w0=[6, flags, dst, a]`, `w1=[b, c, 0, 0]`. Bit `0`=`ROUND_UP`, bit `1`=`IS_U128`. Exact `(a*b)/c` via native `mul64` (zero `__multi3`). |
+| `6` | `OP_MUL_DIV` | `2` | `B4` | `w0=[6, flags, dst, a]`, `w1=[b, c, 0, 0]`. Bit `0`=`ROUND_UP`, bit `1`=`IS_U128`. Exact `(a*b)/c` via native `mul64`. |
 | `7` | `OP_POW10` | `1` | `B4` | `[7, flags, dst, exp_w64]`. `flags=0`: `u128` (`exp <= 38`); `flags=1`: `u64` (`exp <= 19`). |
 | `8` | `OP_SIGNED_DELTA` | `1` | `R3` | `(dst, after, before, mode)`: `0=U64_TO_I64`, `1=U64_TO_I128`, `2=I64_TO_I128`, `3=U128_TO_I128`. Computes `after - before`. |
 | `9` | `OP_CMP_64` | `1`/`2` | `R3` | Writes `bool` to `w64[dst]`. `sub` bits `0..2`=`cc (0..5: EQ..GTE)`, bit `3`=`SIGNED`, bit `4`=`BOOL`, bit `5`=`IMM_RHS`. |
@@ -277,7 +277,7 @@ Bank tags: `0=w64`, `1=w128`, `2=pk`, `3=bytes`.
 | `39` | `OP_READ_BOUND_PARAM` | `2` | `B4` | `w0=[39, sub_flags, dst, 0]`, `w1=[off:u16, len:u16]`. Static WC-CU `60`. `kind 0..=10`, bit `7`=`DYN_OFFSET`, bit `6`=`DYN_LEN` (`BYTES` only, `<= 1,024 B`). `RunAsGrant` only; OOB → `BoundParamsOutOfRange(pc)`. |
 | `40` | `OP_READ_GRANT_STATE` | `2` | `B4` | `w0=[40, kind, dst, 0]`, `w1=[off:u16, 0, 0]`. Static WC-CU `60`. `kind 0..=9` (no `BYTES`); static `off + width <= 128`; inherits `env.grant_state_clock_tainted`. `RunAsGrant` only; OOB → `GrantStateOutOfBounds(pc)`. |
 | `41` | `OP_WRITE_GRANT_STATE` | `2` | `B4` | `w0=[41, kind, src, 0]`, `w1=[off:u16, 0, 0]`. Static WC-CU `70`. `kind 0..=9`; static `off + width <= 128`; propagates `src.tainted` to `env.grant_state_clock_tainted`. `RunAsGrant` only; flushes before post-conditions. |
-| `42` | `OP_DUTCH_BOUNTY` | `2` | `B4` | `w0=[42, flags, dst_w64, min_w64]`, `w1=[max_w64, dur_w64, ready_w64, 0]`. Static WC-CU `260`. `flags=0`: uses `grant.ready_slot` (`w1_2=0`, `RunAsGrant` only); `flags=1` (`DUTCH_FLAG_EXPLICIT_READY_SLOT`): `w1_2` register. Native `mul64+divlu` (0 `__multi3`/`__udivti3`); `min > max` → `InvalidDutchBounty(pc)`; `dur == 0` → `max`; `slot <= ready` → `min`; `slot - ready >= dur` → `max`; marks `dst` `clock_tainted`. |
+| `42` | `OP_DUTCH_BOUNTY` | `2` | `B4` | `w0=[42, flags, dst_w64, min_w64]`, `w1=[max_w64, dur_w64, ready_w64, 0]`. Static WC-CU `260`. `flags=0`: uses `grant.ready_slot` (`w1_2=0`, `RunAsGrant` only); `flags=1` (`DUTCH_FLAG_EXPLICIT_READY_SLOT`): `w1_2` register. Overflow-free native `mul64+divlu`; `min > max` → `InvalidDutchBounty(pc)`; `dur == 0` → `max`; `slot <= ready` → `min`; `slot - ready >= dur` → `max`; marks `dst` `clock_tainted`. |
 
 ## Run data & caller-attached post-condition trailer {#run-data}
 
@@ -320,4 +320,4 @@ Each `OP_EMIT` logs a **2-slice** `sol_log_data(&[origin, bytes])`: slice 0 is `
 
 ## Zero-copy architecture
 
-`ProgramView::parse_finalized` slices directly into template account memory with zero copies. `InputReader` streams inputs in place using compact `u16` offsets. `Scratch` allocates zero CPI buffers when `cpis.is_empty()`, sizes CPI buffers to exact `max_cpi_accounts` and `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and needs **no loop snapshot buffer**. Phase 2 opcodes (`38..=42`, `META_GRANT_*`) live in an isolated `#[cold] #[inline(never)] exec_phase2` handler so hot non-grant runs pay zero stack or register-spill penalty.
+`ProgramView::parse_finalized` slices directly into template account memory with zero copies. `InputReader` streams inputs in place using compact `u16` offsets. `Scratch` allocates zero CPI buffers when `cpis.is_empty()`, sizes CPI buffers to exact `max_cpi_accounts` and `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and needs no loop snapshot buffer. Vault and grant opcodes (`38..=42`, `META_GRANT_*`) run in an isolated `#[cold] #[inline(never)]` handler so non-grant runs pay zero stack or register-spill penalty.

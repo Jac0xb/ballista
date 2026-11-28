@@ -1,6 +1,11 @@
+<script setup>
+import { data as facts } from '../.vitepress/theme/facts.data';
+const fmt = (n) => n.toLocaleString('en-US');
+</script>
+
 # Limits
 
-Every limit enforced by the `BVM2` + Phase 2 program, SDK compilers, and the Solana runtime. Values match `common/src/template/{wire,account,trailer}.rs`.
+Every limit enforced by the `BVM2` program, SDK compilers, and the Solana runtime. Values match `common/src/template/{wire,account,trailer}.rs`.
 
 ## Program limits
 
@@ -121,17 +126,17 @@ A transaction runs at most **64 total instructions** including every nested CPI 
 
 ### Call depth {#call-depth}
 
-Solana nests calls at most **5 frames** deep (Frame 1 = top-level transaction instruction). A Ballista run executes in Frame 1, so invoked programs start at Frame 2. Use [compile-time module inlining](/guide/composition) instead of nested Ballista CPIs so composed workflows keep 0 extra CPI frames.
+Solana nests calls at most **5 frames** deep (Frame 1 = top-level transaction instruction). A Ballista run executes in Frame 1, so invoked programs start at Frame 2. Use [compile-time module inlining](/guide/accounts-and-cpis#compile-time-composition) instead of nested Ballista CPIs so composed workflows keep 0 extra CPI frames.
 
 ### Compute {#compute}
 
-Simulate the exact transaction and set a compute-unit limit with headroom (`createComputeUnitProvider` in `@jac0xb/ballista/kit` defaults to +10% margin). Measured Phase 2 `BVM2` baselines in Mollusk (`fixtures/cu-ceilings.json`, `fixtures/cu-profile.json`, `benches/compute_units.md`): **642 CU** empty stored run, **2,205 CU** empty `RunInline`, **2,545 CU** empty `RunAsGrant`, **2,881 CU** single transfer (**3,399 CU** with 2-rule Lighthouse trailer; **0 CU** when unused), **4,648 CU** `CreateGrant` (16 B state), **8,606 CU** AI agent `RunAsGrant`, **2,190 CU** `VaultOwnerInvoke`, **1,103 CU** `RevokeGrant`, **1,226 CU** `CloseGrant`, **1,984 CU** `OP_INVOKE_VAULT_SIGNED` (System transfer), **366 CU** `OP_DUTCH_BOUNTY`, **194 CU** `OP_READ_BOUND_PARAM` / `OP_WRITE_GRANT_STATE`, **180 CU** `OP_READ_GRANT_STATE`, **105 CU/member** `GUARD_SIGNER_GROUP`, **966 CU** 4-level sorted Merkle proof, **~300 CU/bump** PDA derivation, and **0.00 CU/iter** loop snapshot overhead. Note that `sol_log_data` charges 100 CU per call + 100 CU per slice + 1 CU per byte.
+Simulate the exact transaction and set a compute-unit limit with headroom (`createComputeUnitProvider` in `@jac0xb/ballista/kit` defaults to +10% margin). Live Mollusk baselines (`fixtures/cu-ceilings.json`; full per-op profile in `benches/compute_units.md`): **{{ fmt(facts.cu.emptyRun) }} CU** empty stored run, **{{ fmt(facts.cu.inlineEmpty) }} CU** empty `RunInline`, **{{ fmt(facts.cu.singleTransfer) }} CU** single transfer (**{{ fmt(facts.cu.singleTransferTrailer) }} CU** with a 2-rule Lighthouse trailer; `0 CU` when unused), **{{ fmt(facts.cu.createGrantAiAgent) }} CU** `CreateGrant` (16 B state), **{{ fmt(facts.cu.runAsGrantAiAgent) }} CU** AI agent `RunAsGrant`, **{{ fmt(facts.cu.runAsGrantDutchBounty) }} CU** Dutch-bounty `RunAsGrant`, **{{ fmt(facts.cu.vaultOwnerInvoke) }} CU** `VaultOwnerInvoke`, **{{ fmt(facts.cu.revokeGrant) }} CU** `RevokeGrant`, **{{ fmt(facts.cu.closeGrant) }} CU** `CloseGrant`, **~300 CU/bump** PDA derivation, and **0.00 CU/iter** loop snapshot overhead. Note that `sol_log_data` charges `100 CU` per call + `100 CU` per slice + `1 CU` per byte.
 
 ## Static vs runtime enforcement {#static-versus-runtime}
 
 - **Static (`CreateTemplate`, `FinalizeTemplate`, `RunInline`):** Payload size, section tiling, canonical 42-opcode encodings, all 4 register banks and `carry_limit_*`, `IF`/`ELSE` and loop nesting, clock-taint laundering through `grant.state`, Strict Vault Gate (`CAP_VAULT_ELIGIBLE`), dead table records across all 5 tables, static account/bound-param/grant-state bounds, worst-case CPI count (`<= 64`), worst-case CPI/output/hash byte lengths, and `worst_case_vm_cu <= 400,000`.
-- **Runtime (every run):** `RunChecked` `payload_hash` & `required_cap_flags`, `RunAsGrant` authorization (`CAP_VAULT_ELIGIBLE`, `template_payload_hash`, revoked/delegate/expiry/ready_slot/max_runs, `sha256(bound_params)`), runtime account count and exact batch row count (`min..=max`), every `AccountConstraint` v2 (including `ACCOUNT_VAULT_SIGNER`, 2 owners, and 1–8 B discriminator), streaming `run_inputs` validation, `PostConditionTrailer` pre-snapshots and post-assertions, dynamic offsets/lengths, `REPEAT` counts, `GUARD_SIGNER_GROUP` scans, `STRICT_READONLY` / `grant_pda` / `template_pda` writable-CPI checks, `OP_DUTCH_BOUNTY` `min <= max`, and CPI account count (`<= 64`).
+- **Runtime (every run):** `RunChecked` `payload_hash` & `required_cap_flags`, `RunAsGrant` authorization (`CAP_VAULT_ELIGIBLE`, `template_payload_hash`, revoked/delegate/expiry/ready_slot/max_runs, `sha256(bound_params)`), runtime account count and exact batch row count (`min..=max`), every `AccountConstraint` (including `ACCOUNT_VAULT_SIGNER`, 2 owners, and 1–8 B discriminator), streaming `run_inputs` validation, `PostConditionTrailer` pre-snapshots and post-assertions, dynamic offsets/lengths, `REPEAT` counts, `GUARD_SIGNER_GROUP` scans, `STRICT_READONLY` / `grant_pda` / `template_pda` writable-CPI checks, `OP_DUTCH_BOUNTY` `min <= max`, and CPI account count (`<= 64`).
 
 ## Heap & stack
 
-`Scratch` allocates zero CPI buffers for zero-CPI templates, right-sizes CPI buffers to `max_cpi_accounts` / `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and carries **no loop snapshot**. CPI execution uses tiered `invoke_bounded::<8/16/32/64>` and `invoke_bounded_signed::<8/16/32/64>` monomorphizations. Phase 2 opcodes (`exec_phase2`) and the 512-byte post-condition snapshot buffer live in isolated `#[inline(never)]` frames — keeping the entire stripped `308,696 B` SBF ELF at **0 LLVM stack-frame warnings** (inside SBPF v0's 4 KiB stack frame and 32 KiB default heap) and **0 `__multi3` / `__udivti3` / `__divti3` call sites**.
+`Scratch` allocates zero CPI buffers for zero-CPI templates, right-sizes CPI buffers to `max_cpi_accounts` and `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and carries no loop snapshot. CPI execution uses tiered `invoke_bounded::<8/16/32/64>` and `invoke_bounded_signed::<8/16/32/64>` monomorphizations. Vault/grant opcodes and the 512-byte post-condition snapshot buffer live in isolated `#[inline(never)]` frames to stay comfortably inside SBPF's 4 KiB stack frame and 32 KiB default heap. See `benches/compute_units.md` for current binary metrics.

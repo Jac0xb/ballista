@@ -38,7 +38,7 @@ Claim rewards into a treasury token account, then transfer the same amount to ev
 
 ## Primary or fallback route
 
-Include two routes behind opposite conditions so each run invokes exactly one route, selected by `usePrimary`. In `BVM2`, you can also write multi-step branches with [`step.if(cond, thenSteps, elseSteps)`](/guide/conditional) so skipped branches execute zero instructions.
+Include two routes behind opposite conditions so each run invokes exactly one route, selected by `usePrimary`. You can also write multi-step branches with [`step.if(cond, thenSteps, elseSteps)`](/guide/expressions#structured-if-else-branching) so skipped branches execute zero instructions.
 
 ::: code-group
 
@@ -94,7 +94,7 @@ Prefer compile-time composition (`defineModule` + `step.inline`) over nested CPI
 - **Zero extra template accounts.** You deploy one self-contained template instead of uploading and coordinating multiple on-chain template accounts.
 - **Zero nested CPI overhead.** Inlined data passes directly through typed `BVM2` registers rather than through `set_return_data` and a Ballista CPI boundary.
 
-For example, the split-sell-and-payout scenario in `fixtures/protocol-scenarios.json` compiles as a single flat 1,049-byte template (`inlinedSplitSellPayout`) using `step.inline`, avoiding the extra CPI frame that `nestedSplitSellPayout` consumes. See the [Compile-time composition guide](/guide/composition) for full TypeScript and Rust module definitions.
+For example, the split-sell-and-payout scenario in `fixtures/protocol-scenarios.json` compiles as a single flat 1,049-byte template (`inlinedSplitSellPayout`) using `step.inline`, avoiding the extra CPI frame that `nestedSplitSellPayout` consumes. See [Compile-time module composition](/guide/accounts-and-cpis#compile-time-composition) for full TypeScript and Rust module definitions.
 
 ## Run another template
 

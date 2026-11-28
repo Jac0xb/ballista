@@ -1,3 +1,7 @@
+<script setup>
+import { data as facts } from '../.vitepress/theme/facts.data';
+</script>
+
 # Error codes
 
 Ballista returns Solana custom program errors (`Custom(u32)`) packed as:
@@ -6,7 +10,7 @@ Ballista returns Solana custom program errors (`Custom(u32)`) packed as:
 code = kind | (context << 16)
 ```
 
-- Low 16 bits (`kind`): **52 runtime codes** (`6000..=6051`, `0x1770..=0x17A3`) and **39 verifier codes** (`6100..=6138`, `0x17D4..=0x17FA`) — **91 errors total**.
+- Low 16 bits (`kind`): **{{ facts.runtimeErrorCount }} runtime codes** (`6000..=6051`, `0x1770..=0x17A3`) and **{{ facts.verifierErrorCount }} verifier codes** (`6100..=6138`, `0x17D4..=0x17FA`) — **{{ facts.totalErrorCount }} errors total**.
 - High 16 bits (`context`): locates the failure.
 
 Example: `0x00081782` (`530306`) decodes to `0x1782` (`6018`, `RequirementFailed`) at word program counter `8`.

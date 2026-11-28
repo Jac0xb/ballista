@@ -15,7 +15,7 @@
 //! more than their bytes do. Only the bump byte changes between attempts.
 use core::mem::MaybeUninit;
 
-pub use ballista_common::template::TEMPLATE_SEED;
+pub use ballista_common::template::{GRANT_SEED, TEMPLATE_SEED, VAULT_SEED};
 use solana_address::Address;
 
 /// The marker every PDA preimage ends with.
@@ -231,6 +231,12 @@ pub fn create_program_address(seeds: &[&[u8]], program_id: &Address) -> Option<A
 
 /// Seed bytes of a template PDA: the tag, the creator, and the little-endian id.
 const TEMPLATE_PREIMAGE_LEN: usize = preimage_capacity(TEMPLATE_SEED.len() + 32 + 2);
+/// Seed bytes of a `PolicyVault` PDA (including explicit bump byte for `create_vault_address`):
+/// `["vault", owner[32], policy_template[32], salt_le[2], bump[1]]`.
+const VAULT_PREIMAGE_LEN: usize = preimage_capacity(VAULT_SEED.len() + 32 + 32 + 2 + 1);
+/// Seed bytes of a `GrantAccount` PDA (including explicit bump byte for `create_grant_address`):
+/// `["grant", vault_pda[32], grant_id_le[2], bump[1]]`.
+const GRANT_PREIMAGE_LEN: usize = preimage_capacity(GRANT_SEED.len() + 32 + 2 + 1);
 
 /// The template PDA and its canonical bump, matching `Address::try_find_program_address` for
 /// `["template", creator, id]`. Returns `None` if no bump in `1..=255` lies off the curve
@@ -242,6 +248,97 @@ pub fn get_template_address(creator: &Address, id: u16) -> Option<(Address, u8)>
     preimage.push_seed(creator.as_ref())?;
     preimage.push_seed(&id.to_le_bytes())?;
     preimage.find(&crate::ID)
+}
+
+/// The `PolicyVault` PDA and its canonical bump, matching `Address::try_find_program_address` for
+/// `["vault", owner, policy_template, salt_le]`. Returns `None` if no bump in `1..=255` lies off
+/// the curve (never panics).
+#[inline(never)]
+pub fn get_vault_address(
+    owner: &[u8; 32],
+    policy_template: &[u8; 32],
+    salt: u16,
+) -> Option<(Address, u8)> {
+    let mut preimage = Preimage::<VAULT_PREIMAGE_LEN>::new();
+    preimage.push_seed(VAULT_SEED)?;
+    preimage.push_seed(owner)?;
+    preimage.push_seed(policy_template)?;
+    preimage.push_seed(&salt.to_le_bytes())?;
+    preimage.find(&crate::ID)
+}
+
+/// Derives a `PolicyVault` PDA with an explicit `bump`, matching `Address::create_program_address`
+/// for `["vault", owner, policy_template, salt_le, &[bump]]`. Returns `None` when on-curve.
+#[inline(never)]
+pub fn create_vault_address(
+    owner: &[u8; 32],
+    policy_template: &[u8; 32],
+    salt: u16,
+    bump: u8,
+) -> Option<Address> {
+    let mut preimage = Preimage::<VAULT_PREIMAGE_LEN>::new();
+    preimage.push_seed(VAULT_SEED)?;
+    preimage.push_seed(owner)?;
+    preimage.push_seed(policy_template)?;
+    preimage.push_seed(&salt.to_le_bytes())?;
+    preimage.push_seed(&[bump])?;
+    preimage.create(&crate::ID)
+}
+
+/// The `GrantAccount` PDA and its canonical bump, matching `Address::try_find_program_address` for
+/// `["grant", vault_pda, grant_id_le]`. Returns `None` if no bump in `1..=255` lies off the curve.
+#[inline(never)]
+pub fn get_grant_address(vault: &[u8; 32], grant_id: u16) -> Option<(Address, u8)> {
+    let mut preimage = Preimage::<GRANT_PREIMAGE_LEN>::new();
+    preimage.push_seed(GRANT_SEED)?;
+    preimage.push_seed(vault)?;
+    preimage.push_seed(&grant_id.to_le_bytes())?;
+    preimage.find(&crate::ID)
+}
+
+/// Derives a `GrantAccount` PDA with an explicit `bump`, matching `Address::create_program_address`
+/// for `["grant", vault_pda, grant_id_le, &[bump]]`. Returns `None` when on-curve.
+#[inline(never)]
+pub fn create_grant_address(vault: &[u8; 32], grant_id: u16, bump: u8) -> Option<Address> {
+    let mut preimage = Preimage::<GRANT_PREIMAGE_LEN>::new();
+    preimage.push_seed(GRANT_SEED)?;
+    preimage.push_seed(vault)?;
+    preimage.push_seed(&grant_id.to_le_bytes())?;
+    preimage.push_seed(&[bump])?;
+    preimage.create(&crate::ID)
+}
+
+/// Alias for [`get_vault_address`].
+#[inline(always)]
+pub fn find_policy_vault_address(
+    owner: &[u8; 32],
+    policy_template: &[u8; 32],
+    salt: u16,
+) -> Option<(Address, u8)> {
+    get_vault_address(owner, policy_template, salt)
+}
+
+/// Alias for [`create_vault_address`].
+#[inline(always)]
+pub fn derive_policy_vault_address(
+    owner: &[u8; 32],
+    policy_template: &[u8; 32],
+    salt: u16,
+    bump: u8,
+) -> Option<Address> {
+    create_vault_address(owner, policy_template, salt, bump)
+}
+
+/// Alias for [`get_grant_address`].
+#[inline(always)]
+pub fn find_grant_address(vault: &[u8; 32], grant_id: u16) -> Option<(Address, u8)> {
+    get_grant_address(vault, grant_id)
+}
+
+/// Alias for [`create_grant_address`].
+#[inline(always)]
+pub fn derive_grant_address(vault: &[u8; 32], grant_id: u16, bump: u8) -> Option<Address> {
+    create_grant_address(vault, grant_id, bump)
 }
 
 #[cfg(test)]
@@ -331,6 +428,95 @@ mod tests {
                     &crate::ID
                 ))
             );
+        }
+    }
+
+    #[test]
+    fn vault_and_grant_addresses_match_address_crate() {
+        let mut rng = SplitMix(0xca9a_b11e);
+        for case in 0..500 {
+            let owner = rng.address();
+            let template = rng.address();
+            let salt = rng.next() as u16;
+            let grant_id = rng.next() as u16;
+
+            let expected_vault = Address::find_program_address(
+                &[
+                    VAULT_SEED,
+                    owner.as_ref(),
+                    template.as_ref(),
+                    &salt.to_le_bytes(),
+                ],
+                &crate::ID,
+            );
+            assert_eq!(
+                get_vault_address(owner.as_array(), template.as_array(), salt),
+                Some(expected_vault),
+                "vault find case {case}"
+            );
+            assert_eq!(
+                find_policy_vault_address(owner.as_array(), template.as_array(), salt),
+                Some(expected_vault),
+            );
+            for bump in [expected_vault.1, 255, 1, 0] {
+                let bump_arr = [bump];
+                let expected = Address::create_program_address(
+                    &[
+                        VAULT_SEED,
+                        owner.as_ref(),
+                        template.as_ref(),
+                        &salt.to_le_bytes(),
+                        &bump_arr,
+                    ],
+                    &crate::ID,
+                )
+                .ok();
+                assert_eq!(
+                    create_vault_address(owner.as_array(), template.as_array(), salt, bump),
+                    expected,
+                    "vault create case {case} bump {bump}"
+                );
+                assert_eq!(
+                    derive_policy_vault_address(owner.as_array(), template.as_array(), salt, bump),
+                    expected,
+                );
+            }
+
+            let expected_grant = Address::find_program_address(
+                &[GRANT_SEED, expected_vault.0.as_ref(), &grant_id.to_le_bytes()],
+                &crate::ID,
+            );
+            assert_eq!(
+                get_grant_address(expected_vault.0.as_array(), grant_id),
+                Some(expected_grant),
+                "grant find case {case}"
+            );
+            assert_eq!(
+                find_grant_address(expected_vault.0.as_array(), grant_id),
+                Some(expected_grant),
+            );
+            for bump in [expected_grant.1, 255, 1, 0] {
+                let bump_arr = [bump];
+                let expected = Address::create_program_address(
+                    &[
+                        GRANT_SEED,
+                        expected_vault.0.as_ref(),
+                        &grant_id.to_le_bytes(),
+                        &bump_arr,
+                    ],
+                    &crate::ID,
+                )
+                .ok();
+                assert_eq!(
+                    create_grant_address(expected_vault.0.as_array(), grant_id, bump),
+                    expected,
+                    "grant create case {case} bump {bump}"
+                );
+                assert_eq!(
+                    derive_grant_address(expected_vault.0.as_array(), grant_id, bump),
+                    expected,
+                );
+            }
         }
     }
 

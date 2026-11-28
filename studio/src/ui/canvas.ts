@@ -3,7 +3,7 @@
  * drag-to-move (with marquee multi-select), drag-to-connect, minimap and coordinate HUD.
  */
 
-import { estimateNodeSize, graphBounds } from '../graph/layout.js';
+import { computeStepNumbers, estimateNodeSize, graphBounds } from '../graph/layout.js';
 import type { NodeKind, StudioEdge, StudioGraph, StudioNode } from '../graph/types.js';
 import type { StudioEditor } from '../state/editor.js';
 import type { CanvasApi, Derived } from './context.js';
@@ -69,6 +69,7 @@ export class FlowCanvas implements CanvasApi {
   private derived: Derived | undefined;
   private viewListeners = new Set<() => void>();
   private hoverEdge: string | undefined;
+  private hoverNode: string | undefined;
   private hideEdgeTimer: ReturnType<typeof setTimeout> | undefined;
   private spaceDown = false;
   private catColors: Record<string, string> = {};
@@ -197,7 +198,7 @@ export class FlowCanvas implements CanvasApi {
 
   refreshTheme(): void {
     const cs = getComputedStyle(document.documentElement);
-    for (const c of ['flow', 'accounts', 'inputs', 'logic', 'control', 'security', 'cpi']) this.catColors[c] = cs.getPropertyValue(`--cat-${c}`).trim() || '#888';
+    for (const c of ['flow', 'accounts', 'inputs', 'logic', 'control', 'security', 'vault', 'cpi']) this.catColors[c] = cs.getPropertyValue(`--cat-${c}`).trim() || '#888';
     this.catColors.viewport = cs.getPropertyValue('--ink').trim() || '#22231f';
     this.catColors.signal = cs.getPropertyValue('--signal').trim() || '#be3b23';
     this.drawMinimap();
@@ -278,9 +279,11 @@ export class FlowCanvas implements CanvasApi {
     const seen = new Set<string>();
     const rebuilt: NodeView[] = [];
     const sctx = buildSummaryCtx(g);
+    const stepNums = computeStepNumbers(g);
     for (const n of g.nodes) {
       seen.add(n.id);
-      const { sig, summary } = nodeSignature(n, g, sctx);
+      const stepNum = stepNums.get(n.id);
+      const { sig, summary } = nodeSignature(n, g, sctx, stepNum);
       let v = this.views.get(n.id);
       if (!v) {
         const el = h('div', { class: 'node' });
@@ -289,7 +292,7 @@ export class FlowCanvas implements CanvasApi {
         this.views.set(n.id, v);
       }
       if (v.sig !== sig) {
-        const built = buildNode(v.el, n, g, summary);
+        const built = buildNode(v.el, n, g, summary, stepNum);
         v.sig = sig;
         v.ports = built.ports;
         v.badges = built.badges;
@@ -426,6 +429,43 @@ export class FlowCanvas implements CanvasApi {
     for (const v of this.views.values()) v.el.classList.toggle('selected', sel.has(v.id));
     for (const [id, ev] of this.edgeViews) ev.g.classList.toggle('selected', this.editor.selection.edgeId === id);
     this.root.classList.toggle('multi', sel.size > 1);
+    this.syncTrace();
+  }
+
+  /** Highlights dataflow edges connected to hovered or selected nodes (muted at rest). */
+  private syncTrace(): void {
+    const seeds = new Set<string>(this.editor.selection.nodeIds);
+    if (this.hoverNode) seeds.add(this.hoverNode);
+    const activeEdges = new Set<string>();
+    const activeNodes = new Set<string>(seeds);
+    if (seeds.size > 0) {
+      const edges = this.editor.graph.edges;
+      // Walk upstream dataflow producers feeding any focused node, plus direct outgoing data edges.
+      const stack = [...seeds];
+      const visited = new Set<string>(seeds);
+      while (stack.length) {
+        const cur = stack.pop()!;
+        for (const e of edges) {
+          if (e.kind === 'data' && e.toNode === cur) {
+            activeEdges.add(e.id);
+            activeNodes.add(e.fromNode);
+            if (!visited.has(e.fromNode)) {
+              visited.add(e.fromNode);
+              stack.push(e.fromNode);
+            }
+          }
+        }
+      }
+      for (const e of edges) {
+        if (e.kind === 'data' && seeds.has(e.fromNode)) {
+          activeEdges.add(e.id);
+          activeNodes.add(e.toNode);
+        }
+      }
+    }
+    this.edgeLayer.classList.toggle('has-trace', activeEdges.size > 0);
+    for (const [id, ev] of this.edgeViews) ev.g.classList.toggle('trace-active', activeEdges.has(id));
+    for (const [id, v] of this.views) v.el.classList.toggle('trace-related', activeEdges.size > 0 && activeNodes.has(id) && !seeds.has(id));
   }
 
   // ---------------------------------------------------------------------------------- events
@@ -463,7 +503,21 @@ export class FlowCanvas implements CanvasApi {
       this.editor.addNode(kind as NodeKind, w.x - 30, w.y - 16);
       vp.focus({ preventScroll: true });
     });
-    // Edge hover × badge.
+    // Edge hover × badge + node hover dataflow highlight.
+    this.nodeLayer.addEventListener('pointerover', (e) => {
+      const id = (e.target as Element).closest<HTMLElement>('.node')?.dataset.nodeId;
+      if (id !== this.hoverNode) {
+        this.hoverNode = id;
+        this.syncTrace();
+      }
+    });
+    this.nodeLayer.addEventListener('pointerout', (e) => {
+      const next = (e.relatedTarget as Element | null)?.closest<HTMLElement>('.node')?.dataset.nodeId;
+      if (next !== this.hoverNode) {
+        this.hoverNode = next;
+        this.syncTrace();
+      }
+    });
     this.edgeLayer.addEventListener('pointerover', (e) => {
       const id = (e.target as Element).closest('[data-edge]')?.getAttribute('data-edge');
       if (id) this.showEdgeDelete(id);

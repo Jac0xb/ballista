@@ -3,9 +3,9 @@
 use core::mem::size_of;
 
 use crate::kernel::{
-    authorize_cpi_account_flags_static, compute_callee_set_hash, derive_capability_manifest,
-    instruction_word_len, static_base_cu, static_instruction_cu, verify_instruction_canonical,
-    ManifestFacts,
+    authorize_cpi_account_flags_static_ex, check_account_constraint_flags, check_strict_vault_gate,
+    compute_callee_set_hash, derive_capability_manifest, instruction_word_len, static_base_cu,
+    static_instruction_cu, verify_instruction_canonical, ManifestFacts,
 };
 
 use super::*;
@@ -104,6 +104,7 @@ struct Env {
     guarded_row: [u16; MAX_ACCOUNT_GROUPS],
     has_invoked: bool,
     has_set_return_data: bool,
+    grant_state_clock_tainted: bool,
 }
 
 impl Env {
@@ -117,6 +118,7 @@ impl Env {
             guarded_row: [0; MAX_ACCOUNT_GROUPS],
             has_invoked: false,
             has_set_return_data: false,
+            grant_state_clock_tainted: false,
         }
     }
 
@@ -328,6 +330,7 @@ impl Env {
         }
         self.has_invoked &= other.has_invoked;
         self.has_set_return_data |= other.has_set_return_data;
+        self.grant_state_clock_tainted |= other.grant_state_clock_tainted;
     }
 }
 
@@ -373,6 +376,9 @@ struct VerifyTracker {
     uses_introspection: bool,
     uses_emit: bool,
     uses_return_data: bool,
+    uses_vault_signing: bool,
+    uses_grant_state: bool,
+    uses_dutch_bounty: bool,
 }
 
 impl VerifyTracker {
@@ -392,6 +398,9 @@ impl VerifyTracker {
             uses_introspection: false,
             uses_emit: emit_event,
             uses_return_data: false,
+            uses_vault_signing: false,
+            uses_grant_state: false,
+            uses_dutch_bounty: false,
         }
     }
 }
@@ -400,6 +409,8 @@ struct LoopContext<'a> {
     pre_loop_env: &'a Env,
     written_carried: CarriedMasks,
     tainted_carried: CarriedMasks,
+    wrote_grant_state: bool,
+    grant_state_tainted: bool,
 }
 
 impl ProgramView<'_> {
@@ -522,6 +533,11 @@ impl ProgramView<'_> {
         });
         let zero_cpi = self.cpis.is_empty();
         let no_self_reentry = zero_cpi || (tracker.all_programs_pinned && !tracker.any_cpi_is_self);
+        let uses_vault_signing = tracker.uses_vault_signing
+            || self
+                .accounts
+                .iter()
+                .any(|c| (c.flags & ACCOUNT_VAULT_SIGNER) != 0);
 
         let manifest = derive_capability_manifest(ManifestFacts {
             all_programs_pinned: tracker.all_programs_pinned,
@@ -541,6 +557,9 @@ impl ProgramView<'_> {
             uses_return_data: tracker.uses_return_data,
             has_batch: header.batch_stride() > 0,
             has_groups: header.account_group_count() > 0,
+            uses_vault_signing,
+            uses_grant_state: tracker.uses_grant_state,
+            uses_dutch_bounty: tracker.uses_dutch_bounty,
             worst_case_vm_cu,
             max_expanded_cpis: expanded_cpis as u8,
             max_cpi_accounts: max_cpi_accounts as u8,
@@ -550,6 +569,10 @@ impl ProgramView<'_> {
             max_cpi_data_len: tracker.max_cpi_data_len as u16,
             callee_set_hash,
         });
+
+        if let Err(missing_mask) = check_strict_vault_gate(manifest.cap_flags()) {
+            return Err(TemplateError::VaultPolicyNotEligible(missing_mask));
+        }
 
         Ok(manifest)
     }
@@ -630,12 +653,11 @@ impl ProgramView<'_> {
     }
 
     fn verify_accounts(&self) -> Result<(), TemplateError> {
+        let fixed_count = self.header.fixed_account_count();
         let pk_len = self.pubkeys.len();
         let blob_len = self.blob.len();
         for (idx, c) in self.accounts.iter().enumerate() {
-            if c.flags & !ACCOUNT_FLAGS_MASK != 0
-                || (c.flags & ACCOUNT_WRITABILITY_MASK).count_ones() > 1
-                || c.reserved != [0; 3]
+            if !check_account_constraint_flags(c.flags, idx >= fixed_count) || c.reserved != [0; 3]
             {
                 return Err(TemplateError::InvalidAccountConstraint(idx));
             }
@@ -975,6 +997,7 @@ impl ProgramView<'_> {
     ) -> Result<(usize, u32), TemplateError> {
         let pre_loop_env = *env;
         let pre_taint = pre_loop_env.carried_taint_masks(self.header);
+        let pre_grant_tainted = pre_loop_env.grant_state_clock_tainted;
 
         // Pass 1: full verification + instruction counting + CU/CPI calculation.
         let mut body_env = pre_loop_env;
@@ -983,6 +1006,8 @@ impl ProgramView<'_> {
             pre_loop_env: &pre_loop_env,
             written_carried: CarriedMasks::ZERO,
             tainted_carried: CarriedMasks::ZERO,
+            wrote_grant_state: false,
+            grant_state_tainted: false,
         };
         let (body_cpis, body_cu) = self.verify_block(
             body_start,
@@ -998,17 +1023,26 @@ impl ProgramView<'_> {
 
         let mut total_taint = pre_taint;
         total_taint.or_assign(ctx.tainted_carried);
+        let mut total_grant_tainted =
+            pre_grant_tainted || body_env.grant_state_clock_tainted || ctx.grant_state_tainted;
 
-        // Bounded O(body) taint fixpoint for carried registers across loop iterations:
-        // triggers ONLY when a carried register newly became clock-tainted inside this loop.
-        if tracker.no_clock_branch && !total_taint.is_subset_of(pre_taint) {
+        // Bounded O(body) taint fixpoint for carried registers & grant state across loop
+        // iterations: triggers ONLY when a carried register or grant state newly became
+        // clock-tainted inside this loop.
+        if tracker.no_clock_branch
+            && (!total_taint.is_subset_of(pre_taint)
+                || (total_grant_tainted && !pre_grant_tainted))
+        {
             let mut pass2_env = pre_loop_env;
             pass2_env.clear_scratch(self.header);
             pass2_env.apply_carried_taint(self.header, total_taint);
+            pass2_env.grant_state_clock_tainted = total_grant_tainted;
             let mut ctx2 = LoopContext {
                 pre_loop_env: &pre_loop_env,
                 written_carried: CarriedMasks::ZERO,
                 tainted_carried: CarriedMasks::ZERO,
+                wrote_grant_state: false,
+                grant_state_tainted: false,
             };
             let _ = self.verify_block(
                 body_start,
@@ -1023,19 +1057,29 @@ impl ProgramView<'_> {
             )?;
             let mut after2 = total_taint;
             after2.or_assign(ctx2.tainted_carried);
+            let after2_grant_tainted = total_grant_tainted
+                || pass2_env.grant_state_clock_tainted
+                || ctx2.grant_state_tainted;
 
-            if tracker.no_clock_branch && !after2.is_subset_of(total_taint) {
-                // Conservatively taint all carried registers written anywhere in the loop and
-                // run one final sound check (strictly <= 3 passes total = O(body)).
+            if tracker.no_clock_branch
+                && (!after2.is_subset_of(total_taint)
+                    || (after2_grant_tainted && !total_grant_tainted))
+            {
+                // Conservatively taint all carried registers written anywhere in the loop (and
+                // grant state if written) and run one final sound check (strictly <= 3 passes = O(body)).
                 let mut conservative = after2;
                 conservative.or_assign(ctx.written_carried);
+                let conservative_grant_tainted = after2_grant_tainted || ctx.wrote_grant_state;
                 let mut pass3_env = pre_loop_env;
                 pass3_env.clear_scratch(self.header);
                 pass3_env.apply_carried_taint(self.header, conservative);
+                pass3_env.grant_state_clock_tainted = conservative_grant_tainted;
                 let mut ctx3 = LoopContext {
                     pre_loop_env: &pre_loop_env,
                     written_carried: CarriedMasks::ZERO,
                     tainted_carried: CarriedMasks::ZERO,
+                    wrote_grant_state: false,
+                    grant_state_tainted: false,
                 };
                 let _ = self.verify_block(
                     body_start,
@@ -1049,14 +1093,17 @@ impl ProgramView<'_> {
                     false,
                 )?;
                 total_taint = conservative;
+                total_grant_tainted = conservative_grant_tainted;
             } else {
                 total_taint = after2;
+                total_grant_tainted = after2_grant_tainted;
             }
         }
 
         // Loop exit: keep pre-loop carried types + merged taint, clear loop-local scratch regs.
         *env = pre_loop_env;
         env.apply_carried_taint(self.header, total_taint);
+        env.grant_state_clock_tainted = total_grant_tainted;
         env.clear_scratch(self.header);
 
         let loop_cpis = body_cpis
@@ -1525,6 +1572,45 @@ impl ProgramView<'_> {
                         loop_ctx,
                     )?;
                 }
+                META_GRANT_OWNER | META_GRANT_DELEGATE | META_GRANT_CALLER => {
+                    tracker.uses_grant_state = true;
+                    self.write_reg(
+                        env,
+                        f2,
+                        SlotInfo {
+                            reg_type: RegType::Pubkey,
+                            bytes_max_len: 0,
+                            tainted: false,
+                        },
+                        loop_ctx,
+                    )?;
+                }
+                META_GRANT_READY_SLOT | META_GRANT_RUNS_USED | META_GRANT_MAX_RUNS => {
+                    tracker.uses_grant_state = true;
+                    self.write_reg(
+                        env,
+                        f2,
+                        SlotInfo {
+                            reg_type: RegType::U64,
+                            bytes_max_len: 0,
+                            tainted: false,
+                        },
+                        loop_ctx,
+                    )?;
+                }
+                META_GRANT_EXPIRY_TS => {
+                    tracker.uses_grant_state = true;
+                    self.write_reg(
+                        env,
+                        f2,
+                        SlotInfo {
+                            reg_type: RegType::I64,
+                            bytes_max_len: 0,
+                            tainted: false,
+                        },
+                        loop_ctx,
+                    )?;
+                }
                 _ => return Err(TemplateError::InvalidInstruction(pc)),
             },
 
@@ -1893,7 +1979,7 @@ impl ProgramView<'_> {
                 }
             }
 
-            OP_INVOKE => {
+            OP_INVOKE | OP_INVOKE_VAULT_SIGNED => {
                 if env.has_set_return_data {
                     return Err(TemplateError::InvalidOutput(pc));
                 }
@@ -1903,6 +1989,7 @@ impl ProgramView<'_> {
                         tracker.no_clock_branch = false;
                     }
                 }
+                let is_vault_signed = op == OP_INVOKE_VAULT_SIGNED;
                 let data_len = self.verify_cpi_invoke(
                     f1 as usize,
                     pc,
@@ -1910,9 +1997,13 @@ impl ProgramView<'_> {
                     env,
                     tracker,
                     self_program_id,
+                    is_vault_signed,
                 )?;
                 if data_len > tracker.max_cpi_data_len {
                     tracker.max_cpi_data_len = data_len;
+                }
+                if is_vault_signed {
+                    tracker.uses_vault_signing = true;
                 }
                 env.has_invoked = true;
                 cpis = 1;
@@ -2001,6 +2092,143 @@ impl ProgramView<'_> {
                 env.has_set_return_data = true;
             }
 
+            OP_READ_BOUND_PARAM => {
+                tracker.uses_grant_state = true;
+                let kind = f1 & READ_KIND_MASK;
+                let dyn_off = (f1 & READ_FLAG_DYN_OFFSET) != 0;
+                let dyn_len = (f1 & READ_FLAG_DYN_LEN) != 0;
+
+                let mut tainted = false;
+                if dyn_off {
+                    tainted |= self.require_reg(env, BANK_W64, w1_0, RegType::U64)?.tainted;
+                }
+
+                if kind == READ_BYTES {
+                    let max_len = if dyn_len {
+                        tainted |= self.require_reg(env, BANK_W64, w1_2, RegType::U64)?.tainted;
+                        MAX_BOUND_PARAMS_BYTES
+                    } else {
+                        let static_len = u16::from_le_bytes([w1_2, w1_3]) as usize;
+                        if static_len == 0 || static_len > MAX_BOUND_PARAMS_BYTES {
+                            return Err(TemplateError::InvalidInstruction(pc));
+                        }
+                        if !dyn_off {
+                            let off = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                            let end = off
+                                .checked_add(static_len)
+                                .ok_or(TemplateError::ReadOutOfBounds(pc))?;
+                            if end > MAX_BOUND_PARAMS_BYTES {
+                                return Err(TemplateError::ReadOutOfBounds(pc));
+                            }
+                        }
+                        static_len
+                    };
+                    self.write_reg(
+                        env,
+                        f2,
+                        SlotInfo {
+                            reg_type: RegType::Bytes,
+                            bytes_max_len: max_len,
+                            tainted,
+                        },
+                        loop_ctx,
+                    )?;
+                } else {
+                    let (reg_type, width) =
+                        read_scalar_spec(kind).ok_or(TemplateError::InvalidInstruction(pc))?;
+                    if !dyn_off {
+                        let off = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                        let end = off
+                            .checked_add(width)
+                            .ok_or(TemplateError::ReadOutOfBounds(pc))?;
+                        if end > MAX_BOUND_PARAMS_BYTES {
+                            return Err(TemplateError::ReadOutOfBounds(pc));
+                        }
+                    }
+                    self.write_reg(
+                        env,
+                        f2,
+                        SlotInfo {
+                            reg_type,
+                            bytes_max_len: 0,
+                            tainted,
+                        },
+                        loop_ctx,
+                    )?;
+                }
+            }
+
+            OP_READ_GRANT_STATE => {
+                tracker.uses_grant_state = true;
+                let (reg_type, width) =
+                    read_scalar_spec(f1).ok_or(TemplateError::InvalidInstruction(pc))?;
+                let off = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                let end = off
+                    .checked_add(width)
+                    .ok_or(TemplateError::ReadOutOfBounds(pc))?;
+                if end > MAX_GRANT_STATE_LEN {
+                    return Err(TemplateError::ReadOutOfBounds(pc));
+                }
+                self.write_reg(
+                    env,
+                    f2,
+                    SlotInfo {
+                        reg_type,
+                        bytes_max_len: 0,
+                        tainted: env.grant_state_clock_tainted,
+                    },
+                    loop_ctx,
+                )?;
+            }
+
+            OP_WRITE_GRANT_STATE => {
+                tracker.uses_grant_state = true;
+                let (reg_type, width) =
+                    read_scalar_spec(f1).ok_or(TemplateError::InvalidInstruction(pc))?;
+                let off = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                let end = off
+                    .checked_add(width)
+                    .ok_or(TemplateError::ReadOutOfBounds(pc))?;
+                if end > MAX_GRANT_STATE_LEN {
+                    return Err(TemplateError::ReadOutOfBounds(pc));
+                }
+                let src = self.require_reg(env, reg_type.bank(), f2, reg_type)?;
+                if let Some(ctx) = loop_ctx {
+                    ctx.wrote_grant_state = true;
+                    if src.tainted {
+                        ctx.grant_state_tainted = true;
+                    }
+                }
+                if src.tainted {
+                    env.grant_state_clock_tainted = true;
+                }
+            }
+
+            OP_DUTCH_BOUNTY => {
+                tracker.no_clock = false;
+                tracker.uses_dutch_bounty = true;
+                let explicit_ready = (f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) != 0;
+                if !explicit_ready {
+                    tracker.uses_grant_state = true;
+                }
+                self.require_reg(env, BANK_W64, f3, RegType::U64)?;
+                self.require_reg(env, BANK_W64, w1_0, RegType::U64)?;
+                self.require_reg(env, BANK_W64, w1_1, RegType::U64)?;
+                if explicit_ready {
+                    self.require_reg(env, BANK_W64, w1_2, RegType::U64)?;
+                }
+                self.write_reg(
+                    env,
+                    f2,
+                    SlotInfo {
+                        reg_type: RegType::U64,
+                        bytes_max_len: 0,
+                        tainted: true,
+                    },
+                    loop_ctx,
+                )?;
+            }
+
             _ => return Err(TemplateError::InvalidInstruction(pc)),
         }
 
@@ -2008,6 +2236,7 @@ impl ProgramView<'_> {
         Ok((cpis, cu))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_cpi_invoke(
         &self,
         cpi_idx: usize,
@@ -2016,6 +2245,7 @@ impl ProgramView<'_> {
         env: &Env,
         tracker: &mut VerifyTracker,
         self_program_id: &[u8; 32],
+        allow_vault_signer: bool,
     ) -> Result<usize, TemplateError> {
         let desc = self.cpis.get(cpi_idx).ok_or(TemplateError::InvalidCpi(cpi_idx))?;
         if desc.reserved != [0; 2] {
@@ -2066,20 +2296,33 @@ impl ProgramView<'_> {
             tracker.any_cpi_is_self = true;
         }
 
+        let mut has_vault_signer = false;
         for offset in 0..desc.account_len as usize {
             let rec_idx = account_start + offset;
             let rec = &self.cpi_accounts[rec_idx];
             let constraint = self
                 .account_constraint(rec.account, scope.in_row_loop())
                 .ok_or(TemplateError::InvalidCpiAccount(rec_idx))?;
-            if !authorize_cpi_account_flags_static(constraint.flags, rec.flags) {
+            if !authorize_cpi_account_flags_static_ex(
+                constraint.flags,
+                rec.flags,
+                allow_vault_signer,
+            ) {
                 return Err(TemplateError::InvalidCpiAccount(rec_idx));
             }
+            if (rec.flags & ACCOUNT_VAULT_SIGNER) != 0 {
+                has_vault_signer = true;
+            }
             if let Some(group) = desc.account_group() {
-                if (rec.flags & ACCOUNT_SIGNER) != 0 && !env.is_pair_guarded(group, rec.account) {
+                if (rec.flags & (ACCOUNT_SIGNER | ACCOUNT_VAULT_SIGNER)) != 0
+                    && !env.is_pair_guarded(group, rec.account)
+                {
                     tracker.no_unscanned_groups = false;
                 }
             }
+        }
+        if allow_vault_signer && !has_vault_signer {
+            return Err(TemplateError::InvalidCpi(cpi_idx));
         }
 
         let mut max_len = 0usize;
@@ -2307,7 +2550,7 @@ impl ProgramView<'_> {
                     CONST_PUBKEY => mark(&mut pubkeys_used, f3 as usize),
                     _ => {}
                 },
-                OP_INVOKE => {
+                OP_INVOKE | OP_INVOKE_VAULT_SIGNED => {
                     let cpi_idx = f1 as usize;
                     mark(&mut cpis_used, cpi_idx);
                     if let Some(desc) = self.cpis.get(cpi_idx) {

@@ -47,49 +47,63 @@ pub use compile::{CompileStats, CompiledTemplate, SourceMapEntry};
 pub use helpers::{
     assert_associated_token_account, assert_ata, assert_pda, build_merkle_tree,
     create_associated_token_account, ed25519_signature, ensure_associated_token_account,
-    hash_merkle_leaf, hash_merkle_leaf_with_domain, is_template_constant,
+    grant_daily_limit, hash_merkle_leaf, hash_merkle_leaf_with_domain, is_template_constant,
     is_trusted_signer_expression, merkle_allowlist, merkle_allowlist_leaf, merkle_allowlist_parts,
-    merkle_hash_positional, merkle_hash_sorted_pair, system_transfer, token_transfer, AssertPda,
-    AtaAccounts, Ed25519Signature, MerkleAllowlist, MerkleRoot, MerkleTree, MERKLE_LEAF_DOMAIN,
+    merkle_hash_positional, merkle_hash_sorted_pair, system_transfer, token_transfer,
+    vault_system_transfer, vault_token_transfer, AssertPda, AtaAccounts, Ed25519Signature,
+    GrantDailyLimit, MerkleAllowlist, MerkleRoot, MerkleTree, WindowSeconds, MERKLE_LEAF_DOMAIN,
 };
 pub use model::{
     Account, AccountField, AccountRef, Batch, CastTarget, CastType, DataPart, DiscriminatorPin,
-    Encoding, Expr, GuardSignerGroup, IfBranch, Invoke, Length, Loop, MerkleMode, Offset,
-    ReadType, SignedDeltaTarget, Step, Template, Type, ValueType,
+    Encoding, Expr, GrantMetaField, GuardSignerGroup, IfBranch, Invoke, Length, Loop, MerkleMode,
+    Offset, ReadType, SignedDeltaTarget, Step, Template, Type, ValueType,
 };
 pub use modules::{
     expand_inline_modules, inline_module, jupiter_route_adapter, orca_position_adapter,
     pyth_price_adapter, InlineModuleOptions, InlinedModuleFragment, TemplateModule,
 };
 pub use run::{
-    explain_run_error, AccountErrorInfo, ExplainRunErrorOptions, Integer, Row, Run, RunError,
-    RunErrorExplanation, RunValue,
+    explain_run_error, AccountErrorInfo, ExplainRunErrorOptions, Integer, Row, Run, RunAsGrant,
+    RunError, RunErrorExplanation, RunValue,
 };
 
 /// Everything a `BVM2` template definition and its run use: the types, `account`/`step`/`data`
-/// modules, helpers, compile-time modules, every expression function, [`Row`],
-/// [`crate::PostConditionBuilder`], `Pubkey` / `pubkey!`, and well-known program addresses.
+/// modules, helpers, compile-time modules, every expression function, [`Row`], [`RunAsGrant`],
+/// PolicyVault/Grant helpers, [`crate::PostConditionBuilder`], `Pubkey` / `pubkey!`, and
+/// well-known program addresses.
 pub mod prelude {
     pub use super::expr::*;
     pub use super::{
         account, assert_associated_token_account, assert_ata, assert_pda, build_merkle_tree,
         create_associated_token_account, data, ed25519_signature, ensure_associated_token_account,
-        expand_inline_modules, explain_run_error, expr, hash_merkle_leaf,
+        expand_inline_modules, explain_run_error, expr, grant_daily_limit, hash_merkle_leaf,
         hash_merkle_leaf_with_domain, inline_module, jupiter_route_adapter, merkle_allowlist,
         merkle_allowlist_leaf, merkle_allowlist_parts, merkle_hash_positional,
         merkle_hash_sorted_pair, orca_position_adapter, pyth_price_adapter, step, system_transfer,
-        token_transfer, Account, AccountErrorInfo, AccountField, AccountRef, AtaAccounts, Batch,
-        CastTarget, CastType, CompileError, CompiledTemplate, DataPart, DiscriminatorPin, Encoding,
-        ExplainRunErrorOptions, Expr, GuardSignerGroup, IfBranch, InlineModuleOptions,
+        token_transfer, vault_system_transfer, vault_token_transfer, Account, AccountErrorInfo,
+        AccountField, AccountRef, AtaAccounts, Batch, CastTarget, CastType, CompileError,
+        CompiledTemplate, DataPart, DiscriminatorPin, Encoding, ExplainRunErrorOptions, Expr,
+        GrantDailyLimit, GrantMetaField, GuardSignerGroup, IfBranch, InlineModuleOptions,
         InlinedModuleFragment, Invoke, Length, Loop, MerkleAllowlist, MerkleMode, MerkleRoot,
-        MerkleTree, Offset, ReadType, Row, RunError, RunErrorExplanation, SignedDeltaTarget, Step,
-        Template, TemplateModule, Type, ValueType, MERKLE_LEAF_DOMAIN,
+        MerkleTree, Offset, ReadType, Row, RunAsGrant, RunError, RunErrorExplanation,
+        SignedDeltaTarget, Step, Template, TemplateModule, Type, ValueType, WindowSeconds,
+        MERKLE_LEAF_DOMAIN,
     };
-    pub use crate::ballista_common::instruction::{IX_RUN, IX_RUN_CHECKED, IX_RUN_INLINE};
+    pub use crate::ballista_common::instruction::{
+        IX_CLOSE_GRANT, IX_CREATE_GRANT, IX_REVOKE_GRANT, IX_RUN, IX_RUN_AS_GRANT, IX_RUN_CHECKED,
+        IX_RUN_INLINE, IX_VAULT_OWNER_INVOKE,
+    };
     pub use crate::{
-        anchor_account_discriminator, anchor_discriminator, PostConditionBuilder,
-        PostConditionSpec, PostConditionTarget, ASSOCIATED_TOKEN_PROGRAM_ID, ED25519_PROGRAM_ID,
-        INSTRUCTIONS_SYSVAR_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+        anchor_account_discriminator, anchor_discriminator, check_strict_vault_gate,
+        compute_dutch_bounty, decode_grant_account, decode_missing_vault_capabilities,
+        encode_bound_params, find_grant_address, find_grant_pda, find_policy_vault_address,
+        find_policy_vault_pda, hash_bound_params, is_vault_eligible,
+        missing_vault_eligibility_caps, BoundParamField, BoundParamsBuilder, CreateGrantParams,
+        PostConditionBuilder, PostConditionSpec, PostConditionTarget, RunAsGrantParams,
+        VaultOwnerInvokeParams, ASSOCIATED_TOKEN_PROGRAM_ID, CAP_VAULT_ELIGIBLE,
+        CAP_VAULT_ELIGIBLE_REQUIREMENTS, ED25519_PROGRAM_ID, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+        GRANT_FLAG_PUBLIC_DELEGATE, INSTRUCTIONS_SYSVAR_ID, SYSTEM_PROGRAM_ID,
+        TEMPLATE_FLAG_IMMUTABLE, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
     };
     pub use solana_program::pubkey;
     pub use solana_program::pubkey::Pubkey;

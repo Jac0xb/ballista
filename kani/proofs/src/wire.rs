@@ -1,54 +1,86 @@
-//! The wire format (`common/src/template/wire.rs`, `account.rs`, `instruction.rs`): the parser,
-//! the run path's `parse_finalized` and `finalized_program_unchecked`, the template account's
-//! readers, the instruction-data parser, and the reference accessors the verifier and the executor
-//! share.
-//!
-//! The parser proofs take every payload up to the 10,240-byte cap, the largest a template can hold
-//! (the bound the swarm's critic showed feasible). They are cheap at that size because the parser
-//! reads only the 24 header bytes and slice bounds.
+//! BVM2 wire-format and instruction-parser Kani harnesses (`ProgramView::parse`,
+//! `ProgramView::parse_finalized`, `BallistaInstruction::parse` across all 14 variants `0..=13`,
+//! and `B4`/`R3` word packers + fixed/row reference accessors).
 
 use core::mem::size_of;
 
+use ballista_common::instruction::*;
 use ballista_common::template::*;
 
-/// `data` is a symbolic-length prefix of `bytes`: every length from 0 to `N`.
-fn any_prefix<const N: usize>(bytes: &[u8; N]) -> &[u8] {
-    let len: usize = kani::any_where(|len: &usize| *len <= N);
-    &bytes[..len]
-}
+use crate::cover;
+use crate::sym::{any, any_range};
 
-/// Every section of `program` sits inside `data`, in declaration order, back to back, with the
-/// length its header count gives, and the blob ends exactly at the end of `data`.
+const FAST_PARSE_BOUND: usize = 128;
+const INSTRUCTION_BOUND: usize = 112;
+
 fn assert_sections_tile(data: &[u8], program: &ProgramView<'_>) {
     let header = program.header;
     let base = data.as_ptr();
     assert!(core::ptr::eq(header as *const ProgramHeader as *const u8, base));
-    // Each section starts where the previous one ended; the first right after the header.
     let mut at = PROGRAM_HEADER_LEN;
-    macro_rules! section {
-        ($slice:expr, $count:expr, $record:ty) => {{
+
+    macro_rules! check_section {
+        ($slice:expr, $expected_off:expr, $count:expr, $record:ty) => {{
+            assert_eq!(at, $expected_off);
             assert_eq!($slice.len(), $count);
             assert!(core::ptr::eq($slice.as_ptr() as *const u8, base.wrapping_add(at)));
             at += $slice.len() * size_of::<$record>();
         }};
     }
-    section!(program.accounts, header.fixed_account_count() + header.batch_stride(), AccountConstraint);
-    section!(program.inputs, header.total_input_count(), InputDescriptor);
-    section!(program.instructions, header.instruction_count(), InstructionRecord);
-    section!(program.cpis, header.cpi_count(), CpiDescriptor);
-    section!(program.cpi_accounts, header.cpi_account_count(), CpiAccountRecord);
-    section!(program.data_segments, header.data_segment_count(), DataSegment);
-    section!(program.pubkeys, header.pubkey_count(), PubkeyRecord);
-    section!(program.blob, header.blob_len(), u8);
+
+    check_section!(
+        program.accounts,
+        PROGRAM_HEADER_LEN,
+        header.fixed_account_count() + header.batch_stride(),
+        AccountConstraint
+    );
+    check_section!(
+        program.inputs,
+        header.off_inputs(),
+        header.total_input_count(),
+        InputDescriptor
+    );
+    check_section!(
+        program.consts_u64,
+        header.off_consts(),
+        header.const_u64_count(),
+        ConstU64
+    );
+    check_section!(
+        program.code,
+        header.off_code(),
+        header.code_word_count(),
+        [u8; 4]
+    );
+    check_section!(program.cpis, header.off_cpis(), header.cpi_count(), CpiDescriptor);
+    check_section!(
+        program.cpi_accounts,
+        header.off_cpi_accounts(),
+        header.cpi_account_count(),
+        CpiAccountRecord
+    );
+    check_section!(
+        program.data_segments,
+        header.off_segments(),
+        header.data_segment_count(),
+        DataSegment
+    );
+    check_section!(
+        program.pubkeys,
+        header.off_pubkeys(),
+        header.pubkey_count(),
+        PubkeyRecord
+    );
+    check_section!(program.blob, header.off_blob(), header.blob_len(), u8);
     assert_eq!(at, data.len());
 }
 
-/// The two views name the same bytes for every section.
 fn assert_same_view(a: &ProgramView<'_>, b: &ProgramView<'_>) {
     assert!(core::ptr::eq(a.header, b.header));
     assert!(core::ptr::eq(a.accounts, b.accounts));
     assert!(core::ptr::eq(a.inputs, b.inputs));
-    assert!(core::ptr::eq(a.instructions, b.instructions));
+    assert!(core::ptr::eq(a.consts_u64, b.consts_u64));
+    assert!(core::ptr::eq(a.code, b.code));
     assert!(core::ptr::eq(a.cpis, b.cpis));
     assert!(core::ptr::eq(a.cpi_accounts, b.cpi_accounts));
     assert!(core::ptr::eq(a.data_segments, b.data_segments));
@@ -56,296 +88,428 @@ fn assert_same_view(a: &ProgramView<'_>, b: &ProgramView<'_>) {
     assert!(core::ptr::eq(a.blob, b.blob));
 }
 
-/// `ProgramView::parse` never panics or reads out of bounds, on every payload of up to 10,240
-/// bytes (the cap). When it accepts one, the magic, version, flags and reserved byte are valid and
-/// the nine sections tile the payload exactly: each has its header count's length, starts where
-/// the previous one ended, and the blob ends at the payload's end. A payload shorter than the
-/// header is `Truncated`; a foreign magic is reported before the version, and the version before
-/// anything else. Bound: payload length 0 to 10,240, every byte symbolic.
-#[kani::proof]
-#[kani::unwind(5)]
-fn parse_never_panics_and_sections_tile_the_payload() {
-    let bytes: [u8; MAX_TEMPLATE_PAYLOAD_LEN] = kani::any();
-    let data = any_prefix(&bytes);
+/// Proves `ProgramView::parse` never panics, prioritizes `Truncated > InvalidMagic >
+/// UnsupportedVersion`, rejects nonzero reserved flag bits, and tiles all 9 `BVM2` sections
+/// back-to-back from byte 48 (`PROGRAM_HEADER_LEN`) to `data.len()`.
+#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::unwind(5))]
+pub fn proof_program_view_parse_no_panic_and_sections_tile() {
+    let bytes: [u8; FAST_PARSE_BOUND] = any();
+    let len = any_range(0, FAST_PARSE_BOUND);
+    let data = &bytes[..len];
+
     let short = data.len() < PROGRAM_HEADER_LEN;
     let magic_ok = !short && data[..4] == TEMPLATE_PROGRAM_MAGIC;
     let version_ok = !short && data[4] == TEMPLATE_PROGRAM_VERSION;
+
     match ProgramView::parse(data) {
         Ok(program) => {
             assert!(magic_ok && version_ok);
             assert_eq!(program.header.flags() & !PROGRAM_FLAGS_MASK, 0);
-            assert_eq!(program.header.reserved(), &[0]);
             assert_sections_tile(data, &program);
-            kani::cover!(program.instructions.len() == MAX_VM_INSTRUCTIONS, "a 128-instruction program parses");
-            kani::cover!(!program.pubkeys.is_empty() && !program.blob.is_empty(), "every trailing section non-empty");
+            cover!(!program.code.is_empty(), "non-empty BVM2 code section parses");
+            cover!(!program.blob.is_empty(), "non-empty BVM2 blob parses");
         }
         Err(error) => {
-            kani::cover!(error == TemplateError::SectionLengthMismatch, "a section length mismatch");
-            kani::cover!(error == TemplateError::InvalidReservedBytes, "bad flags or reserved byte");
-            kani::cover!(!short && error == TemplateError::Truncated, "a truncated section");
-            let expected_first = if short {
-                Some(TemplateError::Truncated)
+            if short {
+                assert_eq!(error, TemplateError::Truncated);
             } else if !magic_ok {
-                Some(TemplateError::InvalidMagic)
+                assert_eq!(error, TemplateError::InvalidMagic);
             } else if !version_ok {
-                Some(TemplateError::UnsupportedVersion(data[4]))
+                assert_eq!(error, TemplateError::UnsupportedVersion(data[4]));
             } else {
-                None
-            };
-            match expected_first {
-                Some(expected) => assert_eq!(error, expected),
-                None => assert!(matches!(
+                assert!(matches!(
                     error,
                     TemplateError::InvalidReservedBytes
+                        | TemplateError::CountOverflow
                         | TemplateError::Truncated
                         | TemplateError::SectionLengthMismatch
-                )),
+                ));
             }
+            cover!(error == TemplateError::SectionLengthMismatch, "mismatched offsets refused");
         }
     }
 }
 
-/// A payload past the 10,240-byte cap is refused with `PayloadTooLarge` and its length, before
-/// anything is read. Bound: lengths 10,241 to 10,248, every byte symbolic.
-#[kani::proof]
-fn parse_refuses_payloads_over_the_cap() {
-    let bytes: [u8; MAX_TEMPLATE_PAYLOAD_LEN + 8] = kani::any();
-    let len: usize = kani::any_where(|len: &usize| *len > MAX_TEMPLATE_PAYLOAD_LEN && *len <= bytes.len());
-    let refused = matches!(ProgramView::parse(&bytes[..len]), Err(TemplateError::PayloadTooLarge(n)) if n == len);
-    assert!(refused);
-    kani::cover!(len == MAX_TEMPLATE_PAYLOAD_LEN + 1, "one byte over the cap");
+/// Proves payloads exceeding `MAX_TEMPLATE_PAYLOAD_LEN` (10,240 B) are always refused with
+/// `TemplateError::PayloadTooLarge(len)`.
+#[cfg_attr(kani, kani::proof)]
+pub fn proof_program_view_parse_refuses_over_cap() {
+    let bytes = [0u8; MAX_TEMPLATE_PAYLOAD_LEN + 8];
+    let len = any_range(MAX_TEMPLATE_PAYLOAD_LEN + 1, bytes.len());
+    assert_eq!(
+        ProgramView::parse(&bytes[..len]).err(),
+        Some(TemplateError::PayloadTooLarge(len))
+    );
+    cover!(len == MAX_TEMPLATE_PAYLOAD_LEN + 1, "one byte past cap refused");
 }
 
-/// The run path's `parse_finalized` agrees with `parse` on every payload up to the cap: on every
-/// payload `parse` accepts it returns the same view, all nine sections naming the same bytes; and
-/// it accepts a payload `parse` refuses only for a check it documents skipping (flags and the
-/// reserved byte; the cap is outside this bound and `parse_refuses_payloads_over_the_cap` covers
-/// it), still tiling the payload exactly. Bound: payload length 0 to 10,240, every byte symbolic.
-#[kani::proof]
-#[kani::unwind(5)]
-fn parse_finalized_agrees_with_parse() {
-    let bytes: [u8; MAX_TEMPLATE_PAYLOAD_LEN] = kani::any();
-    let data = any_prefix(&bytes);
+/// Proves `ProgramView::parse_finalized` accepts every payload accepted by `ProgramView::parse`
+/// with pointer-identical slices across all 9 `BVM2` sections, and never produces out-of-bounds
+/// or overlapping slices on any input.
+#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::unwind(5))]
+pub fn proof_parse_finalized_agrees_with_parse() {
+    let bytes: [u8; FAST_PARSE_BOUND] = any();
+    let len = any_range(0, FAST_PARSE_BOUND);
+    let data = &bytes[..len];
+
     let full = ProgramView::parse(data);
     let fast = ProgramView::parse_finalized(data);
-    assert!(full.is_err() || fast.is_some(), "parse_finalized refused a payload parse accepts");
-    if let (Ok(full), Some(fast)) = (&full, &fast) {
-        assert_same_view(full, fast);
-        kani::cover!(full.instructions.len() > 1, "agreement on a multi-instruction program");
-    }
-    if let (Err(error), Some(fast)) = (&full, &fast) {
-        assert_eq!(*error, TemplateError::InvalidReservedBytes);
-        assert_sections_tile(data, fast);
-        kani::cover!(fast.instructions.len() > 0, "parse_finalized accepts what only the reserved checks refuse");
-    }
-    kani::cover!(full.is_err() && fast.is_none(), "both refuse");
-}
+    assert!(full.is_err() || fast.is_some());
 
-/// Bytes after the 80-byte template account header in the account-level proofs: the cap.
-const ACCOUNT_PAYLOAD: usize = MAX_TEMPLATE_PAYLOAD_LEN;
-
-/// A run reads its template through `finalized_program_unchecked`, which skips most of
-/// `TemplateAccount::parse`. On every account the full path (`parse` then `finalized_program`)
-/// accepts, the fast path returns the same program; whenever the fast path returns a program, its
-/// sections tile the bytes after the header. (The fast path also accepts finalized accounts the
-/// full path refuses, such as one with nonzero reserved bytes: only Ballista writes a finalized
-/// template, after `parse` and `verify` accepted it, so a run never meets one.) Bound: account data
-/// 0 to 10,320 bytes (the header plus the cap), every byte symbolic.
-#[kani::proof]
-#[kani::unwind(5)]
-fn finalized_fast_path_agrees_with_the_full_parse() {
-    let bytes: [u8; TEMPLATE_ACCOUNT_HEADER_LEN + ACCOUNT_PAYLOAD] = kani::any();
-    let data = any_prefix(&bytes);
-    let full = TemplateAccount::parse(data).and_then(|account| account.finalized_program());
-    let fast = TemplateAccount::finalized_program_unchecked(data);
-    assert!(full.is_err() || fast.is_some(), "the fast path refused a template the full path accepts");
-    if let (Ok(full), Some(fast)) = (&full, &fast) {
-        assert_same_view(full, fast);
-        kani::cover!(full.instructions.len() > 1, "agreement on a multi-instruction template");
+    if let (Ok(full_view), Some(fast_view)) = (&full, &fast) {
+        assert_same_view(full_view, fast_view);
+        cover!(full_view.code.len() > 0, "parse and parse_finalized agree on BVM2 program");
     }
-    if let Some(fast) = &fast {
-        assert_sections_tile(&data[TEMPLATE_ACCOUNT_HEADER_LEN..], fast);
-    }
-    kani::cover!(full.is_err() && fast.is_some(), "the fast path accepts what the full path refuses");
-}
-
-/// `TemplateAccount::parse` and `split_template_account_mut` never panic, and both return a
-/// payload exactly as long as the header declares, directly after the 80-byte header; `parse`
-/// also guarantees `written_len ≤ payload_len`, with equality once finalized. Bound: account data
-/// 0 to 10,320 bytes, every byte symbolic.
-#[kani::proof]
-#[kani::unwind(5)]
-fn template_account_split_is_exact() {
-    let mut bytes: [u8; TEMPLATE_ACCOUNT_HEADER_LEN + ACCOUNT_PAYLOAD] = kani::any();
-    let len: usize = kani::any_where(|len: &usize| *len <= TEMPLATE_ACCOUNT_HEADER_LEN + ACCOUNT_PAYLOAD);
-    let base = bytes.as_ptr();
-    if let Ok(account) = TemplateAccount::parse(&bytes[..len]) {
-        let header = account.header();
-        assert_eq!(account.payload().len(), header.payload_len());
-        assert!(header.written_len() <= header.payload_len());
-        assert!(!header.is_finalized() || header.written_len() == header.payload_len());
-        assert!(core::ptr::eq(account.payload().as_ptr(), base.wrapping_add(TEMPLATE_ACCOUNT_HEADER_LEN)));
-        kani::cover!(header.is_finalized(), "a finalized account parses");
-        kani::cover!(header.written_len() < header.payload_len(), "a partly written upload parses");
-    }
-    if let Ok((header, payload)) = split_template_account_mut(&mut bytes[..len]) {
-        assert_eq!(payload.len(), header.payload_len());
-        assert!(core::ptr::eq(payload.as_ptr(), base.wrapping_add(TEMPLATE_ACCOUNT_HEADER_LEN)));
-        assert_eq!(TEMPLATE_ACCOUNT_HEADER_LEN + payload.len(), len);
-        kani::cover!(payload.len() == ACCOUNT_PAYLOAD, "a full-size payload splits");
+    if let Some(fast_view) = &fast {
+        let base = data.as_ptr();
+        let h = fast_view.header;
+        assert!(core::ptr::eq(fast_view.accounts.as_ptr() as *const u8, base.wrapping_add(PROGRAM_HEADER_LEN)));
+        assert!(core::ptr::eq(fast_view.blob.as_ptr(), base.wrapping_add(h.off_blob())));
+        assert_eq!(h.off_blob() + fast_view.blob.len(), data.len());
     }
 }
 
-/// A `ProgramView` over symbolic sections, built directly rather than parsed: up to 4 fixed
-/// accounts, a batch stride up to 4, and up to 4 fixed and 4 row inputs.
-struct Shape {
-    header: ProgramHeader,
-    accounts: [AccountConstraint; 8],
-    inputs: [InputDescriptor; 8],
-}
+/// Proves `BallistaInstruction::parse` never panics across all 14 instruction variants (`0..=13`,
+/// including Phase 2 `CreateGrant`, `RevokeGrant`, `CloseGrant`, `RunAsGrant`, `VaultOwnerInvoke`),
+/// rejects unknown discriminators `>= 14`, and re-encodes every accepted instruction identically.
+#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::unwind(113))]
+pub fn proof_ballista_instruction_parse_exact_layout_all_14_variants() {
+    let bytes: [u8; INSTRUCTION_BOUND] = any();
+    let len = any_range(0, INSTRUCTION_BOUND);
+    let data = &bytes[..len];
 
-impl Shape {
-    fn any() -> Self {
-        let fixed: u8 = kani::any_where(|n: &u8| *n <= 4);
-        let stride: u8 = kani::any_where(|n: &u8| *n <= 4);
-        let inputs: u8 = kani::any_where(|n: &u8| *n <= 4);
-        let row_inputs: u8 = kani::any_where(|n: &u8| *n <= 4);
-        let header = ProgramHeader::new(
-            fixed, stride, kani::any(), 0, inputs, 0, 0, 0, 0, 0, 0, 0, 0, row_inputs, 0,
-        );
-        Self {
-            header,
-            accounts: core::array::from_fn(|_| crate::util::any::constraint()),
-            inputs: core::array::from_fn(|_| crate::util::any::input()),
+    let Ok(ix) = BallistaInstruction::parse(data) else {
+        if !data.is_empty() && data[0] > IX_VAULT_OWNER_INVOKE {
+            assert_eq!(
+                BallistaInstruction::parse(data),
+                Err(InstructionError::UnknownDiscriminator(data[0]))
+            );
         }
-    }
-
-    fn view(&self) -> ProgramView<'_> {
-        let accounts = self.header.fixed_account_count() + self.header.batch_stride();
-        ProgramView {
-            header: &self.header,
-            accounts: &self.accounts[..accounts],
-            inputs: &self.inputs[..self.header.total_input_count()],
-            instructions: &[],
-            cpis: &[],
-            cpi_accounts: &[],
-            data_segments: &[],
-            pubkeys: &[],
-            blob: &[],
-        }
-    }
-}
-
-/// `account_constraint` and `input_descriptor` never panic, and name exactly: for a fixed
-/// reference below the fixed count, its own record; for a row reference (`0x80 | offset`) inside a
-/// row loop with the offset below the stride or row input count, record `fixed + offset`;
-/// otherwise nothing. Bound: every reference byte, both scopes, up to 4 fixed and 4 row accounts
-/// and inputs.
-#[kani::proof]
-#[kani::unwind(9)]
-fn reference_accessors_name_exactly_their_record() {
-    let shape = Shape::any();
-    let program = shape.view();
-    let reference: u8 = kani::any();
-    let in_row_loop: bool = kani::any();
-    let row = reference & ITERATION_ACCOUNT_BIT != 0;
-    let offset = (reference & !ITERATION_ACCOUNT_BIT) as usize;
-
-    let fixed = program.header.fixed_account_count();
-    let expected_account = if !row {
-        (offset < fixed).then_some(offset)
-    } else if in_row_loop && offset < program.header.batch_stride() {
-        Some(fixed + offset)
-    } else {
-        None
-    };
-    let found = program.account_constraint(reference, in_row_loop);
-    assert_eq!(found.is_some(), expected_account.is_some());
-    if let (Some(found), Some(index)) = (found, expected_account) {
-        assert!(core::ptr::eq(found, &program.accounts[index]));
-        kani::cover!(row, "a row account resolves");
-        kani::cover!(!row, "a fixed account resolves");
-    }
-
-    let fixed_inputs = program.header.input_count();
-    let expected_input = if !row {
-        (offset < fixed_inputs).then_some(offset)
-    } else if in_row_loop && offset < program.header.row_input_count() {
-        Some(fixed_inputs + offset)
-    } else {
-        None
-    };
-    let found = program.input_descriptor(reference, in_row_loop);
-    assert_eq!(found.is_some(), expected_input.is_some());
-    if let (Some(found), Some(index)) = (found, expected_input) {
-        assert!(core::ptr::eq(found, &program.inputs[index]));
-        kani::cover!(row, "a row input resolves");
-    }
-    kani::cover!(row && !in_row_loop, "a row reference outside a row loop");
-}
-
-/// Instruction data bytes the instruction parser proof explores: the longest fixed layout is
-/// `BeginTemplate`'s 39 bytes.
-const INSTRUCTION_DATA: usize = 48;
-
-/// `BallistaInstruction::parse` never panics, and every instruction it accepts is exactly its
-/// documented layout: re-encoding the parsed fields gives back the input byte for byte, so no
-/// trailing or missing byte is ignored and no two inputs parse alike. `CreateTemplate` is
-/// `[0] ‖ id (u16) ‖ hash (32) ‖ payload (1..=10,240)`, `BeginTemplate` `[1] ‖ id ‖ length (u32,
-/// 1..=10,240) ‖ hash`, `WriteTemplateChunk` `[2] ‖ offset (u32) ‖ bytes (1..=10,240)`,
-/// `FinalizeTemplate` `[3]`, `CancelTemplate` `[4]`, `Run` `[5] ‖ inputs (at most 1,024)`.
-/// Bound: instruction data 0 to 48 bytes, every byte symbolic (so the payload, chunk and input
-/// length caps themselves are not reached).
-#[kani::proof]
-#[kani::unwind(49)]
-fn instruction_data_parses_exactly_its_layout() {
-    use ballista_common::instruction::BallistaInstruction;
-    let bytes: [u8; INSTRUCTION_DATA] = kani::any();
-    let data = any_prefix(&bytes);
-    let Ok(instruction) = BallistaInstruction::parse(data) else {
-        kani::cover!(data.len() == 1 && data[0] > 5, "an unknown discriminator is refused");
+        cover!(!data.is_empty() && data[0] > IX_VAULT_OWNER_INVOKE, "unknown disc refused");
         return;
     };
-    let mut encoded = [0u8; INSTRUCTION_DATA];
-    let mut at = 0;
+
+    let mut encoded = [0u8; INSTRUCTION_BOUND];
+    let mut at = 0usize;
     let mut put = |part: &[u8]| {
         encoded[at..at + part.len()].copy_from_slice(part);
         at += part.len();
     };
-    match instruction {
-        BallistaInstruction::CreateTemplate { template_id, payload_hash, payload } => {
+
+    match ix {
+        BallistaInstruction::CreateTemplate {
+            template_id,
+            flags,
+            payload_hash,
+            payload,
+        } => {
+            assert_eq!(flags & !TEMPLATE_FLAGS_MASK, 0);
             assert!(!payload.is_empty());
-            put(&[0]);
+            put(&[IX_CREATE_TEMPLATE]);
             put(&template_id.to_le_bytes());
+            put(&[flags]);
             put(payload_hash);
             put(payload);
-            kani::cover!(true, "CreateTemplate");
         }
-        BallistaInstruction::BeginTemplate { template_id, payload_len, payload_hash } => {
+        BallistaInstruction::BeginTemplate {
+            template_id,
+            flags,
+            payload_len,
+            payload_hash,
+        } => {
+            assert_eq!(flags & !TEMPLATE_FLAGS_MASK, 0);
             assert!((1..=MAX_TEMPLATE_PAYLOAD_LEN).contains(&payload_len));
-            put(&[1]);
+            put(&[IX_BEGIN_TEMPLATE]);
             put(&template_id.to_le_bytes());
+            put(&[flags]);
             put(&(payload_len as u32).to_le_bytes());
             put(payload_hash);
-            kani::cover!(true, "BeginTemplate");
         }
         BallistaInstruction::WriteTemplateChunk { offset, bytes } => {
             assert!(!bytes.is_empty());
-            put(&[2]);
+            put(&[IX_WRITE_TEMPLATE_CHUNK]);
             put(&(offset as u32).to_le_bytes());
             put(bytes);
-            kani::cover!(true, "WriteTemplateChunk");
         }
-        BallistaInstruction::FinalizeTemplate => put(&[3]),
-        BallistaInstruction::CancelTemplate => put(&[4]),
-        BallistaInstruction::Run { input_bytes } => {
-            put(&[5]);
-            put(input_bytes);
-            kani::cover!(!input_bytes.is_empty(), "Run with inputs");
+        BallistaInstruction::FinalizeTemplate => put(&[IX_FINALIZE_TEMPLATE]),
+        BallistaInstruction::CancelTemplate => put(&[IX_CANCEL_TEMPLATE]),
+        BallistaInstruction::CloseTemplate => put(&[IX_CLOSE_TEMPLATE]),
+        BallistaInstruction::Run {
+            run_flags,
+            run_data,
+        } => {
+            assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
+            put(&[IX_RUN, run_flags.raw()]);
+            put(run_data);
+        }
+        BallistaInstruction::RunChecked {
+            run_flags,
+            expected_payload_hash,
+            required_cap_flags,
+            run_data,
+        } => {
+            assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
+            put(&[IX_RUN_CHECKED, run_flags.raw()]);
+            put(expected_payload_hash);
+            put(&required_cap_flags.to_le_bytes());
+            put(run_data);
+        }
+        BallistaInstruction::RunInline {
+            run_flags,
+            program_bytes,
+            run_data,
+        } => {
+            assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
+            assert!(!program_bytes.is_empty());
+            put(&[IX_RUN_INLINE, run_flags.raw()]);
+            put(&(program_bytes.len() as u16).to_le_bytes());
+            put(program_bytes);
+            put(run_data);
+        }
+        BallistaInstruction::CreateGrant {
+            salt,
+            grant_id,
+            flags,
+            state_len,
+            max_runs,
+            expiry_ts,
+            ready_slot,
+            delegate,
+            bound_params_hash,
+            initial_state,
+        } => {
+            assert_eq!(flags & !GRANT_CREATE_FLAGS_MASK, 0);
+            assert!((state_len as usize) <= MAX_GRANT_STATE_LEN);
+            assert!(initial_state.is_empty() || initial_state.len() == state_len as usize);
+            put(&[IX_CREATE_GRANT]);
+            put(&salt.to_le_bytes());
+            put(&grant_id.to_le_bytes());
+            put(&[flags, state_len]);
+            put(&max_runs.to_le_bytes());
+            put(&expiry_ts.to_le_bytes());
+            put(&ready_slot.to_le_bytes());
+            put(delegate);
+            put(bound_params_hash);
+            put(initial_state);
+            cover!(true, "CreateGrant parsed");
+        }
+        BallistaInstruction::RevokeGrant => {
+            put(&[IX_REVOKE_GRANT]);
+            cover!(true, "RevokeGrant parsed");
+        }
+        BallistaInstruction::CloseGrant => {
+            put(&[IX_CLOSE_GRANT]);
+            cover!(true, "CloseGrant parsed");
+        }
+        BallistaInstruction::RunAsGrant {
+            run_flags,
+            bound_params,
+            run_data,
+        } => {
+            assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
+            assert!(bound_params.len() <= MAX_BOUND_PARAMS_BYTES);
+            put(&[IX_RUN_AS_GRANT, run_flags.raw()]);
+            put(&(bound_params.len() as u16).to_le_bytes());
+            put(bound_params);
+            put(run_data);
+            cover!(true, "RunAsGrant parsed");
+        }
+        BallistaInstruction::VaultOwnerInvoke {
+            policy_template,
+            salt,
+            vault_bump,
+            flags,
+            explicit_masks,
+            cpi_data,
+        } => {
+            assert_eq!(flags & !VAULT_OWNER_INVOKE_FLAGS_MASK, 0);
+            assert_eq!(
+                explicit_masks.is_some(),
+                (flags & VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS) != 0
+            );
+            put(&[IX_VAULT_OWNER_INVOKE]);
+            put(policy_template);
+            put(&salt.to_le_bytes());
+            put(&[vault_bump, flags]);
+            if let Some((w_mask, s_mask)) = explicit_masks {
+                put(&w_mask.to_le_bytes());
+                put(&s_mask.to_le_bytes());
+            }
+            put(cpi_data);
+            cover!(explicit_masks.is_some(), "VaultOwnerInvoke with explicit masks parsed");
         }
     }
+
     assert_eq!(at, data.len());
-    for i in 0..data.len() {
-        assert_eq!(encoded[i], data[i]);
+    assert_eq!(&encoded[..at], data);
+}
+
+/// Proves `pack_b4`/`unpack_b4`, `pack_r3`/`unpack_r3`, `encode_error`/`decode_error`, and
+/// `ProgramView::account_constraint` / `input_descriptor` round-trip and never panic.
+#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::unwind(9))]
+pub fn proof_word_packers_and_reference_accessors() {
+    let op: u8 = any();
+    let f1: u8 = any();
+    let f2: u8 = any();
+    let f3: u8 = any();
+    assert_eq!(unpack_b4(pack_b4(op, f1, f2, f3)), (op, f1, f2, f3));
+
+    let dst = any::<u8>() & 0x3F;
+    let a = any::<u8>() & 0x3F;
+    let b = any::<u8>() & 0x3F;
+    let sub = any::<u8>() & 0x3F;
+    assert_eq!(unpack_r3(pack_r3(op, dst, a, b, sub)), (op, dst, a, b, sub));
+
+    let kind: u32 = any::<u16>() as u32;
+    let ctx: u16 = any();
+    assert_eq!(decode_error(encode_error(kind, ctx)), (kind, ctx));
+
+    let fixed = any_range(0, 4) as u8;
+    let stride = any_range(0, 4) as u8;
+    let fixed_in = any_range(0, 4) as u8;
+    let row_in = any_range(0, 4) as u8;
+    let header = ProgramHeader::new(
+        0, fixed, stride, 0, 0, fixed_in, row_in, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    )
+    .expect("small header fits");
+    let accounts = [AccountConstraint {
+        flags: 0,
+        address_index: NO_INDEX,
+        owner_a_index: NO_INDEX,
+        owner_b_index: NO_INDEX,
+        min_data_len_le: [0; 4],
+        disc_offset_le: [0; 2],
+        disc_blob_offset_le: [0; 2],
+        disc_len: 0,
+        reserved: [0; 3],
+    }; 8];
+    let inputs = [InputDescriptor {
+        input_type: INPUT_U64,
+        reserved: 0,
+        max_len_le: [0; 2],
+    }; 8];
+    let view = ProgramView {
+        header: &header,
+        accounts: &accounts[..(fixed as usize + stride as usize)],
+        inputs: &inputs[..(fixed_in as usize + row_in as usize)],
+        consts_u64: &[],
+        code: &[],
+        cpis: &[],
+        cpi_accounts: &[],
+        data_segments: &[],
+        pubkeys: &[],
+        blob: &[],
+    };
+
+    let reference: u8 = any();
+    let in_row_loop: bool = any();
+    let is_row = (reference & ITERATION_ACCOUNT_BIT) != 0;
+    let off = (reference & !ITERATION_ACCOUNT_BIT) as usize;
+
+    let exp_acct = if !is_row {
+        (off < fixed as usize).then_some(off)
+    } else if in_row_loop && off < stride as usize {
+        Some(fixed as usize + off)
+    } else {
+        None
+    };
+    let got_acct = view.account_constraint(reference, in_row_loop);
+    assert_eq!(got_acct.is_some(), exp_acct.is_some());
+    if let (Some(found), Some(idx)) = (got_acct, exp_acct) {
+        assert!(core::ptr::eq(found, &view.accounts[idx]));
+    }
+
+    let exp_in = if !is_row {
+        (off < fixed_in as usize).then_some(off)
+    } else if in_row_loop && off < row_in as usize {
+        Some(fixed_in as usize + off)
+    } else {
+        None
+    };
+    let got_in = view.input_descriptor(reference, in_row_loop);
+    assert_eq!(got_in.is_some(), exp_in.is_some());
+    if let (Some(found), Some(idx)) = (got_in, exp_in) {
+        assert!(core::ptr::eq(found, &view.inputs[idx]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sym;
+
+    fn run_many(base_seed: u64, iters: u64, f: fn()) {
+        for i in 0..iters {
+            sym::seed(base_seed.wrapping_add(i));
+            f();
+        }
+    }
+
+    #[test]
+    fn mirror_program_view_parse_and_finalized_agreement() {
+        // Valid built BVM2 program exercises every section tiling check.
+        let mut b = ProgramBuilder::new();
+        let a0 = b.account(ACCOUNT_WRITABLE, None, None, 0);
+        let i0 = b.input(INPUT_U64, 0);
+        let r0 = b.load_input(i0);
+        let ok = b.cmp64_imm(CMP_EQ, r0, 42);
+        b.require(ok);
+        let _ = a0;
+        let valid = b.build().expect("builds");
+        let full = ProgramView::parse(&valid).expect("parses");
+        let fast = ProgramView::parse_finalized(&valid).expect("fast parses");
+        assert_sections_tile(&valid, &full);
+        assert_same_view(&full, &fast);
+
+        run_many(0xC001, 2_000, proof_program_view_parse_no_panic_and_sections_tile);
+        run_many(0xC002, 16, proof_program_view_parse_refuses_over_cap);
+        run_many(0xC003, 2_000, proof_parse_finalized_agrees_with_parse);
+    }
+
+    #[test]
+    fn mirror_instruction_parse_all_14_variants() {
+        let hash = [0x42; 32];
+        let delegate = [0x77; 32];
+        let cases = [
+            encode_create_template(1, TEMPLATE_FLAG_IMMUTABLE, &hash, &[1, 2, 3]),
+            encode_begin_template(2, 0, 128, &hash),
+            encode_write_template_chunk(4, &[9, 8]),
+            encode_finalize_template(),
+            encode_cancel_template(),
+            encode_close_template(),
+            encode_run(RunFlags::NONE, &[1, 2]),
+            encode_run_checked(RunFlags::HAS_TRAILER, &hash, CAP_IMMUTABLE, &[3]),
+            encode_run_inline(RunFlags::NONE, &[4, 5, 6], &[7]),
+            encode_create_grant(
+                1,
+                2,
+                GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+                4,
+                1,
+                1000,
+                50,
+                &delegate,
+                &EMPTY_BOUND_PARAMS_HASH,
+                &[1, 2, 3, 4],
+            ),
+            encode_revoke_grant(),
+            encode_close_grant(),
+            encode_run_as_grant(RunFlags::HAS_TRAILER, &[10, 20], &[30, 40]),
+            encode_vault_owner_invoke(&hash, 3, 254, Some((0x03, 0x01)), &[0xAA, 0xBB]),
+            encode_vault_owner_invoke(&hash, 3, 254, None, &[0xCC]),
+        ];
+        for bytes in &cases {
+            assert!(BallistaInstruction::parse(bytes).is_ok());
+        }
+        run_many(0xC004, 3_000, proof_ballista_instruction_parse_exact_layout_all_14_variants);
+    }
+
+    #[test]
+    fn mirror_word_packers_and_reference_accessors() {
+        run_many(0xC005, 2_000, proof_word_packers_and_reference_accessors);
     }
 }

@@ -119,6 +119,17 @@ function expr(ctx: SummaryCtx, id: string, depth: number): string {
     case 'readAccount':
       if (customLabel(n)) return n.label;
       return c.fieldLabel ? (c.fieldLabel.split('.').pop() ?? c.fieldLabel) : `${c.account || 'account'}@${c.offset ?? 0}`;
+    case 'readBoundParam':
+      if (customLabel(n)) return n.label;
+      return c.fieldLabel ? (c.fieldLabel.split('.').pop() ?? c.fieldLabel) : `bound@${c.offset ?? 0}`;
+    case 'readGrantState':
+      if (customLabel(n)) return n.label;
+      return c.fieldLabel ? (c.fieldLabel.split('.').pop() ?? c.fieldLabel) : `grant.state@${c.offset ?? 0}`;
+    case 'grantMeta':
+      return `grant.${c.grantField ?? 'caller'}`;
+    case 'dutchBounty':
+      if (deep) return n.label;
+      return `bounty(${operand(ctx, n, 'min', depth + 1) ?? 'min'}→${operand(ctx, n, 'max', depth + 1) ?? 'max'})`;
     case 'bytesLen':
       return deep ? n.label : `len(${operand(ctx, n, 'bytes', depth + 1) ?? 'bytes'})`;
     case 'compare': {
@@ -248,6 +259,32 @@ export function nodeSummary(n: StudioNode, graph: StudioGraph, ctx: SummaryCtx =
     case 'invokeCpi': {
       const prog = c.program ? accountDisplay(graph, c.program) : 'program unset';
       out = `${prog}${c.instruction ? `.${c.instruction}` : ''} · ${(c.accounts ?? []).length} accts${c.group ? ` + ${c.group}` : ''}`;
+      break;
+    }
+    case 'invokeVaultSigned': {
+      const prog = c.program ? accountDisplay(graph, c.program) : 'program unset';
+      out = `vault → ${prog}${c.instruction ? `.${c.instruction}` : ''} · ${(c.accounts ?? []).length} accts${c.group ? ` + ${c.group}` : ''}`;
+      break;
+    }
+    case 'readBoundParam': {
+      const t = c.readType === 'bytes' ? `bytes[${c.length ?? '?'}]` : (c.readType ?? 'u64');
+      out = `bound @${c.offset ?? 0} → ${t}${c.fieldLabel ? ` · ${c.fieldLabel.split('.').pop()}` : ''}`;
+      break;
+    }
+    case 'readGrantState': {
+      out = `grant.state @${c.offset ?? 0} → ${c.readType ?? 'u64'}${c.fieldLabel ? ` · ${c.fieldLabel.split('.').pop()}` : ''}`;
+      break;
+    }
+    case 'writeGrantState': {
+      out = `grant.state @${c.offset ?? 0} ← ${operand(ctx, n, 'value', 1) ?? '?'}`;
+      break;
+    }
+    case 'grantMeta': {
+      out = `grant.${c.grantField ?? 'caller'}`;
+      break;
+    }
+    case 'dutchBounty': {
+      out = `${operand(ctx, n, 'min', 1) ?? 'min'} → ${operand(ctx, n, 'max', 1) ?? 'max'} / ${operand(ctx, n, 'duration', 1) ?? 'dur'} slots`;
       break;
     }
     case 'captureReturnData':

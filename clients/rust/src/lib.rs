@@ -26,6 +26,7 @@ use solana_program::{
     pubkey::Pubkey,
 };
 
+mod grant;
 mod inspect;
 mod logs;
 pub mod template;
@@ -33,22 +34,44 @@ mod trailer;
 
 pub use ballista_common;
 pub use ballista_common::instruction::{
-    RunFlags, IX_BEGIN_TEMPLATE, IX_CANCEL_TEMPLATE, IX_CLOSE_TEMPLATE, IX_CREATE_TEMPLATE,
-    IX_FINALIZE_TEMPLATE, IX_RUN, IX_RUN_CHECKED, IX_RUN_INLINE, IX_WRITE_TEMPLATE_CHUNK,
-    RUN_FLAG_HAS_TRAILER,
+    RunFlags, IX_BEGIN_TEMPLATE, IX_CANCEL_TEMPLATE, IX_CLOSE_GRANT, IX_CLOSE_TEMPLATE,
+    IX_CREATE_GRANT, IX_CREATE_TEMPLATE, IX_FINALIZE_TEMPLATE, IX_REVOKE_GRANT, IX_RUN,
+    IX_RUN_AS_GRANT, IX_RUN_CHECKED, IX_RUN_INLINE, IX_VAULT_OWNER_INVOKE,
+    IX_WRITE_TEMPLATE_CHUNK, RUN_FLAG_HAS_TRAILER, VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS,
 };
 pub use ballista_common::template::{
     decode_ballista_error, disassemble, encode_base58, encode_post_conditions, format_manifest,
-    CapabilityManifest, DecodedError, ErrorSource, PostCondition, PostConditionError,
-    PostConditionTrailer, ProgramBuilder, Segment, TemplateAccount, TemplateAccountError,
-    TemplateAccountHeader, CAP_ALL_PROGRAMS_PINNED, CAP_ALL_READS_DISCRIMINATED,
-    CAP_ALL_READS_PINNED, CAP_DELEGATES_SIGNER_TO_CPI, CAP_EFFECT_MASK, CAP_FLAGS_MASK,
-    CAP_FORWARDS_UNSCANNED_GROUP, CAP_HAS_BATCH, CAP_HAS_GROUPS, CAP_IMMUTABLE, CAP_NO_CLOCK,
-    CAP_NO_CLOCK_BRANCH, CAP_NO_DYNAMIC_WRITABLE, CAP_NO_SELF_REENTRY, CAP_NO_SIGNER_DELEGATION,
+    CapabilityManifest, DecodedError, ErrorSource, GrantAccount, GrantAccountError,
+    GrantAccountHeader, PostCondition, PostConditionError, PostConditionTrailer, ProgramBuilder,
+    Segment, TemplateAccount, TemplateAccountError, TemplateAccountHeader, ACCOUNT_VAULT_SIGNER,
+    CAP_ALL_PROGRAMS_PINNED, CAP_ALL_READS_DISCRIMINATED, CAP_ALL_READS_PINNED,
+    CAP_DELEGATES_SIGNER_TO_CPI, CAP_EFFECT_MASK, CAP_FLAGS_MASK, CAP_FORWARDS_UNSCANNED_GROUP,
+    CAP_HAS_BATCH, CAP_HAS_GROUPS, CAP_IMMUTABLE, CAP_NO_CLOCK, CAP_NO_CLOCK_BRANCH,
+    CAP_NO_DYNAMIC_WRITABLE, CAP_NO_SELF_REENTRY, CAP_NO_SIGNER_DELEGATION,
     CAP_NO_UNSCANNED_GROUPS, CAP_SAFETY_MASK, CAP_STRICT_READONLY_COMPLETE, CAP_USES_CLOCK,
-    CAP_USES_EMIT, CAP_USES_INTROSPECTION, CAP_USES_RETURN_DATA, CAP_ZERO_CPI, PC_ACCOUNT_DATA_EQ,
-    PC_ACCOUNT_OWNER_IS, PC_SOL_MAX_DEBIT, PC_SOL_MIN_DELTA, PC_TOKEN_AUTHORITY_UNCHANGED,
-    PC_TOKEN_MAX_DEBIT, PC_TOKEN_MIN_DELTA, TEMPLATE_FLAG_IMMUTABLE,
+    CAP_USES_DUTCH_BOUNTY, CAP_USES_EMIT, CAP_USES_GRANT_STATE, CAP_USES_INTROSPECTION,
+    CAP_USES_RETURN_DATA, CAP_USES_VAULT_SIGNING, CAP_VAULT_ELIGIBLE,
+    CAP_VAULT_ELIGIBLE_REQUIREMENTS, CAP_VAULT_FEATURE_MASK, CAP_ZERO_CPI, EMPTY_BOUND_PARAMS_HASH,
+    GRANT_ACCOUNT_DISCRIMINATOR, GRANT_ACCOUNT_HEADER_LEN, GRANT_ACCOUNT_VERSION,
+    GRANT_CREATE_FLAGS_MASK, GRANT_FLAGS_MASK, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+    GRANT_FLAG_PUBLIC_DELEGATE, GRANT_FLAG_REVOKED, GRANT_SEED, MAX_BOUND_PARAMS_BYTES,
+    MAX_GRANT_STATE_LEN, PC_ACCOUNT_DATA_EQ, PC_ACCOUNT_OWNER_IS, PC_SOL_MAX_DEBIT,
+    PC_SOL_MIN_DELTA, PC_TOKEN_AUTHORITY_UNCHANGED, PC_TOKEN_MAX_DEBIT, PC_TOKEN_MIN_DELTA,
+    TEMPLATE_FLAG_IMMUTABLE, VAULT_SEED,
+};
+pub use grant::{
+    check_strict_vault_gate, close_grant, close_grant_for_program, close_grant_instruction,
+    close_grant_instruction_for_program, compute_dutch_bounty, create_grant,
+    create_grant_for_program, create_grant_instruction, create_grant_instruction_for_program,
+    decode_grant_account, decode_missing_vault_capabilities, encode_bound_params,
+    find_grant_address, find_grant_pda, find_policy_vault_address, find_policy_vault_pda,
+    hash_bound_params, is_vault_eligible, missing_vault_eligibility_caps, revoke_grant,
+    revoke_grant_for_program, revoke_grant_instruction, revoke_grant_instruction_for_program,
+    run_as_grant, run_as_grant_for_program, run_as_grant_instruction,
+    run_as_grant_instruction_for_program, try_hash_bound_params, vault_owner_invoke,
+    vault_owner_invoke_for_program, vault_owner_invoke_instruction,
+    vault_owner_invoke_instruction_for_program, BoundParamField, BoundParamsBuilder,
+    CreateGrantParams, GrantError, RunAsGrantParams, VaultOwnerInvokeParams,
 };
 pub use inspect::{
     disassemble_template, inspect_template, inspect_template_with_options, BankStats,
@@ -57,8 +80,8 @@ pub use inspect::{
 pub use logs::{
     decode_ballista_failure, decode_emit_event, decode_run_event, failed_invocation,
     failed_program, program_data, BallistaOutput, EmitEvent, FailedInvocation, LogError,
-    ProgramDataLine, RunEvent, RunOrigin, RUN_EVENT_LEN, RUN_EVENT_ORIGIN_INLINE,
-    RUN_EVENT_ORIGIN_STORED,
+    ProgramDataLine, RunEvent, RunOrigin, GRANT_EMIT_ORIGIN_LEN, RUN_EVENT_LEN,
+    RUN_EVENT_ORIGIN_GRANT, RUN_EVENT_ORIGIN_INLINE, RUN_EVENT_ORIGIN_STORED,
 };
 pub use trailer::{
     decode_post_condition_trailer, encode_post_condition_specs, PostConditionBuilder,
@@ -222,7 +245,10 @@ fn template_flags(immutable: bool) -> u8 {
     }
 }
 
-fn combine_run_data(input_bytes: &[u8], trailer_bytes: Option<&[u8]>) -> (RunFlags, Vec<u8>) {
+pub(crate) fn combine_run_data(
+    input_bytes: &[u8],
+    trailer_bytes: Option<&[u8]>,
+) -> (RunFlags, Vec<u8>) {
     match trailer_bytes {
         Some(trailer) if !trailer.is_empty() => {
             let mut combined = Vec::with_capacity(input_bytes.len() + trailer.len());
@@ -927,7 +953,7 @@ mod tests {
 
     #[test]
     fn error_codes_decode_full_bvm2_runtime_and_verifier_tables() {
-        // Runtime 6000..=6033
+        // Runtime 6000..=6051
         assert_eq!(decode_ballista_error(6000).unwrap().name, "InvalidInstructionData");
         assert_eq!(decode_ballista_error(6005).unwrap().name, "TemplateImmutable");
         assert_eq!(decode_ballista_error(6009).unwrap().name, "CapabilityMismatch");
@@ -942,9 +968,16 @@ mod tests {
         assert_eq!(decode_ballista_error(6031).unwrap().name, "InvalidPostCondition");
         assert_eq!(decode_ballista_error(6032).unwrap().name, "PostConditionFailed");
         assert_eq!(decode_ballista_error(6033).unwrap().name, "AccountNotWritable");
-        assert!(decode_ballista_error(6034).is_none());
+        assert_eq!(decode_ballista_error(6034).unwrap().name, "InvalidGrantAccount");
+        assert_eq!(decode_ballista_error(6043).unwrap().name, "BoundParamsHashMismatch");
+        assert_eq!(decode_ballista_error(6044).unwrap().name, "TemplateNotVaultEligible");
+        assert_eq!(decode_ballista_error(6045).unwrap().name, "GrantRequired");
+        assert_eq!(decode_ballista_error(6047).unwrap().name, "SelfReentryForbidden");
+        assert_eq!(decode_ballista_error(6050).unwrap().name, "InvalidDutchBounty");
+        assert_eq!(decode_ballista_error(6051).unwrap().name, "GrantTemplateMismatch");
+        assert!(decode_ballista_error(6052).is_none());
 
-        // Verifier 6100..=6137
+        // Verifier 6100..=6138
         assert_eq!(decode_ballista_error(6100).unwrap().name, "Truncated");
         let cpi = decode_ballista_error((3 << 16) | 6115).unwrap();
         assert_eq!(cpi.name, "InvalidCpi");
@@ -952,7 +985,11 @@ mod tests {
         assert_eq!(decode_ballista_error(6125).unwrap().name, "ExcessiveComputeUnits");
         assert_eq!(decode_ballista_error(6134).unwrap().name, "InvalidBranch");
         assert_eq!(decode_ballista_error(6137).unwrap().name, "InvalidAccountGroup");
-        assert!(decode_ballista_error(6138).is_none());
+        let vpe = decode_ballista_error(((CAP_IMMUTABLE as u32) << 16) | 6138).unwrap();
+        assert_eq!(vpe.name, "VaultPolicyNotEligible");
+        assert_eq!(vpe.source, ErrorSource::Verifier);
+        assert_eq!(vpe.context, CAP_IMMUTABLE as u16);
+        assert!(decode_ballista_error(6139).is_none());
         assert!(decode_ballista_error(1).is_none());
     }
 }

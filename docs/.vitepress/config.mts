@@ -70,7 +70,7 @@ function numberChips(state: { tokens: MdToken[]; Token: new (type: string, tag: 
   }
 }
 const summary =
-  'Zero-deploy, zero-audit trust compression for Solana. Compile bounded BVM2 workflows, verify capabilities on chain with RunChecked, and bound outcomes with Lighthouse v2 post-conditions.';
+  'Zero-deploy, zero-audit trust compression for Solana. Compile bounded BVM2 workflows, isolate delegated execution in PolicyVaults & Grants, and bound outcomes with Lighthouse v2 post-conditions.';
 
 // Examples live in the guide's sidebar: patterns first, then each protocol's templates in a group
 // of their own.
@@ -180,6 +180,7 @@ const guideSidebar = [
       { text: 'Stateless Merkle allowlists', link: '/guide/merkle-allowlists' },
       { text: 'Safety guardrails', link: '/guide/guardrails' },
       { text: 'Capabilities & RunChecked', link: '/guide/capabilities' },
+      { text: 'Policy vaults & grants', link: '/guide/policy-vaults' },
       { text: 'RunInline & Lighthouse trailers', link: '/guide/inline-and-trailers' },
       { text: 'Compile-time composition', link: '/guide/composition' },
     ],

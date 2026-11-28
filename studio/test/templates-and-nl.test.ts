@@ -21,7 +21,7 @@ const SAFE_IDS = TEMPLATE_LIBRARY.filter((t) => t.badge !== 'RED FLAG').map((t) 
 const compiled = new Map(TEMPLATE_LIBRARY.map((t) => [t.id, { graph: t.build(), result: compileGraphToBvm2(t.build()) }] as const));
 
 describe('library templates compile & verify', () => {
-  it('ships the 13 templates in three sections, defaulting to the top-up starter', () => {
+  it('ships the 16 templates in four sections, defaulting to the top-up starter', () => {
     expect(TEMPLATE_LIBRARY.map((t) => t.id)).toEqual([
       'starter-sol-transfer',
       'starter-top-up',
@@ -29,6 +29,9 @@ describe('library templates compile & verify', () => {
       'starter-batch-payout',
       'merkle-allowlist-inline',
       'squads-guarded-swap',
+      'vault-ai-payment-agent',
+      'vault-deferred-squads-swap',
+      'vault-pyth-stop-loss-intent',
       'jupiter-oracle-swap',
       'jupiter-kamino-deposit',
       'orca-compound-fees',
@@ -37,14 +40,16 @@ describe('library templates compile & verify', () => {
       'pump-fun-buy-basket',
       'unsafe-red-flag-demo',
     ]);
-    expect(LIBRARY_SECTIONS).toEqual(['Starter Examples', 'Advanced DeFi', 'Security Demo']);
+    expect(LIBRARY_SECTIONS).toEqual(['Starter Examples', 'Policy Vaults & Intents', 'Advanced DeFi', 'Security Demo']);
     expect(TEMPLATE_LIBRARY.filter((t) => t.section === 'Starter Examples')).toHaveLength(6);
+    expect(TEMPLATE_LIBRARY.filter((t) => t.section === 'Policy Vaults & Intents')).toHaveLength(3);
     expect(TEMPLATE_LIBRARY.filter((t) => t.section === 'Advanced DeFi')).toHaveLength(6);
     expect(TEMPLATE_LIBRARY.filter((t) => t.section === 'Security Demo').map((t) => t.id)).toEqual(['unsafe-red-flag-demo']);
     expect(DEFAULT_TEMPLATE_ID).toBe('starter-top-up');
     expect(libraryTemplate(DEFAULT_TEMPLATE_ID)).toBeDefined();
     expect(TEMPLATE_LIBRARY.find((t) => t.id === 'squads-guarded-swap')!.badge).toBe('TRAILER');
     expect(TEMPLATE_LIBRARY.find((t) => t.id === 'merkle-allowlist-inline')!.badge).toBe('INLINE');
+    expect(TEMPLATE_LIBRARY.find((t) => t.id === 'vault-ai-payment-agent')!.badge).toBe('VAULT');
     expect(TEMPLATE_LIBRARY.find((t) => t.id === 'unsafe-red-flag-demo')!.badge).toBe('RED FLAG');
   });
 
@@ -136,7 +141,7 @@ describe('TypeScript SDK code generation', () => {
       expect(code).toContain('defineTemplate({');
       expect(code).toContain('compileTemplate(');
       expect(code).toContain(`hex('${result.payloadHashHex}')`);
-      expect(code).toMatch(result.bytes!.length <= 250 ? /buildRunInlineInstruction/ : /buildRunCheckedInstruction/);
+      expect(code).toMatch(t.badge === 'VAULT' ? /buildRunAsGrantInstruction/ : result.bytes!.length <= 250 ? /buildRunInlineInstruction/ : /buildRunCheckedInstruction/);
       if (graph.postConditions.length) expect(code).toContain('postConditions.tokenMaxDebit(');
       // esbuild parses and strips the TypeScript without errors.
       const js = execFileSync(esbuild, ['--loader=ts', '--format=cjs', '--log-level=error'], { input: code, encoding: 'utf8' });
@@ -144,7 +149,7 @@ describe('TypeScript SDK code generation', () => {
     });
   }
 
-  it('generated code for all 13 templates passes strict tsc --noEmit against the real SDK sources', () => {
+  it('generated code for all 16 templates passes strict tsc --noEmit against the real SDK sources', () => {
     const dir = `${studioRoot}.sdk-typecheck-${Date.now().toString(36)}`;
     mkdirSync(dir, { recursive: true });
     try {
@@ -184,14 +189,14 @@ describe('TypeScript SDK code generation', () => {
   }, 120_000);
 
   it('generated code compiles with the real SDK to verified, capability-equivalent bytecode', async () => {
-    const sdk = (await import(/* @vite-ignore */ sdkEntry)) as { compileTemplate: (t: unknown) => { bytes: Uint8Array } };
+    const sdk = (await import(/* @vite-ignore */ sdkEntry)) as { compileTemplate: (t: unknown, opts?: { templateFlags?: number }) => { bytes: Uint8Array } };
     for (const t of TEMPLATE_LIBRARY) {
       const { graph, result } = compiled.get(t.id)!;
       const code = generateBallistaSdkCode(graph, result);
       const js = execFileSync(esbuild, ['--loader=ts', '--format=cjs', '--log-level=error'], { input: code.slice(0, code.indexOf('export const compiled')), encoding: 'utf8' });
       const mod = { exports: {} as Record<string, unknown> };
       new Function('require', 'module', 'exports', js)(() => sdk, mod, mod.exports);
-      const sdkBytes = sdk.compileTemplate(Object.values(mod.exports)[0]).bytes;
+      const sdkBytes = sdk.compileTemplate(Object.values(mod.exports)[0], { templateFlags: result.templateFlags }).bytes;
       const v = verifyProgram(sdkBytes, { templateFlags: result.templateFlags });
       expect(v.ok, t.id).toBe(true);
       expect(v.manifest!.capFlags, t.id).toBe(result.manifest!.capFlags);
@@ -202,8 +207,8 @@ describe('TypeScript SDK code generation', () => {
 describe('natural-language signing reports', () => {
   const reports = new Map(TEMPLATE_LIBRARY.map((t) => [t.id, explainTemplate(compiled.get(t.id)!.graph)] as const));
 
-  it('all 12 official templates are Squads v4 READY with zero CRITICAL / HIGH / MEDIUM warnings', () => {
-    expect(SAFE_IDS).toHaveLength(12);
+  it('all 15 official templates are Squads v4 READY with zero CRITICAL / HIGH / MEDIUM warnings', () => {
+    expect(SAFE_IDS).toHaveLength(15);
     for (const id of SAFE_IDS) {
       const r = reports.get(id)!;
       expect(r.ok, id).toBe(true);

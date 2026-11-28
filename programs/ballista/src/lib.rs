@@ -1,8 +1,18 @@
-//! The Ballista `BVM2` + Lighthouse v2 on-chain program.
+//! The Ballista `BVM2` + Lighthouse v2 + Phase 2 Capabilities (`PolicyVault` / `Grant`) on-chain
+//! program.
 //!
-//! Non-custodial boundary: Ballista never holds resting custody and never signs template CPIs
-//! (`invoke_signed_unchecked(..., &[])`). PDA signing is strictly limited to creating
-//! `TemplateAccount` PDAs in `CreateTemplate` and `BeginTemplate`.
+//! Custody & PDA signing boundary: Ballista is NOT a multisig. Every `PolicyVault` has one single
+//! `owner` pubkey (EOA, hardware wallet, or Squads Vault PDA) and one immutable `policy_template`,
+//! and is unconditionally escapable by its `owner` via `VaultOwnerInvoke` (`disc = 13`). PDA
+//! signing is strictly restricted to:
+//! 1. `TemplateAccount` PDA creation in `CreateTemplate` and `BeginTemplate`
+//!    (`["template", creator, template_id_le, bump]`);
+//! 2. `GrantAccount` PDA creation in `CreateGrant`
+//!    (`["grant", vault_pda, grant_id_le, grant_bump]`);
+//! 3. `PolicyVault` PDA signing (`["vault", owner, policy_template, salt_le, vault_bump]`) solely
+//!    in `RunAsGrant` via `OP_INVOKE_VAULT_SIGNED` (gated by `CAP_VAULT_ELIGIBLE`) and in
+//!    `VaultOwnerInvoke` (signed by `owner`, refusing `target_program == crate::ID`).
+//! Standard `Run` / `RunChecked` / `RunInline` and `OP_INVOKE` NEVER pass PDA signer seeds (`&[]`).
 //!
 //! Memory: a run sizes its register banks and CPI buffers once from the program header (allocating
 //! zero bytes for CPI buffers when `program.cpis.is_empty()`), and reuses them across all loops
@@ -18,23 +28,28 @@
 //! 4. `processor/execute.rs`:
 //!    - `sol_log_64_`, `sol_log_data`, and `sol_get_return_data` syscalls;
 //!    - `AccountView::borrow_unchecked` in `OP_READ_ACCOUNT(BYTES)` strictly on accounts verified
-//!      as `ACCOUNT_STRICT_READONLY` (where `invoke_cpi` blocks all writable CPI aliases) or
-//!      non-writable accounts in zero-CPI templates;
+//!      as `ACCOUNT_STRICT_READONLY` (where `invoke_cpi_build`/`rebind_row_accounts` block all
+//!      writable CPI aliases) or non-writable accounts in zero-CPI templates;
 //!    - `Vec::set_len` after filling `spare_capacity_mut` with initialized CPI metas/views;
 //!    - `invoke_signed_unchecked` with `MaybeUninit<CpiAccount>` initialized for `0..count` inside
-//!      `invoke_bounded::<N>` after `check_borrow_mut()` on every writable meta.
+//!      `invoke_bounded::<N>` (`&[]` for `OP_INVOKE`) and `invoke_bounded_signed::<N>`
+//!      (`&[vault_signer]` for `OP_INVOKE_VAULT_SIGNED` / `VaultOwnerInvoke`) after
+//!      `check_borrow_mut()` on every writable meta.
 //!
 //! Keep this inventory current whenever adding or removing `unsafe`.
 
 use ballista_common::{
-    instruction::{BallistaInstruction, RunFlags},
+    instruction::{
+        BallistaInstruction, RunFlags, IX_RUN, IX_RUN_CHECKED, RUN_CHECKED_HEADER_LEN,
+    },
     kernel::{
         authorize_lifecycle_transition, authorize_run_checked, LifecycleError, LifecycleOp,
         RunCheckedError,
     },
     template::{
         split_template_account_mut, ProgramView, TemplateAccount, TemplateAccountError,
-        TemplateAccountHeader, TEMPLATE_ACCOUNT_HEADER_LEN, TEMPLATE_FLAG_IMMUTABLE,
+        TemplateAccountHeader, CAP_USES_GRANT_STATE, CAP_USES_VAULT_SIGNING,
+        TEMPLATE_ACCOUNT_HEADER_LEN, TEMPLATE_FLAG_IMMUTABLE,
     },
 };
 use error::{verifier_error, BallistaError};
@@ -75,6 +90,54 @@ pub fn process_instruction(
     // Back-to-back so the decoder can price the counter read itself.
     profile::mark(profile::TAG_CALIBRATE_A);
     profile::mark(profile::TAG_CALIBRATE_B);
+    // Fast-path `Run` (6) and `RunChecked` (7) without materializing the 14-variant
+    // `BallistaInstruction` enum (which carries `CreateGrant`'s 10 fields) on the hot stack.
+    match instruction_data.first().copied() {
+        Some(IX_RUN) => {
+            let Some(&flags_raw) = instruction_data.get(1) else {
+                return Err(BallistaError::InvalidInstructionData.into());
+            };
+            let run_flags =
+                RunFlags::from_raw(flags_raw).map_err(|_| BallistaError::InvalidInstructionData)?;
+            let run_data = &instruction_data[2..];
+            if run_data.len() > run_flags.max_run_data_len() {
+                return Err(BallistaError::InvalidInstructionData.into());
+            }
+            profile::mark(profile::TAG_DISPATCHED);
+            run_stored_plain(accounts, run_flags, run_data)
+        }
+        Some(IX_RUN_CHECKED) => {
+            let Some((hdr, run_data)) = instruction_data[1..].split_at_checked(RUN_CHECKED_HEADER_LEN)
+            else {
+                return Err(BallistaError::InvalidInstructionData.into());
+            };
+            let run_flags =
+                RunFlags::from_raw(hdr[0]).map_err(|_| BallistaError::InvalidInstructionData)?;
+            if run_data.len() > run_flags.max_run_data_len() {
+                return Err(BallistaError::InvalidInstructionData.into());
+            }
+            let expected_payload_hash: &[u8; 32] = hdr[1..33]
+                .try_into()
+                .map_err(|_| BallistaError::InvalidInstructionData)?;
+            let required_cap_flags = u32::from_le_bytes([hdr[33], hdr[34], hdr[35], hdr[36]]);
+            profile::mark(profile::TAG_DISPATCHED);
+            run_stored_checked(
+                accounts,
+                run_flags,
+                expected_payload_hash,
+                required_cap_flags,
+                run_data,
+            )
+        }
+        _ => dispatch_other_instruction(accounts, instruction_data),
+    }
+}
+
+#[inline(never)]
+fn dispatch_other_instruction(
+    accounts: &mut [AccountView],
+    instruction_data: &[u8],
+) -> ProgramResult {
     let instruction = BallistaInstruction::parse(instruction_data)
         .map_err(|_| BallistaError::InvalidInstructionData)?;
     profile::mark(profile::TAG_DISPATCHED);
@@ -98,26 +161,60 @@ pub fn process_instruction(
         BallistaInstruction::FinalizeTemplate => finalize_template(accounts),
         BallistaInstruction::CancelTemplate => cancel_template(accounts),
         BallistaInstruction::CloseTemplate => close_template(accounts),
-        BallistaInstruction::Run {
-            run_flags,
-            run_data,
-        } => run_stored(accounts, run_flags, None, run_data),
-        BallistaInstruction::RunChecked {
-            run_flags,
-            expected_payload_hash,
-            required_cap_flags,
-            run_data,
-        } => run_stored(
-            accounts,
-            run_flags,
-            Some((expected_payload_hash, required_cap_flags)),
-            run_data,
-        ),
+        BallistaInstruction::Run { .. } | BallistaInstruction::RunChecked { .. } => {
+            Err(BallistaError::InvalidInstructionData.into())
+        }
         BallistaInstruction::RunInline {
             run_flags,
             program_bytes,
             run_data,
         } => run_inline(accounts, run_flags, program_bytes, run_data),
+        BallistaInstruction::CreateGrant {
+            salt,
+            grant_id,
+            flags,
+            state_len,
+            max_runs,
+            expiry_ts,
+            ready_slot,
+            delegate,
+            bound_params_hash,
+            initial_state,
+        } => processor::grant::create_grant(
+            accounts,
+            salt,
+            grant_id,
+            flags,
+            state_len,
+            max_runs,
+            expiry_ts,
+            ready_slot,
+            delegate,
+            bound_params_hash,
+            initial_state,
+        ),
+        BallistaInstruction::RevokeGrant => processor::grant::revoke_grant(accounts),
+        BallistaInstruction::CloseGrant => processor::grant::close_grant(accounts),
+        BallistaInstruction::RunAsGrant {
+            run_flags,
+            bound_params,
+            run_data,
+        } => processor::grant::run_as_grant(accounts, run_flags, bound_params, run_data),
+        BallistaInstruction::VaultOwnerInvoke {
+            policy_template,
+            salt,
+            vault_bump,
+            flags: _,
+            explicit_masks,
+            cpi_data,
+        } => processor::grant::vault_owner_invoke(
+            accounts,
+            policy_template,
+            salt,
+            vault_bump,
+            explicit_masks,
+            cpi_data,
+        ),
     }
 }
 
@@ -327,9 +424,11 @@ fn zero_and_close_template(creator: &mut AccountView, template: &mut AccountView
     template.close()
 }
 
+const GRANT_ONLY_CAPS: u32 = CAP_USES_VAULT_SIGNING | CAP_USES_GRANT_STATE;
+
 #[cold]
 #[inline(never)]
-fn load_template_fallback<'a>(
+pub(crate) fn load_template_fallback<'a>(
     data: &'a [u8],
 ) -> Result<(&'a TemplateAccountHeader, ProgramView<'a>), ProgramError> {
     let parsed = TemplateAccount::parse(data).map_err(|_| BallistaError::InvalidTemplateAccount)?;
@@ -341,10 +440,10 @@ fn load_template_fallback<'a>(
     Ok((parsed.header(), program))
 }
 
-fn run_stored(
+#[inline(always)]
+fn run_stored_plain(
     accounts: &mut [AccountView],
     run_flags: RunFlags,
-    checked: Option<(&[u8; 32], u32)>,
     run_data: &[u8],
 ) -> ProgramResult {
     let accounts: &[AccountView] = accounts;
@@ -354,21 +453,59 @@ fn run_stored(
     if !pubkey_eq(template.owner().as_array(), crate::ID.as_array()) || template.is_data_empty() {
         return Err(BallistaError::InvalidTemplateAccount.into());
     }
-    // Held shared for the entire execution: blocks mutable re-borrows, while `invoke_cpi`
-    // additionally checks every writable CPI meta against `template.address()`.
     let data = template.try_borrow()?;
     let (header, program) = match TemplateAccount::finalized_unchecked(&data) {
         Some(pair) => pair,
         None => load_template_fallback(&data)?,
     };
-    if let Some((expected_hash, required_caps)) = checked {
-        authorize_run_checked(
-            header.payload_hash(),
-            header.manifest().cap_flags(),
-            expected_hash,
-            required_caps,
-        )
-        .map_err(run_checked_error)?;
+    if (header.manifest().cap_flags() & GRANT_ONLY_CAPS) != 0 {
+        return Err(BallistaError::GrantRequired.into());
+    }
+    profile::mark(profile::TAG_TEMPLATE_LOADED);
+    let result = processor::run(
+        &program,
+        run_flags,
+        run_data,
+        runtime_accounts,
+        RunOrigin::Stored {
+            address: template.address(),
+            writable: template.is_writable(),
+        },
+    );
+    profile::report();
+    result
+}
+
+#[inline(never)]
+fn run_stored_checked(
+    accounts: &mut [AccountView],
+    run_flags: RunFlags,
+    expected_payload_hash: &[u8; 32],
+    required_cap_flags: u32,
+    run_data: &[u8],
+) -> ProgramResult {
+    let accounts: &[AccountView] = accounts;
+    let [template, runtime_accounts @ ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if !pubkey_eq(template.owner().as_array(), crate::ID.as_array()) || template.is_data_empty() {
+        return Err(BallistaError::InvalidTemplateAccount.into());
+    }
+    let data = template.try_borrow()?;
+    let (header, program) = match TemplateAccount::finalized_unchecked(&data) {
+        Some(pair) => pair,
+        None => load_template_fallback(&data)?,
+    };
+    let cap_flags = header.manifest().cap_flags();
+    authorize_run_checked(
+        header.payload_hash(),
+        cap_flags,
+        expected_payload_hash,
+        required_cap_flags,
+    )
+    .map_err(run_checked_error)?;
+    if (cap_flags & GRANT_ONLY_CAPS) != 0 {
+        return Err(BallistaError::GrantRequired.into());
     }
     profile::mark(profile::TAG_TEMPLATE_LOADED);
     let result = processor::run(
@@ -394,9 +531,12 @@ fn run_inline(
     let runtime_accounts: &[AccountView] = accounts;
     let program = ProgramView::parse(program_bytes).map_err(verifier_error)?;
     // Skip callee-set SHA-256 hashing since no TemplateAccountHeader is stored.
-    let _manifest = program
+    let manifest = program
         .verify(crate::ID.as_array(), TEMPLATE_FLAG_IMMUTABLE, None)
         .map_err(verifier_error)?;
+    if (manifest.cap_flags() & GRANT_ONLY_CAPS) != 0 {
+        return Err(BallistaError::GrantRequired.into());
+    }
     profile::mark(profile::TAG_TEMPLATE_LOADED);
     let result = processor::run(
         &program,

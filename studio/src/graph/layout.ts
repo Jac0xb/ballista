@@ -14,11 +14,11 @@ import { isValueKind, nodePorts } from './types.js';
 import { type GraphIndex, indexGraph } from './util.js';
 
 export const NODE_WIDTH = 248;
-export const GAP_Y = 30;
-export const GAP_X = 48;
+export const GAP_Y = 26;
+export const GAP_X = 44;
 export const COLUMN_WIDTH = NODE_WIDTH + GAP_X;
-export const INDENT = 56;
-export const LANE_GAP = 72;
+export const INDENT = 52;
+export const LANE_GAP = 68;
 const MARGIN = 48;
 
 /** Node size estimate shared with the canvas renderer (which uses it as `min-height`). */
@@ -26,11 +26,45 @@ export function estimateNodeSize(node: Pick<StudioNode, 'kind' | 'config'> & { c
   const ports = nodePorts(node);
   const dataIns = ports.filter((p) => p.kind === 'data' && p.direction === 'in').length;
   let height = 70 + dataIns * 22;
-  if (node.kind === 'invokeCpi') height += Math.min(node.config.accounts?.length ?? 0, 6) * 16 + 18;
+  if (node.kind === 'invokeCpi' || node.kind === 'invokeVaultSigned') height += Math.min(node.config.accounts?.length ?? 0, 6) * 16 + 18;
   if (node.kind === 'ifElse' || node.kind === 'forEach' || node.kind === 'repeat') height += 10;
   if (node.kind === 'entry') height = 56;
   if (node.comment) height += 16 * Math.min(3, Math.ceil(node.comment.length / 34));
   return { width: NODE_WIDTH, height };
+}
+
+/**
+ * Deterministic linear step numbers (`1`, `2`, `2a`, `2b`, `3`, …) along the execution spine,
+ * shared by the Linear-Spine Flow canvas badges and the Scratch-style Block Stack view.
+ */
+export function computeStepNumbers(graph: StudioGraph): Map<string, string> {
+  const idx = indexGraph(graph);
+  const out = new Map<string, string>();
+  const walk = (start: string | undefined, prefix: string, useAlpha: boolean) => {
+    let cur = start;
+    let n = 0;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur) && idx.nodeById.has(cur)) {
+      seen.add(cur);
+      const node = idx.nodeById.get(cur)!;
+      const outs = idx.controlOut.get(cur);
+      if (node.kind !== 'entry') {
+        n += 1;
+        const step = prefix ? (useAlpha ? `${prefix}${String.fromCharCode(96 + ((n - 1) % 26) + 1)}` : `${prefix}.${n}`) : String(n);
+        out.set(cur, step);
+        if (node.kind === 'ifElse') {
+          walk(outs?.get('then')?.toNode, step, true);
+          walk(outs?.get('else')?.toNode, `${step}e`, true);
+        } else if (node.kind === 'forEach' || node.kind === 'repeat') {
+          walk(outs?.get('body')?.toNode, step, true);
+        }
+      }
+      cur = outs?.get('next')?.toNode;
+    }
+  };
+  const entry = graph.nodes.find((n) => n.kind === 'entry');
+  if (entry) walk(entry.id, '', false);
+  return out;
 }
 
 interface Rect {

@@ -8,6 +8,7 @@ import {
   ACCOUNT_EXECUTABLE,
   ACCOUNT_SIGNER,
   ACCOUNT_STRICT_READONLY,
+  ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABLE,
   ALU128_CAST_I128_TO_U64,
   ALU128_CAST_I64_TO_I128,
@@ -53,6 +54,7 @@ import {
   DELTA_I64_TO_I128,
   DELTA_U64_TO_I128,
   DELTA_U64_TO_I64,
+  DUTCH_FLAG_EXPLICIT_READY_SLOT,
   EQ_FIXED_FLAG_BYTES,
   EQ_FIXED_FLAG_NE,
   GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
@@ -69,6 +71,9 @@ import {
   IX_META_NAMES,
   IX_META_PROGRAM,
   MERKLE_FLAG_POSITIONAL,
+  META_GRANT_CALLER,
+  META_GRANT_DELEGATE,
+  META_GRANT_OWNER,
   META_GROUP_LEN,
   META_KEY,
   META_LOOP_INDEX,
@@ -89,6 +94,7 @@ import {
   OP_CONST,
   OP_CREATE_PDA,
   OP_DERIVE_PDA,
+  OP_DUTCH_BOUNTY,
   OP_ELSE,
   OP_EMIT,
   OP_ENDIF,
@@ -97,6 +103,7 @@ import {
   OP_GUARD_SIGNER_GROUP,
   OP_IF,
   OP_INVOKE,
+  OP_INVOKE_VAULT_SIGNED,
   OP_IX_META,
   OP_IX_READ,
   OP_LOAD_INPUT,
@@ -104,7 +111,9 @@ import {
   OP_MUL_DIV,
   OP_POW10,
   OP_READ_ACCOUNT,
+  OP_READ_BOUND_PARAM,
   OP_READ_BYTES,
+  OP_READ_GRANT_STATE,
   OP_REPEAT,
   OP_REQUIRE,
   OP_REVALIDATE_ACCOUNT,
@@ -114,6 +123,7 @@ import {
   OP_SIGNED_DELTA,
   OP_SLICE_BYTES,
   OP_VERIFY_MERKLE,
+  OP_WRITE_GRANT_STATE,
   POW10_FLAG_U64,
   READ_BYTES,
   READ_FLAG_DYN_LEN,
@@ -149,6 +159,7 @@ export function inputRefName(ref: number): string {
 export function formatAccountFlags(flags: number): string {
   const parts: string[] = [];
   if ((flags & ACCOUNT_SIGNER) !== 0) parts.push('S');
+  if ((flags & ACCOUNT_VAULT_SIGNER) !== 0) parts.push('VS');
   if ((flags & ACCOUNT_WRITABLE) !== 0) parts.push('W');
   if ((flags & ACCOUNT_DYNAMIC_WRITABLE) !== 0) parts.push('DW');
   if ((flags & ACCOUNT_STRICT_READONLY) !== 0) parts.push('SRO');
@@ -307,9 +318,11 @@ export function formatInstruction(parsed: ParsedProgram, inst: Pick<ParsedInstru
       return `BREAK_IF w${f1}`;
     case OP_ACCOUNT_META: {
       const name = META_NAMES[f1] ?? `META_${f1}`;
-      const dst = f1 === META_KEY || f1 === META_OWNER ? `k${f2}` : `w${f2}`;
+      const isPk = f1 === META_KEY || f1 === META_OWNER || f1 === META_GRANT_OWNER || f1 === META_GRANT_DELEGATE || f1 === META_GRANT_CALLER;
+      const dst = isPk ? `k${f2}` : `w${f2}`;
       if (f1 === META_LOOP_INDEX) return `LOOP_INDEX ${dst}`;
       if (f1 === META_GROUP_LEN) return `GROUP_LEN ${dst}, g${f3}`;
+      if (f1 >= META_GRANT_OWNER) return `${name} ${dst}`;
       return `ACCOUNT_${name} ${dst}, ${acctRefName(f3)}`;
     }
     case OP_READ_ACCOUNT: {
@@ -404,6 +417,38 @@ export function formatInstruction(parsed: ParsedProgram, inst: Pick<ParsedInstru
     case OP_SET_RETURN_DATA: {
       const start = w1 & 0xffff;
       return `SET_RETURN_DATA segs[${start}..${start + f2}]`;
+    }
+    case OP_INVOKE_VAULT_SIGNED:
+      return f2 === NO_INDEX ? `INVOKE_VAULT_SIGNED cpi${f1}` : `INVOKE_VAULT_SIGNED cpi${f1}, when=w${f2}`;
+    case OP_READ_BOUND_PARAM: {
+      const kind = f1 & 0x0f;
+      const dynOff = (f1 & READ_FLAG_DYN_OFFSET) !== 0;
+      const dynLen = (f1 & READ_FLAG_DYN_LEN) !== 0;
+      const [offLo, offHi, lenLo, lenHi] = unpackB4(w1);
+      const offStr = dynOff ? `w${offLo}` : `${offLo | (offHi << 8)}`;
+      const kindName = READ_KIND_NAMES[kind] ?? `kind${kind}`;
+      if (kind === READ_BYTES) {
+        const lenStr = dynLen ? `w${lenLo}` : `${lenLo | (lenHi << 8)}`;
+        return `READ_BOUND_PARAM_BYTES b${f2}, off=${offStr}, len=${lenStr}`;
+      }
+      return `READ_BOUND_PARAM_${kindName.toUpperCase()} ${readDstReg(kind, f2)}, off=${offStr}`;
+    }
+    case OP_READ_GRANT_STATE: {
+      const [offLo, offHi] = unpackB4(w1);
+      const off = offLo | (offHi << 8);
+      const kindName = READ_KIND_NAMES[f1] ?? `kind${f1}`;
+      return `READ_GRANT_STATE_${kindName.toUpperCase()} ${readDstReg(f1, f2)}, off=${off}`;
+    }
+    case OP_WRITE_GRANT_STATE: {
+      const [offLo, offHi] = unpackB4(w1);
+      const off = offLo | (offHi << 8);
+      const kindName = READ_KIND_NAMES[f1] ?? `kind${f1}`;
+      return `WRITE_GRANT_STATE_${kindName.toUpperCase()} off=${off}, ${readDstReg(f1, f2)}`;
+    }
+    case OP_DUTCH_BOUNTY: {
+      const [maxReg, durReg, readyReg] = unpackB4(w1);
+      const ready = (f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) !== 0 ? `w${readyReg}` : 'grant';
+      return `DUTCH_BOUNTY w${f2}, min=w${f3}, max=w${maxReg}, dur=w${durReg}, ready=${ready}`;
     }
     default:
       return `UNKNOWN_${op}`;

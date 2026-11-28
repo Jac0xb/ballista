@@ -23,10 +23,21 @@ What can go wrong when uploading or running a `BVM2` template, and how to recove
 ## `StrictReadonlyViolation` or `SignerGroupViolation`
 
 **What happens:**
-- **`StrictReadonlyViolation` (`6029`):** A CPI tried to pass a writable account whose address aliases either the stored template account or a declared `STRICT_READONLY` slot.
-- **`SignerGroupViolation` (`6030`):** `GUARD_SIGNER_GROUP` found an unauthorized writable group member matching the signer's key, token owner/delegate/close authority, or mint/freeze authority—or detected an unsorted/duplicate group when `requireSortedUnique` was set.
+- **`StrictReadonlyViolation` (`6029`):** A CPI tried to pass a writable account whose address aliases `template_pda`, `grant_pda` (during `RunAsGrant`), or a declared `STRICT_READONLY` slot.
+- **`SignerGroupViolation` (`6030`):** `GUARD_SIGNER_GROUP` found an unauthorized writable group member matching an external signer's or `vaultSigner`'s key, token owner/delegate/close authority, or mint/freeze authority — or detected an unsorted/duplicate group when `requireSortedUnique` was set.
 
-**Recover:** Inspect the caller's account list and route accounts. Never disable `GUARD_SIGNER_GROUP` to silence an unexpected violation; verify why a signer-controlled account appeared inside the forwarded group.
+**Recover:** Inspect the caller's account list and route accounts. Never disable `GUARD_SIGNER_GROUP` to silence an unexpected violation; verify why a signer- or vault-controlled account appeared inside the forwarded group.
+
+## A `PolicyVault` grant is compromised, stuck, or expired
+
+**What happens:**
+- A delegate key leaks, a policy template no longer matches an upgraded protocol, or a scheduled grant (`ready_slot` / `expiry_ts`) is no longer needed.
+- Attempting to run a revoked, expired, unready, or exhausted grant fails before step 0 with `GrantRevoked` (`6037`), `GrantExpired` (`6038`), `GrantNotReady` (`6039`), or `GrantExhausted` (`6040`).
+
+**Recover:**
+1. **Stop the delegate immediately:** Call `RevokeGrant` (`disc = 10`) or `CloseGrant` (`disc = 11`) as `owner` (closing zeroes all grant data and returns 100% of rent).
+2. **Rescue vault assets unconditionally:** Call [`VaultOwnerInvoke`](/guide/policy-vaults#vaultownerinvoke-mandatory-unconditional-escape-hatch) (`disc = 13`) as `owner` to sweep native SOL, SPL/Token-2022 tokens, Kamino obligations, or Orca positions out of `vault_pda`. `VaultOwnerInvoke` works regardless of template or grant state.
+3. **Sweep expired grant rent:** After `expiry_ts`, anyone can call `CloseGrant` (`11`) to return 100% of rent strictly to `grant.owner`.
 
 ## The transaction runs too many instructions
 

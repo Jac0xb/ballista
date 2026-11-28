@@ -8,11 +8,31 @@
 
 export const BALLISTA_PROGRAM_ID = 'BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR';
 export const TEMPLATE_SEED = 'template';
+export const VAULT_SEED = 'vault';
+export const GRANT_SEED = 'grant';
 export const TEMPLATE_ACCOUNT_DISCRIMINATOR = 1;
 export const TEMPLATE_ACCOUNT_VERSION = 3;
 export const TEMPLATE_ACCOUNT_HEADER_LEN = 128;
 export const TEMPLATE_BASE_HEADER_LEN = 80;
 export const CAPABILITY_MANIFEST_LEN = 48;
+export const GRANT_ACCOUNT_DISCRIMINATOR = 2;
+export const GRANT_ACCOUNT_VERSION = 1;
+export const GRANT_ACCOUNT_HEADER_LEN = 200;
+export const MAX_GRANT_STATE_LEN = 128;
+export const MAX_BOUND_PARAMS_BYTES = 1_024;
+export const EMPTY_BOUND_PARAMS_HASH = Uint8Array.of(
+  0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+  0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+);
+export const GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST = 1 << 0;
+export const GRANT_FLAG_PUBLIC_DELEGATE = 1 << 1;
+export const GRANT_FLAG_REVOKED = 1 << 2;
+export const GRANT_CREATE_FLAGS_MASK = GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST | GRANT_FLAG_PUBLIC_DELEGATE;
+export const GRANT_FLAGS_MASK = GRANT_CREATE_FLAGS_MASK | GRANT_FLAG_REVOKED;
+export const VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS = 1 << 0;
+export const VAULT_OWNER_INVOKE_FLAGS_MASK = VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS;
+export const RUN_EVENT_ORIGIN_GRANT = 2;
+export const GRANT_EMIT_ORIGIN_LEN = 64;
 export const TEMPLATE_STATE_UPLOADING = 0;
 export const TEMPLATE_STATE_FINALIZED = 1;
 export const TEMPLATE_PROGRAM_MAGIC = Uint8Array.of(0x42, 0x56, 0x4d, 0x32); // "BVM2"
@@ -85,6 +105,11 @@ export const IX_CLOSE_TEMPLATE = 5;
 export const IX_RUN = 6;
 export const IX_RUN_CHECKED = 7;
 export const IX_RUN_INLINE = 8;
+export const IX_CREATE_GRANT = 9;
+export const IX_REVOKE_GRANT = 10;
+export const IX_CLOSE_GRANT = 11;
+export const IX_RUN_AS_GRANT = 12;
+export const IX_VAULT_OWNER_INVOKE = 13;
 
 export const TEMPLATE_FLAG_IMMUTABLE = 1 << 0;
 export const TEMPLATE_FLAGS_MASK = TEMPLATE_FLAG_IMMUTABLE;
@@ -100,9 +125,10 @@ export const ACCOUNT_WRITABLE = 1 << 1;
 export const ACCOUNT_EXECUTABLE = 1 << 2;
 export const ACCOUNT_DYNAMIC_WRITABLE = 1 << 3;
 export const ACCOUNT_STRICT_READONLY = 1 << 4;
-export const ACCOUNT_FLAGS_MASK = 0x1f;
+export const ACCOUNT_VAULT_SIGNER = 1 << 5;
+export const ACCOUNT_FLAGS_MASK = 0x3f;
 export const ACCOUNT_WRITABILITY_MASK = ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE | ACCOUNT_STRICT_READONLY;
-export const CPI_ACCOUNT_FLAGS_MASK = ACCOUNT_SIGNER | ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE;
+export const CPI_ACCOUNT_FLAGS_MASK = ACCOUNT_SIGNER | ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE | ACCOUNT_VAULT_SIGNER;
 
 // --- §4.3 Input descriptors -------------------------------------------------------------------
 
@@ -299,6 +325,11 @@ export const OP_INVOKE = 34;
 export const OP_GUARD_SIGNER_GROUP = 35;
 export const OP_EMIT = 36;
 export const OP_SET_RETURN_DATA = 37;
+export const OP_INVOKE_VAULT_SIGNED = 38;
+export const OP_READ_BOUND_PARAM = 39;
+export const OP_READ_GRANT_STATE = 40;
+export const OP_WRITE_GRANT_STATE = 41;
+export const OP_DUTCH_BOUNTY = 42;
 
 export const OPCODE_NAMES: Readonly<Record<number, string>> = {
   1: 'LOAD_INPUT',
@@ -338,6 +369,11 @@ export const OPCODE_NAMES: Readonly<Record<number, string>> = {
   35: 'GUARD_SIGNER_GROUP',
   36: 'EMIT',
   37: 'SET_RETURN_DATA',
+  38: 'INVOKE_VAULT_SIGNED',
+  39: 'READ_BOUND_PARAM',
+  40: 'READ_GRANT_STATE',
+  41: 'WRITE_GRANT_STATE',
+  42: 'DUTCH_BOUNTY',
 };
 
 // OP_CONST kinds
@@ -463,7 +499,20 @@ export const META_IS_EMPTY = 4;
 export const META_IS_WRITABLE = 5;
 export const META_LOOP_INDEX = 6;
 export const META_GROUP_LEN = 7;
-export const META_NAMES: readonly string[] = ['KEY', 'OWNER', 'LAMPORTS', 'DATA_LEN', 'IS_EMPTY', 'IS_WRITABLE', 'LOOP_INDEX', 'GROUP_LEN'];
+export const META_GRANT_OWNER = 8;
+export const META_GRANT_DELEGATE = 9;
+export const META_GRANT_CALLER = 10;
+export const META_GRANT_READY_SLOT = 11;
+export const META_GRANT_EXPIRY_TS = 12;
+export const META_GRANT_RUNS_USED = 13;
+export const META_GRANT_MAX_RUNS = 14;
+export const META_NAMES: readonly string[] = [
+  'KEY', 'OWNER', 'LAMPORTS', 'DATA_LEN', 'IS_EMPTY', 'IS_WRITABLE', 'LOOP_INDEX', 'GROUP_LEN',
+  'GRANT_OWNER', 'GRANT_DELEGATE', 'GRANT_CALLER', 'GRANT_READY_SLOT', 'GRANT_EXPIRY_TS', 'GRANT_RUNS_USED', 'GRANT_MAX_RUNS',
+];
+
+export const DUTCH_FLAG_EXPLICIT_READY_SLOT = 1 << 0;
+export const DUTCH_FLAGS_MASK = DUTCH_FLAG_EXPLICIT_READY_SLOT;
 
 // ReadKind (4-bit selector)
 export const READ_BOOL = 0;
@@ -564,6 +613,9 @@ export const CAP_NO_DYNAMIC_WRITABLE = 1 << 8;
 export const CAP_STRICT_READONLY_COMPLETE = 1 << 9;
 export const CAP_ZERO_CPI = 1 << 10;
 export const CAP_IMMUTABLE = 1 << 11;
+export const CAP_VAULT_ELIGIBLE = 1 << 12;
+export const CAP_VAULT_ELIGIBLE_REQUIREMENTS =
+  CAP_IMMUTABLE | CAP_ALL_PROGRAMS_PINNED | CAP_ALL_READS_PINNED | CAP_NO_SELF_REENTRY | CAP_NO_CLOCK_BRANCH | CAP_NO_UNSCANNED_GROUPS;
 export const CAP_FORWARDS_UNSCANNED_GROUP = 1 << 16;
 export const CAP_DELEGATES_SIGNER_TO_CPI = 1 << 17;
 export const CAP_USES_INTROSPECTION = 1 << 18;
@@ -572,9 +624,13 @@ export const CAP_USES_EMIT = 1 << 20;
 export const CAP_USES_RETURN_DATA = 1 << 21;
 export const CAP_HAS_BATCH = 1 << 22;
 export const CAP_HAS_GROUPS = 1 << 23;
-export const CAP_SAFETY_MASK = 0x0fff;
-export const CAP_EFFECT_MASK = 0x00ff0000;
+export const CAP_USES_VAULT_SIGNING = 1 << 24;
+export const CAP_USES_GRANT_STATE = 1 << 25;
+export const CAP_USES_DUTCH_BOUNTY = 1 << 26;
+export const CAP_SAFETY_MASK = 0x1fff;
+export const CAP_EFFECT_MASK = 0x07ff0000;
 export const CAP_FLAGS_MASK = CAP_SAFETY_MASK | CAP_EFFECT_MASK;
+export const CAP_VAULT_FEATURE_MASK = CAP_USES_VAULT_SIGNING | CAP_USES_GRANT_STATE | CAP_USES_DUTCH_BOUNTY;
 
 export interface CapabilityBitInfo {
   bit: number;
@@ -598,6 +654,7 @@ export const CAPABILITY_BITS: readonly CapabilityBitInfo[] = [
   { bit: 9, mask: CAP_STRICT_READONLY_COMPLETE, name: 'CAP_STRICT_READONLY_COMPLETE', short: 'Strict read-only', kind: 'guarantee', description: 'Every non-writable account is strict read-only.' },
   { bit: 10, mask: CAP_ZERO_CPI, name: 'CAP_ZERO_CPI', short: 'Zero CPI', kind: 'guarantee', description: 'Template performs no CPIs at all.' },
   { bit: 11, mask: CAP_IMMUTABLE, name: 'CAP_IMMUTABLE', short: 'Immutable', kind: 'guarantee', description: 'Template account can never be closed or replaced.' },
+  { bit: 12, mask: CAP_VAULT_ELIGIBLE, name: 'CAP_VAULT_ELIGIBLE', short: 'Vault eligible', kind: 'guarantee', description: 'Passes the Strict Vault Gate (immutable, pinned programs & reads, no self-reentry, no clock branch, scanned groups).' },
   { bit: 16, mask: CAP_FORWARDS_UNSCANNED_GROUP, name: 'CAP_FORWARDS_UNSCANNED_GROUP', short: 'Unscanned group', kind: 'effect', description: 'Forwards an account group alongside a delegated signer without a dominating guard.' },
   { bit: 17, mask: CAP_DELEGATES_SIGNER_TO_CPI, name: 'CAP_DELEGATES_SIGNER_TO_CPI', short: 'Delegates signer', kind: 'effect', description: 'Passes a signer privilege into at least one CPI.' },
   { bit: 18, mask: CAP_USES_INTROSPECTION, name: 'CAP_USES_INTROSPECTION', short: 'Introspection', kind: 'effect', description: 'Reads sibling instructions from the Instructions sysvar.' },
@@ -606,6 +663,9 @@ export const CAPABILITY_BITS: readonly CapabilityBitInfo[] = [
   { bit: 21, mask: CAP_USES_RETURN_DATA, name: 'CAP_USES_RETURN_DATA', short: 'Return data', kind: 'effect', description: 'Captures or sets return data.' },
   { bit: 22, mask: CAP_HAS_BATCH, name: 'CAP_HAS_BATCH', short: 'Batch rows', kind: 'effect', description: 'Iterates caller-supplied batch rows.' },
   { bit: 23, mask: CAP_HAS_GROUPS, name: 'CAP_HAS_GROUPS', short: 'Account groups', kind: 'effect', description: 'Declares caller-sized account groups.' },
+  { bit: 24, mask: CAP_USES_VAULT_SIGNING, name: 'CAP_USES_VAULT_SIGNING', short: 'Vault signing', kind: 'effect', description: 'Declares a PolicyVault PDA signer or invokes a CPI signed by the vault PDA.' },
+  { bit: 25, mask: CAP_USES_GRANT_STATE, name: 'CAP_USES_GRANT_STATE', short: 'Grant state', kind: 'effect', description: 'Reads bound params, Grant metadata, or inline mutable Grant state (RunAsGrant only).' },
+  { bit: 26, mask: CAP_USES_DUTCH_BOUNTY, name: 'CAP_USES_DUTCH_BOUNTY', short: 'Dutch bounty', kind: 'effect', description: 'Computes a linear slot-ramped Dutch-auction solver bounty.' },
 ];
 
 // --- §7 Post-condition trailer -----------------------------------------------------------------
@@ -642,6 +702,11 @@ export const RUNTIME_ERROR_NAMES = [
   'AccountConstraintFailed', 'CpiAccountLimitExceeded', 'LoopCountExceeded', 'InstructionOutOfRange',
   'BytesOutOfRange', 'WritableAccountBytesRead', 'StrictReadonlyViolation', 'SignerGroupViolation',
   'InvalidPostCondition', 'PostConditionFailed', 'AccountNotWritable',
+  'InvalidGrantAccount', 'InvalidGrantOwner', 'InvalidGrantDelegate', 'GrantRevoked',
+  'GrantExpired', 'GrantNotReady', 'GrantExhausted', 'GrantNotExpired',
+  'InvalidRentRecipient', 'BoundParamsHashMismatch', 'TemplateNotVaultEligible', 'GrantRequired',
+  'InvalidVaultAccount', 'SelfReentryForbidden', 'BoundParamsOutOfRange', 'GrantStateOutOfBounds',
+  'InvalidDutchBounty', 'GrantTemplateMismatch',
 ] as const;
 
 export const VERIFIER_ERROR_NAMES = [
@@ -653,6 +718,7 @@ export const VERIFIER_ERROR_NAMES = [
   'ExcessiveComputeUnits', 'InvalidFlags', 'InvalidCarry', 'ReadOutOfBounds', 'TooManyCpiAccounts',
   'InvalidReturnData', 'InvalidMinIterations', 'TooManyAccountGroups', 'InvalidLoop', 'InvalidBranch',
   'InvalidOutput', 'InvalidIntrospection', 'InvalidAccountGroup',
+  'VaultPolicyNotEligible',
 ] as const;
 
 export type RuntimeErrorName = (typeof RUNTIME_ERROR_NAMES)[number];
@@ -676,6 +742,7 @@ export function encodeError(kind: number, context: number): number {
 export const SYSTEM_PROGRAM_ADDRESS = '11111111111111111111111111111111';
 export const TOKEN_PROGRAM_ADDRESS = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 export const TOKEN_2022_PROGRAM_ADDRESS = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+export const ATA_PROGRAM_ADDRESS = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 export const ASSOCIATED_TOKEN_PROGRAM_ADDRESS = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 export const INSTRUCTIONS_SYSVAR_ID = 'Sysvar1nstructions1111111111111111111111111';
 export const CLOCK_SYSVAR_ID = 'SysvarC1ock11111111111111111111111111111111';

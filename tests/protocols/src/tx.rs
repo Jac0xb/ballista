@@ -309,7 +309,7 @@ pub fn ballista_error(failure: &Failure) -> Option<(&'static str, u16)> {
 /// (`InvalidRunInputs`, `InvalidAccountRange`, `AccountConstraintFailed`,
 /// `CpiAccountLimitExceeded`, `InvalidPostCondition`, `PostConditionFailed`), a verifier context
 /// (`InvalidTemplateProgram`), or nothing, being raised outside a run.
-const FAILURES_AT_A_PC: [&str; 17] = [
+const FAILURES_AT_A_PC: [&str; 20] = [
     "InvalidRuntimeAccount",
     "InvalidRegister",
     "TypeMismatch",
@@ -327,6 +327,9 @@ const FAILURES_AT_A_PC: [&str; 17] = [
     "WritableAccountBytesRead",
     "StrictReadonlyViolation",
     "SignerGroupViolation",
+    "BoundParamsOutOfRange",
+    "GrantStateOutOfBounds",
+    "InvalidDutchBounty",
 ];
 
 /// Asserts that Ballista itself failed with `kind` in the step `example` labels `label`.
@@ -458,7 +461,7 @@ mod tests {
         },
         ballista_sdk::{
             ballista_common::template::encode_error, run_instruction, RunInputs,
-            RUN_EVENT_ORIGIN_STORED, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
+            RUN_EVENT_ORIGIN_GRANT, RUN_EVENT_ORIGIN_STORED, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
         },
         base64::{engine::general_purpose::STANDARD as BASE64, Engine},
         litesvm::types::TransactionMetadata,
@@ -790,21 +793,33 @@ mod tests {
         assert_eq!(outcome.own_compute_units_of(&SYSTEM_PROGRAM_ID), None);
     }
 
-    /// A `Program data:` line belongs to the innermost invocation open around it and decodes both
-    /// 48-byte `BEV2` run events and 2-slice `OP_EMIT` lines carrying `template_address` or
-    /// `"INLINE"`.
+    /// A `Program data:` line belongs to the innermost invocation open around it and decodes
+    /// 48-byte `BEV2` run events (stored & grant origins) and 2-slice `OP_EMIT` lines carrying
+    /// `template_address`, `"INLINE"`, or 64-byte `template_address || grant_pda`.
     #[test]
     fn program_data_belongs_to_the_invocation_around_it_and_decodes_bvm2_outputs() {
         let template_address = Address::new_from_array([0x11; 32]);
+        let grant_address = Address::new_from_array([0x22; 32]);
         let mut bev2 = b"BEV2".to_vec();
         bev2.extend_from_slice(&[2, RUN_EVENT_ORIGIN_STORED, 1, 2]);
         bev2.extend_from_slice(&0b11u64.to_le_bytes());
         bev2.extend_from_slice(template_address.as_ref());
+        let mut grant_bev2 = b"BEV2".to_vec();
+        grant_bev2.extend_from_slice(&[2, RUN_EVENT_ORIGIN_GRANT, 1, 1]);
+        grant_bev2.extend_from_slice(&0b1u64.to_le_bytes());
+        grant_bev2.extend_from_slice(grant_address.as_ref());
+        let mut grant_emit_origin = Vec::with_capacity(64);
+        grant_emit_origin.extend_from_slice(template_address.as_ref());
+        grant_emit_origin.extend_from_slice(grant_address.as_ref());
+
         let bev2_b64 = BASE64.encode(&bev2);
+        let grant_bev2_b64 = BASE64.encode(&grant_bev2);
         let tpl_b64 = BASE64.encode(template_address.as_ref());
+        let grant_origin_b64 = BASE64.encode(&grant_emit_origin);
         let inline_b64 = BASE64.encode(b"INLINE");
         let slce_b64 = BASE64.encode(b"SLCE");
         let paid_b64 = BASE64.encode(b"PAID");
+        let grnt_b64 = BASE64.encode(b"GRNT");
 
         let logs = vec![
             format!("Program {} invoke [1]", ballista_sdk::ID),
@@ -817,10 +832,12 @@ mod tests {
             format!("Program {} success", ballista_sdk::ID),
             format!("Program data: {inline_b64} {paid_b64}"),
             format!("Program data: {bev2_b64}"),
+            format!("Program data: {grant_origin_b64} {grnt_b64}"),
+            format!("Program data: {grant_bev2_b64}"),
             format!("Program {} success", ballista_sdk::ID),
         ];
         let parsed = program_data(&logs);
-        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed.len(), 6);
         assert_eq!(parsed[0].program, JUPITER);
         assert_eq!(parsed[0].height, 3);
         assert_eq!(parsed[0].ballista_output(&ballista_sdk::ID), None);
@@ -829,6 +846,7 @@ mod tests {
             Some(BallistaOutput::Emit(EmitEvent {
                 origin: RunOrigin::Stored,
                 template_address: Some(template_address),
+                grant_address: None,
                 data: b"SLCE",
             }))
         );
@@ -838,6 +856,7 @@ mod tests {
             Some(BallistaOutput::Emit(EmitEvent {
                 origin: RunOrigin::Inline,
                 template_address: None,
+                grant_address: None,
                 data: b"PAID",
             }))
         );
@@ -852,6 +871,29 @@ mod tests {
                 executed: 0b11,
                 origin_id: [0x11; 32],
                 template_address: Some(template_address),
+                grant_address: None,
+            }))
+        );
+        assert_eq!(
+            parsed[4].ballista_output(&ballista_sdk::ID),
+            Some(BallistaOutput::Emit(EmitEvent {
+                origin: RunOrigin::Grant,
+                template_address: Some(template_address),
+                grant_address: Some(grant_address),
+                data: b"GRNT",
+            }))
+        );
+        assert_eq!(
+            parsed[5].ballista_output(&ballista_sdk::ID),
+            Some(BallistaOutput::RunEvent(RunEvent {
+                version: 2,
+                origin: RunOrigin::Grant,
+                iterations: 1,
+                expanded: 1,
+                executed: 0b1,
+                origin_id: [0x22; 32],
+                template_address: None,
+                grant_address: Some(grant_address),
             }))
         );
         assert_eq!(deepest_invocation(&logs), 3);

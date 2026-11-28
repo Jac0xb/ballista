@@ -3,7 +3,7 @@
 `BVM2` combines two zero-rent primitives that work together or independently:
 
 1. **`RunInline` (`disc = 8`)** runs ephemeral `BVM2` bytecode directly inside the instruction data—**no template PDA, no upload transaction, and zero rent**.
-2. **Caller-attached Lighthouse v2 post-condition trailers** append up to 16 outcome assertions to *any* `Run`, `RunChecked`, or `RunInline` instruction—letting wallets safely run even untrusted third-party templates inside Frame 1.
+2. **Caller-attached Lighthouse v2 post-condition trailers** append up to 16 outcome assertions to *any* `Run`, `RunChecked`, `RunInline`, or `RunAsGrant` instruction — letting wallets and keepers safely bound outcomes inside Frame 1.
 
 ## Ephemeral execution with `RunInline`
 
@@ -55,16 +55,16 @@ let ix = compiled
 
 **When to choose `RunInline` vs stored templates:**
 
-- Use **`RunInline`** for one-off workflows, wallet-assembled guards, small templates (`<= 250 B` on v0), or testing without paying/reclaiming rent. Measured cost in Mollusk: **2,066 CU** for an empty inline run and **5,443 CU** for a 1-transfer inline run (vs 653 CU and 2,851 CU stored).
+- Use **`RunInline`** for one-off workflows, wallet-assembled guards, small templates (`<= 250 B` on v0), or testing without paying/reclaiming rent. Measured cost in Mollusk: **2,205 CU** for an empty inline run and **5,702 CU** for a 1-transfer inline run (vs 642 CU and 2,881 CU stored).
 - Use **stored templates (`CreateTemplate` + `RunChecked`)** when many callers repeat the same workflow, when a multisig pins a template hash, or when saving transaction bytes on v0 matters. Stored templates are closable by default (`CloseTemplate` refunds 100% of rent) unless you opt into `immutable: true`.
 
 ## Caller-attached Lighthouse v2 post-condition trailers
 
 Traditional transaction guards like Lighthouse v1 require extra instructions before and after your workflow plus a rent-bearing memory account to save pre-execution balances.
 
-In Ballista `BVM2`, setting `RUN_FLAG_HAS_TRAILER` (`run_flags = 0x01`) on `Run`, `RunChecked`, or `RunInline` lets the caller—a wallet, aggregator, or intent router—append a compact binary trailer right after `run_inputs`. Ballista snapshots pre-state **before instruction 0** and checks post-state **after the template finishes**, all inside Frame 1 with zero extra instructions and zero rent.
+In Ballista `BVM2`, setting `RUN_FLAG_HAS_TRAILER` (`run_flags = 0x01`) on `Run`, `RunChecked`, `RunInline`, or `RunAsGrant` lets the caller — a wallet, aggregator, or intent router — append a compact binary trailer right after `run_inputs`. Ballista snapshots pre-state **before instruction 0** and checks post-state **after the template finishes** (and after dirty `grant.state` flushes, before `AUTO_CLOSE_ON_EXHAUST` closes `grant_pda`), all inside Frame 1 with zero extra instructions and zero rent.
 
-When `RUN_FLAG_HAS_TRAILER == 0`, the trailer path is never entered: **0 bytes of stack and 0 CU overhead**. When active, a SOL post-condition adds **357 CU** (a 1-transfer run with a 2-rule trailer measures **3,376 CU** total vs 2,851 CU without a trailer).
+When `RUN_FLAG_HAS_TRAILER == 0`, the trailer path is never entered: **0 bytes of stack and 0 CU overhead**. When active, a 1-transfer run with a 2-rule trailer measures **3,399 CU** total vs 2,881 CU without a trailer.
 
 ### The 7 post-condition assertions
 

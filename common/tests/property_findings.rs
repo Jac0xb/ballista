@@ -561,3 +561,456 @@ fn template_account_header_v3_layout_and_all_37_opcodes_verify() {
     assert!(dis.contains("GUARD_SIGNER_GROUP g0, signer=a1, allowed=0x2"));
     assert!(dis.ends_with('\n'));
 }
+
+#[test]
+fn strict_vault_gate_enforces_all_six_capabilities_with_exact_missing_mask() {
+    use ballista_common::kernel::is_vault_eligible;
+    use ballista_common::template::*;
+
+    let make_valid_vault = || {
+        let mut b = ProgramBuilder::new();
+        let prog = b.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(SYSTEM_PROGRAM_ADDRESS),
+            None,
+            0,
+        );
+        let vault = b.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+        let dest = b.account(ACCOUNT_WRITABLE, None, None, 0);
+        let amt = b.read_bound_param_scalar(READ_U64, 0);
+        let disc = b.blob(&[2, 0, 0, 0]);
+        let cpi = b.cpi(
+            prog,
+            &[
+                (vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE),
+                (dest, ACCOUNT_WRITABLE),
+            ],
+            &[
+                Segment::Literal(disc),
+                Segment::Register(DATA_REG_U64, amt),
+            ],
+        );
+        b.invoke_vault_signed(cpi, None);
+        b
+    };
+
+    // Valid immutable vault policy passes and sets CAP_VAULT_ELIGIBLE + effect flags.
+    let valid = make_valid_vault();
+    let bytes = valid.build().unwrap();
+    let view = ProgramView::parse(&bytes).unwrap();
+    let m = view
+        .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+        .expect("valid vault policy verifies");
+    assert!(is_vault_eligible(m.cap_flags()));
+    assert_ne!(m.cap_flags() & CAP_VAULT_ELIGIBLE, 0);
+    assert_ne!(m.cap_flags() & CAP_USES_VAULT_SIGNING, 0);
+    assert_ne!(m.cap_flags() & CAP_USES_GRANT_STATE, 0);
+    assert_eq!(m.cap_flags() & CAP_USES_DUTCH_BOUNTY, 0);
+    // max_signer_slots counts external ACCOUNT_SIGNER only, not ACCOUNT_VAULT_SIGNER.
+    assert_eq!(m.max_signer_slots, 0);
+    assert_ne!(m.cap_flags() & CAP_NO_SIGNER_DELEGATION, 0);
+
+    // 1. Missing CAP_IMMUTABLE -> VaultPolicyNotEligible(CAP_IMMUTABLE).
+    assert_eq!(
+        view.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None),
+        Err(TemplateError::VaultPolicyNotEligible(CAP_IMMUTABLE as u16))
+    );
+
+    // 2. Missing CAP_ALL_PROGRAMS_PINNED (and consequently CAP_NO_SELF_REENTRY).
+    let mut b_unpinned_prog = ProgramBuilder::new();
+    let unpinned_prog = b_unpinned_prog.account(ACCOUNT_EXECUTABLE, None, None, 0);
+    let vault = b_unpinned_prog.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+    let cpi = b_unpinned_prog.cpi(
+        unpinned_prog,
+        &[(vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE)],
+        &[],
+    );
+    b_unpinned_prog.invoke_vault_signed(cpi, None);
+    let bytes = b_unpinned_prog.build().unwrap();
+    assert_eq!(
+        ProgramView::parse(&bytes)
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::VaultPolicyNotEligible(
+            (CAP_ALL_PROGRAMS_PINNED | CAP_NO_SELF_REENTRY) as u16
+        ))
+    );
+
+    // 3. Missing CAP_NO_SELF_REENTRY (pinned to BALLISTA_PROGRAM_ADDRESS).
+    let mut b_self = ProgramBuilder::new();
+    let self_prog = b_self.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(BALLISTA_PROGRAM_ADDRESS),
+        None,
+        0,
+    );
+    let vault = b_self.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+    let cpi = b_self.cpi(
+        self_prog,
+        &[(vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE)],
+        &[],
+    );
+    b_self.invoke_vault_signed(cpi, None);
+    let bytes = b_self.build().unwrap();
+    assert_eq!(
+        ProgramView::parse(&bytes)
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::VaultPolicyNotEligible(
+            CAP_NO_SELF_REENTRY as u16
+        ))
+    );
+
+    // 4. Missing CAP_ALL_READS_PINNED (reading unpinned account in grant policy).
+    let mut b_unpinned_read = ProgramBuilder::new();
+    let unpinned = b_unpinned_read.account(ACCOUNT_STRICT_READONLY, None, None, 16);
+    let _ = b_unpinned_read.read_account_scalar(READ_U64, unpinned, 0);
+    let _ = b_unpinned_read.grant_owner();
+    let bytes = b_unpinned_read.build().unwrap();
+    assert_eq!(
+        ProgramView::parse(&bytes)
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::VaultPolicyNotEligible(
+            CAP_ALL_READS_PINNED as u16
+        ))
+    );
+
+    // 5. Missing CAP_NO_CLOCK_BRANCH (branching on OP_DUTCH_BOUNTY or OP_CLOCK).
+    let mut b_clock_branch = ProgramBuilder::new();
+    let min_b = b_clock_branch.const_u64(10);
+    let max_b = b_clock_branch.const_u64(100);
+    let dur = b_clock_branch.const_u64(20);
+    let ready = b_clock_branch.const_u64(5);
+    let bounty = b_clock_branch.dutch_bounty(min_b, max_b, dur, Some(ready));
+    let cond = b_clock_branch.cmp64_imm(CMP_GT, bounty, 50);
+    b_clock_branch.if_then(cond, |t| {
+        let ok = t.const_bool(true);
+        t.require(ok);
+    });
+    let bytes = b_clock_branch.build().unwrap();
+    assert_eq!(
+        ProgramView::parse(&bytes)
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::VaultPolicyNotEligible(
+            CAP_NO_CLOCK_BRANCH as u16
+        ))
+    );
+
+    // 6. Missing CAP_NO_UNSCANNED_GROUPS (group-forwarding vault CPI without OP_GUARD_SIGNER_GROUP).
+    let mut b_unguarded = ProgramBuilder::new();
+    let prog = b_unguarded.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(TOKEN_PROGRAM_ADDRESS),
+        None,
+        0,
+    );
+    let vault = b_unguarded.account(ACCOUNT_VAULT_SIGNER, None, None, 0);
+    b_unguarded.account_groups(1);
+    let cpi = b_unguarded.cpi_with_group(prog, &[(vault, ACCOUNT_VAULT_SIGNER)], &[], 0);
+    b_unguarded.invoke_vault_signed(cpi, None);
+    let bytes = b_unguarded.build().unwrap();
+    assert_eq!(
+        ProgramView::parse(&bytes)
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::VaultPolicyNotEligible(
+            CAP_NO_UNSCANNED_GROUPS as u16
+        ))
+    );
+
+    // Guarding the vault signer on group 0 satisfies CAP_NO_UNSCANNED_GROUPS and passes!
+    let mut b_guarded = ProgramBuilder::new();
+    let prog = b_guarded.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(TOKEN_PROGRAM_ADDRESS),
+        None,
+        0,
+    );
+    let vault = b_guarded.account(ACCOUNT_VAULT_SIGNER, None, None, 0);
+    b_guarded.account_groups(1);
+    b_guarded.guard_signer_group(0, 0, vault, 0);
+    let cpi = b_guarded.cpi_with_group(prog, &[(vault, ACCOUNT_VAULT_SIGNER)], &[], 0);
+    b_guarded.invoke_vault_signed(cpi, None);
+    let bytes = b_guarded.build().unwrap();
+    assert!(ProgramView::parse(&bytes)
+        .unwrap()
+        .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+        .is_ok());
+}
+
+#[test]
+fn clock_taint_laundering_through_grant_state_blocked_while_branchless_select_passes() {
+    use ballista_common::template::*;
+
+    // 1. Branchless AI agent daily spend limit (OP_CLOCK + OP_SELECT + OP_READ/WRITE_GRANT_STATE)
+    //    PASSES CAP_NO_CLOCK_BRANCH and CAP_VAULT_ELIGIBLE!
+    let mut b = ProgramBuilder::new();
+    let now = b.clock(CLOCK_UNIX_TIMESTAMP);
+    let win_start = b.read_grant_state(READ_I64, 0);
+    let spent = b.read_grant_state(READ_U64, 8);
+    let spend_amt = b.read_bound_param_scalar(READ_U64, 0);
+    let daily_limit = b.read_bound_param_scalar(READ_U64, 8);
+    let elapsed = b.alu64(ALU64_SUB_I64, now, win_start);
+    let is_new_window = b.cmp64_imm(CMP_GTE | CMP_FLAG_SIGNED, elapsed, 86_400);
+    let zero = b.const_u64(0);
+    let eff_spent = b.select(BANK_W64, is_new_window, zero, spent);
+    let next_spent = b.alu64(ALU64_ADD_U64, eff_spent, spend_amt);
+    let next_window = b.select(BANK_W64, is_new_window, now, win_start);
+    let ok = b.cmp64(CMP_LTE, next_spent, daily_limit);
+    b.require(ok);
+    b.write_grant_state(READ_I64, 0, next_window);
+    b.write_grant_state(READ_U64, 8, next_spent);
+
+    let bytes = b.build().unwrap();
+    let m = ProgramView::parse(&bytes)
+        .unwrap()
+        .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+        .expect("branchless daily spend limit passes Strict Vault Gate");
+    assert_ne!(m.cap_flags() & CAP_VAULT_ELIGIBLE, 0);
+    assert_ne!(m.cap_flags() & CAP_NO_CLOCK_BRANCH, 0);
+    assert_ne!(m.cap_flags() & CAP_USES_CLOCK, 0);
+    assert_ne!(m.cap_flags() & CAP_USES_GRANT_STATE, 0);
+
+    // 2. Straight-line clock-taint laundering via WRITE_GRANT_STATE -> READ_GRANT_STATE -> IF
+    //    is caught and rejected with VaultPolicyNotEligible(CAP_NO_CLOCK_BRANCH)!
+    let mut b_launder = ProgramBuilder::new();
+    let slot = b_launder.clock(CLOCK_SLOT);
+    b_launder.write_grant_state(READ_U64, 0, slot);
+    let read_back = b_launder.read_grant_state(READ_U64, 0);
+    let cond = b_launder.cmp64_imm(CMP_GT, read_back, 100);
+    b_launder.if_then(cond, |t| {
+        let ok = t.const_bool(true);
+        t.require(ok);
+    });
+    let bytes = b_launder.build().unwrap();
+    assert_eq!(
+        ProgramView::parse(&bytes)
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::VaultPolicyNotEligible(
+            CAP_NO_CLOCK_BRANCH as u16
+        ))
+    );
+
+    // 3. Laundering via IF branch (tainted write in `then`, read after `ENDIF`) is caught!
+    let mut b_branch_launder = ProgramBuilder::new();
+    let flag_in = b_branch_launder.input(INPUT_BOOL, 0);
+    let flag = b_branch_launder.load_input(flag_in);
+    let slot = b_branch_launder.clock(CLOCK_SLOT);
+    b_branch_launder.if_then(flag, |t| {
+        t.write_grant_state(READ_U64, 0, slot);
+    });
+    let read_back = b_branch_launder.read_grant_state(READ_U64, 0);
+    let cond = b_branch_launder.cmp64_imm(CMP_GT, read_back, 0);
+    b_branch_launder.if_then(cond, |t| {
+        let ok = t.const_bool(true);
+        t.require(ok);
+    });
+    let bytes = b_branch_launder.build().unwrap();
+    assert_eq!(
+        ProgramView::parse(&bytes)
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::VaultPolicyNotEligible(
+            CAP_NO_CLOCK_BRANCH as u16
+        ))
+    );
+
+    // 4. Laundering across loop iterations (READ -> IF -> CLOCK -> WRITE) is caught by fixpoint!
+    let mut b_loop_launder = ProgramBuilder::new();
+    let count = b_loop_launder.const_u64(2);
+    b_loop_launder.mark_carry_limits();
+    b_loop_launder.repeat(count, 3, |body| {
+        let prev = body.read_grant_state(READ_U64, 0);
+        let cond = body.cmp64_imm(CMP_GT, prev, 0);
+        body.if_then(cond, |t| {
+            let ok = t.const_bool(true);
+            t.require(ok);
+        });
+        let slot = body.clock(CLOCK_SLOT);
+        body.write_grant_state(READ_U64, 0, slot);
+    });
+    let bytes = b_loop_launder.build().unwrap();
+    assert_eq!(
+        ProgramView::parse(&bytes)
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::VaultPolicyNotEligible(
+            CAP_NO_CLOCK_BRANCH as u16
+        ))
+    );
+}
+
+#[test]
+fn phase2_opcodes_constraints_bounds_and_disassembly_verified() {
+    use ballista_common::template::*;
+
+    // 1. ACCOUNT_VAULT_SIGNER invalid combinations.
+    let mut b_row = ProgramBuilder::new();
+    b_row.row_account(ACCOUNT_VAULT_SIGNER, None, None, 0);
+    b_row.batch(1, 0);
+    b_row.for_each(|body| {
+        let ok = body.const_bool(true);
+        body.require(ok);
+    });
+    assert_eq!(
+        ProgramView::parse(&b_row.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidAccountConstraint(0))
+    );
+
+    let mut b_both_signer = ProgramBuilder::new();
+    b_both_signer.account(ACCOUNT_SIGNER | ACCOUNT_VAULT_SIGNER, None, None, 0);
+    let ok = b_both_signer.const_bool(true);
+    b_both_signer.require(ok);
+    assert_eq!(
+        ProgramView::parse(&b_both_signer.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidAccountConstraint(0))
+    );
+
+    // 2. OP_INVOKE cannot pass ACCOUNT_VAULT_SIGNER; OP_INVOKE_VAULT_SIGNED requires >= 1.
+    let mut b_inv_vs = ProgramBuilder::new();
+    let prog = b_inv_vs.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(SYSTEM_PROGRAM_ADDRESS),
+        None,
+        0,
+    );
+    let vault = b_inv_vs.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+    let cpi = b_inv_vs.cpi(prog, &[(vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE)], &[]);
+    b_inv_vs.invoke(cpi, None);
+    assert_eq!(
+        ProgramView::parse(&b_inv_vs.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidCpiAccount(0))
+    );
+
+    let mut b_vs_missing = ProgramBuilder::new();
+    let prog = b_vs_missing.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(SYSTEM_PROGRAM_ADDRESS),
+        None,
+        0,
+    );
+    let dest = b_vs_missing.account(ACCOUNT_WRITABLE, None, None, 0);
+    let cpi = b_vs_missing.cpi(prog, &[(dest, ACCOUNT_WRITABLE)], &[]);
+    b_vs_missing.invoke_vault_signed(cpi, None);
+    assert_eq!(
+        ProgramView::parse(&b_vs_missing.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidCpi(0))
+    );
+
+    // 3. Static bounds on OP_READ_BOUND_PARAM (1024 B) and OP_READ/WRITE_GRANT_STATE (128 B).
+    let mut b_bp_oob = ProgramBuilder::new();
+    let _ = b_bp_oob.read_bound_param_scalar(READ_U64, 1017); // 1017 + 8 = 1025 > 1024
+    assert_eq!(
+        ProgramView::parse(&b_bp_oob.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::ReadOutOfBounds(0))
+    );
+
+    let mut b_gs_oob = ProgramBuilder::new();
+    let _ = b_gs_oob.read_grant_state(READ_U64, 121); // 121 + 8 = 129 > 128
+    assert_eq!(
+        ProgramView::parse(&b_gs_oob.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::ReadOutOfBounds(0))
+    );
+
+    let mut b_wgs_oob = ProgramBuilder::new();
+    let pk = b_wgs_oob.const_pubkey([1; 32]);
+    let w_pc = b_wgs_oob.write_grant_state(READ_PUBKEY, 97, pk); // 97 + 32 = 129 > 128
+    assert_eq!(
+        ProgramView::parse(&b_wgs_oob.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::ReadOutOfBounds(w_pc))
+    );
+
+    // 4. OP_DUTCH_BOUNTY explicit ready_slot sets CAP_USES_DUTCH_BOUNTY WITHOUT CAP_USES_GRANT_STATE.
+    let mut b_db_explicit = ProgramBuilder::new();
+    let a = b_db_explicit.const_u64(10);
+    let b_max = b_db_explicit.const_u64(100);
+    let dur = b_db_explicit.const_u64(25);
+    let ready = b_db_explicit.const_u64(500);
+    let _bounty = b_db_explicit.dutch_bounty(a, b_max, dur, Some(ready));
+    let bytes = b_db_explicit.build().unwrap();
+    let view = ProgramView::parse(&bytes).unwrap();
+    let m = view
+        .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+        .expect("explicit dutch bounty verifies");
+    assert_ne!(m.cap_flags() & CAP_USES_DUTCH_BOUNTY, 0);
+    assert_eq!(m.cap_flags() & CAP_USES_GRANT_STATE, 0);
+    assert_ne!(m.cap_flags() & CAP_USES_CLOCK, 0);
+    assert_eq!(m.cap_flags() & CAP_NO_CLOCK, 0);
+    let dis = disassemble(&view, Some(&m));
+    assert!(dis.contains("DUTCH_BOUNTY w4, min=w0, max=w1, dur=w2, ready=w3"));
+
+    // 5. Full Phase 2 disassembly check for all new ops & META_GRANT_* (`8..=14`).
+    let mut b_all = ProgramBuilder::new();
+    let sys = b_all.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(SYSTEM_PROGRAM_ADDRESS),
+        None,
+        0,
+    );
+    let vault = b_all.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+    let dest = b_all.account(ACCOUNT_WRITABLE, None, None, 0);
+    let _g_owner = b_all.grant_owner();
+    let _g_del = b_all.grant_delegate();
+    let _g_caller = b_all.grant_caller();
+    let _g_ready = b_all.grant_ready_slot();
+    let _g_exp = b_all.grant_expiry_ts();
+    let _g_used = b_all.grant_runs_used();
+    let _g_max = b_all.grant_max_runs();
+    let bp_u64 = b_all.read_bound_param_scalar(READ_U64, 0);
+    let _bp_b = b_all.read_bound_param_bytes(8, 16);
+    let gs_u64 = b_all.read_grant_state(READ_U64, 0);
+    b_all.write_grant_state(READ_U64, 0, bp_u64);
+    let dur = b_all.const_u64(40);
+    let bounty = b_all.dutch_bounty(gs_u64, bp_u64, dur, None);
+    let disc = b_all.blob(&[2, 0, 0, 0]);
+    let cpi = b_all.cpi(
+        sys,
+        &[
+            (vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE),
+            (dest, ACCOUNT_WRITABLE),
+        ],
+        &[
+            Segment::Literal(disc),
+            Segment::Register(DATA_REG_U64, bounty),
+        ],
+    );
+    b_all.invoke_vault_signed(cpi, None);
+
+    let bytes = b_all.build().unwrap();
+    let view = ProgramView::parse(&bytes).unwrap();
+    let m = view
+        .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+        .expect("full Phase 2 program verifies");
+    let dis = disassemble(&view, Some(&m));
+    assert!(dis.contains("a1: flags=VS|W"));
+    assert!(dis.contains("GRANT_OWNER k0"));
+    assert!(dis.contains("GRANT_DELEGATE k1"));
+    assert!(dis.contains("GRANT_CALLER k2"));
+    assert!(dis.contains("GRANT_READY_SLOT w0"));
+    assert!(dis.contains("GRANT_EXPIRY_TS w1"));
+    assert!(dis.contains("GRANT_RUNS_USED w2"));
+    assert!(dis.contains("GRANT_MAX_RUNS w3"));
+    assert!(dis.contains("READ_BOUND_PARAM_U64 w4, off=0"));
+    assert!(dis.contains("READ_BOUND_PARAM_BYTES b0, off=8, len=16"));
+    assert!(dis.contains("READ_GRANT_STATE_U64 w5, off=0"));
+    assert!(dis.contains("WRITE_GRANT_STATE_U64 off=0, w4"));
+    assert!(dis.contains("DUTCH_BOUNTY w7, min=w5, max=w4, dur=w6, ready=grant"));
+    assert!(dis.contains("INVOKE_VAULT_SIGNED cpi0"));
+}

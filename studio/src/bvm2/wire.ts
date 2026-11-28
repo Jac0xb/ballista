@@ -19,9 +19,16 @@ import {
   CPI_ACCOUNT_RECORD_LEN,
   CPI_DESCRIPTOR_LEN,
   DATA_SEGMENT_LEN,
+  GRANT_ACCOUNT_DISCRIMINATOR,
+  GRANT_ACCOUNT_HEADER_LEN,
+  GRANT_ACCOUNT_VERSION,
+  GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+  GRANT_FLAG_PUBLIC_DELEGATE,
+  GRANT_FLAGS_MASK,
   INPUT_DESCRIPTOR_LEN,
   ITERATION_ACCOUNT_BIT,
   ALU_FLAG_IMM_RHS,
+  MAX_GRANT_STATE_LEN,
   MAX_TEMPLATE_PAYLOAD_LEN,
   NO_INDEX,
   OP_ACCOUNT_META,
@@ -36,6 +43,7 @@ import {
   OP_CONST,
   OP_CREATE_PDA,
   OP_DERIVE_PDA,
+  OP_DUTCH_BOUNTY,
   OP_ELSE,
   OP_EMIT,
   OP_ENDIF,
@@ -44,6 +52,7 @@ import {
   OP_GUARD_SIGNER_GROUP,
   OP_IF,
   OP_INVOKE,
+  OP_INVOKE_VAULT_SIGNED,
   OP_IX_META,
   OP_IX_READ,
   OP_LOAD_INPUT,
@@ -51,7 +60,9 @@ import {
   OP_MUL_DIV,
   OP_POW10,
   OP_READ_ACCOUNT,
+  OP_READ_BOUND_PARAM,
   OP_READ_BYTES,
+  OP_READ_GRANT_STATE,
   OP_REPEAT,
   OP_REQUIRE,
   OP_REVALIDATE_ACCOUNT,
@@ -61,6 +72,7 @@ import {
   OP_SIGNED_DELTA,
   OP_SLICE_BYTES,
   OP_VERIFY_MERKLE,
+  OP_WRITE_GRANT_STATE,
   PROGRAM_FLAGS_MASK,
   PROGRAM_HEADER_LEN,
   PUBKEY_RECORD_LEN,
@@ -154,6 +166,7 @@ export function instructionWordLen(w0: number): number | undefined {
     case OP_CAPTURE_RETURN_DATA:
     case OP_CLOCK:
     case OP_INVOKE:
+    case OP_INVOKE_VAULT_SIGNED:
       return 1;
     case OP_CONST: {
       const kind = (w0 >>> 8) & 0xff;
@@ -180,6 +193,10 @@ export function instructionWordLen(w0: number): number | undefined {
     case OP_IX_READ:
     case OP_EMIT:
     case OP_SET_RETURN_DATA:
+    case OP_READ_BOUND_PARAM:
+    case OP_READ_GRANT_STATE:
+    case OP_WRITE_GRANT_STATE:
+    case OP_DUTCH_BOUNTY:
       return 2;
     case OP_GUARD_SIGNER_GROUP:
       return 3;
@@ -853,6 +870,137 @@ export function detectTemplatePayload(bytes: Uint8Array): DetectedPayload {
     return { kind: 'templateAccount', program, header, headerBytes, headerIssues: validateTemplateAccountHeader(header, program) };
   }
   return { kind: 'program', program: bytes, headerIssues: [] };
+}
+
+// --- Phase 2: GrantAccountHeader v1 (200 B) + inline state (0..=128 B) ----------------------------
+
+export interface GrantAccountHeader {
+  discriminator: number;
+  version: number;
+  bump: number;
+  vaultBump: number;
+  flags: number;
+  stateLen: number;
+  salt: number;
+  grantId: number;
+  reserved0: Uint8Array;
+  owner: Uint8Array;
+  policyTemplate: Uint8Array;
+  templatePayloadHash: Uint8Array;
+  delegate: Uint8Array;
+  boundParamsHash: Uint8Array;
+  maxRuns: number;
+  runsUsed: number;
+  expiryTs: bigint;
+  readySlot: bigint;
+}
+
+export interface DecodedGrantAccount {
+  header: GrantAccountHeader;
+  state: Uint8Array;
+  issues: string[];
+}
+
+export function encodeGrantAccount(
+  h: Partial<GrantAccountHeader> & {
+    owner?: Uint8Array;
+    policyTemplate?: Uint8Array;
+    templatePayloadHash?: Uint8Array;
+    delegate?: Uint8Array;
+    boundParamsHash?: Uint8Array;
+  },
+  state: Uint8Array = new Uint8Array(0),
+): Uint8Array {
+  const stateLen = h.stateLen ?? state.length;
+  const out = new Uint8Array(GRANT_ACCOUNT_HEADER_LEN + stateLen);
+  const v = new DataView(out.buffer);
+  out[0] = h.discriminator ?? GRANT_ACCOUNT_DISCRIMINATOR;
+  out[1] = h.version ?? GRANT_ACCOUNT_VERSION;
+  out[2] = h.bump ?? 255;
+  out[3] = h.vaultBump ?? 255;
+  out[4] = h.flags ?? 0;
+  out[5] = stateLen & 0xff;
+  v.setUint16(6, h.salt ?? 0, true);
+  v.setUint16(8, h.grantId ?? 0, true);
+  if (h.reserved0) out.set(h.reserved0.subarray(0, 6), 10);
+  if (h.owner) out.set(h.owner.subarray(0, 32), 16);
+  if (h.policyTemplate) out.set(h.policyTemplate.subarray(0, 32), 48);
+  if (h.templatePayloadHash) out.set(h.templatePayloadHash.subarray(0, 32), 80);
+  if (h.delegate) out.set(h.delegate.subarray(0, 32), 112);
+  if (h.boundParamsHash) out.set(h.boundParamsHash.subarray(0, 32), 144);
+  v.setUint32(176, (h.maxRuns ?? 0) >>> 0, true);
+  v.setUint32(180, (h.runsUsed ?? 0) >>> 0, true);
+  v.setBigInt64(184, h.expiryTs ?? 0n, true);
+  v.setBigUint64(192, h.readySlot ?? 0n, true);
+  if (state.length > 0) out.set(state.subarray(0, stateLen), GRANT_ACCOUNT_HEADER_LEN);
+  return out;
+}
+
+export function parseGrantAccountHeader(bytes: Uint8Array): GrantAccountHeader {
+  if (bytes.length < GRANT_ACCOUNT_HEADER_LEN) {
+    throw new RangeError(`GrantAccountHeader requires ${GRANT_ACCOUNT_HEADER_LEN} bytes (got ${bytes.length})`);
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    discriminator: bytes[0]!,
+    version: bytes[1]!,
+    bump: bytes[2]!,
+    vaultBump: bytes[3]!,
+    flags: bytes[4]!,
+    stateLen: bytes[5]!,
+    salt: v.getUint16(6, true),
+    grantId: v.getUint16(8, true),
+    reserved0: bytes.slice(10, 16),
+    owner: bytes.slice(16, 48),
+    policyTemplate: bytes.slice(48, 80),
+    templatePayloadHash: bytes.slice(80, 112),
+    delegate: bytes.slice(112, 144),
+    boundParamsHash: bytes.slice(144, 176),
+    maxRuns: v.getUint32(176, true),
+    runsUsed: v.getUint32(180, true),
+    expiryTs: v.getBigInt64(184, true),
+    readySlot: v.getBigUint64(192, true),
+  };
+}
+
+/** Validates all 7 strict `GrantAccount::parse` invariants (Phase 2 spec §2.2). */
+export function validateGrantAccount(h: GrantAccountHeader, totalBytes: number): string[] {
+  const issues: string[] = [];
+  if (h.discriminator !== GRANT_ACCOUNT_DISCRIMINATOR) issues.push(`InvalidDiscriminator(${h.discriminator})`);
+  if (h.version !== GRANT_ACCOUNT_VERSION) issues.push(`UnsupportedVersion(${h.version})`);
+  if ((h.flags & ~GRANT_FLAGS_MASK) !== 0) issues.push(`InvalidFlags(0x${h.flags.toString(16)})`);
+  if (h.reserved0.some((b) => b !== 0)) issues.push('InvalidReservedBytes');
+  if (h.stateLen > MAX_GRANT_STATE_LEN) issues.push(`StateTooLarge(${h.stateLen} > ${MAX_GRANT_STATE_LEN})`);
+  if (totalBytes !== GRANT_ACCOUNT_HEADER_LEN + h.stateLen) {
+    issues.push(`AccountLengthMismatch(expected=${GRANT_ACCOUNT_HEADER_LEN + h.stateLen}, actual=${totalBytes})`);
+  }
+  if (h.expiryTs < 0n) issues.push(`NegativeExpiryTs(${h.expiryTs})`);
+  const autoClose = (h.flags & GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST) !== 0;
+  if (autoClose && h.maxRuns === 0) issues.push('AutoCloseRequiresMaxRuns');
+  const isPublic = (h.flags & GRANT_FLAG_PUBLIC_DELEGATE) !== 0;
+  const delegateZero = h.delegate.every((b) => b === 0);
+  if (isPublic !== delegateZero) {
+    issues.push(isPublic ? 'PublicDelegateMustBeZero' : 'PrivateGrantRequiresNonZeroDelegate');
+  }
+  if (h.maxRuns > 0 && h.runsUsed > h.maxRuns) issues.push(`RunsUsedExceedsMaxRuns(${h.runsUsed} > ${h.maxRuns})`);
+  return issues;
+}
+
+export function decodeGrantAccount(bytes: Uint8Array): DecodedGrantAccount {
+  const header = parseGrantAccountHeader(bytes);
+  const issues = validateGrantAccount(header, bytes.length);
+  const state = bytes.slice(GRANT_ACCOUNT_HEADER_LEN, Math.min(bytes.length, GRANT_ACCOUNT_HEADER_LEN + header.stateLen));
+  return { header, state, issues };
+}
+
+/** Returns true if raw bytes look like a Phase 2 `GrantAccount` (200..=328 B, disc=2, ver=1). */
+export function looksLikeGrantAccount(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= GRANT_ACCOUNT_HEADER_LEN &&
+    bytes.length <= GRANT_ACCOUNT_HEADER_LEN + MAX_GRANT_STATE_LEN &&
+    bytes[0] === GRANT_ACCOUNT_DISCRIMINATOR &&
+    bytes[1] === GRANT_ACCOUNT_VERSION
+  );
 }
 
 export { NO_INDEX };

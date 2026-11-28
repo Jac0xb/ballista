@@ -814,3 +814,177 @@ pub fn any_program() -> impl Strategy<Value = GeneratedProgram> {
     prop::collection::vec(any::<u32>(), 8..96)
         .prop_map(|choices| GeneratedProgram::from_choices(&choices))
 }
+
+/// Valid-by-construction `CAP_VAULT_ELIGIBLE` Phase 2 policy-vault program exercising
+/// `ACCOUNT_VAULT_SIGNER`, `META_GRANT_*`, `OP_READ_BOUND_PARAM`, `OP_READ_GRANT_STATE`,
+/// `OP_WRITE_GRANT_STATE`, `OP_DUTCH_BOUNTY`, and `OP_INVOKE_VAULT_SIGNED`.
+#[derive(Clone, Debug)]
+pub struct GeneratedVaultProgram {
+    pub bytes: Vec<u8>,
+    pub fixed_accounts: usize,
+    pub account_groups: usize,
+    pub uses_vault_signing: bool,
+    pub uses_grant_state: bool,
+    pub uses_dutch_bounty: bool,
+}
+
+impl GeneratedVaultProgram {
+    pub fn from_choices(values: &[u32]) -> Self {
+        let mut choices = Choices { values, cursor: 0 };
+        let mut b = ProgramBuilder::new();
+
+        if choices.below(4) == 0 {
+            b.flags(PROGRAM_FLAG_EMIT_EVENT);
+        }
+
+        // Fixed accounts: pinned executable non-self program, vault signer, writable recipient.
+        let prog_addr = if choices.below(2) == 0 {
+            SYSTEM_PROGRAM_ADDRESS
+        } else {
+            TOKEN_PROGRAM_ADDRESS
+        };
+        let prog = b.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(prog_addr),
+            None,
+            0,
+        );
+        let vault_flags = match choices.below(3) {
+            0 => ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE,
+            1 => ACCOUNT_VAULT_SIGNER | ACCOUNT_STRICT_READONLY,
+            _ => ACCOUNT_VAULT_SIGNER,
+        };
+        let vault = b.account(vault_flags, None, None, 0);
+        let dest = b.account(ACCOUNT_WRITABLE, None, None, 0);
+
+        let use_group = choices.below(3) == 0;
+        let account_groups = usize::from(use_group);
+        if use_group {
+            b.account_groups(1);
+        }
+
+        let uses_vault_signing = true; // ACCOUNT_VAULT_SIGNER & OP_INVOKE_VAULT_SIGNED always emitted
+        let uses_grant_state = true; // META_GRANT_* & OP_READ_BOUND_PARAM always emitted
+        let mut uses_dutch_bounty = false;
+
+        // Exercise META_GRANT_* (`8..=14`).
+        match choices.below(7) {
+            0 => {
+                let _ = b.grant_owner();
+            }
+            1 => {
+                let _ = b.grant_delegate();
+            }
+            2 => {
+                let _ = b.grant_caller();
+            }
+            3 => {
+                let _ = b.grant_ready_slot();
+            }
+            4 => {
+                let _ = b.grant_expiry_ts();
+            }
+            5 => {
+                let _ = b.grant_runs_used();
+            }
+            _ => {
+                let _ = b.grant_max_runs();
+            }
+        }
+
+        // Exercise OP_READ_BOUND_PARAM (scalar & bytes, static & dyn).
+        let bp_amount = b.read_bound_param_scalar(READ_U64, 0);
+        if choices.below(2) == 0 {
+            let dyn_off = b.const_u64((choices.below(32) * 8) as u64);
+            let _ = b.read_bound_param_scalar_dyn(READ_U32, dyn_off);
+        }
+        if choices.below(2) == 0 {
+            let _ = b.read_bound_param_bytes(8, 16);
+        }
+
+        // Exercise branchless OP_CLOCK + OP_SELECT + OP_READ/WRITE_GRANT_STATE (no clock branch!).
+        if choices.below(3) != 0 {
+            let now = b.clock(CLOCK_UNIX_TIMESTAMP);
+            let win_start = b.read_grant_state(READ_I64, 0);
+            let spent = b.read_grant_state(READ_U64, 8);
+            let elapsed = b.alu64(ALU64_SUB_I64, now, win_start);
+            let is_new = b.cmp64_imm(CMP_GTE | CMP_FLAG_SIGNED, elapsed, 86_400);
+            let zero = b.const_u64(0);
+            let eff_spent = b.select(BANK_W64, is_new, zero, spent);
+            let next_spent = b.alu64(ALU64_ADD_U64, eff_spent, bp_amount);
+            let next_win = b.select(BANK_W64, is_new, now, win_start);
+            let cap = b.const_u64(1_000_000);
+            let within = b.cmp64(CMP_LTE, next_spent, cap);
+            b.require(within);
+            b.write_grant_state(READ_I64, 0, next_win);
+            b.write_grant_state(READ_U64, 8, next_spent);
+        }
+
+        // Exercise OP_DUTCH_BOUNTY (both grant ready_slot and explicit reg modes).
+        let cpi_amt = if choices.below(2) == 0 {
+            let min_b = b.const_u64(100);
+            let max_b = b.const_u64(1_000);
+            let dur = b.const_u64(50);
+            let explicit = if choices.below(2) == 0 {
+                None
+            } else {
+                Some(b.const_u64(10))
+            };
+            uses_dutch_bounty = true;
+            b.dutch_bounty(min_b, max_b, dur, explicit)
+        } else {
+            bp_amount
+        };
+
+        // Guard group if forwarding group on vault-signed CPI.
+        let cpi_vault_flags = if (vault_flags & ACCOUNT_WRITABLE) != 0 {
+            ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE
+        } else {
+            ACCOUNT_VAULT_SIGNER
+        };
+        let disc = b.blob(&[2, 0, 0, 0]);
+        let cpi = if use_group {
+            b.guard_signer_group(0, 0, vault, 1 << dest);
+            b.cpi_with_group(
+                prog,
+                &[(vault, cpi_vault_flags), (dest, ACCOUNT_WRITABLE)],
+                &[
+                    Segment::Literal(disc),
+                    Segment::Register(DATA_REG_U64, cpi_amt),
+                ],
+                0,
+            )
+        } else {
+            b.cpi(
+                prog,
+                &[(vault, cpi_vault_flags), (dest, ACCOUNT_WRITABLE)],
+                &[
+                    Segment::Literal(disc),
+                    Segment::Register(DATA_REG_U64, cpi_amt),
+                ],
+            )
+        };
+        let cond = if choices.below(3) == 0 {
+            Some(b.const_bool(true))
+        } else {
+            None
+        };
+        b.invoke_vault_signed(cpi, cond);
+
+        let bytes = b.build().expect("generated vault program builds");
+        Self {
+            bytes,
+            fixed_accounts: 3,
+            account_groups,
+            uses_vault_signing,
+            uses_grant_state,
+            uses_dutch_bounty,
+        }
+    }
+}
+
+/// Proptest strategy producing valid-by-construction `CAP_VAULT_ELIGIBLE` policy-vault programs.
+pub fn any_vault_policy_program() -> impl Strategy<Value = GeneratedVaultProgram> {
+    prop::collection::vec(any::<u32>(), 8..48)
+        .prop_map(|choices| GeneratedVaultProgram::from_choices(&choices))
+}

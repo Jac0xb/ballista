@@ -1,33 +1,15 @@
-//! Kani harnesses for the Ballista program. Every harness is behind `cfg(kani)`; a plain build of
-//! this crate is empty. See `kani/README.md` for the commands, bounds and timings.
+//! Kani bounded model checking harnesses and offline property mirrors for Ballista `BVM2` + Phase 2.
+//!
+//! Every harness targets `ballista-common`'s isolated `#![forbid(unsafe_code)]` Security Kernel
+//! (`ballista_common::kernel`) and zero-copy wire/account/trailer parsers without any `BVM1` dead
+//! code or syscall stubs. Under `cargo kani`, `sym::any()` expands directly to `kani::any()` (full
+//! symbolic exploration, including arbitrary symbolic `Address` aliasing). Under `cargo test`,
+//! every harness also runs offline via deterministic exhaustive and seeded property-test mirrors.
 
-#[cfg(kani)]
-mod accounts;
-#[cfg(kani)]
-mod encoding;
-#[cfg(kani)]
-mod executor;
-#[cfg(kani)]
-mod group;
-#[cfg(kani)]
-mod invoke;
-#[cfg(kani)]
-mod lifecycle;
-#[cfg(kani)]
-mod math;
-#[cfg(kani)]
-mod muldiv;
-#[cfg(kani)]
-mod pda;
-#[cfg(kani)]
-mod records;
-#[cfg(kani)]
-mod registry;
-#[cfg(kani)]
-mod stubs;
-#[cfg(kani)]
-mod typing;
-#[cfg(kani)]
-mod util;
-#[cfg(kani)]
-mod wire;
+#![forbid(unsafe_code)]
+
+pub mod account;
+pub mod kernel;
+pub mod sym;
+pub mod trailer;
+pub mod wire;

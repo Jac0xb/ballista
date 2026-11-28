@@ -8,9 +8,10 @@ import { fmtInt, h } from './dom.js';
 import { field, numberInput, textArea, textInput, toggle } from './fields.js';
 import { icon, logo } from './icons.js';
 import { openPopover } from './popover.js';
+import type { ViewMode } from './query.js';
 import { toast } from './toast.js';
 
-const BADGE_CLASS: Record<string, string> = { SAFE: 'b-safe', TRAILER: 'b-trailer', INLINE: 'b-inline', 'RED FLAG': 'b-red' };
+const BADGE_CLASS: Record<string, string> = { SAFE: 'b-safe', TRAILER: 'b-trailer', INLINE: 'b-inline', VAULT: 'b-vault', 'RED FLAG': 'b-red' };
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 export const MOD = isMac ? '⌘' : 'Ctrl';
 
@@ -20,6 +21,8 @@ export interface ToolbarHooks {
   toggleLeft: () => void;
   toggleRight: () => void;
   showShortcuts: (anchor: HTMLElement) => void;
+  getView: () => ViewMode;
+  setView: (v: ViewMode) => void;
 }
 
 export function createToolbar(ctx: AppContext, canvas: FlowCanvas, hooks: ToolbarHooks): { el: HTMLElement; update: () => void; setDerived: (d: Derived) => void } {
@@ -98,6 +101,10 @@ export function createToolbar(ctx: AppContext, canvas: FlowCanvas, hooks: Toolba
   const zoomLabel = h('button', { type: 'button', class: 'tb-btn tb-zoom mono', title: 'Reset zoom to 100%', onClick: () => ctx.canvas.setZoom(1) }, '100%');
   const zoomGroup = h('div', { class: 'tb-group' }, tbtn('zoomOut', 'Zoom out (−)', () => ctx.canvas.zoomBy(1 / 1.2)), zoomLabel, tbtn('zoomIn', 'Zoom in (+)', () => ctx.canvas.zoomBy(1.2)), tbtn('fit', 'Fit to view (F)', () => ctx.canvas.fitView()));
 
+  const flowViewBtn = tbtn('flow', 'Flow view — linear-spine node & connector sheet', () => hooks.setView('flow'), 'Flow');
+  const stackViewBtn = tbtn('stack', 'Stack view — wire-free vertical step blocks', () => hooks.setView('stack'), 'Stack');
+  const viewToggle = h('div', { class: 'tb-group tb-view-toggle', role: 'group', 'aria-label': 'Editor view' }, flowViewBtn, stackViewBtn);
+
   const settingsBtn: HTMLButtonElement = tbtn(
     'settings',
     'Template settings',
@@ -162,6 +169,7 @@ export function createToolbar(ctx: AppContext, canvas: FlowCanvas, hooks: Toolba
     newBtn,
     nameEl,
     h('div', { class: 'tb-spacer' }),
+    viewToggle,
     h('div', { class: 'tb-group' }, undoBtn, redoBtn),
     layoutBtn,
     zoomGroup,
@@ -184,6 +192,13 @@ export function createToolbar(ctx: AppContext, canvas: FlowCanvas, hooks: Toolba
     undoBtn.title = labels.undo ? `Undo ${labels.undo} (${MOD}+Z)` : `Undo (${MOD}+Z)`;
     redoBtn.title = labels.redo ? `Redo ${labels.redo} (${MOD}+Shift+Z)` : `Redo (${MOD}+Shift+Z)`;
     nameEl.textContent = editor.graph.meta.name || 'Untitled';
+    const curView = hooks.getView();
+    flowViewBtn.classList.toggle('active', curView === 'flow');
+    stackViewBtn.classList.toggle('active', curView === 'stack');
+    flowViewBtn.setAttribute('aria-pressed', String(curView === 'flow'));
+    stackViewBtn.setAttribute('aria-pressed', String(curView === 'stack'));
+    zoomGroup.classList.toggle('hidden', curView === 'stack');
+    layoutBtn.classList.toggle('hidden', curView === 'stack');
   }
 
   function setDerived(d: Derived) {

@@ -84,18 +84,38 @@ const MUTABILITY_TEXT: Record<string, string> = {
 export function renderSummary(r: NaturalLanguageReport): HTMLElement {
   const counts = r.counts;
   const mut = r.mutability ?? (r.immutable ? 'immutable' : 'unknown');
+  const modeShort =
+    r.executionMode === 'inline'
+      ? 'RunInline'
+      : r.executionMode === 'single-tx'
+        ? '1-tx create'
+        : r.executionMode === 'chunked'
+          ? 'Chunked'
+          : 'Too large';
+  const cuText = r.manifest ? `max ${r.manifest.worstCaseVmCu.toLocaleString('en-US')} CU` : undefined;
+  const specPills: (HTMLElement | null)[] = [
+    r.payloadBytes > 0 ? h('span', { class: 'spec-pill mono', title: r.executionModeLabel }, `${r.payloadBytes.toLocaleString('en-US')} B · ${modeShort}`) : null,
+    cuText ? h('span', { class: 'spec-pill mono', title: 'Static worst-case VM compute bound' }, cuText) : null,
+    r.vaultEligible ? h('span', { class: 'spec-pill spec-vault', title: 'Satisfies all 6 Strict Vault Gate requirements (CAP_VAULT_ELIGIBLE)' }, 'VAULT ELIGIBLE') : null,
+    mut === 'unknown'
+      ? h('span', { class: 'spec-pill spec-mut', title: 'Bare bytecode does not encode CreateTemplate flags; verify CAP_IMMUTABLE on-chain via RunChecked' }, 'Bare bytecode · verify CAP_IMMUTABLE on-chain')
+      : null,
+  ];
+  const signerList = [
+    ...r.signers,
+    ...(r.vaultSigners ?? []).map((v) => `${v} (vault PDA)`),
+  ];
   return h(
     'section',
     { class: `rcard rcard-summary ${counts.critical ? 'is-critical' : counts.high ? 'is-high' : ''}` },
     h('header', { class: 'rcard-head' }, h('h3', null, r.title || 'Summary'), h('span', { class: `mut-chip mut-${mut}` }, MUTABILITY_TEXT[mut] ?? mut)),
     r.executiveSummary ? h('p', { class: 'exec-summary' }, ...richText(r.executiveSummary)) : h('p', { class: 'muted' }, 'No summary yet.'),
+    specPills.some(Boolean) ? h('div', { class: 'spec-pills' }, ...specPills) : null,
     h(
       'dl',
       { class: 'summary-facts' },
-      h('div', null, h('dt', null, 'Mode'), h('dd', null, r.executionModeLabel || r.executionMode)),
-      h('div', null, h('dt', null, 'Payload'), h('dd', { class: 'num' }, `${r.payloadBytes.toLocaleString('en-US')} B`)),
+      h('div', null, h('dt', null, 'Signers'), h('dd', null, signerList.length ? signerList.join(', ') : 'none')),
       h('div', null, h('dt', null, 'Checks'), h('dd', null, h('span', { class: 'num' }, String(r.preChecks ?? 0)), ' before CPI · ', h('span', { class: 'num' }, String(r.postChecks ?? 0)), ' after')),
-      h('div', null, h('dt', null, 'Signers'), h('dd', null, r.signers.length ? r.signers.join(', ') : 'none')),
       counts.critical || counts.high || counts.medium
         ? h(
             'div',

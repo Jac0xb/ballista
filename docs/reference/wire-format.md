@@ -1,10 +1,10 @@
 # Wire format
 
-Binary specification of Ballista `BVM2` (bytecode version 2) + Lighthouse v2: instruction layouts (`0..=8`), `TemplateAccountHeader` v3 (128 bytes) + `CapabilityManifest` (48 bytes), the 10-section `BVM2` payload, the 37-opcode compact 4-byte ISA, caller-attached post-condition trailers, `BEV2` run events, and deterministic disassembly.
+Binary specification of Ballista `BVM2` + Lighthouse v2 + Policy Vaults: all 14 instruction layouts (`0..=13`), `TemplateAccountHeader` v3 (128 B) + `CapabilityManifest` (48 B), `PolicyVault` PDA (0 B) + `GrantAccountHeader` v1 (200 B + `0..=128 B` state), the 10-section `BVM2` payload, the 42-opcode compact 4-byte ISA, caller-attached post-condition trailers, `BEV2` run events, 2-slice `OP_EMIT`, and deterministic disassembly.
 
 `common/src/instruction.rs`, `common/src/template/{account,wire,trailer,disassemble}.rs`, and `common/src/kernel.rs` are the Rust sources of truth. All multi-byte integers are **little-endian**.
 
-## Instructions (`0..=8`) {#instructions}
+## Instructions (`0..=13`) {#instructions}
 
 | Disc | Constant | Accounts | Wire data after 1-byte discriminator |
 | ---: | --- | --- | --- |
@@ -17,14 +17,52 @@ Binary specification of Ballista `BVM2` (bytecode version 2) + Lighthouse v2: in
 | `6` | `IX_RUN` | `[template(ro), ...runtime_accounts]` (`1..=64`) | `run_flags: u8 \| run_data[0..=1536]` (`run_inputs \| [trailer]`) |
 | `7` | `IX_RUN_CHECKED` | `[template(ro), ...runtime_accounts]` (`1..=64`) | `run_flags: u8 \| expected_payload_hash: [u8;32] \| required_cap_flags: u32 \| run_data[0..=1536]` |
 | `8` | `IX_RUN_INLINE` | `[...runtime_accounts]` (`0..=64`, no template account) | `run_flags: u8 \| program_len: u16 \| program_bytes[1..=4096] \| run_data[0..=1536]` |
+| `9` | `IX_CREATE_GRANT` | Exact 5: `[owner(s), payer(s,w), template(ro), grant_pda(w), system(ro,exec)]` | `CreateGrantHeader` (90 B) `\|` `initial_state` (`0` B for zero-init, or exact `state_len` B) |
+| `10` | `IX_REVOKE_GRANT` | Exact 2: `[owner(s), grant_pda(w)]` | empty (idempotently sets `GRANT_FLAG_REVOKED`) |
+| `11` | `IX_CLOSE_GRANT` | Exact 3: `[authority(s), grant_pda(w), rent_recipient(w)]` | empty (`owner` anytime, or anyone when `expiry_ts > 0 && now > expiry_ts && rent_recipient == owner`; zeroes data & refunds rent) |
+| `12` | `IX_RUN_AS_GRANT` | `[template(ro), grant_pda(w), vault_pda(ro/w), caller(s if !PUBLIC), [rent_recipient(w) iff AUTO_CLOSE], ...runtime_accounts]` (`<= 64`) | `run_flags: u8 \| bound_params_len: u16 \| bound_params[0..=1024] \| run_data[0..=1536]` |
+| `13` | `IX_VAULT_OWNER_INVOKE` | `[owner(s), vault_pda(ro/w), target_program(exec), ...cpi_accounts]` (`3..=64`) | `VaultOwnerInvokeHeader` (36 B) `\|` `[writable_mask: u64 \| signer_mask: u64 (16 B iff flags & 1 != 0)]` `\|` `cpi_data[0..=4096]` |
 
 Flag masks (any unknown non-zero bit fails with `InvalidInstructionData`, `6000`):
 - **Creation flags (`CreateTemplate`, `BeginTemplate`):** bit `0` = `TEMPLATE_FLAG_IMMUTABLE` (`0x01`).
-- **Run flags (`Run`, `RunChecked`, `RunInline`):** bit `0` = `RUN_FLAG_HAS_TRAILER` (`0x01`). When clear, `run_data.len() <= 1,024` and `InputReader` must consume every byte. When set, `run_data.len() <= 1,536`, `InputReader` consumes `<= 1,024` bytes, and `run_data[consumed..]` (`1..=512` bytes) parses as a complete `PostConditionTrailer`.
+- **Run flags (`Run`, `RunChecked`, `RunInline`, `RunAsGrant`):** bit `0` = `RUN_FLAG_HAS_TRAILER` (`0x01`). When clear, `run_data.len() <= 1,024` and `InputReader` must consume every byte. When set, `run_data.len() <= 1,536`, `InputReader` consumes `<= 1,024` bytes, and `run_data[consumed..]` (`1..=512` bytes) parses as a complete `PostConditionTrailer`.
+- **Grant creation flags (`CreateGrant`):** `GRANT_CREATE_FLAGS_MASK = 0x03` (`bit 0 = AUTO_CLOSE_ON_EXHAUST`, `bit 1 = PUBLIC_DELEGATE`; `bit 2 = REVOKED` forbidden at create).
+- **`VaultOwnerInvoke` flags:** `VAULT_OWNER_INVOKE_FLAGS_MASK = 0x01` (`bit 0 = VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS`: selects explicit `writable_mask` + `signer_mask` over passthrough mode).
 
-## Template account v3 (128-byte header) {#template-account}
+### `CreateGrantHeader` (90 bytes after disc `9`)
 
-A stored template lives at PDA `["template", creator[32], template_id_le[2]]` and holds a **128-byte `TemplateAccountHeader` v3** (80-byte base header + 48-byte `CapabilityManifest`), followed immediately by `payload`:
+| Offset | Size | Field | Validation |
+| ---: | ---: | --- | --- |
+| `0` | `2` | `salt_le` | `u16` LE |
+| `2` | `2` | `grant_id_le` | `u16` LE |
+| `4` | `1` | `flags` | `flags & !0x03 == 0` |
+| `5` | `1` | `state_len` | `0..=128` |
+| `6` | `4` | `max_runs_le` | `u32` LE (`> 0` required if `AUTO_CLOSE_ON_EXHAUST` set) |
+| `10` | `8` | `expiry_ts_le` | `i64` LE (`>= 0`; `0` = no expiry) |
+| `18` | `8` | `ready_slot_le` | `u64` LE (`0` = immediately ready) |
+| `26` | `32` | `delegate` | `[u8; 32]` (`[0; 32]` **iff** `PUBLIC_DELEGATE` set) |
+| `58` | `32` | `bound_params_hash` | `SHA-256(bound_params)` (`EMPTY_BOUND_PARAMS_HASH` for empty) |
+| `90` | `0` or `state_len` | `initial_state` | Empty for zero-init, or exact `state_len` bytes |
+
+### `VaultOwnerInvokeHeader` (36 bytes after disc `13`)
+
+| Offset | Size | Field | Validation |
+| ---: | ---: | --- | --- |
+| `0` | `32` | `policy_template` | `[u8; 32]` (vault derivation seed; account need not exist) |
+| `32` | `2` | `salt_le` | `u16` LE |
+| `34` | `1` | `vault_bump` | `u8` (canonical `vault_pda` bump) |
+| `35` | `1` | `flags` | `0` = passthrough, `1` = explicit `(writable_mask: u64, signer_mask: u64)` at bytes `36..52` |
+| `36` (or `52`) | `0..=4096` | `cpi_data` | Raw instruction data forwarded verbatim to `target_program` (`target_program != BALLISTA_ID`) |
+
+## On-chain accounts {#template-account}
+
+All three Ballista PDA families use disjoint constant prefix seeds:
+
+- **`TemplateAccount`:** `["template", creator[32], template_id_le[2], bump]`
+- **`PolicyVault`:** `["vault", owner[32], policy_template[32], salt_le[2], vault_bump]` — System-owned, **0 bytes of data**, **0 rent lockup**; holds native SOL, ATAs, Kamino obligations, and Orca positions directly. Ballista rejects any Ballista-owned `vault_pda` (`InvalidVaultAccount`, `6046`).
+- **`GrantAccount`:** `["grant", vault_pda[32], grant_id_le[2], grant_bump]` — Ballista-owned, `200..=328` bytes, 100% closable.
+
+### `TemplateAccountHeader` v3 (128 bytes)
 
 ```text
 ┌──────────────────────── template account (PDA) ────────────────────────┐
@@ -47,24 +85,57 @@ A stored template lives at PDA `["template", creator[32], template_id_le[2]]` an
 | `48` | `32` | `payload_hash` | `SHA-256(payload)` |
 | `80` | `48` | `manifest` | `CapabilityManifest` (zeroed while `state == 0`, populated at finalize) |
 
-### `CapabilityManifest` (48 bytes, header offset `80..128`) {#capability-manifest}
+### `CapabilityManifest` (48 bytes, template header offset `80..128`) {#capability-manifest}
 
 | Rel | Abs | Size | Field | Semantics |
 | ---: | ---: | ---: | --- | --- |
-| `0` | `80` | `4` | `cap_flags_le` | `u32` LE bitmask (safety bits `0..=11`, effect bits `16..=23`) |
+| `0` | `80` | `4` | `cap_flags_le` | `u32` LE bitmask (safety bits `0..=12`, effect bits `16..=26`) |
 | `4` | `84` | `4` | `worst_case_vm_cu_le` | Static worst-case VM CU (`<= 400,000`) |
 | `8` | `88` | `1` | `max_expanded_cpis` | Worst-case dynamic CPIs (`0..=64`) |
 | `9` | `89` | `1` | `max_cpi_accounts` | Max accounts in any CPI (`64` if any CPI forwards a group) |
-| `10` | `90` | `1` | `max_signer_slots` | Worst-case runtime signer slots (`<= 64`) |
+| `10` | `90` | `1` | `max_signer_slots` | Worst-case external `ACCOUNT_SIGNER` slots (`<= 64`) |
 | `11` | `91` | `1` | `max_writable_slots` | Worst-case writable/dynamic-writable slots (`<= 64`) |
 | `12` | `92` | `1` | `pinned_callee_count` | Distinct address-pinned CPI callee programs (`0` if unpinned or 0 CPIs) |
 | `13` | `93` | `1` | `reserved` | `0` |
 | `14` | `94` | `2` | `max_cpi_data_len_le` | Max `CpiDescriptor.max_data_len` (`0..=4,096`) |
 | `16` | `96` | `32` | `callee_set_hash` | `[0x00;32]` (0 CPIs), `[0xFF;32]` (unpinned callee), or `SHA-256("BVM2_CALLEES" \|\| sorted_unique_callees...)` |
 
-**`cap_flags` bits:**
-- Safety (`0..=11`): `0` `CAP_ALL_PROGRAMS_PINNED`, `1` `CAP_ALL_READS_PINNED`, `2` `CAP_ALL_READS_DISCRIMINATED`, `3` `CAP_NO_SELF_REENTRY`, `4` `CAP_NO_CLOCK_BRANCH`, `5` `CAP_NO_CLOCK`, `6` `CAP_NO_UNSCANNED_GROUPS`, `7` `CAP_NO_SIGNER_DELEGATION`, `8` `CAP_NO_DYNAMIC_WRITABLE`, `9` `CAP_STRICT_READONLY_COMPLETE`, `10` `CAP_ZERO_CPI`, `11` `CAP_IMMUTABLE`.
-- Effects (`16..=23`): `16` `CAP_FORWARDS_UNSCANNED_GROUP`, `17` `CAP_DELEGATES_SIGNER_TO_CPI`, `18` `CAP_USES_INTROSPECTION`, `19` `CAP_USES_CLOCK`, `20` `CAP_USES_EMIT`, `21` `CAP_USES_RETURN_DATA`, `22` `CAP_HAS_BATCH`, `23` `CAP_HAS_GROUPS`. Reserved bits (`12..=15`, `24..=31`) are `0`.
+**`cap_flags` bits (`CAP_FLAGS_MASK = 0x07FF_1FFF`):**
+- Safety (`0..=12`, `CAP_SAFETY_MASK = 0x0000_1FFF`): `0` `CAP_ALL_PROGRAMS_PINNED`, `1` `CAP_ALL_READS_PINNED`, `2` `CAP_ALL_READS_DISCRIMINATED`, `3` `CAP_NO_SELF_REENTRY`, `4` `CAP_NO_CLOCK_BRANCH`, `5` `CAP_NO_CLOCK`, `6` `CAP_NO_UNSCANNED_GROUPS`, `7` `CAP_NO_SIGNER_DELEGATION`, `8` `CAP_NO_DYNAMIC_WRITABLE`, `9` `CAP_STRICT_READONLY_COMPLETE`, `10` `CAP_ZERO_CPI`, `11` `CAP_IMMUTABLE`, **`12` `CAP_VAULT_ELIGIBLE`** (set iff `(cap_flags & 0x085B) == 0x085B`: `CAP_IMMUTABLE | CAP_ALL_PROGRAMS_PINNED | CAP_ALL_READS_PINNED | CAP_NO_SELF_REENTRY | CAP_NO_CLOCK_BRANCH | CAP_NO_UNSCANNED_GROUPS`).
+- Effects (`16..=26`, `CAP_EFFECT_MASK = 0x07FF_0000`): `16` `CAP_FORWARDS_UNSCANNED_GROUP`, `17` `CAP_DELEGATES_SIGNER_TO_CPI`, `18` `CAP_USES_INTROSPECTION`, `19` `CAP_USES_CLOCK`, `20` `CAP_USES_EMIT`, `21` `CAP_USES_RETURN_DATA`, `22` `CAP_HAS_BATCH`, `23` `CAP_HAS_GROUPS`, **`24` `CAP_USES_VAULT_SIGNING`**, **`25` `CAP_USES_GRANT_STATE`**, **`26` `CAP_USES_DUTCH_BOUNTY`**. Reserved bits (`13..=15`, `27..=31`) are `0`.
+- **Strict Vault Gate:** Whenever `(cap_flags & CAP_VAULT_FEATURE_MASK) != 0` (`bits 24..=26`), `verify()` rejects any template missing any bit of `CAP_VAULT_ELIGIBLE_REQUIREMENTS` (`0x085B`) with `VaultPolicyNotEligible(missing_mask)` (`6138`).
+
+### `GrantAccountHeader` v1 (200 bytes, 8-byte aligned) + inline `state` {#grant-account}
+
+```text
+┌────────────────────────── grant account (PDA) ──────────────────────────┐
+│ GrantAccountHeader v1 (200 B, disc=2, ver=1) │ inline state (0..=128 B) │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+| Offset | Size | Field | Type / Invariant |
+| ---: | ---: | --- | --- |
+| `0` | `1` | `discriminator` | `2` (`GRANT_ACCOUNT_DISCRIMINATOR`) |
+| `1` | `1` | `version` | `1` (`GRANT_ACCOUNT_VERSION`) |
+| `2` | `1` | `bump` | Canonical `grant_pda` bump |
+| `3` | `1` | `vault_bump` | Canonical `vault_pda` bump |
+| `4` | `1` | `flags` | `flags & !0x07 == 0`: bit `0` `AUTO_CLOSE_ON_EXHAUST`, bit `1` `PUBLIC_DELEGATE`, bit `2` `REVOKED` |
+| `5` | `1` | `state_len` | `0..=128`; `data.len() == 200 + state_len` |
+| `6` | `2` | `salt_le` | `u16` LE (vault salt) |
+| `8` | `2` | `grant_id_le` | `u16` LE (grant ID under `vault_pda`) |
+| `10` | `6` | `reserved0` | `[0; 6]` (aligns all pubkeys and 64-bit fields to 8 bytes) |
+| `16` | `32` | `owner` | Single vault & grant owner (EOA, hardware wallet, or Squads Vault PDA) |
+| `48` | `32` | `policy_template` | Immutable `CAP_VAULT_ELIGIBLE` template PDA |
+| `80` | `32` | `template_payload_hash` | Pinned `SHA-256(payload)` copied at `CreateGrant` |
+| `112` | `32` | `delegate` | `[0; 32]` **iff** `PUBLIC_DELEGATE` is set |
+| `144` | `32` | `bound_params_hash` | `SHA-256(bound_params)` (`EMPTY_BOUND_PARAMS_HASH` = `e3b0c442...` when empty) |
+| `176` | `4` | `max_runs_le` | `u32` LE (`0` = unlimited; `> 0` required when `AUTO_CLOSE_ON_EXHAUST` set) |
+| `180` | `4` | `runs_used_le` | `u32` LE (`0` at create, incremented by `1` per `RunAsGrant`; `<= max_runs` when `max_runs > 0`) |
+| `184` | `8` | `expiry_ts_le` | `i64` LE (`>= 0`; `0` = no expiry) |
+| `192` | `8` | `ready_slot_le` | `u64` LE (`0` = immediately ready) |
+| `200` | `state_len` | `state` | `0..=128` B inline mutable policy state (zeroed on close) |
+
+`GrantAccount::parse` / `decodeGrantAccount` enforces all 7 strict invariants: header size & disc/version, valid flags & zero `reserved0`, `state_len <= 128` & exact account length, `expiry_ts >= 0`, `AUTO_CLOSE_ON_EXHAUST => max_runs > 0`, `PUBLIC_DELEGATE <=> delegate == [0; 32]`, and `max_runs > 0 => runs_used <= max_runs`.
 
 ## `BVM2` payload layout (10 contiguous sections) {#payload}
 
@@ -114,7 +185,7 @@ Offset off_blob         : blob                ( 1 B × blob_len)
 
 | Offset | Size | Field | Rules |
 | ---: | ---: | --- | --- |
-| `0` | `1` | `flags` | `SIGNER = 1<<0`, `WRITABLE = 1<<1`, `EXECUTABLE = 1<<2`, `DYNAMIC_WRITABLE = 1<<3`, `STRICT_READONLY = 1<<4` (at most one of `{WRITABLE, DYNAMIC_WRITABLE, STRICT_READONLY}`) |
+| `0` | `1` | `flags` | `SIGNER = 1<<0`, `WRITABLE = 1<<1`, `EXECUTABLE = 1<<2`, `DYNAMIC_WRITABLE = 1<<3`, `STRICT_READONLY = 1<<4`, **`VAULT_SIGNER = 1<<5`** (`ACCOUNT_FLAGS_MASK = 0x3F`). At most one of `{WRITABLE, DYNAMIC_WRITABLE, STRICT_READONLY}`. `VAULT_SIGNER` is fixed-only and mutually exclusive with `SIGNER` and `EXECUTABLE`. |
 | `1` | `1` | `address_index` | `< pubkey_count` or `0xFF` (`NO_INDEX`) |
 | `2` | `1` | `owner_a_index` | `< pubkey_count` or `0xFF` |
 | `3` | `1` | `owner_b_index` | `0xFF`, or (`owner_a != 0xFF && owner_b < pubkey_count && owner_b != owner_a`) |
@@ -147,11 +218,11 @@ Account references in instructions and CPIs are 1 byte: `< 0x80` selects fixed s
 
 - **`ConstU64` (8 B):** `u64` LE constant pool entry. Every entry must be referenced.
 - **`CpiDescriptor` (12 B):** `0: program_account`, `1: account_group (0xFF or < group_count)`, `2..4: account_start_le`, `4: account_len (<= 64)`, `5: segment_len`, `6..8: segment_start_le`, `8..10: max_data_len_le (<= 4096)`, `10..12: reserved ([0;2])`. Every entry must be invoked.
-- **`CpiAccountRecord` (2 B):** `0: account`, `1: flags` (subset of `SIGNER | WRITABLE | DYNAMIC_WRITABLE`, never both `WRITABLE` and `DYNAMIC_WRITABLE`). Every entry must be covered by a `CpiDescriptor`.
+- **`CpiAccountRecord` (2 B):** `0: account`, `1: flags` (`CPI_ACCOUNT_FLAGS_MASK = 0x2B`: subset of `SIGNER | WRITABLE | DYNAMIC_WRITABLE | VAULT_SIGNER`; never both `WRITABLE` and `DYNAMIC_WRITABLE`, never both `SIGNER` and `VAULT_SIGNER`; `VAULT_SIGNER` valid only on `OP_INVOKE_VAULT_SIGNED`). Every entry must be covered by a `CpiDescriptor`.
 - **`DataSegment` (6 B):** `0: kind`, `1: register (0xFF for literal)`, `2..4: offset_le`, `4..6: len_le`. Kinds: `0=LITERAL`, `1=U8`, `2=U16`, `3=U32`, `4=I32`, `5=U64`, `6=I64`, `7=U128`, `8=I128`, `9=PUBKEY`, `10=BOOL`, `11=BYTES`. Every entry must be referenced.
 - **`PubkeyRecord` (32 B):** Raw 32-byte key. Every entry must be referenced by an `AccountConstraint` or `OP_CONST(PUBKEY)`.
 
-## Compact 4-byte variable-word ISA (`1..=37`) {#opcodes}
+## Compact 4-byte variable-word ISA (`1..=42`) {#opcodes}
 
 Code is an array of 4-byte LE `u32` words (`1..=1,024` words). `pc` is the **word index** of word 0 (`w0`). Every instruction is **1, 2, or 3 words** (4, 8, or 12 bytes), decoded via pure `match` in `common/src/kernel.rs` (zero global lookup tables).
 
@@ -180,11 +251,11 @@ Bank tags: `0=w64`, `1=w128`, `2=pk`, `3=bytes`.
 | `13` | `OP_REQUIRE` | `1` | `B4` | `[13, cond_w64, 0, 0]`. Fails with `RequirementFailed(pc)` if `0`. |
 | `14` | `OP_IF` | `1` | `B4` | `[14, cond_w64, skip_lo, skip_hi]`, `skip >= 3`, depth `<= 4`. If `0`, `pc += skip`; target `pc + skip - 1` is matching `OP_ELSE` or `OP_ENDIF`. |
 | `15` | `OP_ELSE` | `1` | `B4` | `[15, 0, skip_lo, skip_hi]`, `skip >= 3`. Unconditionally `pc += skip`; target `pc + skip - 1` is `OP_ENDIF`. |
-| `16` | `OP_ENDIF` | `1` | `B4` | `[16, 0, 0, 0]`. Joins branch register environments statically; runtime no-op. |
+| `16` | `OP_ENDIF` | `1` | `B4` | `[16, 0, 0, 0]`. Joins branch register environments statically (including `grant_state_clock_tainted`); runtime no-op. |
 | `17` | `OP_FOREACH` | `1` | `B4` | `[17, 0, body_lo, body_hi]` (`body_words >= 1`). Non-nested, total loops `<= 8`. |
 | `18` | `OP_REPEAT` | `2` | `B4` | `w0=[18, count_w64, max_passes, 0]`, `w1=[body_lo, body_hi, 0, 0]` (`max_passes 1..=255`). |
 | `19` | `OP_BREAK_IF` | `1` | `B4` | `[19, cond_w64, 0, 0]`. Inside loop only; jumps to `loop.body_end` if non-zero. |
-| `20` | `OP_ACCOUNT_META` | `1` | `B4` | `[20, sub, dst, arg]`: `0=KEY`, `1=OWNER`, `2=LAMPORTS`, `3=DATA_LEN`, `4=IS_EMPTY`, `5=IS_WRITABLE`, `6=LOOP_INDEX`, `7=GROUP_LEN`. |
+| `20` | `OP_ACCOUNT_META` | `1` | `B4` | `[20, sub, dst, arg]`: `0=KEY`, `1=OWNER`, `2=LAMPORTS`, `3=DATA_LEN`, `4=IS_EMPTY`, `5=IS_WRITABLE`, `6=LOOP_INDEX`, `7=GROUP_LEN`; **`8..=14` (`arg = 0`, `RunAsGrant` only)**: `8=GRANT_OWNER(pk)`, `9=GRANT_DELEGATE(pk)`, `10=GRANT_CALLER(pk)`, `11=GRANT_READY_SLOT(u64)`, `12=GRANT_EXPIRY_TS(i64)`, `13=GRANT_RUNS_USED(u64, pre-increment)`, `14=GRANT_MAX_RUNS(u64)`. |
 | `21` | `OP_READ_ACCOUNT` | `2` | `B4` | `w0=[21, sub_flags, dst, acct_ref]`, `w1=[off:u16, len:u16]`. `kind=0..=10`, bit `7`=`DYN_OFFSET`, bit `6`=`DYN_LEN` (`BYTES` only). Static `off + width/len <= min_data_len`; `BYTES` requires `STRICT_READONLY` (or zero-CPI non-writable). |
 | `22` | `OP_REVALIDATE_ACCOUNT` | `1` | `B4` | `[22, acct_ref, 0, 0]`. Re-runs `validate_account` mid-run. |
 | `23` | `OP_READ_BYTES` | `2` | `B4` | `w0=[23, sub_flags, dst, src_bytes]`, `w1=[off:u16, 0, 0]`. Scalar `kind 0..=9`; OOB → `BytesOutOfRange(pc)`. |
@@ -198,10 +269,15 @@ Bank tags: `0=w64`, `1=w128`, `2=pk`, `3=bytes`.
 | `31` | `OP_CLOCK` | `1` | `B4` | `[31, sub, dst_w64, 0]`: `0=SLOT(u64)`, `1=UNIX_TIMESTAMP(i64)`, `2=EPOCH(u64)`. Marks `clock_tainted`. |
 | `32` | `OP_IX_META` | `2` | `B4` | `w0=[32, sub, dst, sysvar_acct]`, `w1=[ix_reg, pos_reg, 0, 0]`: `0=COUNT`, `1=CURRENT_IDX`, `2=PROGRAM`, `3=ACCT_COUNT`, `4=ACCT_KEY`, `5=ACCT_FLAGS`, `6=DATA_LEN`. |
 | `33` | `OP_IX_READ` | `2` | `B4` | `w0=[33, sub_flags, dst, sysvar_acct]`, `w1=[ix_reg, off_reg, len:u16]`. `kind 0..=10`, bit `6`=`DYN_LEN`. |
-| `34` | `OP_INVOKE` | `1` | `B4` | `[34, cpi_idx, cond_w64_or_ff, 0]`. Checks template/`STRICT_READONLY` writable aliases, dispatches via tiered `invoke_bounded::<8/16/32/64>` with `&[]`. |
-| `35` | `OP_GUARD_SIGNER_GROUP` | `3` | `B4` | `w0=[35, flags, group_idx, signer_acct]`, `w1=allowed_lo:u32`, `w2=allowed_hi:u32`. Bit `0`=`REQUIRE_SORTED_UNIQUE`, bit `1`=`ALLOW_SIGNER_WRITABLE`. |
+| `34` | `OP_INVOKE` | `1` | `B4` | `[34, cpi_idx, cond_w64_or_ff, 0]`. Checks template/`grant_pda`/`STRICT_READONLY` writable aliases, dispatches via tiered `invoke_bounded::<8/16/32/64>` with `&[]`. |
+| `35` | `OP_GUARD_SIGNER_GROUP` | `3` | `B4` | `w0=[35, flags, group_idx, signer_acct]`, `w1=allowed_lo:u32`, `w2=allowed_hi:u32`. Bit `0`=`REQUIRE_SORTED_UNIQUE`, bit `1`=`ALLOW_SIGNER_WRITABLE`. Accepts both `ACCOUNT_SIGNER` and `ACCOUNT_VAULT_SIGNER`. |
 | `36` | `OP_EMIT` | `2` | `B4` | `w0=[36, 0, seg_len, 0]`, `w1=[seg_start:u16, 0, 0]`. Logs 2-slice `sol_log_data(&[origin, bytes])`. |
-| `37` | `OP_SET_RETURN_DATA` | `2` | `B4` | `w0=[37, 0, seg_len, 0]`, `w1=[seg_start:u16, 0, 0]`. Outside loops, at most once per path, no later `INVOKE`. |
+| `37` | `OP_SET_RETURN_DATA` | `2` | `B4` | `w0=[37, 0, seg_len, 0]`, `w1=[seg_start:u16, 0, 0]`. Outside loops, at most once per path, no later `INVOKE` or `INVOKE_VAULT_SIGNED`. |
+| `38` | `OP_INVOKE_VAULT_SIGNED` | `1` | `B4` | `[38, cpi_idx, cond_w64_or_ff, 0]`. Static WC-CU `1,800`. `RunAsGrant` only (`GrantRequired`); CPI must have >= 1 `ACCOUNT_VAULT_SIGNER` record; checks `authorize_vault_cpi`; signs strictly with active `PolicyVault` seeds. |
+| `39` | `OP_READ_BOUND_PARAM` | `2` | `B4` | `w0=[39, sub_flags, dst, 0]`, `w1=[off:u16, len:u16]`. Static WC-CU `60`. `kind 0..=10`, bit `7`=`DYN_OFFSET`, bit `6`=`DYN_LEN` (`BYTES` only, `<= 1,024 B`). `RunAsGrant` only; OOB → `BoundParamsOutOfRange(pc)`. |
+| `40` | `OP_READ_GRANT_STATE` | `2` | `B4` | `w0=[40, kind, dst, 0]`, `w1=[off:u16, 0, 0]`. Static WC-CU `60`. `kind 0..=9` (no `BYTES`); static `off + width <= 128`; inherits `env.grant_state_clock_tainted`. `RunAsGrant` only; OOB → `GrantStateOutOfBounds(pc)`. |
+| `41` | `OP_WRITE_GRANT_STATE` | `2` | `B4` | `w0=[41, kind, src, 0]`, `w1=[off:u16, 0, 0]`. Static WC-CU `70`. `kind 0..=9`; static `off + width <= 128`; propagates `src.tainted` to `env.grant_state_clock_tainted`. `RunAsGrant` only; flushes before post-conditions. |
+| `42` | `OP_DUTCH_BOUNTY` | `2` | `B4` | `w0=[42, flags, dst_w64, min_w64]`, `w1=[max_w64, dur_w64, ready_w64, 0]`. Static WC-CU `260`. `flags=0`: uses `grant.ready_slot` (`w1_2=0`, `RunAsGrant` only); `flags=1` (`DUTCH_FLAG_EXPLICIT_READY_SLOT`): `w1_2` register. Native `mul64+divlu` (0 `__multi3`/`__udivti3`); `min > max` → `InvalidDutchBounty(pc)`; `dur == 0` → `max`; `slot <= ready` → `min`; `slot - ready >= dur` → `max`; marks `dst` `clock_tainted`. |
 
 ## Run data & caller-attached post-condition trailer {#run-data}
 
@@ -210,7 +286,7 @@ run_inputs (<= 1,024 B): group_lengths[u8; group_count] | fixed_inputs | row_inp
 trailer    (<=   512 B, iff RUN_FLAG_HAS_TRAILER): count:u8 (1..=16) | PostCondition[count]
 ```
 
-Runtime accounts follow the order: fixed accounts, batch rows, then account-group members in declaration order. `PostCondition` records (`acct_idx` indexes `runtime_accounts` `0..runtime_accounts.len()`):
+Runtime accounts follow the order: fixed accounts, batch rows, then account-group members in declaration order (starting after the 1 prefix account on `Run`/`RunChecked`, 0 prefix accounts on `RunInline`, or 4 prefix accounts — 5 when `AUTO_CLOSE_ON_EXHAUST` is set — on `RunAsGrant`). `PostCondition` records (`acct_idx` indexes `runtime_accounts`):
 
 | Kind | Constant | Layout after 1-byte kind | Size |
 | ---: | --- | --- | ---: |
@@ -227,21 +303,21 @@ Runtime accounts follow the order: fixed accounts, batch rows, then account-grou
 When `PROGRAM_FLAG_EMIT_EVENT` is set, a successful run logs a 1-slice 48-byte `sol_log_data` record:
 
 ```text
-"BEV2" (4B) | version=2 (1B) | origin (1B: 0=stored, 1=inline) | iterations (1B) | expanded (1B) | executed (u64 LE, 8B) | origin_id ([u8; 32])
+"BEV2" (4B) | version=2 (1B) | origin (1B: 0=stored, 1=inline, 2=grant) | iterations (1B) | expanded (1B) | executed (u64 LE, 8B) | origin_id ([u8; 32])
 ```
 
-`origin_id` holds `template.address()` when `origin == 0` and `[0u8; 32]` when `origin == 1`.
+`origin_id` holds `template.address()` when `origin == 0`, `[0u8; 32]` when `origin == 1`, and **`grant_pda.address()` when `origin == 2`** (`RUN_EVENT_ORIGIN_GRANT`).
 
-Each `OP_EMIT` logs a **2-slice** `sol_log_data(&[origin, bytes])`: slice 0 is `template.address()` (32 bytes) on `Run`/`RunChecked` or ASCII `"INLINE"` (6 bytes) on `RunInline`, and slice 1 is the emitted payload (starting with `>= 4` literal bytes outside `"BEV"`).
+Each `OP_EMIT` logs a **2-slice** `sol_log_data(&[origin, bytes])`: slice 0 is `template.address()` (32 B) on `Run`/`RunChecked`, ASCII `"INLINE"` (6 B) on `RunInline`, or **`template.address()[32] || grant_pda.address()[32]` (64 B, `GRANT_EMIT_ORIGIN_LEN`)** on `RunAsGrant`; slice 1 is the emitted payload (starting with `>= 4` literal bytes outside `"BEV"`).
 
 ## Deterministic disassembler format {#disassembler}
 
-`common/src/template/disassemble.rs` (`disassemble`) and `clients/js/src/disassemble.ts` (`disassembleTemplate`) emit byte-identical UTF-8 with `\n` endings:
+`common/src/template/disassemble.rs`, `clients/js/src/disassemble.ts`, and `studio/src/bvm2/disassemble.ts` emit byte-identical UTF-8 with `\n` endings:
 
 1. Header comment: `; BVM2 v2 flags=0xXX banks(w64=N/carry=C, w128=N/carry=C, pk=N/carry=C, bytes=N/carry=C) batch(stride=S, min=A, max=B) groups=G`
 2. Optional manifest comment: `; MANIFEST caps=0xXXXXXXXX wc_cu=N max_cpis=N max_cpi_accts=N callees=K hash=<64-hex>`
-3. Always all six section headers: `ACCOUNTS:` (`aN`/`rN`, pipe-separated flags `S|W|DW|SRO|X`), `INPUTS:` (`iN`/`riN`), `CONSTS:` (`cN = 0x...`), `PUBKEYS:` (`pkN = <base58>`), `CODE:` (`  {pc:04}: {indent}{MNEMONIC}` using `wN`/`qN`/`kN`/`bN`), and `CPIS:` (`cpiN: prog=... group=... max_data=... accounts=[...] segments=[...]`).
+3. All six section headers: `ACCOUNTS:` (`aN`/`rN`, pipe-separated flags in exact order `S|VS|W|DW|SRO|X`, or `-` when `0`), `INPUTS:` (`iN`/`riN`), `CONSTS:` (`cN = 0x...`), `PUBKEYS:` (`pkN = <base58>`), `CODE:` (`  {pc:04}: {indent}{MNEMONIC}` using `wN`/`qN`/`kN`/`bN`, including `GRANT_{OWNER,DELEGATE,CALLER,READY_SLOT,EXPIRY_TS,RUNS_USED,MAX_RUNS}`, `INVOKE_VAULT_SIGNED`, `READ_BOUND_PARAM_*`, `READ_GRANT_STATE_*`, `WRITE_GRANT_STATE_*`, and `DUTCH_BOUNTY`), and `CPIS:` (`cpiN: prog=... group=... max_data=... accounts=[...] segments=[...]`).
 
 ## Zero-copy architecture
 
-`ProgramView::parse_finalized` slices directly into template account memory with zero copies. `InputReader` streams inputs in place using compact `u16` offsets. `Scratch` allocates zero CPI buffers when `cpis.is_empty()`, sizes CPI buffers to exact `max_cpi_accounts` and `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and needs **no loop snapshot buffer**.
+`ProgramView::parse_finalized` slices directly into template account memory with zero copies. `InputReader` streams inputs in place using compact `u16` offsets. `Scratch` allocates zero CPI buffers when `cpis.is_empty()`, sizes CPI buffers to exact `max_cpi_accounts` and `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and needs **no loop snapshot buffer**. Phase 2 opcodes (`38..=42`, `META_GRANT_*`) live in an isolated `#[cold] #[inline(never)] exec_phase2` handler so hot non-grant runs pay zero stack or register-spill penalty.

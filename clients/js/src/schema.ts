@@ -3,7 +3,9 @@ import * as z from 'zod';
 import {
   MAX_ACCOUNT_GROUPS,
   MAX_BATCH_STRIDE,
+  MAX_BOUND_PARAMS_BYTES,
   MAX_DISC_LEN,
+  MAX_GRANT_STATE_LENGTH,
   MAX_IF_DEPTH,
   MAX_INPUTS,
   MAX_INPUT_VALUES,
@@ -114,6 +116,8 @@ const DiscriminatorPinSchema = z.union([
 export const AccountConstraintSchema = z
   .object({
     signer: z.boolean().default(false),
+    /** Fixed-only PolicyVault PDA authority slot (`ACCOUNT_VAULT_SIGNER = 1 << 5`), signed via `invokeVaultSigned`. */
+    vaultSigner: z.boolean().default(false),
     writable: z.boolean().default(false),
     dynamicWritable: z.boolean().default(false),
     strictReadonly: z.boolean().default(false),
@@ -144,6 +148,18 @@ export const AccountConstraintSchema = z
       ctx.addIssue({
         code: 'custom',
         message: 'At most one of writable, dynamicWritable, or strictReadonly may be set',
+      });
+    }
+    if (constraint.vaultSigner && constraint.signer) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'vaultSigner and signer are mutually exclusive',
+      });
+    }
+    if (constraint.vaultSigner && constraint.executable) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'vaultSigner and executable are mutually exclusive',
       });
     }
     if (constraint.owner !== undefined && constraint.owners !== undefined) {
@@ -276,7 +292,33 @@ export type Expression =
       offset: number | Expression;
       length: number | Expression;
     }
-  | { kind: 'bytesLength'; value: Expression };
+  | { kind: 'bytesLength'; value: Expression }
+  | {
+      kind: 'grantMeta';
+      field: 'owner' | 'delegate' | 'caller' | 'readySlot' | 'expiryTs' | 'runsUsed' | 'maxRuns';
+    }
+  | {
+      kind: 'readBoundParam';
+      offset: number | Expression;
+      type: ReadType;
+    }
+  | {
+      kind: 'readBoundParamBytes';
+      offset: number | Expression;
+      length: number | Expression;
+    }
+  | {
+      kind: 'readGrantState';
+      offset: number;
+      type: ReadType;
+    }
+  | {
+      kind: 'dutchBounty';
+      min: Expression;
+      max: Expression;
+      duration: Expression;
+      readySlot?: Expression;
+    };
 
 export type DataPart =
   | { kind: 'literal'; bytes: Uint8Array }
@@ -486,12 +528,49 @@ export const ExpressionSchema: z.ZodType<Expression> = z.lazy(() =>
       })
       .strict(),
     z.object({ kind: z.literal('bytesLength'), value: ExpressionSchema }).strict(),
+    z
+      .object({
+        kind: z.literal('grantMeta'),
+        field: z.enum(['owner', 'delegate', 'caller', 'readySlot', 'expiryTs', 'runsUsed', 'maxRuns']),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('readBoundParam'),
+        offset: z.union([z.number().int().min(0).max(MAX_BOUND_PARAMS_BYTES), ExpressionSchema]),
+        type: ReadTypeSchema,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('readBoundParamBytes'),
+        offset: z.union([z.number().int().min(0).max(MAX_BOUND_PARAMS_BYTES), ExpressionSchema]),
+        length: z.union([z.number().int().min(1).max(MAX_BOUND_PARAMS_BYTES), ExpressionSchema]),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('readGrantState'),
+        offset: z.number().int().min(0).max(MAX_GRANT_STATE_LENGTH - 1),
+        type: ReadTypeSchema,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('dutchBounty'),
+        min: ExpressionSchema,
+        max: ExpressionSchema,
+        duration: ExpressionSchema,
+        readySlot: ExpressionSchema.optional(),
+      })
+      .strict(),
   ]),
 );
 
 export interface InvokeAccountInput {
   account: AccountReference;
   signer?: boolean;
+  vaultSigner?: boolean;
   writable?: boolean;
   dynamicWritable?: boolean;
 }
@@ -500,12 +579,16 @@ export const InvokeAccountSchema = z
   .object({
     account: AccountReferenceSchema,
     signer: z.boolean().default(false),
+    vaultSigner: z.boolean().default(false),
     writable: z.boolean().default(false),
     dynamicWritable: z.boolean().default(false),
   })
   .strict()
   .refine((entry) => !(entry.writable && entry.dynamicWritable), {
     error: 'CPI account cannot set both writable and dynamicWritable',
+  })
+  .refine((entry) => !(entry.signer && entry.vaultSigner), {
+    error: 'CPI account cannot set both signer and vaultSigner',
   });
 
 /** Reusable compile-time template fragment (inlined with zero extra SVM CPI frames). */
@@ -584,6 +667,25 @@ export type Step =
       accountGroup?: string;
       /** The program this step is written for; compilation fails if the account pins another. */
       programAddress?: Uint8Array;
+      label?: string;
+    }
+  | {
+      kind: 'invokeVaultSigned';
+      program: AccountReference;
+      accounts: InvokeAccountInput[];
+      data: DataPart[];
+      when?: Expression;
+      /** A declared account group whose members follow `accounts` in the CPI. */
+      accountGroup?: string;
+      /** The program this step is written for; compilation fails if the account pins another. */
+      programAddress?: Uint8Array;
+      label?: string;
+    }
+  | {
+      kind: 'writeGrantState';
+      offset: number;
+      type: ReadType;
+      value: Expression;
       label?: string;
     }
   | {
@@ -680,6 +782,27 @@ export const StepSchema: z.ZodType<Step> = z.lazy(() =>
         label,
       })
       .strict(),
+    z
+      .object({
+        kind: z.literal('invokeVaultSigned'),
+        program: AccountReferenceSchema,
+        accounts: z.array(InvokeAccountSchema).max(64),
+        data: z.array(DataPartSchema).max(64),
+        when: ExpressionSchema.optional(),
+        accountGroup: identifier.optional(),
+        programAddress: bytes32.optional(),
+        label,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('writeGrantState'),
+        offset: z.number().int().min(0).max(MAX_GRANT_STATE_LENGTH - 1),
+        type: ReadTypeSchema,
+        value: ExpressionSchema,
+        label,
+      })
+      .strict(),
     z.object({ kind: z.literal('emit'), parts: z.array(DataPartSchema).min(1).max(64), label }).strict(),
     z.object({ kind: z.literal('setReturnData'), parts: z.array(DataPartSchema).min(1).max(64), label }).strict(),
     z
@@ -761,6 +884,17 @@ export const TemplateSchema = z
     }
 
     const stride = template.batch ? Object.keys(template.batch.row).length : 0;
+    if (template.batch) {
+      for (const [rowName, rowConstraint] of Object.entries(template.batch.row)) {
+        if (rowConstraint.vaultSigner) {
+          context.addIssue({
+            code: 'custom',
+            message: `vaultSigner is only valid on fixed accounts, not batch row account ${rowName}`,
+            path: ['batch', 'row', rowName, 'vaultSigner'],
+          });
+        }
+      }
+    }
     if (Object.keys(template.accounts).length + stride * (template.batch?.maxIterations ?? 0) > MAX_RUNTIME_ACCOUNTS) {
       context.addIssue({
         code: 'custom',
@@ -776,7 +910,12 @@ export const TemplateSchema = z
     const walk = (steps: readonly Step[], loopDepth: number, ifDepth: number, path: string) => {
       for (const [index, item] of steps.entries()) {
         if (item.kind === 'inline') continue;
-        if (item.kind === 'invoke' && item.accountGroup !== undefined && !hasInline && !groupNames.has(item.accountGroup)) {
+        if (
+          (item.kind === 'invoke' || item.kind === 'invokeVaultSigned') &&
+          item.accountGroup !== undefined &&
+          !hasInline &&
+          !groupNames.has(item.accountGroup)
+        ) {
           context.addIssue({
             code: 'custom',
             message: `Unknown account group: ${item.accountGroup}`,
@@ -1052,6 +1191,79 @@ export const expression = {
   bytesLength: (value: Expression): Expression => ({ kind: 'bytesLength', value }),
   /** Shorthand for `accountField(account.fixed(name), 'key')`. */
   accountKey: (name: string): Expression => ({ kind: 'accountField', account: { kind: 'account', name }, field: 'key' }),
+  /** Reads a typed scalar/pubkey from `RunAsGrant`'s authenticated `bound_params`, or raw bytes when `type === 'bytes'`. */
+  readBoundParam: ((
+    offset: number | Expression,
+    type: ReadType | 'bytes',
+    length?: number | Expression,
+  ): Expression => {
+    if (type === 'bytes') {
+      if (length === undefined) {
+        throw new TypeError("readBoundParam(..., 'bytes', length) requires a byte length");
+      }
+      return { kind: 'readBoundParamBytes', offset, length };
+    }
+    return { kind: 'readBoundParam', offset, type };
+  }) as {
+    (offset: number | Expression, type: ReadType): Expression;
+    (offset: number | Expression, type: 'bytes', length: number | Expression): Expression;
+  },
+  /** Zero-copy byte slice from `RunAsGrant`'s authenticated `bound_params`. */
+  readBoundParamBytes: (offset: number | Expression, length: number | Expression): Expression => ({
+    kind: 'readBoundParamBytes',
+    offset,
+    length,
+  }),
+  /** Reads a scalar or pubkey from the active `GrantAccount`'s inline `state` buffer (`0..=128 B`). */
+  readGrantState: (offset: number, type: ReadType): Expression => ({
+    kind: 'readGrantState',
+    offset,
+    type,
+  }),
+  /**
+   * Computes a linear Dutch-auction bounty (`OP_DUTCH_BOUNTY`) ramping from `min` to `max` over
+   * `duration` slots starting at `grant.ready_slot` (default) or an explicit `readySlot` expression.
+   */
+  dutchBounty: ((
+    minOrOptions: Expression | { min: Expression; max: Expression; duration: Expression; readySlot?: Expression },
+    max?: Expression,
+    duration?: Expression,
+    readySlot?: Expression,
+  ): Expression => {
+    if ('min' in minOrOptions && !('kind' in minOrOptions)) {
+      return {
+        kind: 'dutchBounty',
+        min: minOrOptions.min,
+        max: minOrOptions.max,
+        duration: minOrOptions.duration,
+        ...(minOrOptions.readySlot !== undefined ? { readySlot: minOrOptions.readySlot } : {}),
+      };
+    }
+    return {
+      kind: 'dutchBounty',
+      min: minOrOptions,
+      max: max!,
+      duration: duration!,
+      ...(readySlot !== undefined ? { readySlot } : {}),
+    };
+  }) as {
+    (options: { min: Expression; max: Expression; duration: Expression; readySlot?: Expression }): Expression;
+    (min: Expression, max: Expression, duration: Expression, readySlot?: Expression): Expression;
+  },
+  /** `grant.owner` (`Pubkey`, `META_GRANT_OWNER = 8`). */
+  grantOwner: (): Expression => ({ kind: 'grantMeta', field: 'owner' }),
+  /** `grant.delegate` (`Pubkey`, all zeroes if `PUBLIC_DELEGATE`, `META_GRANT_DELEGATE = 9`). */
+  grantDelegate: (): Expression => ({ kind: 'grantMeta', field: 'delegate' }),
+  /** Active `RunAsGrant` caller (`accounts[3]`, `Pubkey`, `META_GRANT_CALLER = 10`). */
+  grantCaller: (): Expression => ({ kind: 'grantMeta', field: 'caller' }),
+  /** `grant.ready_slot` (`u64`, `META_GRANT_READY_SLOT = 11`). */
+  grantReadySlot: (): Expression => ({ kind: 'grantMeta', field: 'readySlot' }),
+  /** `grant.expiry_ts` (`i64`, `META_GRANT_EXPIRY_TS = 12`). */
+  grantExpiryTs: (): Expression => ({ kind: 'grantMeta', field: 'expiryTs' }),
+  /** `grant.runs_used` before this run's increment (`u64`, `META_GRANT_RUNS_USED = 13`). */
+  grantRunsUsed: (): Expression => ({ kind: 'grantMeta', field: 'runsUsed' }),
+  /** `grant.max_runs` (`u64`, `0` = unlimited, `META_GRANT_MAX_RUNS = 14`). */
+  grantMaxRuns: (): Expression => ({ kind: 'grantMeta', field: 'maxRuns' }),
 };
 
 export const data = {
@@ -1139,6 +1351,36 @@ export const step = {
     ...(input.label ? { label: input.label } : {}),
   }),
   invoke: (input: Omit<Extract<Step, { kind: 'invoke' }>, 'kind'>): Step => ({ kind: 'invoke', ...input }),
+  invokeVaultSigned: (input: Omit<Extract<Step, { kind: 'invokeVaultSigned' }>, 'kind'>): Step => ({
+    kind: 'invokeVaultSigned',
+    ...input,
+  }),
+  writeGrantState: ((
+    offsetOrOptions: number | { offset: number; type: ReadType; value: Expression; label?: string },
+    type?: ReadType,
+    value?: Expression,
+    label?: string,
+  ): Step => {
+    if (typeof offsetOrOptions === 'object') {
+      return {
+        kind: 'writeGrantState',
+        offset: offsetOrOptions.offset,
+        type: offsetOrOptions.type,
+        value: offsetOrOptions.value,
+        ...(offsetOrOptions.label ? { label: offsetOrOptions.label } : {}),
+      };
+    }
+    return {
+      kind: 'writeGrantState',
+      offset: offsetOrOptions,
+      type: type!,
+      value: value!,
+      ...(label ? { label } : {}),
+    };
+  }) as {
+    (options: { offset: number; type: ReadType; value: Expression; label?: string }): Step;
+    (offset: number, type: ReadType, value: Expression, label?: string): Step;
+  },
   emit: (parts: DataPart[], label?: string): Step => ({ kind: 'emit', parts, ...(label ? { label } : {}) }),
   setReturnData: (parts: DataPart[], label?: string): Step => ({
     kind: 'setReturnData',

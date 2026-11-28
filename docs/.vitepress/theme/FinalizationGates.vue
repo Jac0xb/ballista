@@ -25,7 +25,7 @@ const gates = [
     title: 'Privileges & read-only enforcement',
     short: 'CPIs stay within declarations; STRICT_READONLY protected',
     detail:
-      'No CPI passes a declared account as signer, writable, or dynamicWritable unless its declaration allows it, and every CPI/PDA program account is executable. Byte-slice reads require STRICT_READONLY (or a zero-CPI non-writable slot), and runtime CPIs block writable aliases to the template or any STRICT_READONLY slot.',
+      'No CPI passes a declared account as signer, vaultSigner, writable, or dynamicWritable unless its declaration allows it, and every CPI/PDA program account is executable. Byte-slice reads require STRICT_READONLY (or a zero-CPI non-writable slot), and runtime CPIs block writable aliases to the template, grant account, or any STRICT_READONLY slot.',
   },
   {
     title: 'Bounded reads & introspection',
@@ -40,10 +40,10 @@ const gates = [
       'Loops are never nested (<= 8 total, IF depth <= 4), and every loop has a static pass bound. Worst-case expanded CPIs stay <= 64 and worst-case static VM compute stays <= 400,000 CU.',
   },
   {
-    title: 'Outputs & CapabilityManifest',
-    short: 'Tagged emits, single return, manifest stamped',
+    title: 'Outputs, Manifest & Strict Vault Gate',
+    short: 'Tagged emits, manifest stamped, CAP_VAULT_ELIGIBLE enforced',
     detail:
-      'SET_RETURN_DATA runs at most once outside loops with no later CPI, and every EMIT starts with a 4+ byte literal tag outside "BEV" (logged with a 2-slice template/inline origin). Passing all gates stamps the 48-byte CapabilityManifest (cap_flags, worst_case_vm_cu, callee_set_hash).',
+      'SET_RETURN_DATA runs at most once outside loops with no later CPI, and every EMIT starts with a 4+ byte literal tag outside "BEV". Passing all gates stamps the 48-byte CapabilityManifest. Templates using vault signing, grant state, or OP_DUTCH_BOUNTY must satisfy all six CAP_VAULT_ELIGIBLE requirements (including CAP_IMMUTABLE and CAP_NO_CLOCK_BRANCH) or fail with VaultPolicyNotEligible (6138).',
   },
 ];
 </script>

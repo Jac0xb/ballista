@@ -62,6 +62,7 @@ fn a_nested_run_s_lines_are_told_from_the_outer_run_s() {
         BallistaOutput::Emit(EmitEvent {
             origin: RunOrigin::Stored,
             template_address: Some(template),
+            grant_address: None,
             data,
         })
     }
@@ -73,6 +74,7 @@ fn a_nested_run_s_lines_are_told_from_the_outer_run_s() {
         executed,
         origin_id: template.to_bytes(),
         template_address: Some(template),
+        grant_address: None,
     };
     assert_eq!(
         outputs,
@@ -119,6 +121,7 @@ fn a_failed_run_still_logs_what_came_before_the_failure() {
         [Some(BallistaOutput::Emit(EmitEvent {
             origin: RunOrigin::Stored,
             template_address: Some(failing),
+            grant_address: None,
             data: &expected,
         }))]
     );

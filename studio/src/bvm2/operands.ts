@@ -34,10 +34,12 @@ import {
   OP_CONST,
   OP_CREATE_PDA,
   OP_DERIVE_PDA,
+  OP_DUTCH_BOUNTY,
   OP_EMIT,
   OP_EQ_FIXED,
   OP_IF,
   OP_INVOKE,
+  OP_INVOKE_VAULT_SIGNED,
   OP_IX_META,
   OP_IX_READ,
   OP_LOAD_INPUT,
@@ -45,7 +47,9 @@ import {
   OP_MUL_DIV,
   OP_POW10,
   OP_READ_ACCOUNT,
+  OP_READ_BOUND_PARAM,
   OP_READ_BYTES,
+  OP_READ_GRANT_STATE,
   OP_REPEAT,
   OP_REQUIRE,
   OP_SELECT,
@@ -54,6 +58,12 @@ import {
   OP_SIGNED_DELTA,
   OP_SLICE_BYTES,
   OP_VERIFY_MERKLE,
+  OP_WRITE_GRANT_STATE,
+  DUTCH_FLAG_EXPLICIT_READY_SLOT,
+  META_GRANT_CALLER,
+  META_GRANT_DELEGATE,
+  META_GRANT_EXPIRY_TS,
+  META_GRANT_OWNER,
   POW10_FLAG_U64,
   READ_BYTES,
   READ_FLAG_DYN_LEN,
@@ -170,16 +180,37 @@ export function instructionOperands(p: ParsedProgram, inst: Pick<ParsedInstructi
     case OP_REPEAT:
       return { reads: [W(f1)] };
     case OP_ACCOUNT_META: {
-      const t: RegType = f1 === 0 || f1 === 1 ? 'pubkey' : f1 === 4 || f1 === 5 ? 'bool' : 'u64';
+      const t: RegType =
+        f1 === 0 || f1 === 1 || f1 === META_GRANT_OWNER || f1 === META_GRANT_DELEGATE || f1 === META_GRANT_CALLER
+          ? 'pubkey'
+          : f1 === 4 || f1 === 5
+            ? 'bool'
+            : f1 === META_GRANT_EXPIRY_TS
+              ? 'i64'
+              : 'u64';
       return { write: { bank: regTypeBank(t), reg: f2, type: t }, reads: [] };
     }
-    case OP_READ_ACCOUNT: {
+    case OP_READ_ACCOUNT:
+    case OP_READ_BOUND_PARAM: {
       const kind = f1 & READ_KIND_MASK;
       const reads: RegRef[] = [];
       if ((f1 & READ_FLAG_DYN_OFFSET) !== 0) reads.push(W(w10));
       if (kind === READ_BYTES && (f1 & READ_FLAG_DYN_LEN) !== 0) reads.push(W(w12));
       const t: RegType = kind === READ_BYTES ? 'bytes' : (readScalarSpec(kind)?.[0] ?? 'u64');
       return { write: { bank: regTypeBank(t), reg: f2, type: t }, reads };
+    }
+    case OP_READ_GRANT_STATE: {
+      const t = readScalarSpec(f1)?.[0] ?? 'u64';
+      return { write: { bank: regTypeBank(t), reg: f2, type: t }, reads: [] };
+    }
+    case OP_WRITE_GRANT_STATE: {
+      const t = readScalarSpec(f1)?.[0] ?? 'u64';
+      return { reads: [{ bank: regTypeBank(t), reg: f2 }] };
+    }
+    case OP_DUTCH_BOUNTY: {
+      const reads = [W(f3), W(w10), W(w11)];
+      if ((f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) !== 0) reads.push(W(w12));
+      return { write: { ...W(f2), type: 'u64' }, reads };
     }
     case OP_READ_BYTES: {
       const t = readScalarSpec(f1 & READ_KIND_MASK)?.[0] ?? 'u64';
@@ -220,7 +251,8 @@ export function instructionOperands(p: ParsedProgram, inst: Pick<ParsedInstructi
       if (kind === READ_BYTES && (f1 & READ_FLAG_DYN_LEN) !== 0) reads.push(W(w12));
       return { write: { bank: regTypeBank(t), reg: f2, type: t }, reads };
     }
-    case OP_INVOKE: {
+    case OP_INVOKE:
+    case OP_INVOKE_VAULT_SIGNED: {
       const cpi = p.cpis[f1];
       const reads = cpi ? segmentReads(p, cpi.segmentStart, cpi.segmentLen) : [];
       if (f2 !== NO_INDEX) reads.push(W(f2));

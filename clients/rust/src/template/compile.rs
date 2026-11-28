@@ -10,44 +10,50 @@
 use std::collections::{HashMap, HashSet};
 
 use ballista_common::template::{
-    disassemble, pack_b4, pack_r3, CapabilityManifest, ProgramView, ACCOUNT_DYNAMIC_WRITABLE,
-    ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY, ACCOUNT_WRITABLE,
-    ALU128_ABS_I128, ALU128_BIT_AND_U128, ALU128_BIT_OR_U128, ALU128_BIT_XOR_U128,
-    ALU128_CAST_I128_TO_I64, ALU128_CAST_I128_TO_U128, ALU128_CAST_I128_TO_U64,
-    ALU128_CAST_I64_TO_I128, ALU128_CAST_I64_TO_U128, ALU128_CAST_U128_TO_I128,
-    ALU128_CAST_U128_TO_I64, ALU128_CAST_U128_TO_U64, ALU128_CAST_U64_TO_I128,
-    ALU128_CAST_U64_TO_U128, ALU128_NEG_I128, ALU128_SHL_U128, ALU128_SHR_U128, ALU64_ABS_I64,
-    ALU64_BIT_AND_U64, ALU64_BIT_OR_U64, ALU64_BIT_XOR_U64, ALU64_BOOL_AND, ALU64_BOOL_NOT,
-    ALU64_BOOL_OR, ALU64_CAST_I64_TO_U64, ALU64_CAST_U64_TO_I64, ALU64_NEG_I64, ALU64_SHL_U64,
-    ALU64_SHR_U64, ALU_FLAG_IMM_RHS, BANK_BYTES, BANK_PK, BANK_W128, BANK_W64, CLOCK_EPOCH,
-    CLOCK_SLOT, CLOCK_UNIX_TIMESTAMP, CMP_EQ, CMP_FLAG_BOOL, CMP_FLAG_IMM_RHS, CMP_FLAG_SIGNED,
-    CMP_GT, CMP_GTE, CMP_LT, CMP_LTE, CMP_NE, CONST_BOOL, CONST_BYTES, CONST_I128, CONST_I64,
-    CONST_PUBKEY, CONST_U128, CONST_U64, DATA_LITERAL, DATA_REG_BOOL, DATA_REG_BYTES, DATA_REG_I128,
-    DATA_REG_I32, DATA_REG_I64, DATA_REG_PUBKEY, DATA_REG_U128, DATA_REG_U16, DATA_REG_U32,
-    DATA_REG_U64, DATA_REG_U8, DELTA_I64_TO_I128, DELTA_U128_TO_I128, DELTA_U64_TO_I128,
-    DELTA_U64_TO_I64, EQ_FIXED_FLAG_BYTES, EQ_FIXED_FLAG_NE, GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
+    disassemble, pack_b4, pack_r3, CapabilityManifest, ProgramView, TemplateError,
+    ACCOUNT_DYNAMIC_WRITABLE, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY,
+    ACCOUNT_VAULT_SIGNER, ACCOUNT_WRITABLE, ALU128_ABS_I128, ALU128_BIT_AND_U128,
+    ALU128_BIT_OR_U128, ALU128_BIT_XOR_U128, ALU128_CAST_I128_TO_I64, ALU128_CAST_I128_TO_U128,
+    ALU128_CAST_I128_TO_U64, ALU128_CAST_I64_TO_I128, ALU128_CAST_I64_TO_U128,
+    ALU128_CAST_U128_TO_I128, ALU128_CAST_U128_TO_I64, ALU128_CAST_U128_TO_U64,
+    ALU128_CAST_U64_TO_I128, ALU128_CAST_U64_TO_U128, ALU128_NEG_I128, ALU128_SHL_U128,
+    ALU128_SHR_U128, ALU64_ABS_I64, ALU64_BIT_AND_U64, ALU64_BIT_OR_U64, ALU64_BIT_XOR_U64,
+    ALU64_BOOL_AND, ALU64_BOOL_NOT, ALU64_BOOL_OR, ALU64_CAST_I64_TO_U64, ALU64_CAST_U64_TO_I64,
+    ALU64_NEG_I64, ALU64_SHL_U64, ALU64_SHR_U64, ALU_FLAG_IMM_RHS, BANK_BYTES, BANK_PK, BANK_W128,
+    BANK_W64, CLOCK_EPOCH, CLOCK_SLOT, CLOCK_UNIX_TIMESTAMP, CMP_EQ, CMP_FLAG_BOOL,
+    CMP_FLAG_IMM_RHS, CMP_FLAG_SIGNED, CMP_GT, CMP_GTE, CMP_LT, CMP_LTE, CMP_NE, CONST_BOOL,
+    CONST_BYTES, CONST_I128, CONST_I64, CONST_PUBKEY, CONST_U128, CONST_U64, DATA_LITERAL,
+    DATA_REG_BOOL, DATA_REG_BYTES, DATA_REG_I128, DATA_REG_I32, DATA_REG_I64, DATA_REG_PUBKEY,
+    DATA_REG_U128, DATA_REG_U16, DATA_REG_U32, DATA_REG_U64, DATA_REG_U8, DELTA_I64_TO_I128,
+    DELTA_U128_TO_I128, DELTA_U64_TO_I128, DELTA_U64_TO_I64, DUTCH_FLAG_EXPLICIT_READY_SLOT,
+    EQ_FIXED_FLAG_BYTES, EQ_FIXED_FLAG_NE, GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
     GUARD_FLAG_REQUIRE_SORTED_UNIQUE, INPUT_BOOL, INPUT_BYTES, INPUT_I32, INPUT_I64, INPUT_PUBKEY,
     INPUT_U128, INPUT_U16, INPUT_U32, INPUT_U64, INPUT_U8, INSTRUCTIONS_SYSVAR_ID,
     ITERATION_ACCOUNT_BIT, IX_META_ACCT_COUNT, IX_META_ACCT_FLAGS, IX_META_ACCT_KEY, IX_META_COUNT,
-    IX_META_CURRENT_IDX, IX_META_DATA_LEN, IX_META_PROGRAM, MAX_CODE_WORDS, MAX_CONSTS_U64,
-    MAX_CPI_ACCOUNTS, MAX_CPI_DATA_LEN, MAX_CPI_DESCRIPTORS, MAX_EXPANDED_CPIS, MAX_IF_DEPTH,
-    MAX_PDA_SEEDS, MAX_PDA_SEED_LEN, MAX_PUBKEYS, MAX_REGS_BYTES, MAX_REGS_PK, MAX_REGS_W128,
-    MAX_REGS_W64, MAX_RETURN_DATA_LEN, MAX_TEMPLATE_PAYLOAD_LEN, MAX_VM_INSTRUCTIONS,
-    MAX_WORST_CASE_VM_CU, MERKLE_FLAG_POSITIONAL, META_DATA_LEN, META_GROUP_LEN, META_IS_EMPTY,
+    IX_META_CURRENT_IDX, IX_META_DATA_LEN, IX_META_PROGRAM, MAX_BOUND_PARAMS_BYTES, MAX_CODE_WORDS,
+    MAX_CONSTS_U64, MAX_CPI_ACCOUNTS, MAX_CPI_DATA_LEN, MAX_CPI_DESCRIPTORS, MAX_EXPANDED_CPIS,
+    MAX_GRANT_STATE_LEN, MAX_IF_DEPTH, MAX_PDA_SEEDS, MAX_PDA_SEED_LEN, MAX_PUBKEYS, MAX_REGS_BYTES,
+    MAX_REGS_PK, MAX_REGS_W128, MAX_REGS_W64, MAX_RETURN_DATA_LEN, MAX_TEMPLATE_PAYLOAD_LEN,
+    MAX_VM_INSTRUCTIONS, MAX_WORST_CASE_VM_CU, MERKLE_FLAG_POSITIONAL, META_DATA_LEN,
+    META_GRANT_CALLER, META_GRANT_DELEGATE, META_GRANT_EXPIRY_TS, META_GRANT_MAX_RUNS,
+    META_GRANT_OWNER, META_GRANT_READY_SLOT, META_GRANT_RUNS_USED, META_GROUP_LEN, META_IS_EMPTY,
     META_IS_WRITABLE, META_KEY, META_LAMPORTS, META_LOOP_INDEX, META_OWNER, MIN_EMIT_TAG_LEN,
     MUL_DIV_FLAG_IS_U128, MUL_DIV_FLAG_ROUND_UP, NO_INDEX, OP_ACCOUNT_META, OP_ALU_128, OP_ALU_64,
     OP_BREAK_IF, OP_BYTES_LEN, OP_CAPTURE_RETURN_DATA, OP_CLOCK, OP_CMP_128, OP_CMP_64, OP_CONST,
-    OP_CREATE_PDA, OP_DERIVE_PDA, OP_ELSE, OP_EMIT, OP_ENDIF, OP_EQ_FIXED, OP_FOREACH,
-    OP_GUARD_SIGNER_GROUP, OP_IF, OP_INVOKE, OP_IX_META, OP_IX_READ, OP_LOAD_INPUT, OP_MOVE,
-    OP_MUL_DIV, OP_POW10, OP_READ_ACCOUNT, OP_READ_BYTES, OP_REPEAT, OP_REQUIRE,
-    OP_REVALIDATE_ACCOUNT, OP_SELECT, OP_SET_RETURN_DATA, OP_SHA256, OP_SIGNED_DELTA,
-    OP_SLICE_BYTES, OP_VERIFY_MERKLE, POW10_FLAG_U128, POW10_FLAG_U64, PROGRAM_FLAG_EMIT_EVENT,
+    OP_CREATE_PDA, OP_DERIVE_PDA, OP_DUTCH_BOUNTY, OP_ELSE, OP_EMIT, OP_ENDIF, OP_EQ_FIXED,
+    OP_FOREACH, OP_GUARD_SIGNER_GROUP, OP_IF, OP_INVOKE, OP_INVOKE_VAULT_SIGNED, OP_IX_META,
+    OP_IX_READ, OP_LOAD_INPUT, OP_MOVE, OP_MUL_DIV, OP_POW10, OP_READ_ACCOUNT, OP_READ_BOUND_PARAM,
+    OP_READ_BYTES, OP_READ_GRANT_STATE, OP_REPEAT, OP_REQUIRE, OP_REVALIDATE_ACCOUNT, OP_SELECT,
+    OP_SET_RETURN_DATA, OP_SHA256, OP_SIGNED_DELTA, OP_SLICE_BYTES, OP_VERIFY_MERKLE,
+    OP_WRITE_GRANT_STATE, POW10_FLAG_U128, POW10_FLAG_U64, PROGRAM_FLAG_EMIT_EVENT,
     PROGRAM_HEADER_LEN, READ_BOOL, READ_BYTES, READ_FLAG_DYN_LEN, READ_FLAG_DYN_OFFSET, READ_I128,
     READ_I32, READ_I64, READ_PUBKEY, READ_U128, READ_U16, READ_U32, READ_U64, READ_U8,
-    RUN_EVENT_TAG_FAMILY, SLICE_FLAG_DYN_LEN, SLICE_FLAG_DYN_OFFSET, TEMPLATE_PROGRAM_MAGIC,
-    TEMPLATE_PROGRAM_VERSION,
+    RUN_EVENT_TAG_FAMILY, SLICE_FLAG_DYN_LEN, SLICE_FLAG_DYN_OFFSET, TEMPLATE_FLAG_IMMUTABLE,
+    TEMPLATE_PROGRAM_MAGIC, TEMPLATE_PROGRAM_VERSION,
 };
+use solana_program::pubkey::Pubkey;
 
+use crate::grant::decode_missing_vault_capabilities;
 use crate::inspect::{inspection_from_view, TemplateInspection};
 
 use super::model::*;
@@ -103,12 +109,38 @@ impl CompiledTemplate {
 
 impl Template {
     /// Expands any inline modules, validates the template, compiles it to `BVM2` bytecode, and
-    /// verifies the result through [`ProgramView::parse`] + [`ProgramView::verify`].
+    /// verifies the result through [`ProgramView::parse`] + [`ProgramView::verify`] with
+    /// `template_flags = 0` (mutable).
+    ///
+    /// For Phase 2 `PolicyVault` / `Grant` templates (which require `CAP_IMMUTABLE` under the
+    /// Strict Vault Gate), use [`Template::compile_immutable`] or [`Template::compile_with_flags`].
     pub fn compile(&self) -> Result<CompiledTemplate, CompileError> {
+        self.compile_with_options(&crate::ID, 0)
+    }
+
+    /// Compiles and verifies this template with `TEMPLATE_FLAG_IMMUTABLE` set (required for
+    /// `PolicyVault` / `Grant` templates under the Strict Vault Gate).
+    pub fn compile_immutable(&self) -> Result<CompiledTemplate, CompileError> {
+        self.compile_with_options(&crate::ID, TEMPLATE_FLAG_IMMUTABLE)
+    }
+
+    /// Compiles and verifies this template with explicit `template_flags` (e.g. `0` or
+    /// `TEMPLATE_FLAG_IMMUTABLE`).
+    pub fn compile_with_flags(&self, template_flags: u8) -> Result<CompiledTemplate, CompileError> {
+        self.compile_with_options(&crate::ID, template_flags)
+    }
+
+    /// Compiles and verifies this template against a custom Ballista deployment `program_id` and
+    /// `template_flags`.
+    pub fn compile_with_options(
+        &self,
+        program_id: &Pubkey,
+        template_flags: u8,
+    ) -> Result<CompiledTemplate, CompileError> {
         validate::template(self)?;
         let expanded = expand_inline_modules(self);
         validate::template(&expanded)?;
-        Compiler::new(expanded).compile()
+        Compiler::new(expanded).compile(&program_id.to_bytes(), template_flags)
     }
 }
 
@@ -459,6 +491,24 @@ fn analyze_ast(steps: &[Step]) -> AstAnalysis {
                 visit_expr(a, offset);
                 visit_length(a, length);
             }
+            Node::ReadBoundParam { offset, .. } => visit_offset(a, offset),
+            Node::ReadBoundParamBytes { offset, length } => {
+                visit_offset(a, offset);
+                visit_length(a, length);
+            }
+            Node::DutchBounty {
+                min,
+                max,
+                duration,
+                ready_slot,
+            } => {
+                visit_expr(a, min);
+                visit_expr(a, max);
+                visit_expr(a, duration);
+                if let Some(ready) = ready_slot {
+                    visit_expr(a, ready);
+                }
+            }
             _ => {}
         }
     }
@@ -473,7 +523,9 @@ fn analyze_ast(steps: &[Step]) -> AstAnalysis {
                         visit_expr(a, c);
                     }
                 }
-                StepNode::Let { value, .. } | StepNode::Assign { value, .. } => {
+                StepNode::Let { value, .. }
+                | StepNode::Assign { value, .. }
+                | StepNode::WriteGrantState { value, .. } => {
                     visit_expr(a, value);
                 }
                 StepNode::If {
@@ -748,8 +800,35 @@ enum IrOp {
         static_len: u16,
     },
     Invoke {
+        vault_signed: bool,
         cpi_index: u8,
         guard_w64: Option<usize>,
+    },
+    ReadBoundParam {
+        sub_flags: u8,
+        dst: VRegRef,
+        dyn_off: Option<usize>,
+        static_off: u16,
+        dyn_len: Option<usize>,
+        static_len: u16,
+    },
+    ReadGrantState {
+        kind: u8,
+        dst: VRegRef,
+        offset: u16,
+    },
+    WriteGrantState {
+        kind: u8,
+        src: VRegRef,
+        offset: u16,
+    },
+    DutchBounty {
+        flags: u8,
+        dst_w64: usize,
+        min_w64: usize,
+        max_w64: usize,
+        dur_w64: usize,
+        ready_w64: Option<usize>,
     },
     GuardSignerGroup {
         flags: u8,
@@ -1076,14 +1155,74 @@ impl IrInst {
                 ]
             }
             IrOp::Invoke {
+                vault_signed,
                 cpi_index,
                 guard_w64,
             } => vec![pack_b4(
-                OP_INVOKE,
+                if *vault_signed {
+                    OP_INVOKE_VAULT_SIGNED
+                } else {
+                    OP_INVOKE
+                },
                 *cpi_index,
                 guard_w64.map_or(NO_INDEX, |v| phys(BANK_W64, v)),
                 0,
             )],
+            IrOp::ReadBoundParam {
+                sub_flags,
+                dst,
+                dyn_off,
+                static_off,
+                dyn_len,
+                static_len,
+            } => {
+                let (off_lo, off_hi) = match dyn_off {
+                    Some(v) => (phys(BANK_W64, *v), 0),
+                    None => ((*static_off & 0xff) as u8, (*static_off >> 8) as u8),
+                };
+                let (len_lo, len_hi) = match dyn_len {
+                    Some(v) => (phys(BANK_W64, *v), 0),
+                    None => ((*static_len & 0xff) as u8, (*static_len >> 8) as u8),
+                };
+                vec![
+                    pack_b4(
+                        OP_READ_BOUND_PARAM,
+                        *sub_flags,
+                        phys(dst.bank, dst.vreg),
+                        0,
+                    ),
+                    pack_b4(off_lo, off_hi, len_lo, len_hi),
+                ]
+            }
+            IrOp::ReadGrantState { kind, dst, offset } => vec![
+                pack_b4(OP_READ_GRANT_STATE, *kind, phys(dst.bank, dst.vreg), 0),
+                pack_b4((*offset & 0xff) as u8, (*offset >> 8) as u8, 0, 0),
+            ],
+            IrOp::WriteGrantState { kind, src, offset } => vec![
+                pack_b4(OP_WRITE_GRANT_STATE, *kind, phys(src.bank, src.vreg), 0),
+                pack_b4((*offset & 0xff) as u8, (*offset >> 8) as u8, 0, 0),
+            ],
+            IrOp::DutchBounty {
+                flags,
+                dst_w64,
+                min_w64,
+                max_w64,
+                dur_w64,
+                ready_w64,
+            } => vec![
+                pack_b4(
+                    OP_DUTCH_BOUNTY,
+                    *flags,
+                    phys(BANK_W64, *dst_w64),
+                    phys(BANK_W64, *min_w64),
+                ),
+                pack_b4(
+                    phys(BANK_W64, *max_w64),
+                    phys(BANK_W64, *dur_w64),
+                    ready_w64.map_or(0, |v| phys(BANK_W64, v)),
+                    0,
+                ),
+            ],
             IrOp::GuardSignerGroup {
                 flags,
                 group_idx,
@@ -1235,7 +1374,11 @@ impl Compiler {
         }
     }
 
-    fn compile(mut self) -> Result<CompiledTemplate, CompileError> {
+    fn compile(
+        mut self,
+        program_id: &[u8; 32],
+        template_flags: u8,
+    ) -> Result<CompiledTemplate, CompileError> {
         // 1. Hoist used fixed inputs in declaration order before step 0.
         let inputs_snapshot = self.template.inputs.clone();
         for (index, (name, ty)) in inputs_snapshot.into_iter().enumerate() {
@@ -1515,17 +1658,24 @@ impl Compiler {
             .map_err(|err| CompileError::new(format!("Internal bytecode parse error: {err}")))?;
         let hasher = |slices: &[&[u8]]| solana_sha256_hasher::hashv(slices).to_bytes();
         let manifest = view
-            .verify(&crate::ID.to_bytes(), 0, Some(&hasher))
+            .verify(program_id, template_flags, Some(&hasher))
             .map_err(|err| match err {
-                ballista_common::template::TemplateError::ExcessiveCpiExpansion => {
-                    CompileError::new(format!(
-                        "Template can expand to more than {MAX_EXPANDED_CPIS} CPIs"
-                    ))
-                }
-                ballista_common::template::TemplateError::ExcessiveComputeUnits => {
-                    CompileError::new(format!(
-                        "Template worst-case VM CU exceeds limit of {MAX_WORST_CASE_VM_CU}"
-                    ))
+                TemplateError::ExcessiveCpiExpansion => CompileError::new(format!(
+                    "Template can expand to more than {MAX_EXPANDED_CPIS} CPIs"
+                )),
+                TemplateError::ExcessiveComputeUnits => CompileError::new(format!(
+                    "Template worst-case VM CU exceeds limit of {MAX_WORST_CASE_VM_CU}"
+                )),
+                TemplateError::VaultPolicyNotEligible(missing_mask) => {
+                    let missing = decode_missing_vault_capabilities(missing_mask);
+                    if missing.is_empty() {
+                        CompileError::new("VaultPolicyNotEligible (verifier context 0)")
+                    } else {
+                        CompileError::new(format!(
+                            "VaultPolicyNotEligible: missing {} (mask 0x{missing_mask:04x})",
+                            missing.join(", ")
+                        ))
+                    }
                 }
                 other => CompileError::new(format!("Bytecode verification failed: {other}")),
             })?;
@@ -1701,6 +1851,9 @@ impl Compiler {
         let mut flags = 0u8;
         if constraint.signer {
             flags |= ACCOUNT_SIGNER;
+        }
+        if constraint.vault_signer {
+            flags |= ACCOUNT_VAULT_SIGNER;
         }
         if constraint.writable {
             flags |= ACCOUNT_WRITABLE;
@@ -2234,6 +2387,39 @@ impl Compiler {
                         self.has_invoked = true;
                     }
                 }
+                StepNode::WriteGrantState {
+                    offset,
+                    ty: read_ty,
+                    value,
+                    ..
+                } => {
+                    let width = read_ty.width();
+                    if *offset < 0 || (*offset as usize) + width > MAX_GRANT_STATE_LEN {
+                        return fail(format!(
+                            "writeGrantState {} at offset {offset} exceeds {MAX_GRANT_STATE_LEN} bytes",
+                            read_ty.name()
+                        ));
+                    }
+                    let val = self.compile_expression(value, loop_kind, bindings)?;
+                    let expected = read_result_type(*read_ty);
+                    require_type(val, expected, &format!("writeGrantState {}", read_ty.name()))?;
+                    let kind = read_kind_code(*read_ty);
+                    let src = VRegRef {
+                        bank: val.bank,
+                        vreg: val.vreg,
+                    };
+                    self.push_ir(
+                        2,
+                        None,
+                        vec![src],
+                        None,
+                        IrOp::WriteGrantState {
+                            kind,
+                            src,
+                            offset: *offset as u16,
+                        },
+                    );
+                }
                 StepNode::Inline { .. } => {
                     return fail("Unexpanded step kind: inline");
                 }
@@ -2250,14 +2436,27 @@ impl Compiler {
         loop_kind: Option<LoopKind>,
         bindings: &HashMap<String, ExprResult>,
     ) -> Result<(), CompileError> {
+        let step_name = if invoke.vault_signed {
+            "invokeVaultSigned"
+        } else {
+            "invoke"
+        };
         if self.return_data_set {
-            return fail(
-                "invoke cannot follow setReturnData: invoking a program clears the return data",
-            );
+            return fail(format!(
+                "{step_name} cannot follow setReturnData: invoking a program clears the return data"
+            ));
         }
         let program_account = self.encode_account_ref(&invoke.program, loop_kind)?;
         let program_constraint = self.constraint_for(&invoke.program, loop_kind)?.clone();
-        require_pinned_program(&invoke.program, &program_constraint, "Invoke program")?;
+        require_pinned_program(
+            &invoke.program,
+            &program_constraint,
+            if invoke.vault_signed {
+                "InvokeVaultSigned program"
+            } else {
+                "Invoke program"
+            },
+        )?;
         if let (Some(expected), Some(pinned)) = (invoke.program_address, program_constraint.address)
         {
             if expected != pinned {
@@ -2274,9 +2473,23 @@ impl Compiler {
         }
 
         let account_start = self.cpi_accounts.len();
+        let mut vault_signer_count = 0usize;
         for acc in &invoke.accounts {
             let acc_ref = self.encode_account_ref(&acc.account, loop_kind)?;
             let constraint = self.constraint_for(&acc.account, loop_kind)?;
+            if acc.signer && acc.vault_signer {
+                return fail("CPI account cannot set both signer and vaultSigner");
+            }
+            if acc.vault_signer && !invoke.vault_signed {
+                return fail(
+                    "CPI vaultSigner account requires step.invokeVaultSigned, not step.invoke",
+                );
+            }
+            if acc.vault_signer && !constraint.vault_signer {
+                return fail(
+                    "CPI vaultSigner is not declared vaultSigner: true in its account schema",
+                );
+            }
             if acc.signer && !constraint.signer {
                 return fail("CPI signer is not required by its account schema");
             }
@@ -2286,9 +2499,15 @@ impl Compiler {
             if acc.dynamic_writable && !constraint.dynamic_writable {
                 return fail("CPI dynamicWritable account is not dynamicWritable in its schema");
             }
+            if acc.vault_signer {
+                vault_signer_count += 1;
+            }
             let mut flags = 0u8;
             if acc.signer {
                 flags |= ACCOUNT_SIGNER;
+            }
+            if acc.vault_signer {
+                flags |= ACCOUNT_VAULT_SIGNER;
             }
             if acc.writable {
                 flags |= ACCOUNT_WRITABLE;
@@ -2297,6 +2516,9 @@ impl Compiler {
                 flags |= ACCOUNT_DYNAMIC_WRITABLE;
             }
             self.cpi_accounts.push([acc_ref, flags]);
+        }
+        if invoke.vault_signed && vault_signer_count == 0 {
+            return fail("invokeVaultSigned requires at least one account with vaultSigner: true");
         }
 
         let (segment_start, max_data_len) =
@@ -2323,7 +2545,7 @@ impl Compiler {
         let guard = match &invoke.when {
             Some(when) => {
                 let g = self.compile_expression(when, loop_kind, bindings)?;
-                require_type(g, ValueType::Bool, "invoke guard")?;
+                require_type(g, ValueType::Bool, &format!("{step_name} guard"))?;
                 Some(g)
             }
             None => None,
@@ -2342,6 +2564,7 @@ impl Compiler {
             reads,
             Some((segment_start, invoke.data.len())),
             IrOp::Invoke {
+                vault_signed: invoke.vault_signed,
                 cpi_index,
                 guard_w64: guard.map(|g| g.vreg),
             },
@@ -3737,6 +3960,253 @@ impl Compiler {
                     vreg: dst.vreg,
                     ty: ValueType::Bytes,
                     max_length,
+                })
+            }
+            Node::GrantMeta(field) => {
+                let (sub, ty) = match field {
+                    GrantMetaField::Owner => (META_GRANT_OWNER, ValueType::Pubkey),
+                    GrantMetaField::Delegate => (META_GRANT_DELEGATE, ValueType::Pubkey),
+                    GrantMetaField::Caller => (META_GRANT_CALLER, ValueType::Pubkey),
+                    GrantMetaField::ReadySlot => (META_GRANT_READY_SLOT, ValueType::U64),
+                    GrantMetaField::ExpiryTs => (META_GRANT_EXPIRY_TS, ValueType::I64),
+                    GrantMetaField::RunsUsed => (META_GRANT_RUNS_USED, ValueType::U64),
+                    GrantMetaField::MaxRuns => (META_GRANT_MAX_RUNS, ValueType::U64),
+                };
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::AccountMeta { sub, dst, arg: 0 },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
+            }
+            Node::ReadBoundParam {
+                offset,
+                ty: read_ty,
+            } => {
+                let ty = read_result_type(*read_ty);
+                let kind = read_kind_code(*read_ty);
+                let dst = self.alloc_vreg(ty);
+                match offset.as_ref() {
+                    Offset::Static(off) => {
+                        if *off < 0 || (*off as usize) + read_ty.width() > MAX_BOUND_PARAMS_BYTES {
+                            return fail(format!(
+                                "readBoundParam {} at offset {off} exceeds {MAX_BOUND_PARAMS_BYTES} bytes",
+                                read_ty.name()
+                            ));
+                        }
+                        self.push_ir(
+                            2,
+                            Some(dst),
+                            Vec::new(),
+                            None,
+                            IrOp::ReadBoundParam {
+                                sub_flags: kind,
+                                dst,
+                                dyn_off: None,
+                                static_off: *off as u16,
+                                dyn_len: None,
+                                static_len: 0,
+                            },
+                        );
+                    }
+                    Offset::Dynamic(off_expr) => {
+                        let off = self.compile_expression(off_expr, loop_kind, bindings)?;
+                        require_type(off, ValueType::U64, "readBoundParam offset")?;
+                        self.push_ir(
+                            2,
+                            Some(dst),
+                            vec![VRegRef {
+                                bank: BANK_W64,
+                                vreg: off.vreg,
+                            }],
+                            None,
+                            IrOp::ReadBoundParam {
+                                sub_flags: kind | READ_FLAG_DYN_OFFSET,
+                                dst,
+                                dyn_off: Some(off.vreg),
+                                static_off: 0,
+                                dyn_len: None,
+                                static_len: 0,
+                            },
+                        );
+                    }
+                }
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
+            }
+            Node::ReadBoundParamBytes { offset, length } => {
+                let mut sub_flags = READ_BYTES;
+                let mut reads = Vec::new();
+                let (dyn_off, static_off) = match offset.as_ref() {
+                    Offset::Static(off) => {
+                        if *off < 0 || (*off as usize) > MAX_BOUND_PARAMS_BYTES {
+                            return fail(format!("readBoundParamBytes offset {off} out of range"));
+                        }
+                        (None, *off as u16)
+                    }
+                    Offset::Dynamic(off_expr) => {
+                        let off = self.compile_expression(off_expr, loop_kind, bindings)?;
+                        require_type(off, ValueType::U64, "readBoundParamBytes offset")?;
+                        sub_flags |= READ_FLAG_DYN_OFFSET;
+                        reads.push(VRegRef {
+                            bank: BANK_W64,
+                            vreg: off.vreg,
+                        });
+                        (Some(off.vreg), 0u16)
+                    }
+                };
+                let (dyn_len, static_len, max_length) = match length.as_ref() {
+                    Length::Static(len) => {
+                        if *len < 1 || (*len as usize) > MAX_BOUND_PARAMS_BYTES {
+                            return fail(format!(
+                                "readBoundParamBytes length {len} must be 1..={MAX_BOUND_PARAMS_BYTES}"
+                            ));
+                        }
+                        (None, *len as u16, *len as usize)
+                    }
+                    Length::Dynamic(len_expr) => {
+                        let len = self.compile_expression(len_expr, loop_kind, bindings)?;
+                        require_type(len, ValueType::U64, "readBoundParamBytes length")?;
+                        sub_flags |= READ_FLAG_DYN_LEN;
+                        reads.push(VRegRef {
+                            bank: BANK_W64,
+                            vreg: len.vreg,
+                        });
+                        (Some(len.vreg), 0u16, MAX_BOUND_PARAMS_BYTES)
+                    }
+                };
+                if dyn_off.is_none()
+                    && dyn_len.is_none()
+                    && usize::from(static_off) + usize::from(static_len) > MAX_BOUND_PARAMS_BYTES
+                {
+                    return fail(format!(
+                        "readBoundParamBytes [{static_off}..{}] exceeds {MAX_BOUND_PARAMS_BYTES} bytes",
+                        usize::from(static_off) + usize::from(static_len)
+                    ));
+                }
+                let dst = self.alloc_vreg(ValueType::Bytes);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    reads,
+                    None,
+                    IrOp::ReadBoundParam {
+                        sub_flags,
+                        dst,
+                        dyn_off,
+                        static_off,
+                        dyn_len,
+                        static_len,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_BYTES,
+                    vreg: dst.vreg,
+                    ty: ValueType::Bytes,
+                    max_length,
+                })
+            }
+            Node::ReadGrantState {
+                offset,
+                ty: read_ty,
+            } => {
+                if *offset < 0 || (*offset as usize) + read_ty.width() > MAX_GRANT_STATE_LEN {
+                    return fail(format!(
+                        "readGrantState {} at offset {offset} exceeds {MAX_GRANT_STATE_LEN} bytes",
+                        read_ty.name()
+                    ));
+                }
+                let ty = read_result_type(*read_ty);
+                let kind = read_kind_code(*read_ty);
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::ReadGrantState {
+                        kind,
+                        dst,
+                        offset: *offset as u16,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
+            }
+            Node::DutchBounty {
+                min,
+                max,
+                duration,
+                ready_slot,
+            } => {
+                let min_res = self.compile_expression(min, loop_kind, bindings)?;
+                let max_res = self.compile_expression(max, loop_kind, bindings)?;
+                let dur_res = self.compile_expression(duration, loop_kind, bindings)?;
+                require_type(min_res, ValueType::U64, "dutchBounty min")?;
+                require_type(max_res, ValueType::U64, "dutchBounty max")?;
+                require_type(dur_res, ValueType::U64, "dutchBounty duration")?;
+                let mut reads = vec![
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: min_res.vreg,
+                    },
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: max_res.vreg,
+                    },
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: dur_res.vreg,
+                    },
+                ];
+                let (flags, ready_w64) = match ready_slot {
+                    Some(ready_expr) => {
+                        let ready_res = self.compile_expression(ready_expr, loop_kind, bindings)?;
+                        require_type(ready_res, ValueType::U64, "dutchBounty readySlot")?;
+                        reads.push(VRegRef {
+                            bank: BANK_W64,
+                            vreg: ready_res.vreg,
+                        });
+                        (DUTCH_FLAG_EXPLICIT_READY_SLOT, Some(ready_res.vreg))
+                    }
+                    None => (0u8, None),
+                };
+                let dst = self.alloc_vreg(ValueType::U64);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    reads,
+                    None,
+                    IrOp::DutchBounty {
+                        flags,
+                        dst_w64: dst.vreg,
+                        min_w64: min_res.vreg,
+                        max_w64: max_res.vreg,
+                        dur_w64: dur_res.vreg,
+                        ready_w64,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::U64,
+                    max_length: 0,
                 })
             }
             Node::Binary { op, left, right } => {

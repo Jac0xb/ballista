@@ -10,6 +10,8 @@ import { expect, test } from 'vitest';
 
 import { RUN_EVENT_LENGTH } from './events.js';
 import {
+  GRANT_ACCOUNT_HEADER_LENGTH,
+  MAX_BOUND_PARAMS_BYTES,
   MAX_CODE_WORDS,
   MAX_CONSTS_U64,
   MAX_CPI_ACCOUNTS,
@@ -17,6 +19,7 @@ import {
   MAX_CPI_DESCRIPTORS,
   MAX_DISC_LEN,
   MAX_EXPANDED_CPIS,
+  MAX_GRANT_STATE_LENGTH,
   MAX_IF_DEPTH,
   MAX_INLINE_PAYLOAD_LENGTH,
   MAX_INPUT_BYTES,
@@ -95,10 +98,15 @@ const rustName: Record<keyof typeof opcode, string> = {
   guardSignerGroup: 'OP_GUARD_SIGNER_GROUP',
   emit: 'OP_EMIT',
   setReturnData: 'OP_SET_RETURN_DATA',
+  invokeVaultSigned: 'OP_INVOKE_VAULT_SIGNED',
+  readBoundParam: 'OP_READ_BOUND_PARAM',
+  readGrantState: 'OP_READ_GRANT_STATE',
+  writeGrantState: 'OP_WRITE_GRANT_STATE',
+  dutchBounty: 'OP_DUTCH_BOUNTY',
 };
 
-test('every BVM2 opcode (1..=37) has the same number in Rust and TypeScript', () => {
-  expect(Object.keys(rustName)).toHaveLength(37);
+test('every BVM2 opcode (1..=42) has the same number in Rust and TypeScript', () => {
+  expect(Object.keys(rustName)).toHaveLength(42);
   for (const [key, name] of Object.entries(rustName) as [keyof typeof opcode, string][]) {
     expect(rust.get(name), `${key} ↔ ${name}`).toBe(opcode[key]);
   }
@@ -149,5 +157,8 @@ test('every BVM2 wire limit matches common/src/template/wire.rs and account.rs',
   expect(MAX_TRAILER_BYTES).toBe(of('MAX_TRAILER_BYTES'));
   expect(MAX_SHA256_SEGMENTS).toBe(of('MAX_SHA256_SEGMENTS'));
   expect(MAX_OUTPUT_SEGMENTS).toBe(of('MAX_OUTPUT_SEGMENTS'));
+  expect(GRANT_ACCOUNT_HEADER_LENGTH).toBe(200);
+  expect(MAX_GRANT_STATE_LENGTH).toBe(128);
+  expect(MAX_BOUND_PARAMS_BYTES).toBe(1_024);
   expect(accountRs).toContain(`assert!(TEMPLATE_ACCOUNT_HEADER_LEN == ${TEMPLATE_ACCOUNT_HEADER_LENGTH})`);
 });

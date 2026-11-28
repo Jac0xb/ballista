@@ -4,7 +4,7 @@
 //! edits them by structure two times in three. See `ballista_fuzz_support::harness::differential`.
 #![no_main]
 
-use ballista_common::template::{ProgramView, BALLISTA_PROGRAM_ADDRESS};
+use ballista_common::template::{ProgramView, BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE};
 use ballista_fuzz_support::{
     harness,
     model::Program,
@@ -16,10 +16,12 @@ fuzz_target!(|data: &[u8]| {
     if let Some(violation) = harness::differential(data) {
         harness::note_known(&violation);
     }
-    if ProgramView::parse(data)
-        .and_then(|view| view.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None))
-        .is_ok()
-    {
+    if ProgramView::parse(data).is_ok_and(|view| {
+        view.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None).is_ok()
+            || view
+                .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+                .is_ok()
+    }) {
         let choice = data
             .iter()
             .fold(0usize, |hash, byte| hash.wrapping_mul(31).wrapping_add(*byte as usize));

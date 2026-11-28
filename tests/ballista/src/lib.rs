@@ -19,6 +19,7 @@ mod tests {
     mod bvm2_sbf;
     mod compiler_fuzz;
     mod critic_loops;
+    mod phase2_vaults;
     mod property_findings;
     mod register_reuse;
 

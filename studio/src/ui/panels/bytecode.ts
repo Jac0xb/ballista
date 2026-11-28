@@ -86,6 +86,7 @@ const CAP_CODES: Record<number, string> = {
   9: 'SRO',
   10: '0CPI',
   11: 'IMM',
+  12: 'VELG',
   16: 'UGRP',
   17: 'DSGN',
   18: 'INTR',
@@ -94,6 +95,9 @@ const CAP_CODES: Record<number, string> = {
   21: 'RET',
   22: 'BAT',
   23: 'GRPS',
+  24: 'VSGN',
+  25: 'GSTA',
+  26: 'DBNT',
 };
 
 export function renderCapGrid(flags: number): HTMLElement {
@@ -116,7 +120,7 @@ export function renderCapGrid(flags: number): HTMLElement {
     'div',
     { class: 'cap-wrap' },
     h('div', { class: 'cap-grid' }, ...cells),
-    h('div', { class: 'cap-legend small' }, h('span', null, h('span', { class: 'leg-sw cap-g' }), 'guarantee (0–11)'), h('span', null, h('span', { class: 'leg-sw cap-e' }), 'effect (16–23)'), h('span', null, h('span', { class: 'leg-sw cap-r' }), 'reserved')),
+    h('div', { class: 'cap-legend small' }, h('span', null, h('span', { class: 'leg-sw cap-g' }), 'guarantee (0–12)'), h('span', null, h('span', { class: 'leg-sw cap-e' }), 'effect (16–26)'), h('span', null, h('span', { class: 'leg-sw cap-r' }), 'reserved')),
     h(
       'div',
       { class: 'cap-list' },

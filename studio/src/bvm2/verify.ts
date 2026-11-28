@@ -18,6 +18,7 @@ import {
   ACCOUNT_FLAGS_MASK,
   ACCOUNT_SIGNER,
   ACCOUNT_STRICT_READONLY,
+  ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABILITY_MASK,
   ACCOUNT_WRITABLE,
   ALU128_ABS_I128,
@@ -63,9 +64,15 @@ import {
   CAP_NO_UNSCANNED_GROUPS,
   CAP_STRICT_READONLY_COMPLETE,
   CAP_USES_CLOCK,
+  CAP_USES_DUTCH_BOUNTY,
   CAP_USES_EMIT,
+  CAP_USES_GRANT_STATE,
   CAP_USES_INTROSPECTION,
   CAP_USES_RETURN_DATA,
+  CAP_USES_VAULT_SIGNING,
+  CAP_VAULT_ELIGIBLE,
+  CAP_VAULT_ELIGIBLE_REQUIREMENTS,
+  CAP_VAULT_FEATURE_MASK,
   CAP_ZERO_CPI,
   CLOCK_EPOCH,
   CLOCK_SLOT,
@@ -91,6 +98,8 @@ import {
   DELTA_U64_TO_I128,
   DELTA_U64_TO_I64,
   dataSegmentRegSpec,
+  DUTCH_FLAG_EXPLICIT_READY_SLOT,
+  DUTCH_FLAGS_MASK,
   EQ_FIXED_FLAG_BYTES,
   GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
   GUARD_FLAGS_MASK,
@@ -107,6 +116,7 @@ import {
   IX_META_PROGRAM,
   MAX_ACCOUNT_GROUPS,
   MAX_BATCH_STRIDE,
+  MAX_BOUND_PARAMS_BYTES,
   MAX_CODE_WORDS,
   MAX_CONSTS_U64,
   MAX_CPI_ACCOUNTS,
@@ -114,6 +124,7 @@ import {
   MAX_CPI_DESCRIPTORS,
   MAX_DISC_LEN,
   MAX_EXPANDED_CPIS,
+  MAX_GRANT_STATE_LEN,
   MAX_IF_DEPTH,
   MAX_INPUT_BYTES,
   MAX_INPUT_VALUES,
@@ -135,6 +146,13 @@ import {
   MAX_WORST_CASE_VM_CU,
   MERKLE_FLAGS_MASK,
   META_DATA_LEN,
+  META_GRANT_CALLER,
+  META_GRANT_DELEGATE,
+  META_GRANT_EXPIRY_TS,
+  META_GRANT_MAX_RUNS,
+  META_GRANT_OWNER,
+  META_GRANT_READY_SLOT,
+  META_GRANT_RUNS_USED,
   META_GROUP_LEN,
   META_IS_EMPTY,
   META_IS_WRITABLE,
@@ -158,6 +176,7 @@ import {
   OP_CONST,
   OP_CREATE_PDA,
   OP_DERIVE_PDA,
+  OP_DUTCH_BOUNTY,
   OP_ELSE,
   OP_EMIT,
   OP_ENDIF,
@@ -166,6 +185,7 @@ import {
   OP_GUARD_SIGNER_GROUP,
   OP_IF,
   OP_INVOKE,
+  OP_INVOKE_VAULT_SIGNED,
   OP_IX_META,
   OP_IX_READ,
   OP_LOAD_INPUT,
@@ -173,7 +193,9 @@ import {
   OP_MUL_DIV,
   OP_POW10,
   OP_READ_ACCOUNT,
+  OP_READ_BOUND_PARAM,
   OP_READ_BYTES,
+  OP_READ_GRANT_STATE,
   OP_REPEAT,
   OP_REQUIRE,
   OP_REVALIDATE_ACCOUNT,
@@ -183,6 +205,7 @@ import {
   OP_SIGNED_DELTA,
   OP_SLICE_BYTES,
   OP_VERIFY_MERKLE,
+  OP_WRITE_GRANT_STATE,
   POW10_FLAG_U64,
   READ_BYTES,
   READ_FLAG_DYN_LEN,
@@ -215,16 +238,36 @@ import {
 
 // --- kernel.rs ports ------------------------------------------------------------------------------
 
-/** `kernel::authorize_cpi_account_flags_static`. */
-export function authorizeCpiAccountFlagsStatic(constraintFlags: number, recordFlags: number): boolean {
+/** `kernel::authorize_cpi_account_flags_static_ex`. */
+export function authorizeCpiAccountFlagsStaticEx(constraintFlags: number, recordFlags: number, allowVaultSigner: boolean): boolean {
   if ((recordFlags & ~CPI_ACCOUNT_FLAGS_MASK) !== 0) return false;
+  const hasS = (recordFlags & ACCOUNT_SIGNER) !== 0;
+  const hasVs = (recordFlags & ACCOUNT_VAULT_SIGNER) !== 0;
+  if (hasS && hasVs) return false;
   const hasW = (recordFlags & ACCOUNT_WRITABLE) !== 0;
   const hasDw = (recordFlags & ACCOUNT_DYNAMIC_WRITABLE) !== 0;
   if (hasW && hasDw) return false;
-  if ((recordFlags & ACCOUNT_SIGNER) !== 0 && (constraintFlags & ACCOUNT_SIGNER) === 0) return false;
+  if (hasS && (constraintFlags & ACCOUNT_SIGNER) === 0) return false;
+  if (hasVs && (!allowVaultSigner || (constraintFlags & ACCOUNT_VAULT_SIGNER) === 0)) return false;
   if (hasW && (constraintFlags & ACCOUNT_WRITABLE) === 0) return false;
   if (hasDw && (constraintFlags & ACCOUNT_DYNAMIC_WRITABLE) === 0) return false;
   return true;
+}
+
+/** `kernel::authorize_cpi_account_flags_static`. */
+export function authorizeCpiAccountFlagsStatic(constraintFlags: number, recordFlags: number): boolean {
+  return authorizeCpiAccountFlagsStaticEx(constraintFlags, recordFlags, false);
+}
+
+/** `kernel::is_vault_eligible`. */
+export function isVaultEligible(capFlags: number): boolean {
+  const req = CAP_VAULT_ELIGIBLE | CAP_VAULT_ELIGIBLE_REQUIREMENTS;
+  return ((capFlags & req) >>> 0) === (req >>> 0);
+}
+
+/** `kernel::check_strict_vault_gate` — returns missing capability bitmask (0 if eligible). */
+export function checkStrictVaultGate(capFlags: number): number {
+  return (CAP_VAULT_ELIGIBLE_REQUIREMENTS & ~capFlags) & 0xffff;
 }
 
 /** `kernel::verify_instruction_canonical` — returns word length or throws `Bvm2Error`. */
@@ -337,8 +380,8 @@ export function verifyInstructionCanonical(w0: number, w1: number, pc: number): 
       if (f2 !== 0 || f3 !== 0) throw bad();
       break;
     case OP_ACCOUNT_META:
-      if (f1 > META_GROUP_LEN) throw bad();
-      if (f1 === META_LOOP_INDEX && f3 !== 0) throw bad();
+      if (f1 > META_GRANT_MAX_RUNS) throw bad();
+      if ((f1 === META_LOOP_INDEX || f1 >= META_GRANT_OWNER) && f3 !== 0) throw bad();
       break;
     case OP_READ_ACCOUNT: {
       if ((f1 & 0x30) !== 0) throw badFlags();
@@ -413,6 +456,7 @@ export function verifyInstructionCanonical(w0: number, w1: number, pc: number): 
       break;
     }
     case OP_INVOKE:
+    case OP_INVOKE_VAULT_SIGNED:
       if (f3 !== 0) throw bad();
       break;
     case OP_GUARD_SIGNER_GROUP:
@@ -421,6 +465,29 @@ export function verifyInstructionCanonical(w0: number, w1: number, pc: number): 
     case OP_EMIT:
     case OP_SET_RETURN_DATA:
       if (f1 !== 0 || f3 !== 0 || w12 !== 0 || w13 !== 0) throw bad();
+      break;
+    case OP_READ_BOUND_PARAM: {
+      if (f3 !== 0) throw bad();
+      if ((f1 & 0x30) !== 0) throw badFlags();
+      const kind = f1 & READ_KIND_MASK;
+      if (kind > READ_BYTES) throw bad();
+      const dynOff = (f1 & READ_FLAG_DYN_OFFSET) !== 0;
+      const dynLen = (f1 & READ_FLAG_DYN_LEN) !== 0;
+      if (kind !== READ_BYTES && dynLen) throw badFlags();
+      if (dynOff && w11 !== 0) throw bad();
+      if (kind !== READ_BYTES) {
+        if (w12 !== 0 || w13 !== 0) throw bad();
+      } else if (dynLen && w13 !== 0) throw bad();
+      break;
+    }
+    case OP_READ_GRANT_STATE:
+    case OP_WRITE_GRANT_STATE:
+      if (f1 >= READ_BYTES || f3 !== 0 || w12 !== 0 || w13 !== 0) throw bad();
+      break;
+    case OP_DUTCH_BOUNTY:
+      if ((f1 & ~DUTCH_FLAGS_MASK) !== 0) throw badFlags();
+      if (w13 !== 0) throw bad();
+      if ((f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) === 0 && w12 !== 0) throw bad();
       break;
     default:
       throw bad();
@@ -488,6 +555,15 @@ export function staticInstructionCu(w0: number, extraLen: number): number {
       return 5_000;
     case OP_INVOKE:
       return 1_500;
+    case OP_INVOKE_VAULT_SIGNED:
+      return 1_800;
+    case OP_READ_BOUND_PARAM:
+    case OP_READ_GRANT_STATE:
+      return 60;
+    case OP_WRITE_GRANT_STATE:
+      return 70;
+    case OP_DUTCH_BOUNTY:
+      return 260;
     case OP_GUARD_SIGNER_GROUP:
       return 5_270;
     case OP_EMIT:
@@ -551,6 +627,7 @@ class Env {
   guardedLoose = new Set<string>();
   hasInvoked = false;
   hasSetReturnData = false;
+  grantStateClockTainted = false;
 
   clone(): Env {
     const e = new Env();
@@ -562,6 +639,7 @@ class Env {
     e.guardedLoose = new Set(this.guardedLoose);
     e.hasInvoked = this.hasInvoked;
     e.hasSetReturnData = this.hasSetReturnData;
+    e.grantStateClockTainted = this.grantStateClockTainted;
     return e;
   }
 
@@ -630,6 +708,7 @@ class Env {
     this.guardedLoose = new Set([...anyA].filter((k) => anyB.has(k) && !this.guarded.has(k)));
     this.hasInvoked = this.hasInvoked && other.hasInvoked;
     this.hasSetReturnData = this.hasSetReturnData || other.hasSetReturnData;
+    this.grantStateClockTainted = this.grantStateClockTainted || other.grantStateClockTainted;
   }
 }
 
@@ -687,8 +766,16 @@ export interface VerifierFindings {
   unpinnedPdaPcs: number[];
   /** `GUARD_SIGNER_GROUP` pcs. */
   guardPcs: number[];
-  /** All `INVOKE` pcs in code order. */
+  /** All `INVOKE` / `INVOKE_VAULT_SIGNED` pcs in code order. */
   invokePcs: number[];
+  /** `INVOKE_VAULT_SIGNED` pcs in code order. */
+  vaultInvokePcs: number[];
+  /** `READ_BOUND_PARAM` pcs. */
+  boundParamPcs: number[];
+  /** `READ_GRANT_STATE` / `WRITE_GRANT_STATE` / `META_GRANT_*` pcs. */
+  grantStatePcs: number[];
+  /** `DUTCH_BOUNTY` pcs. */
+  dutchBountyPcs: number[];
   /** Static CU weight per instruction pc (structural ops include their base 30/60). */
   instructionCu: Record<number, number>;
   /** pcs located inside a loop body. */
@@ -743,6 +830,10 @@ function emptyFindings(): VerifierFindings {
     unpinnedPdaPcs: [],
     guardPcs: [],
     invokePcs: [],
+    vaultInvokePcs: [],
+    boundParamPcs: [],
+    grantStatePcs: [],
+    dutchBountyPcs: [],
     instructionCu: {},
     loopBodyPcs: [],
   };
@@ -762,6 +853,9 @@ class Tracker {
   noUnscannedGroups = true;
   usesIntrospection = false;
   usesReturnData = false;
+  usesVaultSigning = false;
+  usesGrantState = false;
+  usesDutchBounty = false;
   readonly sets: Record<keyof Omit<VerifierFindings, 'instructionCu'>, Set<number>> = {
     clockTaintedPcs: new Set(),
     clockPcs: new Set(),
@@ -776,6 +870,10 @@ class Tracker {
     unpinnedPdaPcs: new Set(),
     guardPcs: new Set(),
     invokePcs: new Set(),
+    vaultInvokePcs: new Set(),
+    boundParamPcs: new Set(),
+    grantStatePcs: new Set(),
+    dutchBountyPcs: new Set(),
     loopBodyPcs: new Set(),
   };
   readonly cu: Record<number, number> = {};
@@ -872,6 +970,11 @@ class Verifier {
       const bits = c.flags & ACCOUNT_WRITABILITY_MASK;
       const popcount = ((bits >> 1) & 1) + ((bits >> 3) & 1) + ((bits >> 4) & 1);
       if ((c.flags & ~ACCOUNT_FLAGS_MASK) !== 0 || popcount > 1 || reservedBad.has(idx)) throw new Bvm2Error('InvalidAccountConstraint', idx);
+      if ((c.flags & ACCOUNT_VAULT_SIGNER) !== 0) {
+        if (idx >= this.h.fixedAccountCount || (c.flags & (ACCOUNT_SIGNER | ACCOUNT_EXECUTABLE)) !== 0) {
+          throw new Bvm2Error('InvalidAccountConstraint', idx);
+        }
+      }
       if (c.addressIndex !== NO_INDEX && c.addressIndex >= pkLen) throw new Bvm2Error('InvalidAccountConstraint', idx);
       if (c.ownerAIndex !== NO_INDEX && c.ownerAIndex >= pkLen) throw new Bvm2Error('InvalidAccountConstraint', idx);
       if (c.ownerBIndex !== NO_INDEX) {
@@ -1125,6 +1228,7 @@ class Verifier {
   verifyLoop(bodyStart: number, bodyEnd: number, scope: LoopScope, maxPasses: number, baseIfDepth: number, env: Env): { cpis: number; cu: number; env: Env } {
     const preLoopEnv = env.clone();
     const preTaint = preLoopEnv.carriedTaint(this.carry);
+    const preGrantTaint = preLoopEnv.grantStateClockTainted;
     const t = this.tracker;
 
     let bodyEnv = preLoopEnv.clone();
@@ -1134,30 +1238,37 @@ class Verifier {
     bodyEnv = pass1.env;
 
     let totalTaint = new Set([...preTaint, ...ctx.taintedCarried]);
+    let totalGrantTaint = preGrantTaint || bodyEnv.grantStateClockTainted;
     const isSubset = (a: Set<string>, b: Set<string>) => [...a].every((k) => b.has(k));
 
-    if (t.noClockBranch && !isSubset(totalTaint, preTaint)) {
+    if (t.noClockBranch && (!isSubset(totalTaint, preTaint) || (totalGrantTaint && !preGrantTaint))) {
       const pass2Env = preLoopEnv.clone();
       pass2Env.clearScratch(this.carry);
       pass2Env.applyCarriedTaint(this.carry, totalTaint);
+      pass2Env.grantStateClockTainted = totalGrantTaint;
       const ctx2: LoopContext = { preLoopEnv, writtenCarried: new Set(), taintedCarried: new Set() };
-      this.verifyBlock(bodyStart, bodyEnd, scope, baseIfDepth, pass2Env, ctx2, false);
+      const pass2 = this.verifyBlock(bodyStart, bodyEnd, scope, baseIfDepth, pass2Env, ctx2, false);
       const after2 = new Set([...totalTaint, ...ctx2.taintedCarried]);
-      if (t.noClockBranch && !isSubset(after2, totalTaint)) {
+      const grantAfter2 = totalGrantTaint || pass2.env.grantStateClockTainted;
+      if (t.noClockBranch && (!isSubset(after2, totalTaint) || (grantAfter2 && !totalGrantTaint))) {
         const conservative = new Set([...after2, ...ctx.writtenCarried]);
         const pass3Env = preLoopEnv.clone();
         pass3Env.clearScratch(this.carry);
         pass3Env.applyCarriedTaint(this.carry, conservative);
+        pass3Env.grantStateClockTainted = grantAfter2;
         const ctx3: LoopContext = { preLoopEnv, writtenCarried: new Set(), taintedCarried: new Set() };
-        this.verifyBlock(bodyStart, bodyEnd, scope, baseIfDepth, pass3Env, ctx3, false);
+        const pass3 = this.verifyBlock(bodyStart, bodyEnd, scope, baseIfDepth, pass3Env, ctx3, false);
         totalTaint = conservative;
+        totalGrantTaint = grantAfter2 || pass3.env.grantStateClockTainted;
       } else {
         totalTaint = after2;
+        totalGrantTaint = grantAfter2;
       }
     }
 
     const out = preLoopEnv.clone();
     out.applyCarriedTaint(this.carry, totalTaint);
+    out.grantStateClockTainted = totalGrantTaint;
     out.clearScratch(this.carry);
     return { cpis: pass1.cpis * maxPasses, cu: 60 + (30 + pass1.cu) * maxPasses, env: out };
   }
@@ -1343,6 +1454,16 @@ class Verifier {
         } else if (f1 === META_GROUP_LEN) {
           if (f3 >= this.h.accountGroupCount) throw new Bvm2Error('InvalidAccountGroup', pc);
           this.writeReg(env, f2, slot('u64'), ctx);
+        } else if (f1 >= META_GRANT_OWNER && f1 <= META_GRANT_MAX_RUNS) {
+          t.usesGrantState = true;
+          t.sets.grantStatePcs.add(pc);
+          const ty: RegType =
+            f1 === META_GRANT_OWNER || f1 === META_GRANT_DELEGATE || f1 === META_GRANT_CALLER
+              ? 'pubkey'
+              : f1 === META_GRANT_EXPIRY_TS
+                ? 'i64'
+                : 'u64';
+          this.writeReg(env, f2, slot(ty), ctx);
         } else throw new Bvm2Error('InvalidInstruction', pc);
         break;
       }
@@ -1531,8 +1652,14 @@ class Verifier {
         }
         break;
       }
-      case OP_INVOKE: {
+      case OP_INVOKE:
+      case OP_INVOKE_VAULT_SIGNED: {
+        const isVault = op === OP_INVOKE_VAULT_SIGNED;
         t.sets.invokePcs.add(pc);
+        if (isVault) {
+          t.usesVaultSigning = true;
+          t.sets.vaultInvokePcs.add(pc);
+        }
         if (env.hasSetReturnData) throw new Bvm2Error('InvalidOutput', pc);
         if (f2 !== NO_INDEX) {
           const cond = this.requireReg(env, BANK_W64, f2, 'bool');
@@ -1541,10 +1668,82 @@ class Verifier {
             t.sets.clockTaintedPcs.add(pc);
           }
         }
-        const dataLen = this.verifyCpiInvoke(f1, pc, scope, env);
+        const dataLen = this.verifyCpiInvoke(f1, pc, scope, env, isVault);
         if (dataLen > t.maxCpiDataLen) t.maxCpiDataLen = dataLen;
         env.hasInvoked = true;
         cpis = 1;
+        break;
+      }
+      case OP_READ_BOUND_PARAM: {
+        t.usesGrantState = true;
+        t.sets.boundParamPcs.add(pc);
+        const kind = f1 & READ_KIND_MASK;
+        const dynOff = (f1 & READ_FLAG_DYN_OFFSET) !== 0;
+        const dynLen = (f1 & READ_FLAG_DYN_LEN) !== 0;
+        let taint = false;
+        if (dynOff) taint ||= this.requireReg(env, BANK_W64, w10, 'u64').taint;
+        if (kind === READ_BYTES) {
+          let maxLen: number;
+          if (dynLen) {
+            taint ||= this.requireReg(env, BANK_W64, w12, 'u64').taint;
+            maxLen = MAX_BOUND_PARAMS_BYTES;
+          } else {
+            const staticLen = w12 | (w13 << 8);
+            if (staticLen === 0 || staticLen > MAX_BOUND_PARAMS_BYTES) throw new Bvm2Error('InvalidInstruction', pc);
+            if (!dynOff) {
+              const off = w10 | (w11 << 8);
+              if (off + staticLen > MAX_BOUND_PARAMS_BYTES) throw new Bvm2Error('ReadOutOfBounds', pc);
+            }
+            maxLen = staticLen;
+          }
+          this.writeReg(env, f2, slot('bytes', taint, maxLen), ctx);
+        } else {
+          const spec = readScalarSpec(kind);
+          if (!spec) throw new Bvm2Error('InvalidInstruction', pc);
+          if (!dynOff) {
+            const off = w10 | (w11 << 8);
+            if (off + spec[1] > MAX_BOUND_PARAMS_BYTES) throw new Bvm2Error('ReadOutOfBounds', pc);
+          }
+          this.writeReg(env, f2, slot(spec[0], taint), ctx);
+        }
+        break;
+      }
+      case OP_READ_GRANT_STATE: {
+        t.usesGrantState = true;
+        t.sets.grantStatePcs.add(pc);
+        const spec = readScalarSpec(f1);
+        if (!spec) throw new Bvm2Error('InvalidInstruction', pc);
+        const off = w10 | (w11 << 8);
+        if (off + spec[1] > MAX_GRANT_STATE_LEN) throw new Bvm2Error('ReadOutOfBounds', pc);
+        this.writeReg(env, f2, slot(spec[0], env.grantStateClockTainted), ctx);
+        break;
+      }
+      case OP_WRITE_GRANT_STATE: {
+        t.usesGrantState = true;
+        t.sets.grantStatePcs.add(pc);
+        const spec = readScalarSpec(f1);
+        if (!spec) throw new Bvm2Error('InvalidInstruction', pc);
+        const off = w10 | (w11 << 8);
+        if (off + spec[1] > MAX_GRANT_STATE_LEN) throw new Bvm2Error('ReadOutOfBounds', pc);
+        const src = this.requireReg(env, regTypeBank(spec[0]), f2, spec[0]);
+        if (src.taint) env.grantStateClockTainted = true;
+        break;
+      }
+      case OP_DUTCH_BOUNTY: {
+        t.noClock = false;
+        t.usesDutchBounty = true;
+        t.sets.clockPcs.add(pc);
+        t.sets.dutchBountyPcs.add(pc);
+        this.requireReg(env, BANK_W64, f3, 'u64');
+        this.requireReg(env, BANK_W64, w10, 'u64');
+        this.requireReg(env, BANK_W64, w11, 'u64');
+        if ((f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) !== 0) {
+          this.requireReg(env, BANK_W64, w12, 'u64');
+        } else {
+          t.usesGrantState = true;
+          t.sets.grantStatePcs.add(pc);
+        }
+        this.writeReg(env, f2, slot('u64', true), ctx);
         break;
       }
       case OP_GUARD_SIGNER_GROUP: {
@@ -1607,7 +1806,7 @@ class Verifier {
     return { cpis, cu: staticInstructionCu(w0, extra) };
   }
 
-  verifyCpiInvoke(cpiIdx: number, pc: number, scope: LoopScope, env: Env): number {
+  verifyCpiInvoke(cpiIdx: number, pc: number, scope: LoopScope, env: Env, allowVaultSigner = false): number {
     const t = this.tracker;
     const desc = this.p.cpis[cpiIdx];
     if (!desc) throw new Bvm2Error('InvalidCpi', cpiIdx);
@@ -1636,19 +1835,22 @@ class Verifier {
       t.sets.selfCpiPcs.add(pc);
     }
     if (hasGroup) t.sets.groupForwardPcs.add(pc);
+    let hasVaultSigner = false;
     for (let i = aStart; i < aEnd; i += 1) {
       const rec = this.p.cpiAccounts[i]!;
       const c = this.accountConstraint(rec.account, inRowLoop(scope));
       if (!c) throw new Bvm2Error('InvalidCpiAccount', i);
-      if (!authorizeCpiAccountFlagsStatic(c.flags, rec.flags)) throw new Bvm2Error('InvalidCpiAccount', i);
+      if (!authorizeCpiAccountFlagsStaticEx(c.flags, rec.flags, allowVaultSigner)) throw new Bvm2Error('InvalidCpiAccount', i);
       if ((rec.flags & ACCOUNT_SIGNER) !== 0) t.sets.signerDelegationPcs.add(pc);
+      if ((rec.flags & ACCOUNT_VAULT_SIGNER) !== 0) hasVaultSigner = true;
       const pair = `${desc.accountGroup}:${rec.account}`;
-      if (hasGroup && (rec.flags & ACCOUNT_SIGNER) !== 0 && !env.guarded.has(pair)) {
+      if (hasGroup && (rec.flags & (ACCOUNT_SIGNER | ACCOUNT_VAULT_SIGNER)) !== 0 && !env.guarded.has(pair)) {
         t.noUnscannedGroups = false; // identical to verify.rs: only a strict guard sets the bit
         if (env.guardedLoose.has(pair)) t.sets.allowSignerWritableInvokePcs.add(pc);
         else t.sets.unscannedInvokePcs.add(pc);
       }
     }
+    if (allowVaultSigner && !hasVaultSigner) throw new Bvm2Error('InvalidCpi', cpiIdx, 'INVOKE_VAULT_SIGNED requires at least one ACCOUNT_VAULT_SIGNER');
     let maxLen = 0;
     for (let i = sStart; i < sEnd; i += 1) maxLen += this.verifySegment(i, this.p.segments[i]!, env)[0];
     if (maxLen > MAX_CPI_DATA_LEN || desc.maxDataLen !== maxLen) {
@@ -1678,7 +1880,7 @@ class Verifier {
       if (op === OP_CONST) {
         if (f1 === CONST_U64 || f1 === CONST_I64) constsUsed.add(f3);
         else if (f1 === CONST_PUBKEY) pubkeysUsed.add(f3);
-      } else if (op === OP_INVOKE) {
+      } else if (op === OP_INVOKE || op === OP_INVOKE_VAULT_SIGNED) {
         cpisUsed.add(f1);
         const d = p.cpis[f1];
         if (d) {
@@ -1741,6 +1943,7 @@ class Verifier {
     );
     const zeroCpi = this.p.cpis.length === 0;
     const noSelfReentry = zeroCpi || (t.allProgramsPinned && !t.anyCpiIsSelf);
+    const usesVaultSigning = t.usesVaultSigning || this.p.accounts.some((c) => (c.flags & ACCOUNT_VAULT_SIGNER) !== 0);
 
     let flags = 0;
     if (t.allProgramsPinned) flags |= CAP_ALL_PROGRAMS_PINNED;
@@ -1755,6 +1958,7 @@ class Verifier {
     if (strictReadonlyComplete) flags |= CAP_STRICT_READONLY_COMPLETE;
     if (zeroCpi) flags |= CAP_ZERO_CPI;
     if ((templateFlags & TEMPLATE_FLAG_IMMUTABLE) !== 0) flags |= CAP_IMMUTABLE;
+    if ((flags & CAP_VAULT_ELIGIBLE_REQUIREMENTS) === CAP_VAULT_ELIGIBLE_REQUIREMENTS) flags |= CAP_VAULT_ELIGIBLE;
     if (!t.noUnscannedGroups) flags |= CAP_FORWARDS_UNSCANNED_GROUP;
     if (!noSignerDelegation) flags |= CAP_DELEGATES_SIGNER_TO_CPI;
     if (t.usesIntrospection) flags |= CAP_USES_INTROSPECTION;
@@ -1763,6 +1967,16 @@ class Verifier {
     if (t.usesReturnData) flags |= CAP_USES_RETURN_DATA;
     if (h.batchStride > 0) flags |= CAP_HAS_BATCH;
     if (h.accountGroupCount > 0) flags |= CAP_HAS_GROUPS;
+    if (usesVaultSigning) flags |= CAP_USES_VAULT_SIGNING;
+    if (t.usesGrantState) flags |= CAP_USES_GRANT_STATE;
+    if (t.usesDutchBounty) flags |= CAP_USES_DUTCH_BOUNTY;
+
+    if ((flags & CAP_VAULT_FEATURE_MASK) !== 0) {
+      const missing = checkStrictVaultGate(flags);
+      if (missing !== 0) {
+        throw new Bvm2Error('VaultPolicyNotEligible', missing, `missing vault eligibility mask 0x${missing.toString(16).padStart(4, '0')}`);
+      }
+    }
 
     return {
       capFlags: flags >>> 0,

@@ -36,3 +36,4 @@ InvalidBranch
 InvalidOutput
 InvalidIntrospection
 InvalidAccountGroup
+VaultPolicyNotEligible

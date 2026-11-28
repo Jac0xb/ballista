@@ -31,7 +31,10 @@ import {
   systemTransfer,
   type Template,
 } from './index.js';
+import { aiAgentPaymentVault } from '../examples/ai-agent-payment-vault.js';
+import { deferredSquadsSwap } from '../examples/deferred-squads-swap.js';
 import { signedQuoteSettlement } from '../examples/protocols/signed-quote-settlement.js';
+import { pythStopLossIntent } from '../examples/pyth-stop-loss-intent.js';
 
 const FIXTURE_DIR = fileURLToPath(new URL('../../../fixtures/', import.meta.url));
 const MANIFEST_PATH = `${FIXTURE_DIR}manifest.json`;
@@ -809,6 +812,12 @@ export const fixtures: Record<string, () => Template> = {
       ],
     });
   },
+
+  'ai-agent-payment-vault': () => aiAgentPaymentVault,
+
+  'deferred-squads-swap': () => deferredSquadsSwap,
+
+  'pyth-stop-loss-intent': () => pythStopLossIntent,
 };
 
 const manifest: Record<string, unknown> = {};

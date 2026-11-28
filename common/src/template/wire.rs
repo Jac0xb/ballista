@@ -92,14 +92,17 @@ pub const ACCOUNT_WRITABLE: u8 = 1 << 1;
 pub const ACCOUNT_EXECUTABLE: u8 = 1 << 2;
 pub const ACCOUNT_DYNAMIC_WRITABLE: u8 = 1 << 3;
 pub const ACCOUNT_STRICT_READONLY: u8 = 1 << 4;
+pub const ACCOUNT_VAULT_SIGNER: u8 = 1 << 5;
 pub const ACCOUNT_FLAGS_MASK: u8 = ACCOUNT_SIGNER
     | ACCOUNT_WRITABLE
     | ACCOUNT_EXECUTABLE
     | ACCOUNT_DYNAMIC_WRITABLE
-    | ACCOUNT_STRICT_READONLY;
+    | ACCOUNT_STRICT_READONLY
+    | ACCOUNT_VAULT_SIGNER;
 pub const ACCOUNT_WRITABILITY_MASK: u8 =
     ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE | ACCOUNT_STRICT_READONLY;
-pub const CPI_ACCOUNT_FLAGS_MASK: u8 = ACCOUNT_SIGNER | ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE;
+pub const CPI_ACCOUNT_FLAGS_MASK: u8 =
+    ACCOUNT_SIGNER | ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE | ACCOUNT_VAULT_SIGNER;
 
 // Typed register bank tags.
 pub const BANK_W64: u8 = 0;
@@ -200,7 +203,7 @@ pub const fn data_segment_reg_spec(kind: u8) -> Option<(RegType, usize)> {
     }
 }
 
-// 37 orthogonal BVM2 opcodes (`1..=37`).
+// 42 orthogonal BVM2 opcodes (`1..=42`).
 pub const OP_LOAD_INPUT: u8 = 1;
 pub const OP_CONST: u8 = 2;
 pub const OP_MOVE: u8 = 3;
@@ -238,6 +241,11 @@ pub const OP_INVOKE: u8 = 34;
 pub const OP_GUARD_SIGNER_GROUP: u8 = 35;
 pub const OP_EMIT: u8 = 36;
 pub const OP_SET_RETURN_DATA: u8 = 37;
+pub const OP_INVOKE_VAULT_SIGNED: u8 = 38;
+pub const OP_READ_BOUND_PARAM: u8 = 39;
+pub const OP_READ_GRANT_STATE: u8 = 40;
+pub const OP_WRITE_GRANT_STATE: u8 = 41;
+pub const OP_DUTCH_BOUNTY: u8 = 42;
 
 // OP_CONST kinds (`0..=6`).
 pub const CONST_BOOL: u8 = 0;
@@ -344,7 +352,7 @@ pub const CMP_FLAG_IMM_RHS: u8 = 0x20;
 pub const EQ_FIXED_FLAG_BYTES: u8 = 0x01;
 pub const EQ_FIXED_FLAG_NE: u8 = 0x02;
 
-// OP_ACCOUNT_META sub-ops (`0..=7`).
+// OP_ACCOUNT_META sub-ops (`0..=14`).
 pub const META_KEY: u8 = 0;
 pub const META_OWNER: u8 = 1;
 pub const META_LAMPORTS: u8 = 2;
@@ -353,6 +361,13 @@ pub const META_IS_EMPTY: u8 = 4;
 pub const META_IS_WRITABLE: u8 = 5;
 pub const META_LOOP_INDEX: u8 = 6;
 pub const META_GROUP_LEN: u8 = 7;
+pub const META_GRANT_OWNER: u8 = 8;
+pub const META_GRANT_DELEGATE: u8 = 9;
+pub const META_GRANT_CALLER: u8 = 10;
+pub const META_GRANT_READY_SLOT: u8 = 11;
+pub const META_GRANT_EXPIRY_TS: u8 = 12;
+pub const META_GRANT_RUNS_USED: u8 = 13;
+pub const META_GRANT_MAX_RUNS: u8 = 14;
 
 // Unified ReadKind (`0..=10`) and read sub_flags bits.
 pub const READ_BOOL: u8 = 0;
@@ -417,6 +432,10 @@ pub const GUARD_FLAG_ALLOW_SIGNER_WRITABLE: u8 = 1 << 1;
 pub const GUARD_FLAGS_MASK: u8 =
     GUARD_FLAG_REQUIRE_SORTED_UNIQUE | GUARD_FLAG_ALLOW_SIGNER_WRITABLE;
 
+// OP_DUTCH_BOUNTY flags.
+pub const DUTCH_FLAG_EXPLICIT_READY_SLOT: u8 = 1 << 0;
+pub const DUTCH_FLAGS_MASK: u8 = DUTCH_FLAG_EXPLICIT_READY_SLOT;
+
 // Word packing / unpacking helpers (`B4` and `R3`).
 #[inline(always)]
 pub const fn pack_b4(op: u8, f1: u8, f2: u8, f3: u8) -> u32 {
@@ -449,13 +468,13 @@ pub const fn unpack_r3(w: u32) -> (u8, u8, u8, u8, u8) {
     )
 }
 
-/// Base of the on-chain custom error codes for runtime failures (`6000..=6033`).
+/// Base of the on-chain custom error codes for runtime failures (`6000..=6051`).
 pub const RUNTIME_ERROR_BASE: u32 = 6_000;
-/// Base of the on-chain custom error codes reserved for verifier failures (`6100..=6137`).
+/// Base of the on-chain custom error codes reserved for verifier failures (`6100..=6138`).
 pub const VERIFIER_ERROR_BASE: u32 = 6_100;
 
-/// Runtime error names in exact code order (`6000..=6033`), matching `fixtures/runtime-error-names.txt`.
-pub const RUNTIME_ERROR_NAMES: [&str; 34] = [
+/// Runtime error names in exact code order (`6000..=6051`), matching `fixtures/runtime-error-names.txt`.
+pub const RUNTIME_ERROR_NAMES: [&str; 52] = [
     "InvalidInstructionData",
     "InvalidTemplateAccount",
     "InvalidTemplateProgram",
@@ -490,10 +509,28 @@ pub const RUNTIME_ERROR_NAMES: [&str; 34] = [
     "InvalidPostCondition",
     "PostConditionFailed",
     "AccountNotWritable",
+    "InvalidGrantAccount",
+    "InvalidGrantOwner",
+    "InvalidGrantDelegate",
+    "GrantRevoked",
+    "GrantExpired",
+    "GrantNotReady",
+    "GrantExhausted",
+    "GrantNotExpired",
+    "InvalidRentRecipient",
+    "BoundParamsHashMismatch",
+    "TemplateNotVaultEligible",
+    "GrantRequired",
+    "InvalidVaultAccount",
+    "SelfReentryForbidden",
+    "BoundParamsOutOfRange",
+    "GrantStateOutOfBounds",
+    "InvalidDutchBounty",
+    "GrantTemplateMismatch",
 ];
 
-/// Verifier error names in exact code order (`6100..=6137`), matching `fixtures/verifier-error-names.txt`.
-pub const VERIFIER_ERROR_NAMES: [&str; 38] = [
+/// Verifier error names in exact code order (`6100..=6138`), matching `fixtures/verifier-error-names.txt`.
+pub const VERIFIER_ERROR_NAMES: [&str; 39] = [
     "Truncated",
     "PayloadTooLarge",
     "InvalidMagic",
@@ -532,6 +569,7 @@ pub const VERIFIER_ERROR_NAMES: [&str; 38] = [
     "InvalidOutput",
     "InvalidIntrospection",
     "InvalidAccountGroup",
+    "VaultPolicyNotEligible",
 ];
 
 /// 48-byte `BVM2` program header with typed register bank counts, loop carry partitions, and
@@ -1235,7 +1273,7 @@ where
     <[T]>::ref_from_bytes(bytes).map_err(|_| TemplateError::SectionLengthMismatch)
 }
 
-/// All 38 verifier error variants (`6100..=6137`).
+/// All 39 verifier error variants (`6100..=6138`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TemplateError {
     Truncated,
@@ -1276,10 +1314,11 @@ pub enum TemplateError {
     InvalidOutput(usize),
     InvalidIntrospection(usize),
     InvalidAccountGroup(usize),
+    VaultPolicyNotEligible(u16),
 }
 
 impl TemplateError {
-    /// Stable on-chain custom error code (`6100..=6137`) and 16-bit context.
+    /// Stable on-chain custom error code (`6100..=6138`) and 16-bit context.
     pub fn code(&self) -> (u32, u16) {
         let clamp = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
         let (index, context) = match *self {
@@ -1321,6 +1360,7 @@ impl TemplateError {
             Self::InvalidOutput(index) => (35, clamp(index)),
             Self::InvalidIntrospection(index) => (36, clamp(index)),
             Self::InvalidAccountGroup(index) => (37, clamp(index)),
+            Self::VaultPolicyNotEligible(missing_mask) => (38, missing_mask),
         };
         (VERIFIER_ERROR_BASE + index, context)
     }
@@ -1461,8 +1501,9 @@ mod tests {
             TemplateError::InvalidOutput(18),
             TemplateError::InvalidIntrospection(19),
             TemplateError::InvalidAccountGroup(20),
+            TemplateError::VaultPolicyNotEligible(0x0800),
         ];
-        assert_eq!(variants.len(), 38);
+        assert_eq!(variants.len(), 39);
         for (idx, variant) in variants.iter().enumerate() {
             let (code, _) = variant.code();
             assert_eq!(code, VERIFIER_ERROR_BASE + idx as u32);
@@ -1470,10 +1511,17 @@ mod tests {
             let bare = name.split('(').next().unwrap();
             assert_eq!(VERIFIER_ERROR_NAMES[idx], bare);
         }
+        assert_eq!(
+            TemplateError::VaultPolicyNotEligible(0x085B).code(),
+            (VERIFIER_ERROR_BASE + 38, 0x085B)
+        );
         assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 33).unwrap().name, "AccountNotWritable");
-        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 34), None);
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 34).unwrap().name, "InvalidGrantAccount");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 51).unwrap().name, "GrantTemplateMismatch");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 52), None);
         assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 37).unwrap().name, "InvalidAccountGroup");
-        assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 38), None);
+        assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 38).unwrap().name, "VaultPolicyNotEligible");
+        assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 39), None);
     }
 
     #[test]

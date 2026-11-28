@@ -24,9 +24,9 @@ import { type AccountSpec, GraphBuilder } from '../graph/builder.js';
 import type { StudioGraph } from '../graph/types.js';
 import { ANCHOR_ACCOUNTS } from '../nl/registry.js';
 
-export type LibraryBadge = 'SAFE' | 'TRAILER' | 'INLINE' | 'RED FLAG';
-export type LibrarySection = 'Starter Examples' | 'Advanced DeFi' | 'Security Demo';
-export const LIBRARY_SECTIONS: readonly LibrarySection[] = ['Starter Examples', 'Advanced DeFi', 'Security Demo'];
+export type LibraryBadge = 'SAFE' | 'TRAILER' | 'INLINE' | 'VAULT' | 'RED FLAG';
+export type LibrarySection = 'Starter Examples' | 'Policy Vaults & Intents' | 'Advanced DeFi' | 'Security Demo';
+export const LIBRARY_SECTIONS: readonly LibrarySection[] = ['Starter Examples', 'Policy Vaults & Intents', 'Advanced DeFi', 'Security Demo'];
 
 export interface LibraryTemplate {
   id: string;
@@ -55,6 +55,8 @@ const tokenAccount = (description?: string): AccountSpec => ({
 const readonlyTokenAccount = (description?: string): AccountSpec => ({ ...tokenAccount(description), writable: false, strictReadonly: true, preset: 'tokenAccountRo' });
 const signer = (description?: string, writable = false): AccountSpec =>
   writable ? { signer: true, writable: true, description, preset: 'signerWritable' } : { signer: true, strictReadonly: true, description, preset: 'signer' };
+const vaultSigner = (description?: string, writable = false): AccountSpec =>
+  writable ? { vaultSigner: true, writable: true, description, preset: 'vaultSignerWritable' } : { vaultSigner: true, strictReadonly: true, description, preset: 'vaultSigner' };
 
 /** System Program `Transfer` tag (`u32` LE `2`). */
 export const SYSTEM_TRANSFER_TAG = Uint8Array.of(2, 0, 0, 0);
@@ -303,6 +305,205 @@ function squadsGuardedSwap(): StudioGraph {
   b.postCondition({ kind: 'tokenMaxDebit', account: 'sourceAta', amount: '25000000000', note: 'At most 25,000 USDC leaves the treasury' });
   b.postCondition({ kind: 'tokenMinDelta', account: 'destinationAta', amount: '1', note: 'The destination must be credited' });
   b.postCondition({ kind: 'tokenAuthorityUnchanged', account: 'sourceAta', note: 'Owner, delegate and close authority locked' });
+  return b.build();
+}
+
+// --- Policy Vault 1. AI Agent Payment Vault (Phase 2) ----------------------------------------------------
+
+function vaultAiPaymentAgent(): StudioGraph {
+  const b = new GraphBuilder({
+    id: 'vault-ai-payment-agent',
+    name: 'AI Agent Payment Vault',
+    description: 'PolicyVault PDA lets a delegated AI agent pay up to `perTxCap` per run and `dailyCap` per 24 h via System Program, tracking rolling daily spend branchlessly in 16 B `grant.state`.',
+    immutable: true,
+    emitEvent: true,
+  });
+  b.fixed('systemProgram', program(SYSTEM_PROGRAM_ADDRESS));
+  b.fixed('vault', vaultSigner('PolicyVault PDA (owned by owner)', true));
+  b.fixed('recipient', { writable: true, description: 'Receives SOL from the vault' });
+  b.input('amount', 'u64', { description: 'Lamports to transfer in this run' });
+
+  const amount = b.load('amount', 'amount');
+  b.require(b.cmpK('gt', amount, 0, undefined, 'amount > 0'), 'Transfer amount positive');
+  const perTxCap = b.readBound(0, 'u64', 'perTxCap', { fieldLabel: 'bound.perTxCap' });
+  b.require(b.cmp('lte', amount, perTxCap, 'amount ≤ perTxCap'), 'Within per-tx cap');
+
+  const now = b.value('clock', { clockField: 'unixTimestamp' }, {}, 'now');
+  const windowStart = b.readGrantStateSnap(0, 'i64', 'windowStart', { fieldLabel: 'grant.windowStart' });
+  const spent = b.readGrantStateSnap(8, 'u64', 'spentInWindow', { fieldLabel: 'grant.spentInWindow' });
+  const elapsed = b.math('sub', now, windowStart, 'window age');
+  const windowExpired = b.let('windowExpired', b.cmpK('gte', elapsed, 86_400, '24 h', 'age ≥ 24 h'), 'Check 24 h window');
+  const nextWindowStart = b.let('nextWindowStart', b.select(windowExpired, now, windowStart, 'roll window'), 'Roll windowStart');
+  const resetZero = b.c('u64', 0, 'Reset Daily Spend', '0 lamports');
+  const effectiveSpent = b.select(windowExpired, resetZero, spent, 'effectiveSpent');
+  const newSpent = b.let('newSpent', b.math('add', effectiveSpent, amount, 'spent + amount'), 'Compute newSpent');
+  const dailyCap = b.readBound(8, 'u64', 'dailyCap', { fieldLabel: 'bound.dailyCap' });
+  b.require(b.cmp('lte', newSpent, dailyCap, 'newSpent ≤ dailyCap'), 'Within 24 h daily cap');
+
+  b.writeGrantState(0, 'i64', nextWindowStart, 'Save windowStart', { fieldLabel: 'grant.windowStart' });
+  b.writeGrantState(8, 'u64', newSpent, 'Save spentInWindow', { fieldLabel: 'grant.spentInWindow' });
+  b.invokeVault({
+    program: 'systemProgram',
+    instruction: 'transfer',
+    accounts: [
+      { account: 'vault', vaultSigner: true, writable: true },
+      { account: 'recipient', writable: true },
+    ],
+    data: [{ lit: SYSTEM_TRANSFER_TAG, label: 'Transfer (2)' }, { enc: 'u64', value: amount, label: 'lamports' }],
+    label: 'Vault · System transfer',
+  });
+  return b.build();
+}
+
+// --- Policy Vault 2. Deferred Squads Swap ("Sign Monday, Swap Wednesday") ---------------------------------
+
+function vaultDeferredSquadsSwap(): StudioGraph {
+  const b = new GraphBuilder({
+    id: 'vault-deferred-squads-swap',
+    name: 'Deferred Squads Swap',
+    description: 'Sign Monday, swap Wednesday: a single-use `PUBLIC` + `AUTO_CLOSE_ON_EXHAUST` Grant lets any keeper execute a DAO-bound Jupiter v6 swap from the PolicyVault once `ready_slot` arrives, gated by a fresh bound Pyth price and a strict vault-drain guard.',
+    immutable: true,
+  });
+  b.fixed('vault', vaultSigner('PolicyVault PDA (owned by Squads v4 multisig)'));
+  b.fixed('jupiter', program(JUPITER_V6_PROGRAM_ADDRESS));
+  b.fixed('tokenProgram', program(TOKEN_PROGRAM_ADDRESS));
+  b.fixed('sourceAta', tokenAccount('Vault token account debited by the swap'));
+  b.fixed('daoDestAta', tokenAccount('DAO destination ATA (bound in grant)'));
+  b.fixed('priceUpdate', { strictReadonly: true, ownerA: PYTH_RECEIVER_PROGRAM_ADDRESS, minDataLen: 134, discHex: hexEncode(ANCHOR_ACCOUNTS.PriceUpdateV2), preset: 'pythPriceUpdate', description: 'Pyth PriceUpdateV2 oracle' });
+  b.input('routeArgs', 'bytes', { maxLen: JUPITER_ROUTE_MAX_ARGS, description: 'Jupiter `route` args (after discriminator)' });
+  b.group('routeAccounts', 'Remaining accounts of the Jupiter route');
+
+  const boundInAmount = b.readBound(0, 'u64', 'inAmount', { fieldLabel: 'bound.inAmount' });
+  const boundMinBps = b.readBound(8, 'u64', 'minBps', { fieldLabel: 'bound.minBps' });
+  const boundFeedId = b.readBound(16, 'pubkey', 'pythFeedId', { fieldLabel: 'bound.pythFeedId' });
+  const boundDaoDest = b.readBound(48, 'pubkey', 'daoDestAta', { fieldLabel: 'bound.daoDestAta' });
+
+  b.require(b.cmp('eq', b.meta('daoDestAta', 'key', 'daoDestAta'), boundDaoDest, 'dest = bound daoDestAta'), 'Destination matches bound DAO ATA');
+  b.require(b.cmp('eq', b.read('sourceAta', 32, 'pubkey', 'source owner', { fieldLabel: 'TokenAccount.owner' }), b.meta('vault', 'key', 'vault'), 'source owner = vault'), 'Vault owns source ATA');
+
+  const lvl = b.read('priceUpdate', 40, 'u8', 'verificationLevel', { fieldLabel: 'PriceUpdateV2.verificationLevel' });
+  b.require(b.cmpK('eq', lvl, 1, 'Full', 'level = Full'), 'Pyth price fully verified');
+  const feed = b.read('priceUpdate', 41, 'pubkey', 'feedId', { fieldLabel: 'PriceUpdateV2.feedId' });
+  b.require(b.cmp('eq', feed, boundFeedId, 'feedId = bound feed'), 'Pyth feed matches bound feed');
+  const now = b.value('clock', { clockField: 'unixTimestamp' }, {}, 'now');
+  const publish = b.read('priceUpdate', 93, 'i64', 'publishTime', { fieldLabel: 'PriceUpdateV2.publishTime' });
+  b.require(b.cmpK('lte', b.math('sub', now, publish, 'oracle age'), 60, '60 sec', 'age ≤ 60 sec'), 'Oracle price ≤ 60 s old');
+  const price = b.read('priceUpdate', 73, 'i64', 'price', { fieldLabel: 'PriceUpdateV2.price' });
+  b.require(b.cmpK('gt', price, 0, undefined, 'price > 0'), 'Oracle price positive');
+
+  const routeArgs = b.load('routeArgs', 'routeArgs');
+  const routeLen = b.value('bytesLen', {}, { bytes: routeArgs }, 'routeLen');
+  b.require(b.cmpK('gte', routeLen, 23, '23 B', 'routeLen ≥ 23 B'), 'Route args well-formed');
+  const fee = b.value('readBytes', { readType: 'u8', fieldLabel: 'route.platformFeeBps' }, { bytes: routeArgs, offset: b.mathK('sub', routeLen, 1, undefined, 'routeLen − 1') }, 'platformFeeBps');
+  b.require(b.cmpK('eq', fee, 0, '0 bps', 'fee = 0 bps'), 'Zero platform fee');
+  const routeIn = b.value('readBytes', { readType: 'u64', fieldLabel: 'route.inAmount' }, { bytes: routeArgs, offset: b.mathK('sub', routeLen, 19, undefined, 'routeLen − 19') }, 'route.inAmount');
+  b.require(b.cmp('eq', routeIn, boundInAmount, 'inAmount = bound'), 'Swap exact bound amount');
+
+  b.guard('routeAccounts', 'vault', ['sourceAta', 'daoDestAta'], 'Strict vault group guard', { allowSignerWritable: false });
+  const destBefore = b.readSnap('daoDestAta', 64, 'u64', 'dest before', { fieldLabel: 'TokenAccount.amount' });
+  b.invokeVault({
+    program: 'jupiter',
+    instruction: 'route',
+    accounts: [
+      { account: 'tokenProgram' },
+      { account: 'vault', vaultSigner: true },
+      { account: 'sourceAta', writable: true },
+      { account: 'daoDestAta', writable: true },
+    ],
+    group: 'routeAccounts',
+    data: [{ lit: anchorDiscriminator('route'), label: 'route discriminator' }, { enc: 'bytes', value: routeArgs, label: 'routeArgs' }],
+    label: 'Vault · Jupiter v6 route',
+  });
+
+  const destAfter = b.readSnap('daoDestAta', 64, 'u64', 'dest after', { fieldLabel: 'TokenAccount.amount' });
+  const received = b.math('signedDelta', destAfter, destBefore, 'received Δ', { deltaTarget: 'i64' });
+  const priceU64 = b.math('cast', price, undefined, 'price (u64)', { castTo: 'u64' });
+  const pythScale = b.c('u64', 100_000_000, 'Pyth 1e8 Scale', '1e8');
+  const fairOut = b.math('mulDiv', boundInAmount, priceU64, 'fair value', { rounding: 'down' }, pythScale);
+  const bpsScale = b.c('u64', 10_000, 'Basis Points Scale', '10,000 bps');
+  const minFairOut = b.math('mulDiv', fairOut, boundMinBps, 'min fair out', { rounding: 'down' }, bpsScale);
+  b.require(b.cmp('gte', received, b.math('cast', minFairOut, undefined, 'min out (i64)', { castTo: 'i64' }), 'received ≥ oracle floor'), 'Fill beat oracle floor');
+
+  b.postCondition({ kind: 'tokenMaxDebit', account: 'sourceAta', amount: '25000000000', note: 'At most 25,000 USDC leaves the PolicyVault' });
+  b.postCondition({ kind: 'tokenMinDelta', account: 'daoDestAta', amount: '1', note: 'DAO destination ATA must be credited' });
+  b.postCondition({ kind: 'tokenAuthorityUnchanged', account: 'sourceAta', note: 'Vault token authorities stay locked' });
+  return b.build();
+}
+
+// --- Policy Vault 3. Permissionless Pyth Stop-Loss Intent (OP_DUTCH_BOUNTY) ------------------------------
+
+function vaultPythStopLossIntent(): StudioGraph {
+  const b = new GraphBuilder({
+    id: 'vault-pyth-stop-loss-intent',
+    name: 'Permissionless Pyth Stop-Loss Intent',
+    description: 'A `PUBLIC` Grant activates once a fresh Pyth `PriceUpdateV2` price drops to `≤ triggerPrice`: any solver settles atomic DvP with the PolicyVault and earns a linear `OP_DUTCH_BOUNTY` SOL payout.',
+    immutable: true,
+    emitEvent: true,
+  });
+  b.fixed('systemProgram', program(SYSTEM_PROGRAM_ADDRESS));
+  b.fixed('tokenProgram', program(TOKEN_PROGRAM_ADDRESS));
+  b.fixed('priceUpdate', { strictReadonly: true, ownerA: PYTH_RECEIVER_PROGRAM_ADDRESS, minDataLen: 134, discHex: hexEncode(ANCHOR_ACCOUNTS.PriceUpdateV2), preset: 'pythPriceUpdate', description: 'Pyth PriceUpdateV2 oracle' });
+  b.fixed('vault', vaultSigner('PolicyVault PDA', true));
+  b.fixed('vaultSourceAta', tokenAccount('Vault asset sold when stop-loss triggers'));
+  b.fixed('vaultDestAta', tokenAccount('Vault output ATA credited by solver'));
+  b.fixed('solver', signer('Permissionless solver (claims Dutch bounty)', true));
+  b.fixed('solverSourceAta', tokenAccount('Solver delivers output tokens'));
+  b.fixed('solverDestAta', tokenAccount('Solver receives sold tokens'));
+
+  b.require(b.cmp('eq', b.meta('solver', 'key', 'solver'), b.grantMeta('caller', 'grant.caller'), 'solver = grant.caller'), 'Solver is active RunAsGrant caller');
+
+  const boundFeedId = b.readBound(0, 'pubkey', 'pythFeedId', { fieldLabel: 'bound.pythFeedId' });
+  const triggerPrice = b.readBound(32, 'i64', 'triggerPrice', { fieldLabel: 'bound.triggerPrice' });
+  const sellAmount = b.readBound(40, 'u64', 'sellAmount', { fieldLabel: 'bound.sellAmount' });
+  const minOutput = b.readBound(48, 'u64', 'minOutput', { fieldLabel: 'bound.minOutput' });
+  const minBounty = b.readBound(56, 'u64', 'minBounty', { fieldLabel: 'bound.minBounty' });
+  const maxBounty = b.readBound(64, 'u64', 'maxBounty', { fieldLabel: 'bound.maxBounty' });
+  const bountyDuration = b.readBound(72, 'u64', 'bountyDurationSlots', { fieldLabel: 'bound.bountyDurationSlots' });
+
+  const lvl = b.read('priceUpdate', 40, 'u8', 'verificationLevel', { fieldLabel: 'PriceUpdateV2.verificationLevel' });
+  b.require(b.cmpK('eq', lvl, 1, 'Full', 'level = Full'), 'Pyth price fully verified');
+  const feed = b.read('priceUpdate', 41, 'pubkey', 'feedId', { fieldLabel: 'PriceUpdateV2.feedId' });
+  b.require(b.cmp('eq', feed, boundFeedId, 'feedId = bound feed'), 'Pyth feed matches bound feed');
+  const now = b.value('clock', { clockField: 'unixTimestamp' }, {}, 'now');
+  const publish = b.read('priceUpdate', 93, 'i64', 'publishTime', { fieldLabel: 'PriceUpdateV2.publishTime' });
+  b.require(b.cmpK('lte', b.math('sub', now, publish, 'oracle age'), 60, '60 sec', 'age ≤ 60 sec'), 'Oracle price ≤ 60 s old');
+  const price = b.read('priceUpdate', 73, 'i64', 'price', { fieldLabel: 'PriceUpdateV2.price' });
+  b.require(b.cmpK('gt', price, 0, undefined, 'price > 0'), 'Oracle price positive');
+  b.require(b.cmp('lte', price, triggerPrice, 'price ≤ triggerPrice'), 'Stop-loss triggered');
+
+  const vaultKey = b.meta('vault', 'key', 'vault');
+  b.require(b.cmp('eq', b.read('vaultSourceAta', 32, 'pubkey', 'source owner', { fieldLabel: 'TokenAccount.owner' }), vaultKey, 'source owner = vault'), 'Vault owns source ATA');
+  b.require(b.cmp('eq', b.read('vaultDestAta', 32, 'pubkey', 'dest owner', { fieldLabel: 'TokenAccount.owner' }), vaultKey, 'dest owner = vault'), 'Vault owns destination ATA');
+
+  const destBefore = b.readSnap('vaultDestAta', 64, 'u64', 'dest before', { fieldLabel: 'TokenAccount.amount' });
+  splTransfer(b, 'solverSourceAta', 'vaultDestAta', 'solver', minOutput, 'Solver delivers output');
+  b.invokeVault({
+    program: 'tokenProgram',
+    instruction: 'transfer',
+    accounts: [
+      { account: 'vaultSourceAta', writable: true },
+      { account: 'solverDestAta', writable: true },
+      { account: 'vault', vaultSigner: true },
+    ],
+    data: [{ lit: Uint8Array.of(3), label: 'Transfer (3)' }, { enc: 'u64', value: sellAmount, label: 'sellAmount' }],
+    label: 'Vault · release sold tokens',
+  });
+
+  const destAfter = b.readSnap('vaultDestAta', 64, 'u64', 'dest after', { fieldLabel: 'TokenAccount.amount' });
+  const received = b.math('signedDelta', destAfter, destBefore, 'received Δ', { deltaTarget: 'i64' });
+  b.require(b.cmp('gte', received, b.math('cast', minOutput, undefined, 'minOutput (i64)', { castTo: 'i64' }), 'received ≥ minOutput'), 'Vault received min output');
+
+  const bounty = b.dutchBounty(minBounty, maxBounty, bountyDuration, 'solver bounty');
+  b.invokeVault({
+    program: 'systemProgram',
+    instruction: 'transfer',
+    accounts: [
+      { account: 'vault', vaultSigner: true, writable: true },
+      { account: 'solver', writable: true },
+    ],
+    data: [{ lit: SYSTEM_TRANSFER_TAG, label: 'Transfer (2)' }, { enc: 'u64', value: bounty, label: 'bounty' }],
+    label: 'Vault · pay Dutch bounty',
+  });
   return b.build();
 }
 
@@ -700,6 +901,9 @@ export const TEMPLATE_LIBRARY: readonly LibraryTemplate[] = [
   { id: 'starter-batch-payout', title: 'Pay Multiple Wallets (Batch)', badge: 'SAFE', section: 'Starter Examples', protocols: ['System Program'], summary: 'FOREACH row: send that row’s amount.', build: starterBatchPayout },
   { id: 'merkle-allowlist-inline', title: 'Zero-Rent Merkle Allowlist', badge: 'INLINE', section: 'Starter Examples', protocols: ['System Program'], summary: 'Merkle proof gate on a SOL transfer; fits RunInline.', build: merkleAllowlistInline },
   { id: 'squads-guarded-swap', title: 'Squads Guarded Swap Envelope', badge: 'TRAILER', section: 'Starter Examples', protocols: ['Squads v4', 'Jupiter v6', 'Lighthouse'], summary: 'Immutable RunChecked swap with a 3-rule trailer.', build: squadsGuardedSwap },
+  { id: 'vault-ai-payment-agent', title: 'AI Agent Payment Vault', badge: 'VAULT', section: 'Policy Vaults & Intents', protocols: ['PolicyVault', 'Grant', 'System Program'], summary: 'Per-tx & branchless 24 h daily SOL caps tracked in grant.state.', build: vaultAiPaymentAgent },
+  { id: 'vault-deferred-squads-swap', title: 'Deferred Squads Swap', badge: 'VAULT', section: 'Policy Vaults & Intents', protocols: ['PolicyVault', 'Squads v4', 'Jupiter v6', 'Pyth'], summary: 'Sign Monday, swap Wednesday: keeper-executed DAO swap.', build: vaultDeferredSquadsSwap },
+  { id: 'vault-pyth-stop-loss-intent', title: 'Permissionless Pyth Stop-Loss Intent', badge: 'VAULT', section: 'Policy Vaults & Intents', protocols: ['PolicyVault', 'Pyth', 'Dutch Bounty'], summary: 'Pyth-triggered DvP stop-loss with linear Dutch solver bounty.', build: vaultPythStopLossIntent },
   { id: 'jupiter-oracle-swap', title: 'Jupiter Oracle-Checked Swap', badge: 'SAFE', section: 'Advanced DeFi', protocols: ['Jupiter v6', 'Pyth'], summary: 'Pyth-gated Jupiter route with a fee cap.', build: jupiterOracleSwap },
   { id: 'jupiter-kamino-deposit', title: 'Jupiter → Kamino Exact-Output Deposit', badge: 'SAFE', section: 'Advanced DeFi', protocols: ['Jupiter v6', 'Kamino'], summary: 'Swap, measure what arrived, deposit exactly that.', build: jupiterKaminoDeposit },
   { id: 'orca-compound-fees', title: 'Orca Compound Fees', badge: 'SAFE', section: 'Advanced DeFi', protocols: ['Orca Whirlpools'], summary: 'Collect fees; compound when there is liquidity.', build: orcaCompoundFees },

@@ -11,9 +11,10 @@ use std::{
 use ballista_common::{
     instruction::BallistaInstruction,
     template::{
-        decode_ballista_error, disassemble, encode_error, CapabilityManifest, PostConditionTrailer,
-        ProgramView, TemplateAccount, TemplateAccountHeader, TemplateError,
-        BALLISTA_PROGRAM_ADDRESS, CAP_IMMUTABLE, MAX_TEMPLATE_PAYLOAD_LEN, TEMPLATE_FLAG_IMMUTABLE,
+        decode_ballista_error, disassemble, encode_error, CapabilityManifest, GrantAccount,
+        PostConditionTrailer, ProgramView, TemplateAccount, TemplateAccountHeader, TemplateError,
+        BALLISTA_PROGRAM_ADDRESS, CAP_IMMUTABLE, CAP_VAULT_ELIGIBLE,
+        CAP_VAULT_ELIGIBLE_REQUIREMENTS, MAX_TEMPLATE_PAYLOAD_LEN, TEMPLATE_FLAG_IMMUTABLE,
         VERIFIER_ERROR_BASE, VERIFIER_ERROR_NAMES,
     },
 };
@@ -132,7 +133,10 @@ pub fn parse(data: &[u8]) {
     }
     let _ = TemplateAccount::finalized_program_unchecked(data);
 
-    // Same bytes as Ballista instruction data (`0..=8`).
+    // Same bytes as a v1 grant account.
+    let _ = GrantAccount::parse(data);
+
+    // Same bytes as Ballista instruction data (`0..=13`).
     let _ = BallistaInstruction::parse(data);
 
     // Same bytes as a Lighthouse v2 post-condition trailer.
@@ -142,24 +146,29 @@ pub fn parse(data: &[u8]) {
     let _ = PostConditionTrailer::parse_for_accounts(data, 64);
 }
 
-/// `verify` target: verifies `data` directly (`CreateTemplate` / `RunInline`) and via staged v3
-/// `TemplateAccountHeader` (`BeginTemplate` -> `FinalizeTemplate`), ensuring determinism,
-/// `CapabilityManifest` consistency, fast-path run readability, clean disassembly, and exact
-/// verifier error code decoding.
-pub fn verify(data: &[u8]) -> Option<CapabilityManifest> {
+/// Verifies `data` under explicit `template_flags` (`0` or `TEMPLATE_FLAG_IMMUTABLE`), checking
+/// determinism, staged v3 upload/finalize parity, `CapabilityManifest` bounds, `CAP_VAULT_ELIGIBLE`
+/// transitions, disassembly, and exact verifier error code decoding.
+pub fn verify_with_flags(data: &[u8], template_flags: u8) -> Option<CapabilityManifest> {
     let direct = ProgramView::parse(data)
-        .and_then(|program| program.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None));
+        .and_then(|program| program.verify(&BALLISTA_PROGRAM_ADDRESS, template_flags, None));
     assert_eq!(
         ProgramView::parse(data)
-            .and_then(|program| program.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None)),
+            .and_then(|program| program.verify(&BALLISTA_PROGRAM_ADDRESS, template_flags, None)),
         direct,
         "verification is deterministic"
     );
 
     if (1..=MAX_TEMPLATE_PAYLOAD_LEN).contains(&data.len()) {
-        let mut header =
-            TemplateAccountHeader::new_uploading([7; 32], 1, 254, 0, data.len(), [9; 32])
-                .expect("a payload within the limit gets an account header");
+        let mut header = TemplateAccountHeader::new_uploading(
+            [7; 32],
+            1,
+            254,
+            template_flags,
+            data.len(),
+            [9; 32],
+        )
+        .expect("a payload within the limit gets an account header");
         header.set_written_len(data.len()).expect("every byte written");
         let mut account = header.as_bytes().to_vec();
         account.extend_from_slice(data);
@@ -168,8 +177,9 @@ pub fn verify(data: &[u8]) -> Option<CapabilityManifest> {
             assert!(!stored.header().is_finalized());
             assert_eq!(stored.header().written_len(), stored.header().payload_len());
             assert!(TemplateAccount::finalized_program_unchecked(&account).is_none());
-            ProgramView::parse(stored.payload())
-                .and_then(|program| program.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None))
+            ProgramView::parse(stored.payload()).and_then(|program| {
+                program.verify(&BALLISTA_PROGRAM_ADDRESS, template_flags, None)
+            })
         };
         assert_eq!(staged, direct, "create and finalize reach the same verdict");
 
@@ -195,16 +205,31 @@ pub fn verify(data: &[u8]) -> Option<CapabilityManifest> {
             assert!(manifest.max_expanded_cpis as usize <= checker::limit::EXPANDED_CPIS);
             assert!(manifest.max_cpi_accounts as usize <= checker::limit::CPI_ACCOUNTS);
             assert!(manifest.max_cpi_data_len() as usize <= checker::limit::CPI_DATA);
-            assert_eq!(manifest.cap_flags() & CAP_IMMUTABLE, 0);
 
-            // Verifying with `TEMPLATE_FLAG_IMMUTABLE` flips only `CAP_IMMUTABLE`.
-            let imm = view
-                .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
-                .expect("immutable verification agrees");
-            assert_eq!(imm.cap_flags(), manifest.cap_flags() | CAP_IMMUTABLE);
-            assert_eq!(imm.worst_case_vm_cu(), manifest.worst_case_vm_cu());
-            assert_eq!(imm.max_expanded_cpis, manifest.max_expanded_cpis);
-            assert_eq!(imm.callee_set_hash, manifest.callee_set_hash);
+            if template_flags == 0 {
+                assert_eq!(manifest.cap_flags() & (CAP_IMMUTABLE | CAP_VAULT_ELIGIBLE), 0);
+
+                // Verifying with `TEMPLATE_FLAG_IMMUTABLE` flips `CAP_IMMUTABLE` (and
+                // `CAP_VAULT_ELIGIBLE` iff all 6 requirements are now satisfied).
+                let imm = view
+                    .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+                    .expect("immutable verification agrees");
+                let mut expected_imm = manifest.cap_flags() | CAP_IMMUTABLE;
+                if (expected_imm & CAP_VAULT_ELIGIBLE_REQUIREMENTS)
+                    == CAP_VAULT_ELIGIBLE_REQUIREMENTS
+                {
+                    expected_imm |= CAP_VAULT_ELIGIBLE;
+                }
+                assert_eq!(imm.cap_flags(), expected_imm);
+                assert_eq!(imm.worst_case_vm_cu(), manifest.worst_case_vm_cu());
+                assert_eq!(imm.max_expanded_cpis, manifest.max_expanded_cpis);
+                assert_eq!(imm.callee_set_hash, manifest.callee_set_hash);
+            } else if template_flags & TEMPLATE_FLAG_IMMUTABLE != 0 {
+                assert_ne!(manifest.cap_flags() & CAP_IMMUTABLE, 0);
+                let eligible = (manifest.cap_flags() & CAP_VAULT_ELIGIBLE_REQUIREMENTS)
+                    == CAP_VAULT_ELIGIBLE_REQUIREMENTS;
+                assert_eq!((manifest.cap_flags() & CAP_VAULT_ELIGIBLE) != 0, eligible);
+            }
 
             // Disassembler must never panic on any verified program.
             let text = disassemble(&view, Some(&manifest));
@@ -227,6 +252,22 @@ pub fn verify(data: &[u8]) -> Option<CapabilityManifest> {
             None
         }
     }
+}
+
+/// `verify` target: verifies `data` with `template_flags = 0`, and if rejected by the Strict
+/// Vault Gate (`VaultPolicyNotEligible`), also checks `TEMPLATE_FLAG_IMMUTABLE` so Phase 2
+/// policy-vault templates are fully exercised.
+pub fn verify(data: &[u8]) -> Option<CapabilityManifest> {
+    if let Some(manifest) = verify_with_flags(data, 0) {
+        return Some(manifest);
+    }
+    if matches!(
+        ProgramView::parse(data).and_then(|p| p.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None)),
+        Err(TemplateError::VaultPolicyNotEligible(_))
+    ) {
+        return verify_with_flags(data, TEMPLATE_FLAG_IMMUTABLE);
+    }
+    None
 }
 
 fn count_ceiling(found: &ceiling::Ceiling) {
@@ -261,10 +302,11 @@ pub fn negative(data: &[u8], choice: usize) {
     }
 }
 
-/// `differential` target: whatever `verify` accepts must pass the CPI ceiling pass (always fatal)
-/// and the independent reference checker, matching `CapabilityManifest` bit for bit.
-pub fn differential(data: &[u8]) -> Option<checker::Violation> {
-    let manifest = verify(data)?;
+/// Differential check under explicit `template_flags`: whatever `verify` accepts must pass the
+/// CPI ceiling pass and the independent reference checker, matching `CapabilityManifest` bit for
+/// bit.
+pub fn differential_with_flags(data: &[u8], template_flags: u8) -> Option<checker::Violation> {
+    let manifest = verify_with_flags(data, template_flags)?;
     let model = Program::decode(data).expect("a verified payload fits the model");
     match ceiling::check(&model) {
         Ok(found) => {
@@ -278,7 +320,7 @@ pub fn differential(data: &[u8]) -> Option<checker::Violation> {
             panic!("verify accepted a program whose CPIs break the ceiling: {violation}")
         }
     }
-    match checker::check(&model, data.len(), &BALLISTA_PROGRAM_ADDRESS, 0) {
+    match checker::check(&model, data.len(), &BALLISTA_PROGRAM_ADDRESS, template_flags) {
         Ok(report) => {
             assert_eq!(
                 report.worst_case_cpis, manifest.max_expanded_cpis as usize,
@@ -336,4 +378,23 @@ pub fn differential(data: &[u8]) -> Option<checker::Violation> {
             Some(violation)
         }
     }
+}
+
+/// `differential` target: whatever `verify` accepts (under `flags = 0`, or under
+/// `TEMPLATE_FLAG_IMMUTABLE` for Phase 2 vault-feature templates) must pass the CPI ceiling pass
+/// (always fatal) and the independent reference checker, matching `CapabilityManifest` bit for bit.
+pub fn differential(data: &[u8]) -> Option<checker::Violation> {
+    let manifest = verify(data)?;
+    let template_flags = if manifest.cap_flags() & CAP_IMMUTABLE != 0 {
+        TEMPLATE_FLAG_IMMUTABLE
+    } else {
+        0
+    };
+    if template_flags == TEMPLATE_FLAG_IMMUTABLE {
+        let model = Program::decode(data).expect("a verified payload fits the model");
+        let err = checker::check(&model, data.len(), &BALLISTA_PROGRAM_ADDRESS, 0)
+            .expect_err("checker must enforce Strict Vault Gate when mutable");
+        assert_eq!(err.rule, "vault.policy-not-eligible");
+    }
+    differential_with_flags(data, template_flags)
 }

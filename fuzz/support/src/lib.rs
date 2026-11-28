@@ -2,9 +2,10 @@
 //!
 //! - [`model`]: an owned `BVM2` payload model, decoded strictly by byte offset.
 //! - [`ceiling`]: the CPI privilege-ceiling & worst-case CPI expansion pass, checked on its own.
-//! - [`checker`]: an independent reference checker for all 37 `BVM2` opcodes, 4 typed register
-//!   banks, `carry_limit_*`, `IF`/`ELSE`, complete 5-table reference coverage, static WC-CU, and
-//!   `CapabilityManifest`.
+//! - [`checker`]: an independent reference checker for all 42 `BVM2` opcodes (including Phase 2
+//!   `PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY` extensions), 4 typed register banks,
+//!   `carry_limit_*`, `IF`/`ELSE`, complete 5-table reference coverage, clock-taint laundering
+//!   guard, Strict Vault Gate, static WC-CU, and `CapabilityManifest`.
 //! - [`harness`]: the properties each fuzz target asserts.
 //! - [`gen`] and [`mutate`]: structure-aware `BVM2` program generation and mutation.
 //! - [`negative`]: single-rule breaks on accepted programs, which `verify` must reject with the

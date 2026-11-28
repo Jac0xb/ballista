@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 
 import { decodeBase58 } from './base58.js';
+import { computeDutchBounty, encodeBoundParams, hashBoundParams } from './grant.js';
 import {
   data,
   expression,
@@ -12,6 +13,7 @@ import {
   type ReadType,
   type Step,
 } from './schema.js';
+import { MAX_GRANT_STATE_LENGTH } from './wire.js';
 
 /** `11111111111111111111111111111111` */
 export const SYSTEM_PROGRAM_ADDRESS_BYTES = new Uint8Array(32);
@@ -508,6 +510,123 @@ export function merkleAllowlist(input: {
   );
 }
 
+/** Vault-signed System::Transfer via `OP_INVOKE_VAULT_SIGNED` (`from` must declare `vaultSigner: true, writable: true`). */
+export function vaultSystemTransfer(input: {
+  systemProgram: AccountReference;
+  from: AccountReference;
+  to: AccountReference;
+  lamports: Expression;
+  when?: Expression;
+  label?: string;
+}): Step {
+  return step.invokeVaultSigned({
+    program: input.systemProgram,
+    programAddress: SYSTEM_PROGRAM_ADDRESS_BYTES,
+    accounts: [
+      { account: input.from, vaultSigner: true, writable: true, dynamicWritable: false },
+      { account: input.to, signer: false, writable: true, dynamicWritable: false },
+    ],
+    data: [data.literal(Uint8Array.of(2, 0, 0, 0)), data.encode('u64', input.lamports)],
+    ...(input.when ? { when: input.when } : {}),
+    ...(input.label ? { label: input.label } : {}),
+  });
+}
+
+/** Vault-signed SPL Token Transfer via `OP_INVOKE_VAULT_SIGNED` (`authority` must declare `vaultSigner: true`). */
+export function vaultTokenTransfer(input: {
+  tokenProgram: AccountReference;
+  source: AccountReference;
+  destination: AccountReference;
+  authority: AccountReference;
+  amount: Expression;
+  when?: Expression;
+  label?: string;
+}): Step {
+  return step.invokeVaultSigned({
+    program: input.tokenProgram,
+    programAddress: TOKEN_PROGRAM_ADDRESS_BYTES,
+    accounts: [
+      { account: input.source, signer: false, writable: true, dynamicWritable: false },
+      { account: input.destination, signer: false, writable: true, dynamicWritable: false },
+      { account: input.authority, vaultSigner: true, writable: false, dynamicWritable: false },
+    ],
+    data: [data.literal(Uint8Array.of(3)), data.encode('u64', input.amount)],
+    ...(input.when ? { when: input.when } : {}),
+    ...(input.label ? { label: input.label } : {}),
+  });
+}
+
+/**
+ * Branchless rolling-window spend limit stored in 16 bytes of `grant.state`:
+ * `[window_start_ts: i64 (off..off+8), spent_in_window: u64 (off+8..off+16)]`.
+ *
+ * Uses `OP_CLOCK(UNIX_TIMESTAMP)` + `OP_SELECT` + `OP_REQUIRE` + `OP_READ/WRITE_GRANT_STATE`
+ * with zero clock-tainted control flow (`CAP_NO_CLOCK_BRANCH` & `CAP_VAULT_ELIGIBLE` preserved).
+ */
+export function grantDailyLimit(input: {
+  spendAmount: Expression;
+  dailyLimit: Expression;
+  /** Rolling window length in seconds (default `86_400n` = 24 hours). */
+  windowSeconds?: bigint | number | Expression;
+  /** Byte offset in `grant.state` for the 16-byte `(windowStart: i64, spent: u64)` record (default `0`). */
+  stateOffset?: number;
+  /** Variable and step-label prefix (default `'dailyLimit'`). */
+  name?: string;
+}): Step[] {
+  const offset = input.stateOffset ?? 0;
+  if (!Number.isInteger(offset) || offset < 0 || offset + 16 > MAX_GRANT_STATE_LENGTH) {
+    throw new RangeError(`grantDailyLimit stateOffset ${offset} must leave 16 bytes within ${MAX_GRANT_STATE_LENGTH}`);
+  }
+  const prefix = input.name ?? 'dailyLimit';
+  const windowExpr: Expression =
+    input.windowSeconds === undefined
+      ? expression.i64(86_400n)
+      : typeof input.windowSeconds === 'bigint' || typeof input.windowSeconds === 'number'
+        ? expression.i64(input.windowSeconds)
+        : input.windowSeconds;
+
+  const nowVar = `${prefix}Now`;
+  const startVar = `${prefix}WindowStart`;
+  const spentVar = `${prefix}Spent`;
+  const newWindowVar = `${prefix}IsNewWindow`;
+  const nextSpentVar = `${prefix}NextSpent`;
+  const nextWindowVar = `${prefix}NextWindow`;
+
+  return [
+    step.let(nowVar, expression.clockUnixTimestamp(), `${prefix}ReadClock`),
+    step.let(startVar, expression.readGrantState(offset, 'i64'), `${prefix}ReadWindowStart`),
+    step.let(spentVar, expression.readGrantState(offset + 8, 'u64'), `${prefix}ReadSpent`),
+    step.let(
+      newWindowVar,
+      expression.greaterThanOrEqual(
+        expression.subtract(expression.variable(nowVar), expression.variable(startVar)),
+        windowExpr,
+      ),
+      `${prefix}CheckWindowRollover`,
+    ),
+    step.let(
+      nextSpentVar,
+      expression.add(
+        expression.select(expression.variable(newWindowVar), expression.u64(0), expression.variable(spentVar)),
+        input.spendAmount,
+      ),
+      `${prefix}ComputeNextSpent`,
+    ),
+    step.let(
+      nextWindowVar,
+      expression.select(
+        expression.variable(newWindowVar),
+        expression.variable(nowVar),
+        expression.variable(startVar),
+      ),
+      `${prefix}ComputeNextWindow`,
+    ),
+    step.require(expression.lessThanOrEqual(expression.variable(nextSpentVar), input.dailyLimit), `${prefix}WithinCap`),
+    step.writeGrantState(offset, 'i64', expression.variable(nextWindowVar), `${prefix}WriteWindowStart`),
+    step.writeGrantState(offset + 8, 'u64', expression.variable(nextSpentVar), `${prefix}WriteSpent`),
+  ];
+}
+
 /** Namespace alias for standard Ballista helpers. */
 export const helpers = {
   addressBytes,
@@ -518,10 +637,16 @@ export const helpers = {
   assertAssociatedTokenAccount,
   systemTransfer,
   tokenTransfer,
+  vaultSystemTransfer,
+  vaultTokenTransfer,
   createAssociatedTokenAccount,
   ensureAssociatedTokenAccount,
   ed25519Signature,
   merkleAllowlist,
   hashMerkleLeaf,
   buildMerkleTree,
+  encodeBoundParams,
+  hashBoundParams,
+  computeDutchBounty,
+  grantDailyLimit,
 };

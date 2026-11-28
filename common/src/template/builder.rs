@@ -644,6 +644,50 @@ impl ProgramBuilder {
         dst
     }
 
+    // ---- Grant metadata (OP_ACCOUNT_META 8..=14) ----
+
+    pub fn grant_owner(&mut self) -> u8 {
+        let dst = self.alloc_pk();
+        self.push_word(pack_b4(OP_ACCOUNT_META, META_GRANT_OWNER, dst, 0));
+        dst
+    }
+
+    pub fn grant_delegate(&mut self) -> u8 {
+        let dst = self.alloc_pk();
+        self.push_word(pack_b4(OP_ACCOUNT_META, META_GRANT_DELEGATE, dst, 0));
+        dst
+    }
+
+    pub fn grant_caller(&mut self) -> u8 {
+        let dst = self.alloc_pk();
+        self.push_word(pack_b4(OP_ACCOUNT_META, META_GRANT_CALLER, dst, 0));
+        dst
+    }
+
+    pub fn grant_ready_slot(&mut self) -> u8 {
+        let dst = self.alloc_w64();
+        self.push_word(pack_b4(OP_ACCOUNT_META, META_GRANT_READY_SLOT, dst, 0));
+        dst
+    }
+
+    pub fn grant_expiry_ts(&mut self) -> u8 {
+        let dst = self.alloc_w64();
+        self.push_word(pack_b4(OP_ACCOUNT_META, META_GRANT_EXPIRY_TS, dst, 0));
+        dst
+    }
+
+    pub fn grant_runs_used(&mut self) -> u8 {
+        let dst = self.alloc_w64();
+        self.push_word(pack_b4(OP_ACCOUNT_META, META_GRANT_RUNS_USED, dst, 0));
+        dst
+    }
+
+    pub fn grant_max_runs(&mut self) -> u8 {
+        let dst = self.alloc_w64();
+        self.push_word(pack_b4(OP_ACCOUNT_META, META_GRANT_MAX_RUNS, dst, 0));
+        dst
+    }
+
     pub fn read_account_scalar(&mut self, kind: u8, acct: u8, offset: u16) -> u8 {
         let bank = read_scalar_spec(kind).expect("scalar read kind").0.bank();
         let dst = self.alloc_for_bank(bank);
@@ -936,6 +980,111 @@ impl ProgramBuilder {
             pack_b4(OP_SET_RETURN_DATA, 0, parts.len() as u8, 0),
             pack_b4(s0, s1, 0, 0),
         )
+    }
+
+    // ---- PolicyVault, Grant state & Dutch bounty (38..=42) ----
+
+    pub fn invoke_vault_signed(&mut self, cpi: u8, cond_w64: Option<u8>) -> usize {
+        self.push_word(pack_b4(
+            OP_INVOKE_VAULT_SIGNED,
+            cpi,
+            cond_w64.unwrap_or(NO_INDEX),
+            0,
+        ))
+    }
+
+    pub fn read_bound_param_scalar(&mut self, kind: u8, offset: u16) -> u8 {
+        let bank = read_scalar_spec(kind).expect("scalar read kind").0.bank();
+        let dst = self.alloc_for_bank(bank);
+        let [o0, o1] = offset.to_le_bytes();
+        self.push_words2(
+            pack_b4(OP_READ_BOUND_PARAM, kind, dst, 0),
+            pack_b4(o0, o1, 0, 0),
+        );
+        dst
+    }
+
+    pub fn read_bound_param_scalar_dyn(&mut self, kind: u8, offset_reg: u8) -> u8 {
+        let bank = read_scalar_spec(kind).expect("scalar read kind").0.bank();
+        let dst = self.alloc_for_bank(bank);
+        self.push_words2(
+            pack_b4(OP_READ_BOUND_PARAM, kind | READ_FLAG_DYN_OFFSET, dst, 0),
+            pack_b4(offset_reg, 0, 0, 0),
+        );
+        dst
+    }
+
+    pub fn read_bound_param_bytes(&mut self, offset: u16, len: u16) -> u8 {
+        let dst = self.alloc_bytes();
+        let [o0, o1] = offset.to_le_bytes();
+        let [l0, l1] = len.to_le_bytes();
+        self.push_words2(
+            pack_b4(OP_READ_BOUND_PARAM, READ_BYTES, dst, 0),
+            pack_b4(o0, o1, l0, l1),
+        );
+        dst
+    }
+
+    pub fn read_bound_param_bytes_dyn(
+        &mut self,
+        offset_reg: u8,
+        len_reg_or_static: Result<u8, u16>,
+    ) -> u8 {
+        let dst = self.alloc_bytes();
+        let mut sub_flags = READ_BYTES | READ_FLAG_DYN_OFFSET;
+        let (l0, l1) = match len_reg_or_static {
+            Ok(len_reg) => {
+                sub_flags |= READ_FLAG_DYN_LEN;
+                (len_reg, 0)
+            }
+            Err(static_len) => {
+                let [a, b] = static_len.to_le_bytes();
+                (a, b)
+            }
+        };
+        self.push_words2(
+            pack_b4(OP_READ_BOUND_PARAM, sub_flags, dst, 0),
+            pack_b4(offset_reg, 0, l0, l1),
+        );
+        dst
+    }
+
+    pub fn read_grant_state(&mut self, kind: u8, offset: u16) -> u8 {
+        let bank = read_scalar_spec(kind).expect("scalar read kind").0.bank();
+        let dst = self.alloc_for_bank(bank);
+        let [o0, o1] = offset.to_le_bytes();
+        self.push_words2(
+            pack_b4(OP_READ_GRANT_STATE, kind, dst, 0),
+            pack_b4(o0, o1, 0, 0),
+        );
+        dst
+    }
+
+    pub fn write_grant_state(&mut self, kind: u8, offset: u16, src_reg: u8) -> usize {
+        let [o0, o1] = offset.to_le_bytes();
+        self.push_words2(
+            pack_b4(OP_WRITE_GRANT_STATE, kind, src_reg, 0),
+            pack_b4(o0, o1, 0, 0),
+        )
+    }
+
+    pub fn dutch_bounty(
+        &mut self,
+        min_w64: u8,
+        max_w64: u8,
+        dur_w64: u8,
+        explicit_ready_w64: Option<u8>,
+    ) -> u8 {
+        let dst = self.alloc_w64();
+        let (flags, ready_field) = match explicit_ready_w64 {
+            Some(r) => (DUTCH_FLAG_EXPLICIT_READY_SLOT, r),
+            None => (0, 0),
+        };
+        self.push_words2(
+            pack_b4(OP_DUTCH_BOUNTY, flags, dst, min_w64),
+            pack_b4(max_w64, dur_w64, ready_field, 0),
+        );
+        dst
     }
 
     // ---- Mutable table accessors for negative tests ----

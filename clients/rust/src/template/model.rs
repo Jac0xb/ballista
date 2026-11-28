@@ -192,10 +192,11 @@ pub struct DiscriminatorPin {
 ///
 /// Supports up to two owner pins (`.owners([TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID])`), 1..=8B
 /// Anchor discriminator pins (`.discriminator(...)` / `.discriminator_at(...)`),
-/// `.dynamic_writable()`, and `.strict_readonly()`.
+/// `.dynamic_writable()`, `.strict_readonly()`, and fixed-only `.vault_signer()`.
 #[derive(Clone, Debug, Default)]
 pub struct Account {
     pub(crate) signer: bool,
+    pub(crate) vault_signer: bool,
     pub(crate) writable: bool,
     pub(crate) dynamic_writable: bool,
     pub(crate) strict_readonly: bool,
@@ -219,6 +220,14 @@ impl Account {
     /// The account must sign the run.
     pub fn signer(mut self) -> Self {
         self.signer = true;
+        self
+    }
+
+    /// Fixed-only `PolicyVault` PDA authority slot (`ACCOUNT_VAULT_SIGNER = 1 << 5`), matched
+    /// against the active `RunAsGrant`'s `vault_pda` and signed via `step::invoke_vault_signed`.
+    /// Mutually exclusive with `.signer()` and `.executable()`.
+    pub fn vault_signer(mut self) -> Self {
+        self.vault_signer = true;
         self
     }
 
@@ -526,6 +535,18 @@ pub enum CastType {
     I128,
 }
 
+/// A grant metadata field read via `OP_ACCOUNT_META(META_GRANT_*)` (`RunAsGrant` only).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantMetaField {
+    Owner,
+    Delegate,
+    Caller,
+    ReadySlot,
+    ExpiryTs,
+    RunsUsed,
+    MaxRuns,
+}
+
 /// The expression tree, mirroring the TypeScript SDK's `Expression` union one to one.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
@@ -633,6 +654,25 @@ pub(crate) enum Node {
         length: Box<Length>,
     },
     BytesLength(Box<Expr>),
+    GrantMeta(GrantMetaField),
+    ReadBoundParam {
+        offset: Box<Offset>,
+        ty: ReadType,
+    },
+    ReadBoundParamBytes {
+        offset: Box<Offset>,
+        length: Box<Length>,
+    },
+    ReadGrantState {
+        offset: i64,
+        ty: ReadType,
+    },
+    DutchBounty {
+        min: Box<Expr>,
+        max: Box<Expr>,
+        duration: Box<Expr>,
+        ready_slot: Option<Box<Expr>>,
+    },
     /// An expression a constructor refused; compiling it fails with this message.
     Invalid(String),
 }
@@ -697,15 +737,19 @@ impl Encoding {
 pub(crate) struct InvokeAccount {
     pub account: AccountRef,
     pub signer: bool,
+    pub vault_signer: bool,
     pub writable: bool,
     pub dynamic_writable: bool,
 }
 
-/// A cross-program invocation. Build one with [`step::invoke`](super::step::invoke) or a helper
-/// such as [`system_transfer`](super::system_transfer); it converts into a [`Step`].
+/// A cross-program invocation. Build one with [`step::invoke`](super::step::invoke),
+/// [`step::invoke_vault_signed`](super::step::invoke_vault_signed), or a helper such as
+/// [`system_transfer`](super::system_transfer) / [`vault_system_transfer`](super::vault_system_transfer);
+/// it converts into a [`Step`].
 #[derive(Clone, Debug)]
 pub struct Invoke {
     pub(crate) program: AccountRef,
+    pub(crate) vault_signed: bool,
     pub(crate) accounts: Vec<InvokeAccount>,
     pub(crate) data: Vec<DataPart>,
     pub(crate) when: Option<Expr>,
@@ -717,50 +761,83 @@ pub struct Invoke {
 impl Invoke {
     /// Passes `account` read-only and unsigned.
     pub fn readonly(self, account: impl Into<AccountRef>) -> Self {
-        self.account_full(account, false, false, false)
+        self.account_with_vault_signer(account, false, false, false, false)
     }
 
     /// Passes `account` writable, unsigned.
     pub fn writable(self, account: impl Into<AccountRef>) -> Self {
-        self.account_full(account, false, true, false)
+        self.account_with_vault_signer(account, false, false, true, false)
     }
 
     /// Passes `account` with its runtime writability (requires `Account::dynamic_writable()`).
     pub fn dynamic_writable(self, account: impl Into<AccountRef>) -> Self {
-        self.account_full(account, false, false, true)
+        self.account_with_vault_signer(account, false, false, false, true)
     }
 
     /// Passes `account` as a read-only signer.
     pub fn signer(self, account: impl Into<AccountRef>) -> Self {
-        self.account_full(account, true, false, false)
+        self.account_with_vault_signer(account, true, false, false, false)
     }
 
     /// Passes `account` as a writable signer.
     pub fn writable_signer(self, account: impl Into<AccountRef>) -> Self {
-        self.account_full(account, true, true, false)
+        self.account_with_vault_signer(account, true, false, true, false)
     }
 
     /// Passes `account` as a signer with runtime writability (requires `Account::dynamic_writable()`).
     pub fn dynamic_writable_signer(self, account: impl Into<AccountRef>) -> Self {
-        self.account_full(account, true, false, true)
+        self.account_with_vault_signer(account, true, false, false, true)
+    }
+
+    /// Passes `account` as a read-only `PolicyVault` PDA signer (`ACCOUNT_VAULT_SIGNER`, requires
+    /// [`step::invoke_vault_signed`](super::step::invoke_vault_signed) and `.vault_signer()` on
+    /// the account schema).
+    pub fn vault_signer(self, account: impl Into<AccountRef>) -> Self {
+        self.account_with_vault_signer(account, false, true, false, false)
+    }
+
+    /// Passes `account` as a writable `PolicyVault` PDA signer (`ACCOUNT_VAULT_SIGNER |
+    /// ACCOUNT_WRITABLE`, requires [`step::invoke_vault_signed`](super::step::invoke_vault_signed)
+    /// and `.vault_signer().writable()` on the account schema).
+    pub fn writable_vault_signer(self, account: impl Into<AccountRef>) -> Self {
+        self.account_with_vault_signer(account, false, true, true, false)
+    }
+
+    /// Passes `account` as a `PolicyVault` PDA signer with runtime writability (requires
+    /// `Account::vault_signer().dynamic_writable()`).
+    pub fn dynamic_writable_vault_signer(self, account: impl Into<AccountRef>) -> Self {
+        self.account_with_vault_signer(account, false, true, false, true)
     }
 
     /// Passes `account` with the given static privileges. Each must also be declared on the account.
     pub fn account(self, account: impl Into<AccountRef>, signer: bool, writable: bool) -> Self {
-        self.account_full(account, signer, writable, false)
+        self.account_with_vault_signer(account, signer, false, writable, false)
     }
 
     /// Passes `account` with explicit signer, writable, and dynamic_writable flags.
     pub fn account_full(
+        self,
+        account: impl Into<AccountRef>,
+        signer: bool,
+        writable: bool,
+        dynamic_writable: bool,
+    ) -> Self {
+        self.account_with_vault_signer(account, signer, false, writable, dynamic_writable)
+    }
+
+    /// Passes `account` with explicit signer, vault_signer, writable, and dynamic_writable flags.
+    pub fn account_with_vault_signer(
         mut self,
         account: impl Into<AccountRef>,
         signer: bool,
+        vault_signer: bool,
         writable: bool,
         dynamic_writable: bool,
     ) -> Self {
         self.accounts.push(InvokeAccount {
             account: account.into(),
             signer,
+            vault_signer,
             writable,
             dynamic_writable,
         });
@@ -975,6 +1052,12 @@ pub(crate) enum StepNode {
     },
     GuardSignerGroup(GuardSignerGroup),
     Invoke(Invoke),
+    WriteGrantState {
+        offset: i64,
+        ty: ReadType,
+        value: Expr,
+        label: Option<String>,
+    },
     Emit {
         parts: Vec<DataPart>,
         label: Option<String>,
@@ -1006,6 +1089,7 @@ impl Step {
             | StepNode::BreakIf { label: slot, .. }
             | StepNode::RevalidateAccount { label: slot, .. }
             | StepNode::CaptureReturnData { label: slot, .. }
+            | StepNode::WriteGrantState { label: slot, .. }
             | StepNode::Emit { label: slot, .. }
             | StepNode::SetReturnData { label: slot, .. }
             | StepNode::Inline { label: slot, .. } => *slot = label,
@@ -1026,6 +1110,7 @@ impl Step {
             | StepNode::BreakIf { label, .. }
             | StepNode::RevalidateAccount { label, .. }
             | StepNode::CaptureReturnData { label, .. }
+            | StepNode::WriteGrantState { label, .. }
             | StepNode::Emit { label, .. }
             | StepNode::SetReturnData { label, .. }
             | StepNode::Inline { label, .. } => label.as_deref(),

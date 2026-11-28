@@ -12,6 +12,7 @@ import type {
   CpiAccountConfig,
   DataPartConfig,
   EdgeKind,
+  GrantMetaField,
   MathOp,
   NodeConfig,
   NodeKind,
@@ -80,6 +81,7 @@ export class GraphBuilder {
       name,
       kind,
       signer: false,
+      vaultSigner: false,
       writable: false,
       executable: false,
       dynamicWritable: false,
@@ -196,6 +198,35 @@ export class GraphBuilder {
     return this.value('accountMeta', { account, field, ...extra }, {}, label);
   }
 
+  readBound(offset: number, readType: ReadTypeName | 'bytes', label?: string, extra: NodeConfig = {}): string {
+    return this.value('readBoundParam', { offset, readType, ...extra }, {}, label);
+  }
+
+  readGrantState(offset: number, readType: ReadTypeName, label?: string, extra: NodeConfig = {}): string {
+    return this.value('readGrantState', { offset, readType, ...extra }, {}, label);
+  }
+
+  readGrantStateSnap(offset: number, readType: ReadTypeName, label?: string, extra: NodeConfig = {}): string {
+    return this.chain(this.readGrantState(offset, readType, label, extra));
+  }
+
+  writeGrantState(offset: number, readType: ReadTypeName, value: string, label?: string, extra: NodeConfig = {}): string {
+    return this.stmt('writeGrantState', { offset, readType, ...extra }, { value }, label ?? `Write state @${offset}`);
+  }
+
+  grantMeta(grantField: GrantMetaField, label?: string): string {
+    return this.value('grantMeta', { grantField }, {}, label ?? `grant.${grantField}`);
+  }
+
+  select(cond: string, a: string, b: string, label?: string): string {
+    return this.value('select', {}, { cond, a, b }, label ?? 'Select');
+  }
+
+  dutchBounty(min: string, max: string, duration: string, label = 'Dutch bounty', readySlot?: string): string {
+    const explicitReadySlot = readySlot !== undefined;
+    return this.value('dutchBounty', { explicitReadySlot }, { min, max, duration, ...(explicitReadySlot ? { readySlot } : {}) }, label);
+  }
+
   math(op: MathOp, a: string, b?: string, label?: string, extra: NodeConfig = {}, c?: string): string {
     return this.value('math', { op, ...extra }, { a, b, c }, label);
   }
@@ -258,6 +289,24 @@ export class GraphBuilder {
     const { parts, inputs } = this.parts(input.data);
     return this.stmt(
       'invokeCpi',
+      { program: input.program, accounts: input.accounts, parts, group: input.group, instruction: input.instruction },
+      { ...inputs, when: input.when },
+      input.label,
+    );
+  }
+
+  invokeVault(input: {
+    program: string;
+    accounts: CpiAccountConfig[];
+    data: PartSpec[];
+    group?: string;
+    when?: string;
+    instruction?: string;
+    label: string;
+  }): string {
+    const { parts, inputs } = this.parts(input.data);
+    return this.stmt(
+      'invokeVaultSigned',
       { program: input.program, accounts: input.accounts, parts, group: input.group, instruction: input.instruction },
       { ...inputs, when: input.when },
       input.label,

@@ -612,6 +612,108 @@ pub fn bytes_length(value: impl Into<Expr>) -> Expr {
     Expr(Node::BytesLength(boxed(value)))
 }
 
+// ---------------------------------------------------------------------- PolicyVault & Grant
+
+/// Active grant's `owner` pubkey (`OP_ACCOUNT_META(META_GRANT_OWNER)`, `RunAsGrant` only).
+pub fn grant_owner() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::Owner))
+}
+
+/// Active grant's `delegate` pubkey (`[0; 32]` if `PUBLIC_DELEGATE`)
+/// (`OP_ACCOUNT_META(META_GRANT_DELEGATE)`, `RunAsGrant` only).
+pub fn grant_delegate() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::Delegate))
+}
+
+/// Active `RunAsGrant` caller pubkey (`accounts[3]`)
+/// (`OP_ACCOUNT_META(META_GRANT_CALLER)`, `RunAsGrant` only).
+pub fn grant_caller() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::Caller))
+}
+
+/// Active grant's `ready_slot` (`u64`) (`OP_ACCOUNT_META(META_GRANT_READY_SLOT)`, `RunAsGrant`
+/// only).
+pub fn grant_ready_slot() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::ReadySlot))
+}
+
+/// Active grant's `expiry_ts` (`i64`) (`OP_ACCOUNT_META(META_GRANT_EXPIRY_TS)`, `RunAsGrant`
+/// only).
+pub fn grant_expiry_ts() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::ExpiryTs))
+}
+
+/// Active grant's `runs_used` (`u64`) BEFORE this run's increment (`0` on the 1st run)
+/// (`OP_ACCOUNT_META(META_GRANT_RUNS_USED)`, `RunAsGrant` only).
+pub fn grant_runs_used() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::RunsUsed))
+}
+
+/// Active grant's `max_runs` (`u64`, `0` = unlimited)
+/// (`OP_ACCOUNT_META(META_GRANT_MAX_RUNS)`, `RunAsGrant` only).
+pub fn grant_max_runs() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::MaxRuns))
+}
+
+/// Reads a typed scalar or pubkey from authenticated `bound_params` at static or dynamic `offset`
+/// (`OP_READ_BOUND_PARAM`, `RunAsGrant` only).
+pub fn read_bound_param(offset: impl Into<Offset>, ty: ReadType) -> Expr {
+    Expr(Node::ReadBoundParam {
+        offset: Box::new(offset.into()),
+        ty,
+    })
+}
+
+/// Reads a zero-copy byte slice (`1..=1_024` bytes) from authenticated `bound_params` at static or
+/// dynamic `offset` and `length` (`OP_READ_BOUND_PARAM(READ_BYTES)`, `RunAsGrant` only).
+pub fn read_bound_param_bytes(offset: impl Into<Offset>, length: impl Into<Length>) -> Expr {
+    Expr(Node::ReadBoundParamBytes {
+        offset: Box::new(offset.into()),
+        length: Box::new(length.into()),
+    })
+}
+
+/// Reads a typed scalar or pubkey from inline `grant.state` (`0..128` bytes) at static byte
+/// `offset` (`OP_READ_GRANT_STATE`, `RunAsGrant` only).
+pub fn read_grant_state(offset: u16, ty: ReadType) -> Expr {
+    Expr(Node::ReadGrantState {
+        offset: i64::from(offset),
+        ty,
+    })
+}
+
+/// Deterministic linear Dutch-auction bounty (`u64`) ramping from `min` to `max` over `duration`
+/// slots starting at `grant.ready_slot` (`OP_DUTCH_BOUNTY`, `flags = 0`, `RunAsGrant` only).
+pub fn dutch_bounty(
+    min: impl Into<Expr>,
+    max: impl Into<Expr>,
+    duration: impl Into<Expr>,
+) -> Expr {
+    Expr(Node::DutchBounty {
+        min: boxed(min),
+        max: boxed(max),
+        duration: boxed(duration),
+        ready_slot: None,
+    })
+}
+
+/// Deterministic linear Dutch-auction bounty (`u64`) ramping from `min` to `max` over `duration`
+/// slots starting at an explicit `ready_slot` (`u64`) (`OP_DUTCH_BOUNTY`,
+/// `DUTCH_FLAG_EXPLICIT_READY_SLOT`).
+pub fn dutch_bounty_with_ready_slot(
+    min: impl Into<Expr>,
+    max: impl Into<Expr>,
+    duration: impl Into<Expr>,
+    ready_slot: impl Into<Expr>,
+) -> Expr {
+    Expr(Node::DutchBounty {
+        min: boxed(min),
+        max: boxed(max),
+        duration: boxed(duration),
+        ready_slot: Some(boxed(ready_slot)),
+    })
+}
+
 // ------------------------------------------------------------------------------ conversions
 
 /// A bare integer is a `u64` constant, as the TypeScript SDK reads a number given for an index,

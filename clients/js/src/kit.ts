@@ -17,11 +17,17 @@ import {
 } from '@solana/kit';
 
 import type { CompiledTemplate } from './compiler.js';
+import { decodeGrantAccount, type DecodedGrantAccount } from './grant.js';
 import {
   BALLISTA_PROGRAM_ADDRESS,
+  buildCloseGrantInstruction,
+  buildCreateGrantInstruction,
+  buildRevokeGrantInstruction,
+  buildRunAsGrantInstruction,
   buildRunCheckedInstruction,
   buildRunInlineInstruction,
   buildRunInstruction,
+  buildVaultOwnerInvokeInstruction,
   encodeBeginTemplate,
   encodeCancelTemplate,
   encodeCloseTemplate,
@@ -38,6 +44,9 @@ import {
   type UploadInstruction,
 } from './instructions.js';
 import type { PostCondition } from './trailer.js';
+import { GRANT_SEED, VAULT_SEED } from './wire.js';
+
+export { decodeGrantAccount, type DecodedGrantAccount };
 
 export const BALLISTA_ADDRESS = address(BALLISTA_PROGRAM_ADDRESS);
 export const SYSTEM_PROGRAM_ADDRESS = address('11111111111111111111111111111111');
@@ -232,6 +241,91 @@ export async function getTemplateAddress(
   return [templateAddress, bump];
 }
 
+/** Derives a `PolicyVault` PDA (`["vault", owner, policyTemplate, salt_le]`). */
+export async function findPolicyVaultAddress(
+  owner: Address,
+  policyTemplate: Address,
+  salt: number,
+  programAddress: Address = BALLISTA_ADDRESS,
+): Promise<readonly [Address, number]> {
+  validateU16(salt, 'Vault salt');
+  const encoder = getAddressEncoder();
+  const [vaultAddress, bump] = await getProgramDerivedAddress({
+    programAddress,
+    seeds: [
+      VAULT_SEED,
+      encoder.encode(owner),
+      encoder.encode(policyTemplate),
+      Uint8Array.of(salt & 0xff, salt >>> 8),
+    ],
+  });
+  return [vaultAddress, bump];
+}
+
+export const getPolicyVaultAddress = findPolicyVaultAddress;
+
+/** Derives a `GrantAccount` PDA (`["grant", vaultPda, grantId_le]`). */
+export async function findGrantAddress(
+  vaultPda: Address,
+  grantId: number,
+  programAddress: Address = BALLISTA_ADDRESS,
+): Promise<readonly [Address, number]> {
+  validateU16(grantId, 'Grant ID');
+  const [grantAddress, bump] = await getProgramDerivedAddress({
+    programAddress,
+    seeds: [GRANT_SEED, getAddressEncoder().encode(vaultPda), Uint8Array.of(grantId & 0xff, grantId >>> 8)],
+  });
+  return [grantAddress, bump];
+}
+
+export const getGrantAddress = findGrantAddress;
+
+export interface GrantFetchRpc {
+  getAccountInfo(
+    addr: Address,
+    config?: { encoding: 'base64' },
+  ): {
+    send(): Promise<{
+      value: { data: readonly [string, string] | Uint8Array; lamports?: bigint | number } | null;
+    }>;
+  };
+}
+
+export interface FetchedGrantAccount extends DecodedGrantAccount {
+  address: Address;
+  ownerAddress: Address;
+  policyTemplateAddress: Address;
+  delegateAddress: Address;
+  lamports?: bigint;
+}
+
+/** Fetches and decodes an on-chain `GrantAccount` PDA (`null` if absent). */
+export async function fetchGrantAccount(
+  rpc: GrantFetchRpc,
+  grantAddress: Address,
+): Promise<FetchedGrantAccount | null> {
+  const { value } = await rpc.getAccountInfo(grantAddress, { encoding: 'base64' }).send();
+  if (!value) return null;
+  let bytes: Uint8Array;
+  if (value.data instanceof Uint8Array) {
+    bytes = value.data;
+  } else {
+    const [b64] = value.data;
+    const binary = atob(b64);
+    bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  }
+  const decoded = decodeGrantAccount(bytes);
+  const decoder = getAddressDecoder();
+  return {
+    ...decoded,
+    address: grantAddress,
+    ownerAddress: decoder.decode(decoded.owner),
+    policyTemplateAddress: decoder.decode(decoded.policyTemplate),
+    delegateAddress: decoder.decode(decoded.delegate),
+    ...(value.lamports !== undefined ? { lamports: BigInt(value.lamports) } : {}),
+  };
+}
+
 export interface TemplateProbeRpc {
   getMultipleAccounts(addresses: Address[]): { send(): Promise<{ value: readonly (unknown | null)[] }> };
 }
@@ -385,6 +479,224 @@ export function buildKitRunInlineInstruction(
     }),
   );
   return { ...instruction, accounts: withSigners(instruction, runBindings(input), 0) };
+}
+
+export async function buildKitCreateGrantInstruction(input: {
+  owner: Address;
+  ownerSigner?: TransactionSigner;
+  ownerWritable?: boolean;
+  payer?: Address;
+  payerSigner?: TransactionSigner;
+  templateAddress: Address;
+  salt: number;
+  grantId: number;
+  flags?: number;
+  autoCloseOnExhaust?: boolean;
+  publicDelegate?: boolean;
+  stateLength?: number;
+  initialState?: Uint8Array;
+  maxRuns?: number;
+  expiryTs?: bigint | number;
+  readySlot?: bigint | number;
+  delegate?: Address;
+  boundParams?: Uint8Array;
+  boundParamsHash?: Uint8Array;
+  programAddress?: Address;
+}): Promise<Instruction & InstructionWithSigners> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const encoder = getAddressEncoder();
+  const [vaultAddress] = await findPolicyVaultAddress(input.owner, input.templateAddress, input.salt, programAddress);
+  const [grantAddress] = await findGrantAddress(vaultAddress, input.grantId, programAddress);
+  const payer = input.payer ?? input.owner;
+  const instruction = toKitInstruction(
+    buildCreateGrantInstruction({
+      programAddress: Uint8Array.from(encoder.encode(programAddress)),
+      ownerAddress: Uint8Array.from(encoder.encode(input.owner)),
+      ownerWritable: input.ownerWritable,
+      payerAddress: Uint8Array.from(encoder.encode(payer)),
+      templateAddress: Uint8Array.from(encoder.encode(input.templateAddress)),
+      grantAddress: Uint8Array.from(encoder.encode(grantAddress)),
+      salt: input.salt,
+      grantId: input.grantId,
+      flags: input.flags,
+      autoCloseOnExhaust: input.autoCloseOnExhaust,
+      publicDelegate: input.publicDelegate,
+      stateLength: input.stateLength,
+      initialState: input.initialState,
+      maxRuns: input.maxRuns,
+      expiryTs: input.expiryTs,
+      readySlot: input.readySlot,
+      ...(input.delegate !== undefined ? { delegate: Uint8Array.from(encoder.encode(input.delegate)) } : {}),
+      boundParams: input.boundParams,
+      boundParamsHash: input.boundParamsHash,
+    }),
+  );
+  const signersByIndex = new Map<number, TransactionSigner>();
+  if (input.ownerSigner) signersByIndex.set(0, input.ownerSigner);
+  if (input.payerSigner) signersByIndex.set(1, input.payerSigner);
+  else if (input.payer === undefined && input.ownerSigner) signersByIndex.set(1, input.ownerSigner);
+  return attachPrefixSigners(instruction, signersByIndex);
+}
+
+export function buildKitRevokeGrantInstruction(input: {
+  owner: Address;
+  ownerSigner?: TransactionSigner;
+  grantAddress: Address;
+  programAddress?: Address;
+}): Instruction & InstructionWithSigners {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const encoder = getAddressEncoder();
+  const instruction = toKitInstruction(
+    buildRevokeGrantInstruction({
+      programAddress: Uint8Array.from(encoder.encode(programAddress)),
+      ownerAddress: Uint8Array.from(encoder.encode(input.owner)),
+      grantAddress: Uint8Array.from(encoder.encode(input.grantAddress)),
+    }),
+  );
+  const signersByIndex = new Map<number, TransactionSigner>();
+  if (input.ownerSigner) signersByIndex.set(0, input.ownerSigner);
+  return attachPrefixSigners(instruction, signersByIndex);
+}
+
+export function buildKitCloseGrantInstruction(input: {
+  authority: Address;
+  authoritySigner?: TransactionSigner;
+  grantAddress: Address;
+  rentRecipient: Address;
+  programAddress?: Address;
+}): Instruction & InstructionWithSigners {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const encoder = getAddressEncoder();
+  const instruction = toKitInstruction(
+    buildCloseGrantInstruction({
+      programAddress: Uint8Array.from(encoder.encode(programAddress)),
+      authorityAddress: Uint8Array.from(encoder.encode(input.authority)),
+      grantAddress: Uint8Array.from(encoder.encode(input.grantAddress)),
+      rentRecipientAddress: Uint8Array.from(encoder.encode(input.rentRecipient)),
+    }),
+  );
+  const signersByIndex = new Map<number, TransactionSigner>();
+  if (input.authoritySigner) signersByIndex.set(0, input.authoritySigner);
+  return attachPrefixSigners(instruction, signersByIndex);
+}
+
+export function buildKitRunAsGrantInstruction(
+  input: KitRunBaseInput & {
+    templateAddress: Address;
+    grantAddress: Address;
+    vaultAddress: Address;
+    caller: Address;
+    callerSigner?: TransactionSigner;
+    callerWritable?: boolean;
+    vaultWritable?: boolean;
+    publicDelegate?: boolean;
+    rentRecipient?: Address;
+    boundParams?: Uint8Array;
+  },
+): Instruction & InstructionWithSigners {
+  const { encoder, accounts, batchRows, accountGroups } = encodeKitBindings(input);
+  const instruction = toKitInstruction(
+    buildRunAsGrantInstruction({
+      compiled: input.compiled,
+      programAddress: Uint8Array.from(encoder.encode(input.programAddress ?? BALLISTA_ADDRESS)),
+      templateAddress: Uint8Array.from(encoder.encode(input.templateAddress)),
+      grantAddress: Uint8Array.from(encoder.encode(input.grantAddress)),
+      vaultAddress: Uint8Array.from(encoder.encode(input.vaultAddress)),
+      callerAddress: Uint8Array.from(encoder.encode(input.caller)),
+      publicDelegate: input.publicDelegate,
+      callerWritable: input.callerWritable,
+      vaultWritable: input.vaultWritable,
+      ...(input.rentRecipient !== undefined
+        ? { rentRecipientAddress: Uint8Array.from(encoder.encode(input.rentRecipient)) }
+        : {}),
+      boundParams: input.boundParams,
+      inputs: input.inputs,
+      accounts,
+      batchRows,
+      ...(input.batchInputs ? { batchInputs: input.batchInputs } : {}),
+      ...(accountGroups ? { accountGroups } : {}),
+      ...(input.postConditions ? { postConditions: input.postConditions } : {}),
+    }),
+  );
+  const prefixCount = input.rentRecipient !== undefined ? 5 : 4;
+  const withRuntimeSigners = { ...instruction, accounts: withSigners(instruction, runBindings(input), prefixCount) };
+  if (!input.callerSigner) return withRuntimeSigners;
+  const signersByIndex = new Map<number, TransactionSigner>([[3, input.callerSigner]]);
+  return attachPrefixSigners(withRuntimeSigners, signersByIndex);
+}
+
+export async function buildKitVaultOwnerInvokeInstruction(input: {
+  owner: Address;
+  ownerSigner?: TransactionSigner;
+  ownerWritable?: boolean;
+  policyTemplate: Address;
+  salt: number;
+  vaultAddress?: Address;
+  vaultBump?: number;
+  vaultWritable?: boolean;
+  targetProgram: Address;
+  cpiAccounts: readonly { address: Address; signer?: boolean; writable?: boolean; transactionSigner?: TransactionSigner }[];
+  writableMask?: bigint;
+  signerMask?: bigint;
+  cpiData: Uint8Array;
+  programAddress?: Address;
+}): Promise<Instruction & InstructionWithSigners> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const encoder = getAddressEncoder();
+  let vaultAddress = input.vaultAddress;
+  let vaultBump = input.vaultBump;
+  if (vaultAddress === undefined || vaultBump === undefined) {
+    const [derived, bump] = await findPolicyVaultAddress(input.owner, input.policyTemplate, input.salt, programAddress);
+    vaultAddress = vaultAddress ?? derived;
+    vaultBump = vaultBump ?? bump;
+  }
+  const instruction = toKitInstruction(
+    buildVaultOwnerInvokeInstruction({
+      programAddress: Uint8Array.from(encoder.encode(programAddress)),
+      ownerAddress: Uint8Array.from(encoder.encode(input.owner)),
+      ownerWritable: input.ownerWritable,
+      vaultAddress: Uint8Array.from(encoder.encode(vaultAddress)),
+      vaultWritable: input.vaultWritable,
+      targetProgramAddress: Uint8Array.from(encoder.encode(input.targetProgram)),
+      policyTemplate: Uint8Array.from(encoder.encode(input.policyTemplate)),
+      salt: input.salt,
+      vaultBump,
+      writableMask: input.writableMask,
+      signerMask: input.signerMask,
+      cpiData: input.cpiData,
+      cpiAccounts: input.cpiAccounts.map((acc) => ({
+        address: Uint8Array.from(encoder.encode(acc.address)),
+        signer: acc.signer ?? false,
+        writable: acc.writable ?? false,
+      })),
+    }),
+  );
+  const signersByIndex = new Map<number, TransactionSigner>();
+  if (input.ownerSigner) signersByIndex.set(0, input.ownerSigner);
+  input.cpiAccounts.forEach((acc, i) => {
+    if (acc.transactionSigner) signersByIndex.set(3 + i, acc.transactionSigner);
+  });
+  return attachPrefixSigners(instruction, signersByIndex);
+}
+
+function attachPrefixSigners(
+  instruction: Instruction,
+  signersByIndex: ReadonlyMap<number, TransactionSigner>,
+): Instruction & InstructionWithSigners {
+  return {
+    ...instruction,
+    accounts: (instruction.accounts ?? []).map((meta, index) => {
+      const signer = signersByIndex.get(index);
+      if (!signer) return meta;
+      if (signer.address !== meta.address) {
+        throw new TypeError(`Signer at account index ${index} is ${signer.address}, not ${meta.address}`);
+      }
+      if (meta.role !== AccountRole.READONLY_SIGNER && meta.role !== AccountRole.WRITABLE_SIGNER) {
+        throw new TypeError(`Account at index ${index} is not a signer role`);
+      }
+      return { ...meta, role: meta.role, signer };
+    }),
+  };
 }
 
 function runBindings(input: {
@@ -697,7 +1009,11 @@ function accountRole(signer: boolean, writable: boolean): AccountRole {
 }
 
 function validateTemplateId(templateId: number): void {
-  if (!Number.isInteger(templateId) || templateId < 0 || templateId > 0xffff) {
-    throw new RangeError('Template ID must be an unsigned 16-bit integer');
+  validateU16(templateId, 'Template ID');
+}
+
+function validateU16(value: number, label: string): void {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffff) {
+    throw new RangeError(`${label} must be an unsigned 16-bit integer`);
   }
 }

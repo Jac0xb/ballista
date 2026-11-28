@@ -4,6 +4,11 @@ mod execute;
 pub mod execute;
 
 #[cfg(not(feature = "spec-api"))]
+pub(crate) mod grant;
+#[cfg(feature = "spec-api")]
+pub mod grant;
+
+#[cfg(not(feature = "spec-api"))]
 mod guard;
 #[cfg(feature = "spec-api")]
 pub mod guard;

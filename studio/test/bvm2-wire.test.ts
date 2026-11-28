@@ -4,22 +4,37 @@ import {
   ACCOUNT_EXECUTABLE,
   ACCOUNT_SIGNER,
   ACCOUNT_STRICT_READONLY,
+  ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABLE,
   BALLISTA_PROGRAM_ID,
   CAP_ALL_PROGRAMS_PINNED,
+  CAP_IMMUTABLE,
   CAP_NO_CLOCK,
+  CAP_NO_CLOCK_BRANCH,
   CAP_NO_SELF_REENTRY,
   CAP_USES_CLOCK,
+  CAP_USES_GRANT_STATE,
+  CAP_USES_VAULT_SIGNING,
+  CAP_VAULT_ELIGIBLE,
   CAP_ZERO_CPI,
   CAPABILITY_BITS,
+  EMPTY_BOUND_PARAMS_HASH,
+  GRANT_ACCOUNT_HEADER_LEN,
+  GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+  GRANT_FLAG_PUBLIC_DELEGATE,
   INSTRUCTIONS_SYSVAR_ID,
   JUPITER_V6_PROGRAM_ADDRESS,
   NO_INDEX,
+  OP_IF,
+  OP_INVOKE_VAULT_SIGNED,
+  OP_READ_GRANT_STATE,
+  OP_WRITE_GRANT_STATE,
   OPCODE_NAMES,
   PROGRAM_HEADER_LEN,
   RUNTIME_ERROR_NAMES,
   SYSTEM_PROGRAM_ADDRESS,
   TEMPLATE_ACCOUNT_HEADER_LEN,
+  TEMPLATE_FLAG_IMMUTABLE,
   TOKEN_PROGRAM_ADDRESS,
   VERIFIER_ERROR_NAMES,
 } from '../src/bvm2/constants.js';
@@ -47,8 +62,10 @@ import {
   type AccountConstraint,
   type CapabilityManifest,
   decodeCapabilityManifest,
+  decodeGrantAccount,
   detectTemplatePayload,
   encodeCapabilityManifest,
+  encodeGrantAccount,
   encodeProgram,
   encodeTemplateAccountHeader,
   instructionWordLen,
@@ -169,13 +186,15 @@ describe('pure-TS crypto & encodings', () => {
 // --- constants -----------------------------------------------------------------------------------
 
 describe('constants', () => {
-  it('defines 37 opcodes, 34 runtime and 38 verifier error names, capability bits 0..=11 & 16..=23', () => {
-    expect(Object.keys(OPCODE_NAMES).map(Number)).toEqual(Array.from({ length: 37 }, (_, i) => i + 1));
-    expect(RUNTIME_ERROR_NAMES).toHaveLength(34);
+  it('defines 42 opcodes, 52 runtime and 39 verifier error names, capability bits 0..=12 & 16..=26', () => {
+    expect(Object.keys(OPCODE_NAMES).map(Number)).toEqual(Array.from({ length: 42 }, (_, i) => i + 1));
+    expect(RUNTIME_ERROR_NAMES).toHaveLength(52);
     expect(RUNTIME_ERROR_NAMES[33]).toBe('AccountNotWritable');
-    expect(VERIFIER_ERROR_NAMES).toHaveLength(38);
+    expect(RUNTIME_ERROR_NAMES[51]).toBe('GrantTemplateMismatch');
+    expect(VERIFIER_ERROR_NAMES).toHaveLength(39);
     expect(VERIFIER_ERROR_NAMES[37]).toBe('InvalidAccountGroup');
-    expect(CAPABILITY_BITS.map((b) => b.bit)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23]);
+    expect(VERIFIER_ERROR_NAMES[38]).toBe('VaultPolicyNotEligible');
+    expect(CAPABILITY_BITS.map((b) => b.bit)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]);
   });
 });
 
@@ -192,8 +211,13 @@ describe('BVM2 wire format', () => {
     expect(instructionWordLen(packR3(4, 0, 0, 0, 0x20))).toBe(2);
     expect(instructionWordLen(packB4(2, 4, 0, 0))).toBe(2);
     expect(instructionWordLen(packB4(35, 0, 0, 0))).toBe(3);
+    expect(instructionWordLen(packB4(38, 0, 0, 0))).toBe(1);
+    expect(instructionWordLen(packB4(39, 0, 0, 0))).toBe(2);
+    expect(instructionWordLen(packB4(40, 0, 0, 0))).toBe(2);
+    expect(instructionWordLen(packB4(41, 0, 0, 0))).toBe(2);
+    expect(instructionWordLen(packB4(42, 0, 0, 0))).toBe(2);
     expect(instructionWordLen(packB4(0, 0, 0, 0))).toBeUndefined();
-    expect(instructionWordLen(packB4(38, 0, 0, 0))).toBeUndefined();
+    expect(instructionWordLen(packB4(43, 0, 0, 0))).toBeUndefined();
   });
 
   it('encodes the 48-byte header with exact precomputed u16 section offsets', () => {
@@ -459,5 +483,102 @@ describe('Lighthouse post-condition trailer', () => {
     expect(() => decodePostConditionTrailer(Uint8Array.of(1, 5, 0, 0))).toThrow(/trailing/);
     expect(() => decodePostConditionTrailer(Uint8Array.of(1, 1, 0, 0))).toThrow(/truncated/);
     expect(() => decodePostConditionTrailer(Uint8Array.of(1, 5, 3), 2)).toThrow();
+  });
+});
+
+// --- Phase 2: PolicyVault, GrantAccount & Strict Vault Gate -----------------------------------------
+
+describe('Phase 2: PolicyVault, GrantAccount & Strict Vault Gate', () => {
+  it('encodes / decodes 200-byte GrantAccountHeader + inline state and validates all 7 strict invariants', () => {
+    const owner = decodeAddress(TOKEN_PROGRAM_ADDRESS);
+    const tpl = decodeAddress(JUPITER_V6_PROGRAM_ADDRESS);
+    const hash = sha256(utf8Encode('policy'));
+    const delegate = new Uint8Array(32);
+    const state = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+    const bytes = encodeGrantAccount(
+      {
+        owner,
+        policyTemplate: tpl,
+        templatePayloadHash: hash,
+        delegate,
+        boundParamsHash: EMPTY_BOUND_PARAMS_HASH,
+        salt: 7,
+        grantId: 42,
+        bump: 254,
+        vaultBump: 253,
+        flags: GRANT_FLAG_PUBLIC_DELEGATE | GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+        stateLen: 8,
+        runsUsed: 0,
+        maxRuns: 1,
+        expiryTs: 1_800_000_000n,
+        readySlot: 123_456n,
+      },
+      state,
+    );
+    expect(bytes.length).toBe(GRANT_ACCOUNT_HEADER_LEN + 8);
+    const decoded = decodeGrantAccount(bytes);
+    expect(decoded.issues).toEqual([]);
+    expect(decoded.header).toMatchObject({ discriminator: 2, version: 1, salt: 7, grantId: 42, maxRuns: 1, stateLen: 8 });
+    expect(decoded.state).toEqual(state);
+
+    // Violate invariant 3: PUBLIC_DELEGATE with non-zero delegate (delegate occupies bytes 112..144).
+    const badPub = bytes.slice();
+    badPub[112] = 1;
+    expect(decodeGrantAccount(badPub).issues).toContain('PublicDelegateMustBeZero');
+    // Violate invariant 4: AUTO_CLOSE_ON_EXHAUST with max_runs = 0 (max_runs occupies bytes 176..180).
+    const badAuto = bytes.slice();
+    badAuto.fill(0, 176, 180);
+    expect(decodeGrantAccount(badAuto).issues).toContain('AutoCloseRequiresMaxRuns');
+    // Violate invariant 5: negative expiry_ts (expiry_ts occupies bytes 184..192).
+    const badExp = bytes.slice();
+    badExp.fill(0xff, 184, 192);
+    expect(decodeGrantAccount(badExp).issues.some((x) => x.startsWith('NegativeExpiryTs'))).toBe(true);
+  });
+
+  it('enforces Strict Vault Gate (VaultPolicyNotEligible 6138), VS disassembly order, and grantStateClockTainted', () => {
+    const vaultProg = program({
+      accounts: [
+        acct(ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY, { addressIndex: 0 }),
+        acct(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE),
+      ],
+      pubkeys: [decodeAddress(SYSTEM_PROGRAM_ADDRESS)],
+      cpis: [{ programAccount: 0, accountGroup: NO_INDEX, accountStart: 0, accountLen: 1, segmentLen: 0, segmentStart: 0, maxDataLen: 0 }],
+      cpiAccounts: [{ account: 1, flags: ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE }],
+      code: [packB4(OP_INVOKE_VAULT_SIGNED, 0, NO_INDEX, 0)],
+    });
+    // Missing TEMPLATE_FLAG_IMMUTABLE triggers VaultPolicyNotEligible (6138) with context = CAP_IMMUTABLE.
+    const fail = verifyProgram(vaultProg, { templateFlags: 0 });
+    expect(fail.ok).toBe(false);
+    expect(fail.error).toMatchObject({ name: 'VaultPolicyNotEligible', code: 6138, context: CAP_IMMUTABLE });
+
+    // With TEMPLATE_FLAG_IMMUTABLE: passes and sets CAP_VAULT_ELIGIBLE | CAP_USES_VAULT_SIGNING.
+    const ok = verifyProgram(vaultProg, { templateFlags: TEMPLATE_FLAG_IMMUTABLE });
+    expect(ok.ok).toBe(true);
+    expect(ok.manifest!.capFlags & CAP_VAULT_ELIGIBLE).toBeTruthy();
+    expect(ok.manifest!.capFlags & CAP_USES_VAULT_SIGNING).toBeTruthy();
+    const dis = disassembleTemplate(vaultProg, ok.manifest);
+    expect(dis).toContain('flags=VS|W');
+    expect(dis).toContain('INVOKE_VAULT_SIGNED cpi0');
+
+    // Clock taint laundering through grant.state: CLOCK -> WRITE_GRANT_STATE -> READ_GRANT_STATE -> IF clears CAP_NO_CLOCK_BRANCH -> fails Strict Vault Gate!
+    const launder = program({
+      regsW64: 4,
+      code: [
+        packB4(31, 0, 0, 0), // CLOCK_SLOT w0 (u64)
+        packB4(OP_WRITE_GRANT_STATE, 5, 0, 0), // WRITE_GRANT_STATE(u64=5) w0, off=0
+        packU16Pair(0, 0),
+        packB4(OP_READ_GRANT_STATE, 5, 1, 0), // READ_GRANT_STATE(u64=5) w1, off=0
+        packU16Pair(0, 0),
+        packR3(9, 2, 1, 1, 0), // CMP_EQ_U64 w2, w1, w1
+        packB4(OP_IF, 2, 3, 0), // IF w2 (clock-tainted!)
+        REQUIRE(2),
+        packB4(16, 0, 0, 0), // ENDIF
+      ],
+    });
+    const launderRes = verifyProgram(launder, { templateFlags: TEMPLATE_FLAG_IMMUTABLE });
+    expect(launderRes.ok).toBe(false);
+    expect(launderRes.error).toMatchObject({ name: 'VaultPolicyNotEligible', code: 6138 });
+    expect((launderRes.error!.context ?? 0) & CAP_NO_CLOCK_BRANCH).toBeTruthy();
+    void CAP_USES_GRANT_STATE;
   });
 });

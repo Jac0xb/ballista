@@ -18,7 +18,7 @@ const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 
 /** A BVM2 48-byte `BEV2` run event. */
 function runEvent(
-  origin: 'stored' | 'inline',
+  origin: 'stored' | 'inline' | 'grant',
   iterations: number,
   expanded: number,
   executed: bigint,
@@ -27,7 +27,7 @@ function runEvent(
   const event = new Uint8Array(RUN_EVENT_LENGTH);
   event.set(new TextEncoder().encode('BEV2'));
   event[4] = 2;
-  event[5] = origin === 'inline' ? 1 : 0;
+  event[5] = origin === 'grant' ? 2 : origin === 'inline' ? 1 : 0;
   event[6] = iterations;
   event[7] = expanded;
   new DataView(event.buffer).setBigUint64(8, executed, true);
@@ -100,7 +100,7 @@ describe('the BEV2 run event', () => {
     badVersion[4] = 1;
     expect(decodeRunEvent(badVersion)).toBeUndefined();
     const badOrigin = event.slice();
-    badOrigin[5] = 2;
+    badOrigin[5] = 3;
     expect(decodeRunEvent(badOrigin)).toBeUndefined();
     const emit = new Uint8Array(RUN_EVENT_LENGTH);
     emit.set(new TextEncoder().encode('PAID'));

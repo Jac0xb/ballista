@@ -8,6 +8,7 @@ import {
   CATEGORY_INFO,
   type CpiAccountConfig,
   type DataPartConfig,
+  type GrantMetaField,
   type IxIntrospectOp,
   type MathOp,
   type NodeConfig,
@@ -36,6 +37,15 @@ const META_FIELDS: { value: AccountMetaField; label: string }[] = [
   { value: 'isWritable', label: 'is writable (bool)' },
   { value: 'loopIndex', label: 'loop index (u64)' },
   { value: 'groupLen', label: 'group length (u64)' },
+];
+const GRANT_META_FIELDS: { value: GrantMetaField; label: string }[] = [
+  { value: 'owner', label: 'owner (pubkey)' },
+  { value: 'delegate', label: 'delegate (pubkey)' },
+  { value: 'caller', label: 'caller (pubkey)' },
+  { value: 'readySlot', label: 'ready_slot (u64)' },
+  { value: 'expiryTs', label: 'expiry_ts (i64)' },
+  { value: 'runsUsed', label: 'runs_used (u64)' },
+  { value: 'maxRuns', label: 'max_runs (u64)' },
 ];
 const IX_OPS: { value: IxIntrospectOp; label: string }[] = [
   { value: 'count', label: 'instruction count' },
@@ -293,6 +303,7 @@ export function createInspector(ctx: AppContext): { el: HTMLElement; render: () 
 
   function cpiAccountsEditor(n: StudioNode, g: StudioGraph, cfg: (p: Partial<NodeConfig>, k?: string) => void, key: (f: string) => string): HTMLElement {
     const accts = n.config.accounts ?? [];
+    const isVault = n.kind === 'invokeVaultSigned';
     const set = (next: CpiAccountConfig[]) => cfg({ accounts: next });
     const rows = accts.map((a, i) => {
       const replace = (np: CpiAccountConfig) => set(accts.map((x, j) => (j === i ? np : x)));
@@ -308,7 +319,8 @@ export function createInspector(ctx: AppContext): { el: HTMLElement; render: () 
         { class: 'cpi-row' },
         h('span', { class: 'slot-chip mono' }, String(i)),
         selectInput({ fkey: key(`cpiacct${i}`), value: a.account, options: accountOptions(g), onChange: (v) => replace({ ...a, account: v }) }),
-        flagChip('S', !!a.signer, (v) => replace({ ...a, signer: v }), { tone: 'amber', title: 'Pass as signer' }),
+        flagChip('S', !!a.signer, (v) => replace({ ...a, signer: v, vaultSigner: v ? false : a.vaultSigner }), { tone: 'amber', title: 'Pass as signer' }),
+        isVault ? flagChip('VS', !!a.vaultSigner, (v) => replace({ ...a, vaultSigner: v, signer: v ? false : a.signer }), { tone: 'emerald', title: 'Sign via PolicyVault PDA' }) : null,
         flagChip('W', !!a.writable, (v) => replace({ ...a, writable: v, dynamicWritable: v ? false : a.dynamicWritable }), { tone: 'rose', title: 'Pass as writable' }),
         flagChip('D', !!a.dynamicWritable, (v) => replace({ ...a, dynamicWritable: v, writable: v ? false : a.writable }), { tone: 'violet', title: 'Dynamic writable (caller decides)' }),
         h('span', { class: 'part-actions' }, iconButton(icon('arrowUp', 12), 'Move up', () => move(-1), { disabled: i === 0 }), iconButton(icon('arrowDown', 12), 'Move down', () => move(1), { disabled: i === accts.length - 1 }), iconButton(icon('trash', 12), 'Remove', () => set(accts.filter((_, j) => j !== i)), { className: 'danger' })),
@@ -330,7 +342,7 @@ export function createInspector(ctx: AppContext): { el: HTMLElement; render: () 
     const ACCT: Record<AcctKind, { filter?: (a: StudioGraph['accounts'][number]) => boolean; empty: string; create: { label: string; run: () => string | undefined } }> = {
       any: { empty: 'No accounts declared', create: { label: 'Add account', run: () => createAccount({ name: 'account' }) } },
       program: { filter: (a) => a.executable || !!a.address, empty: 'No program accounts', create: { label: 'Add program', run: () => createAccount({ name: 'program', executable: true, strictReadonly: true }) } },
-      signer: { filter: (a) => a.signer, empty: 'No signer accounts', create: { label: 'Add signer', run: () => createAccount({ name: 'signer', signer: true, strictReadonly: true }) } },
+      signer: { filter: (a) => a.signer || !!a.vaultSigner, empty: 'No signer or vault-signer accounts', create: { label: 'Add signer', run: () => createAccount({ name: 'signer', signer: true, strictReadonly: true }) } },
       sysvar: { filter: (a) => a.address === INSTRUCTIONS_SYSVAR_ID || /sysvar/i.test(a.name), empty: 'No Instructions sysvar account', create: { label: 'Add sysvar', run: () => createAccount({ name: 'instructionsSysvar', strictReadonly: true, address: INSTRUCTIONS_SYSVAR_ID, preset: 'instructionsSysvar' }) } },
     };
     const acctSelect = (label: string, prop: 'account' | 'program' | 'sysvar' | 'signer' | 'expectedProgram', opts: { kind?: AcctKind; optional?: string; hint?: string } = {}) => {
@@ -516,6 +528,7 @@ export function createInspector(ctx: AppContext): { el: HTMLElement; render: () 
         break;
       }
       case 'invokeCpi':
+      case 'invokeVaultSigned':
         out.push(
           acctSelect('Program', 'program', { kind: 'program' }),
           fieldGrid(
@@ -525,6 +538,33 @@ export function createInspector(ctx: AppContext): { el: HTMLElement; render: () 
           cpiAccountsEditor(n, g, cfg, key),
           partsEditor(n, cfg, key, 'Instruction data parts'),
         );
+        break;
+      case 'readBoundParam':
+        out.push(
+          fieldGrid(num('Byte offset', 'offset', 0, 255, 'Offset inside RunAsGrant bound_params (0..=255)'), readTypeSel(true)),
+          c.readType === 'bytes' ? num('Length (bytes)', 'length', 1, 256) : h('span'),
+          field('Field label', textInput({ fkey: key('fieldLabel'), value: c.fieldLabel, placeholder: 'e.g. bound.perTxCap', onInput: (v) => cfg({ fieldLabel: v || undefined }, 'fieldLabel') }), null, { wide: true }),
+        );
+        break;
+      case 'readGrantState':
+        out.push(
+          fieldGrid(num('State offset', 'offset', 0, 127, 'Offset inside grant.state (0..=127)'), readTypeSel(false)),
+          field('Field label', textInput({ fkey: key('fieldLabel'), value: c.fieldLabel, placeholder: 'e.g. grant.spentInWindow', onInput: (v) => cfg({ fieldLabel: v || undefined }, 'fieldLabel') }), null, { wide: true }),
+        );
+        break;
+      case 'writeGrantState':
+        out.push(
+          fieldGrid(num('State offset', 'offset', 0, 127, 'Offset inside grant.state (0..=127)'), readTypeSel(false)),
+          field('Field label', textInput({ fkey: key('fieldLabel'), value: c.fieldLabel, placeholder: 'e.g. grant.spentInWindow', onInput: (v) => cfg({ fieldLabel: v || undefined }, 'fieldLabel') }), null, { wide: true }),
+        );
+        break;
+      case 'grantMeta':
+        out.push(
+          field('Grant field', selectInput({ fkey: key('grantField'), value: c.grantField ?? 'caller', options: GRANT_META_FIELDS, onChange: (v) => cfg({ grantField: v as GrantMetaField }) }), 'Reads verified Grant header metadata during RunAsGrant.', { wide: true }),
+        );
+        break;
+      case 'dutchBounty':
+        out.push(h('div', { class: 'muted small' }, 'Linear Dutch-auction bounty: wire min, max, duration (slots), and optional readySlot (defaults to grant.ready_slot).'));
         break;
       case 'captureReturnData':
         out.push(acctSelect('Expected program', 'expectedProgram', { kind: 'program', optional: 'Any (last CPI)', hint: 'Pin the producer to rule out spoofed return data.' }));

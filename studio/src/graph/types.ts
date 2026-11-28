@@ -15,7 +15,7 @@ import type { DataEncodingName, InputTypeName, ReadTypeName } from '../bvm2/cons
 
 export type ValueType = 'bool' | 'u64' | 'i64' | 'u128' | 'i128' | 'pubkey' | 'bytes';
 
-export type NodeCategory = 'flow' | 'accounts' | 'inputs' | 'logic' | 'control' | 'security' | 'cpi';
+export type NodeCategory = 'flow' | 'accounts' | 'inputs' | 'logic' | 'control' | 'security' | 'vault' | 'cpi';
 
 export type NodeKind =
   | 'entry'
@@ -44,6 +44,12 @@ export type NodeKind =
   | 'breakIf'
   | 'guardSignerGroup'
   | 'invokeCpi'
+  | 'invokeVaultSigned'
+  | 'readBoundParam'
+  | 'readGrantState'
+  | 'writeGrantState'
+  | 'grantMeta'
+  | 'dutchBounty'
   | 'captureReturnData'
   | 'emit'
   | 'setReturnData';
@@ -82,11 +88,14 @@ export type CompareOp = 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte';
 
 export type AccountMetaField = 'key' | 'owner' | 'lamports' | 'dataLen' | 'isEmpty' | 'isWritable' | 'loopIndex' | 'groupLen';
 
+export type GrantMetaField = 'owner' | 'delegate' | 'caller' | 'readySlot' | 'expiryTs' | 'runsUsed' | 'maxRuns';
+
 export type IxIntrospectOp = 'count' | 'currentIndex' | 'program' | 'accountCount' | 'accountKey' | 'accountFlags' | 'dataLength' | 'read';
 
 export interface CpiAccountConfig {
   account: string;
   signer?: boolean;
+  vaultSigner?: boolean;
   writable?: boolean;
   dynamicWritable?: boolean;
 }
@@ -151,6 +160,9 @@ export interface NodeConfig {
   instruction?: string;
   // captureReturnData
   expectedProgram?: string;
+  // Phase 2 grantMeta / dutchBounty
+  grantField?: GrantMetaField;
+  explicitReadySlot?: boolean;
   // forEach / repeat loop carry hint (informational; carry is derived automatically)
   note?: string;
 }
@@ -182,6 +194,8 @@ export interface StudioAccount {
   /** `fixed` accounts appear once; `row` accounts repeat once per batch iteration. */
   kind: 'fixed' | 'row';
   signer: boolean;
+  /** Phase 2: fixed account must equal the active PolicyVault PDA (signed via `OP_INVOKE_VAULT_SIGNED`). */
+  vaultSigner?: boolean;
   writable: boolean;
   executable: boolean;
   dynamicWritable: boolean;
@@ -294,6 +308,8 @@ export const STATEMENT_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>([
   'breakIf',
   'guardSignerGroup',
   'invokeCpi',
+  'invokeVaultSigned',
+  'writeGrantState',
   'emit',
   'setReturnData',
 ]);
@@ -316,6 +332,10 @@ export const VALUE_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>([
   'derivePda',
   'ixIntrospect',
   'let',
+  'readBoundParam',
+  'readGrantState',
+  'grantMeta',
+  'dutchBounty',
   'captureReturnData',
 ]);
 
@@ -363,6 +383,13 @@ export function nodeCategory(kind: NodeKind): NodeCategory {
     case 'ixIntrospect':
     case 'guardSignerGroup':
       return 'security';
+    case 'invokeVaultSigned':
+    case 'readBoundParam':
+    case 'readGrantState':
+    case 'writeGrantState':
+    case 'grantMeta':
+    case 'dutchBounty':
+      return 'vault';
     case 'invokeCpi':
     case 'captureReturnData':
     case 'emit':
@@ -454,7 +481,17 @@ export function nodePorts(node: Pick<StudioNode, 'kind' | 'config'>): PortSpec[]
     case 'repeat':
       return [cin, d('count', 'count'), { name: 'body', direction: 'out', kind: 'control', edgeKind: 'body', label: 'body' }, cnext];
     case 'invokeCpi':
+    case 'invokeVaultSigned':
       return [cin, cnext, d('when', 'when', true), ...partPorts(c)];
+    case 'readBoundParam':
+      return [cin, cnext, d('offset', 'dyn offset', true), ...(c.readType === 'bytes' ? [d('length', 'dyn length', true)] : []), out];
+    case 'readGrantState':
+    case 'grantMeta':
+      return [cin, cnext, out];
+    case 'writeGrantState':
+      return [cin, cnext, d('value', 'value')];
+    case 'dutchBounty':
+      return [cin, cnext, d('min', 'min bounty'), d('max', 'max bounty'), d('duration', 'duration slots'), ...(c.explicitReadySlot ? [d('readySlot', 'ready slot')] : []), out];
     case 'captureReturnData':
       return [cin, cnext, out];
     case 'emit':
@@ -485,6 +522,7 @@ export const CATEGORY_INFO: Readonly<Record<NodeCategory, { title: string; color
   logic: { title: 'Math & Logic', color: 'violet' },
   control: { title: 'Control Flow', color: 'amber' },
   security: { title: 'Security & Crypto', color: 'rose' },
+  vault: { title: 'Policy Vault & Grant', color: 'teal' },
   cpi: { title: 'CPI & Outputs', color: 'blue' },
 };
 
@@ -513,6 +551,12 @@ export const BLOCK_DEFINITIONS: readonly BlockDefinition[] = [
   { kind: 'derivePda', title: 'Derive PDA', category: 'security', opcode: 'DERIVE_PDA / CREATE_PDA', description: 'Derive a program-derived address from seeds.', keywords: 'pda seeds address', defaults: () => ({ program: '', parts: [] }) },
   { kind: 'ixIntrospect', title: 'Instruction Introspection', category: 'security', opcode: 'IX_META / IX_READ', description: 'Inspect sibling instructions via the Instructions sysvar (Ed25519 RFQ, sandwich checks).', keywords: 'sysvar ed25519 signature instruction', defaults: () => ({ sysvar: '', op: 'currentIndex' }) },
   { kind: 'guardSignerGroup', title: 'Guard Signer Group', category: 'security', opcode: 'GUARD_SIGNER_GROUP', description: 'Anti-drain scan: no writable group member may be (or be owned/delegated by) the signer.', keywords: 'anti-drain scan group signer', defaults: () => ({ group: '', signer: '', allowed: [] }) },
+  { kind: 'invokeVaultSigned', title: 'Invoke Vault Signed', category: 'vault', opcode: 'INVOKE_VAULT_SIGNED', description: 'Call a pinned program signed by the PolicyVault PDA (RunAsGrant only, requires CAP_VAULT_ELIGIBLE).', keywords: 'vault pda cpi grant signed transfer swap', defaults: () => ({ program: '', accounts: [], parts: [] }) },
+  { kind: 'readBoundParam', title: 'Read Bound Param', category: 'vault', opcode: 'READ_BOUND_PARAM', description: 'Read a hash-committed parameter from grant.bound_params (RunAsGrant only).', keywords: 'bound param grant policy limit cap feed', defaults: () => ({ offset: 0, readType: 'u64' }) },
+  { kind: 'readGrantState', title: 'Read Grant State', category: 'vault', opcode: 'READ_GRANT_STATE', description: 'Read a typed scalar from the Grant account’s 0..128 B inline state.', keywords: 'grant state spent window counter daily', defaults: () => ({ offset: 0, readType: 'u64' }) },
+  { kind: 'writeGrantState', title: 'Write Grant State', category: 'vault', opcode: 'WRITE_GRANT_STATE', description: 'Persist a typed scalar into the Grant account’s inline state (flushed before post-conditions).', keywords: 'grant state write update spent window', defaults: () => ({ offset: 0, readType: 'u64' }) },
+  { kind: 'grantMeta', title: 'Grant Meta', category: 'vault', opcode: 'GRANT_META', description: 'Read active Grant metadata: owner, delegate, caller, ready_slot, expiry_ts, runs_used, max_runs.', keywords: 'grant owner delegate caller slot expiry runs', defaults: () => ({ grantField: 'owner' }) },
+  { kind: 'dutchBounty', title: 'Dutch Bounty', category: 'vault', opcode: 'DUTCH_BOUNTY', description: 'Compute a linear slot-ramped solver bounty from min..max over duration slots (clock-tainted).', keywords: 'dutch auction solver bounty intent reward', defaults: () => ({ explicitReadySlot: false }) },
   { kind: 'invokeCpi', title: 'Invoke CPI', category: 'cpi', opcode: 'INVOKE', description: 'Call another program with declared accounts and encoded data.', keywords: 'call cpi swap transfer program', defaults: () => ({ program: '', accounts: [], parts: [] }) },
   { kind: 'captureReturnData', title: 'Capture Return Data', category: 'cpi', opcode: 'CAPTURE_RETURN_DATA', description: 'Read return data from the last (or a pinned) CPI.', keywords: 'return result output', defaults: () => ({ expectedProgram: '' }) },
   { kind: 'emit', title: 'Emit Log', category: 'cpi', opcode: 'EMIT', description: 'Emit a tagged program-data log.', keywords: 'log event', defaults: () => ({ parts: [{ kind: 'literal', hex: '45564e54', label: 'tag "EVNT"' }] }) },

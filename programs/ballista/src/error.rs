@@ -2,7 +2,7 @@ use ballista_common::template::{encode_error, TemplateError};
 use pinocchio::error::ProgramError;
 use thiserror::Error;
 
-/// Runtime error kinds (`6000..=6033`). The on-chain code is the discriminant, optionally combined
+/// Runtime error kinds (`6000..=6051`). The on-chain code is the discriminant, optionally combined
 /// with a 16-bit context (program counter, account index, input index, or post-condition index) in
 /// the high bits via [`vm_error`].
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -77,9 +77,10 @@ pub enum BallistaError {
     /// slot in a zero-CPI template; the context is the program counter.
     #[error("bytes were read from a writable account")]
     WritableAccountBytesRead,
-    /// A writable CPI account meta aliased either the executing template account or an account
-    /// declared `ACCOUNT_STRICT_READONLY`; the context is the program counter.
-    #[error("writable CPI target aliases template or strict-readonly account")]
+    /// A writable CPI account meta aliased either the executing template account, the executing
+    /// grant account, or an account declared `ACCOUNT_STRICT_READONLY`; the context is the
+    /// program counter.
+    #[error("writable CPI target aliases template, grant, or strict-readonly account")]
     StrictReadonlyViolation,
     /// `GUARD_SIGNER_GROUP` rejected an unauthorized writable group member (SOL/Token/Mint
     /// authority match) or an unsorted/duplicate group; the context is the program counter.
@@ -92,9 +93,65 @@ pub enum BallistaError {
     /// A caller-attached Lighthouse post-condition failed; context is the condition index (`0..15`).
     #[error("post-condition assertion failed")]
     PostConditionFailed,
-    /// Creator or template account was not writable on a lifecycle instruction.
+    /// Required writable account was not marked writable.
     #[error("required account is not writable")]
     AccountNotWritable,
+    /// Wrong owner, invalid PDA derivation, corrupt `GrantAccountHeader`, or already initialized
+    /// at `CreateGrant`.
+    #[error("invalid grant account")]
+    InvalidGrantAccount,
+    /// Signer does not match `grant.owner` on `RevokeGrant` or non-expirable `CloseGrant`.
+    #[error("invalid grant owner")]
+    InvalidGrantOwner,
+    /// `RunAsGrant` caller does not match `grant.delegate` (private grant).
+    #[error("invalid grant delegate")]
+    InvalidGrantDelegate,
+    /// `RunAsGrant` attempted on a revoked grant.
+    #[error("grant has been revoked")]
+    GrantRevoked,
+    /// `RunAsGrant` attempted after `expiry_ts` (`expiry_ts > 0 && now > expiry_ts`).
+    #[error("grant has expired")]
+    GrantExpired,
+    /// `RunAsGrant` attempted before `ready_slot` (`ready_slot > 0 && slot < ready_slot`).
+    #[error("grant is not yet ready")]
+    GrantNotReady,
+    /// `RunAsGrant` attempted when `max_runs > 0 && runs_used >= max_runs` (or `runs_used == u32::MAX`).
+    #[error("grant has reached max runs")]
+    GrantExhausted,
+    /// Permissionless `CloseGrant` attempted while `expiry_ts > 0 && now <= expiry_ts`.
+    #[error("grant has not expired yet")]
+    GrantNotExpired,
+    /// `rent_recipient != grant.owner` (permissionless `CloseGrant` / `AUTO_CLOSE_ON_EXHAUST`) or
+    /// `rent_recipient == grant_pda`.
+    #[error("invalid rent recipient")]
+    InvalidRentRecipient,
+    /// `RunAsGrant` `sha256(bound_params) != grant.bound_params_hash`.
+    #[error("bound params hash mismatch")]
+    BoundParamsHashMismatch,
+    /// `CreateGrant` or `RunAsGrant` template lacks `CAP_VAULT_ELIGIBLE`.
+    #[error("template is not vault eligible")]
+    TemplateNotVaultEligible,
+    /// Vault/grant-only template or opcode executed outside `RunAsGrant`.
+    #[error("vault or grant feature requires RunAsGrant")]
+    GrantRequired,
+    /// `vault_pda` fails PDA check or is owned by Ballista.
+    #[error("invalid policy vault account")]
+    InvalidVaultAccount,
+    /// `VaultOwnerInvoke` attempted `target_program == crate::ID`.
+    #[error("vault owner invoke cannot target ballista")]
+    SelfReentryForbidden,
+    /// `OP_READ_BOUND_PARAM` offset/length out of bounds (or dyn len `0` / `> 1_024`).
+    #[error("bound params read out of range")]
+    BoundParamsOutOfRange,
+    /// `OP_READ_GRANT_STATE` / `OP_WRITE_GRANT_STATE` exceeds `grant.state_len`.
+    #[error("grant state access out of bounds")]
+    GrantStateOutOfBounds,
+    /// `OP_DUTCH_BOUNTY` called with `min_bounty > max_bounty`.
+    #[error("invalid dutch bounty bounds")]
+    InvalidDutchBounty,
+    /// `RunAsGrant` `accounts[0]` does not match `grant.policy_template`.
+    #[error("grant policy template mismatch")]
+    GrantTemplateMismatch,
 }
 
 pub use ballista_common::template::RUNTIME_ERROR_NAMES;
@@ -117,7 +174,7 @@ pub fn vm_error(kind: BallistaError, context: u16) -> ProgramError {
     ProgramError::Custom(encode_error(kind.code(), context))
 }
 
-/// Verifier failures keep their own code range (`6100..=6137`) so callers can tell them from
+/// Verifier failures keep their own code range (`6100..=6138`) so callers can tell them from
 /// runtime failures.
 pub fn verifier_error(error: TemplateError) -> ProgramError {
     let (code, context) = error.code();
@@ -166,8 +223,27 @@ mod tests {
             BallistaError::InvalidPostCondition,
             BallistaError::PostConditionFailed,
             BallistaError::AccountNotWritable,
+            BallistaError::InvalidGrantAccount,
+            BallistaError::InvalidGrantOwner,
+            BallistaError::InvalidGrantDelegate,
+            BallistaError::GrantRevoked,
+            BallistaError::GrantExpired,
+            BallistaError::GrantNotReady,
+            BallistaError::GrantExhausted,
+            BallistaError::GrantNotExpired,
+            BallistaError::InvalidRentRecipient,
+            BallistaError::BoundParamsHashMismatch,
+            BallistaError::TemplateNotVaultEligible,
+            BallistaError::GrantRequired,
+            BallistaError::InvalidVaultAccount,
+            BallistaError::SelfReentryForbidden,
+            BallistaError::BoundParamsOutOfRange,
+            BallistaError::GrantStateOutOfBounds,
+            BallistaError::InvalidDutchBounty,
+            BallistaError::GrantTemplateMismatch,
         ];
         assert_eq!(variants.len(), RUNTIME_ERROR_NAMES.len());
+        assert_eq!(variants.len(), 52);
         for (index, variant) in variants.iter().enumerate() {
             assert_eq!(
                 variant.code(),
@@ -186,6 +262,7 @@ mod tests {
             .lines()
             .filter(|line| !line.is_empty())
             .collect();
+        assert_eq!(verifier.len(), 39);
         assert_eq!(
             verifier,
             ballista_common::template::VERIFIER_ERROR_NAMES.to_vec()
@@ -196,7 +273,9 @@ mod tests {
     fn runtime_codes_start_at_6000_and_stay_below_the_verifier_range() {
         assert_eq!(BallistaError::InvalidInstructionData.code(), 6000);
         assert_eq!(BallistaError::AccountNotWritable.code(), 6033);
-        assert!(BallistaError::AccountNotWritable.code() < VERIFIER_ERROR_BASE);
+        assert_eq!(BallistaError::InvalidGrantAccount.code(), 6034);
+        assert_eq!(BallistaError::GrantTemplateMismatch.code(), 6051);
+        assert!(BallistaError::GrantTemplateMismatch.code() < VERIFIER_ERROR_BASE);
         assert_eq!(
             vm_error(BallistaError::RequirementFailed, 7),
             ProgramError::Custom((7 << 16) | 6018)
@@ -208,6 +287,10 @@ mod tests {
         assert_eq!(
             verifier_error(TemplateError::InvalidCpi(3)),
             ProgramError::Custom((3 << 16) | (VERIFIER_ERROR_BASE + 15))
+        );
+        assert_eq!(
+            verifier_error(TemplateError::VaultPolicyNotEligible(0x0801)),
+            ProgramError::Custom((0x0801 << 16) | 6138)
         );
     }
 }

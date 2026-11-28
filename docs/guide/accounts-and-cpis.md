@@ -2,13 +2,13 @@
 
 Every account a `BVM2` template uses is declared with an `AccountConstraint` v2 (16 bytes):
 
-- **Privileges:** `signer`, `executable`, and at most one mutability mode:
+- **Privileges:** `signer`, `vaultSigner` (fixed slots only; active `PolicyVault` PDA under `RunAsGrant`, mutually exclusive with `signer` and `executable`), `executable`, and at most one mutability mode:
   - `writable: true` — required writable at run start; CPIs may pass it writable or read-only.
   - `dynamicWritable: true` — accepts either read-only or writable at run start; CPIs marked `dynamicWritable: true` forward the account's live writable flag.
   - `strictReadonly: true` — **never** rejected at run start if a sibling instruction marked the account writable, but **blocked** from being passed writable to any CPI (even via aliasing or account groups), failing with `StrictReadonlyViolation` (`6029`).
 - **Pins:** exact `address`, one `owner` or two `owners: [ownerA, ownerB]` (e.g., `[TOKEN_PROGRAM, TOKEN_2022_PROGRAM]`), `minDataLength`, and an optional 1–8 byte `discriminator` pin at any `u16` offset.
 
-Ballista never signs a template's CPIs (`invoke_signed_unchecked(..., &[])`); see [Privileges](/guide/trust-model#privileges).
+Plain `step.invoke` (`OP_INVOKE`) never signs CPIs (`invoke_bounded(..., &[])`). Only `step.invokeVaultSigned` (`OP_INVOKE_VAULT_SIGNED`) inside `RunAsGrant` signs with the active `PolicyVault` PDA's seeds; see [Policy vaults](/guide/policy-vaults) and [Signing](/guide/trust-model#signing).
 
 ## Protocol helper
 

@@ -1,11 +1,14 @@
-//! The CPI guarantees finalization enforces, checked independently for `BVM2`.
+//! The CPI guarantees finalization enforces, checked independently for `BVM2` (including Phase 2
+//! `OP_INVOKE_VAULT_SIGNED` and `ACCOUNT_VAULT_SIGNER`).
 //!
-//! For every `OP_INVOKE` a verified `BVM2` program holds, this pass re-derives directly from
-//! [`Program`] (reading nothing of `verify.rs`):
+//! For every `OP_INVOKE` and `OP_INVOKE_VAULT_SIGNED` a verified `BVM2` program holds, this pass
+//! re-derives directly from [`Program`] (reading nothing of `verify.rs`):
 //!
 //! 1. **The privilege ceiling, per slot.** Each `CpiAccountRecord`'s flags are a subset of
-//!    `SIGNER | WRITABLE | DYNAMIC_WRITABLE`, never both `WRITABLE` and `DYNAMIC_WRITABLE`, and
-//!    every requested bit is declared on the referenced slot's `AccountConstraint`.
+//!    `SIGNER | WRITABLE | DYNAMIC_WRITABLE` (plus `VAULT_SIGNER` on `OP_INVOKE_VAULT_SIGNED`
+//!    only), never both `WRITABLE` and `DYNAMIC_WRITABLE`, never both `SIGNER` and `VAULT_SIGNER`,
+//!    and every requested bit is declared on the referenced slot's `AccountConstraint`. Every
+//!    `OP_INVOKE_VAULT_SIGNED` descriptor carries at least one `VAULT_SIGNER` record.
 //! 2. **Every account an invoke passes is declared.** A record names a fixed account below
 //!    `fixed_accounts`, or, inside a `FOREACH` body only, a row account below `batch_stride`; the
 //!    program account too, and it is declared `EXECUTABLE`. The record range lies inside
@@ -17,7 +20,7 @@
 use crate::{
     checker::{
         limit, op, Violation, DYNAMIC_WRITABLE, EXECUTABLE, NONE, ROW_BIT, SIGNER,
-        STRICT_READONLY, WRITABLE,
+        STRICT_READONLY, VAULT_SIGNER, WRITABLE,
     },
     model::{unpack_b4, word_len, Program},
 };
@@ -83,7 +86,7 @@ fn collect_sites(code: &[u32], start: usize, end: usize, site: Site, out: &mut V
                 collect_sites(code, next, body_end, Site::Repeat, out);
                 pc = body_end;
             }
-            op::INVOKE => {
+            op::INVOKE | op::INVOKE_VAULT_SIGNED => {
                 out.push((pc, site));
                 pc = next;
             }
@@ -266,7 +269,12 @@ fn check_block(
                 pc = body_end;
             }
             op::INVOKE => {
-                invoke(program, pc, f1 as usize, site, ceiling)?;
+                invoke(program, pc, f1 as usize, site, false, ceiling)?;
+                cur_cpis += 1;
+                pc = next;
+            }
+            op::INVOKE_VAULT_SIGNED => {
+                invoke(program, pc, f1 as usize, site, true, ceiling)?;
                 cur_cpis += 1;
                 pc = next;
             }
@@ -305,6 +313,7 @@ fn invoke(
     pc: usize,
     index: usize,
     site: Site,
+    allow_vault_signer: bool,
     ceiling: &mut Ceiling,
 ) -> Result<(), Violation> {
     let Some(cpi) = program.cpis.get(index) else {
@@ -348,11 +357,17 @@ fn invoke(
             format!("records {start}..{end} of {}", program.cpi_accounts.len()),
         );
     }
-    let allowed_mask = SIGNER | WRITABLE | DYNAMIC_WRITABLE;
+    let allowed_mask = if allow_vault_signer {
+        SIGNER | WRITABLE | DYNAMIC_WRITABLE | VAULT_SIGNER
+    } else {
+        SIGNER | WRITABLE | DYNAMIC_WRITABLE
+    };
+    let mut has_vault_signer = false;
     for (offset, record) in program.cpi_accounts[start..end].iter().enumerate() {
         ceiling.records += 1;
         if record.flags & !allowed_mask != 0
             || (record.flags & WRITABLE != 0 && record.flags & DYNAMIC_WRITABLE != 0)
+            || (record.flags & SIGNER != 0 && record.flags & VAULT_SIGNER != 0)
         {
             return fail(
                 "ceiling.record-flags",
@@ -383,6 +398,16 @@ fn invoke(
                 ),
             );
         }
+        if record.flags & VAULT_SIGNER != 0 {
+            has_vault_signer = true;
+        }
+    }
+    if allow_vault_signer && !has_vault_signer {
+        return fail(
+            "ceiling.vault-invoke-needs-vault-signer",
+            pc,
+            format!("descriptor {index} has no VAULT_SIGNER account record"),
+        );
     }
     Ok(())
 }
@@ -427,7 +452,7 @@ pub fn address_ceiling(
         Ok(())
     };
     for &(address, record_flags, declared_flags, tx_writable) in slots {
-        let granted_s = record_flags & SIGNER;
+        let granted_s = record_flags & (SIGNER | VAULT_SIGNER);
         let granted_w = if (record_flags & WRITABLE != 0)
             || (record_flags & DYNAMIC_WRITABLE != 0 && tx_writable)
         {
@@ -435,7 +460,7 @@ pub fn address_ceiling(
         } else {
             0
         };
-        let allowed_s = declared_flags & SIGNER;
+        let allowed_s = declared_flags & (SIGNER | VAULT_SIGNER);
         let allowed_w = if (declared_flags & WRITABLE != 0)
             || (declared_flags & DYNAMIC_WRITABLE != 0 && tx_writable)
         {

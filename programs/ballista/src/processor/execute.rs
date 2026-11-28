@@ -1,19 +1,23 @@
 //! `BVM2` runtime executor: typed untagged register banks, zero-copy streaming `InputReader`,
 //! two-loop account validation, lazy right-sized `Scratch`, tiered stack trampolines
-//! `invoke_bounded::<8/16/32/64>`, and 37-opcode structured execution.
+//! `invoke_bounded::<8/16/32/64>`, and 42-opcode structured execution (including Phase 2
+//! `PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY` extensions).
 
 use core::mem::MaybeUninit;
 
 use ballista_common::{
     instruction::RunFlags,
-    kernel::{authorize_cpi_account_flags, instruction_word_len},
+    kernel::{
+        authorize_cpi_account_flags_ex, authorize_vault_cpi_signer,
+        check_writable_vault_cpi_target_masked, compute_dutch_bounty, instruction_word_len,
+    },
     template::*,
 };
 use pinocchio::{
-    cpi::{invoke_signed_unchecked, CpiAccount},
+    cpi::{invoke_signed_unchecked, CpiAccount, Seed, Signer},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
-    sysvars::{clock::Clock, Sysvar},
+    sysvars::clock::Clock,
     AccountView, ProgramResult,
 };
 use solana_address::Address;
@@ -27,8 +31,83 @@ use crate::{
     },
 };
 
-/// Whether a run originated from a stored `TemplateAccount` (`Run` / `RunChecked`) or ephemeral
-/// inline bytecode (`RunInline`).
+#[cfg(all(test, not(target_os = "solana")))]
+pub(crate) mod test_clock {
+    use core::cell::Cell;
+    use pinocchio::sysvars::clock::Clock;
+
+    std::thread_local! {
+        static SLOT: Cell<u64> = const { Cell::new(0) };
+        static UNIX_TIMESTAMP: Cell<i64> = const { Cell::new(0) };
+        static EPOCH: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub fn set(slot: u64, unix_timestamp: i64, epoch: u64) {
+        SLOT.with(|c| c.set(slot));
+        UNIX_TIMESTAMP.with(|c| c.set(unix_timestamp));
+        EPOCH.with(|c| c.set(epoch));
+    }
+
+    pub fn get() -> Clock {
+        Clock {
+            slot: SLOT.with(Cell::get),
+            epoch_start_timestamp: 0,
+            epoch: EPOCH.with(Cell::get),
+            leader_schedule_epoch: 0,
+            unix_timestamp: UNIX_TIMESTAMP.with(Cell::get),
+        }
+    }
+}
+
+/// Reads the Solana `Clock` sysvar (or the thread-local clock fixture during host unit tests).
+#[inline(always)]
+pub(crate) fn read_clock() -> Result<Clock, ProgramError> {
+    #[cfg(all(test, not(target_os = "solana")))]
+    {
+        Ok(test_clock::get())
+    }
+    #[cfg(not(all(test, not(target_os = "solana"))))]
+    {
+        use pinocchio::sysvars::Sysvar;
+        Clock::get()
+    }
+}
+
+/// Active `RunAsGrant` context passed to the executor.
+///
+/// Holds a 128-byte stack copy of `grant.state` while `grant_pda` is held under a shared borrow
+/// during VM execution; dirty bytes are flushed back to `grant_pda` before Lighthouse
+/// post-conditions run.
+pub struct GrantExecContext<'data> {
+    pub owner: [u8; 32],
+    pub policy_template: [u8; 32],
+    pub delegate: [u8; 32],
+    pub caller: [u8; 32],
+    pub vault_addr: [u8; 32],
+    pub salt_le: [u8; 2],
+    pub vault_bump: [u8; 1],
+    pub max_runs: u32,
+    pub runs_used_before: u32,
+    pub expiry_ts: i64,
+    pub ready_slot: u64,
+    pub state_len: u8,
+    pub state_dirty: bool,
+    pub bound_params: &'data [u8],
+    pub state_buf: [u8; MAX_GRANT_STATE_LEN],
+}
+
+/// Out-of-line metadata for `RunOrigin::Grant`, keeping `size_of::<RunOrigin>() == 16`
+/// (identical to Commit 1 so non-grant `Run` pays zero extra stack/register pressure).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GrantOrigin<'data> {
+    pub template: &'data Address,
+    pub template_writable: bool,
+    pub grant: &'data Address,
+    pub vault: &'data Address,
+}
+
+/// Whether a run originated from a stored `TemplateAccount` (`Run` / `RunChecked`), ephemeral
+/// inline bytecode (`RunInline`), or a capability grant (`RunAsGrant`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunOrigin<'data> {
     /// Stored template account at `address`. `writable` is `template.is_writable()` (the SVM
@@ -40,7 +119,12 @@ pub enum RunOrigin<'data> {
         writable: bool,
     },
     Inline,
+    /// Capability grant execution (`RunAsGrant`): `grant` is always writable and protected from
+    /// writable CPI aliases; `vault` is the active `PolicyVault` PDA for `ACCOUNT_VAULT_SIGNER`.
+    Grant(&'data GrantOrigin<'data>),
 }
+
+const _: () = assert!(core::mem::size_of::<RunOrigin<'_>>() == 16);
 
 impl<'data> RunOrigin<'data> {
     #[inline(always)]
@@ -50,15 +134,32 @@ impl<'data> RunOrigin<'data> {
                 address,
                 writable: true,
             } => Some(address.as_array()),
+            Self::Grant(g) if g.template_writable => Some(g.template.as_array()),
             _ => None,
         }
     }
 
     #[inline(always)]
-    fn emit_origin_slice(&self) -> &[u8] {
+    const fn grant_guard_bytes(&self) -> Option<&'data [u8; 32]> {
         match self {
-            Self::Stored { address, .. } => address.as_ref(),
-            Self::Inline => &INLINE_EMIT_ORIGIN,
+            Self::Grant(g) => Some(g.grant.as_array()),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    const fn has_writable_guard(&self) -> bool {
+        matches!(
+            self,
+            Self::Stored { writable: true, .. } | Self::Grant(_)
+        )
+    }
+
+    #[inline(always)]
+    const fn active_vault_bytes(&self) -> Option<&'data [u8; 32]> {
+        match self {
+            Self::Grant(g) => Some(g.vault.as_array()),
+            _ => None,
         }
     }
 }
@@ -659,12 +760,34 @@ pub fn split_group_prefix<'data>(
     ))
 }
 
-/// Two-loop runtime account validation: fixed accounts in one tight loop and batch rows via
-/// `chunks_exact(stride)` in a second tight loop (zero `% stride` modulo).
+/// Two-loop runtime account validation for non-grant runs (`Run`, `RunChecked`, `RunInline`):
+/// fixed 3-arg signature fits SBF registers without stack spills.
+#[inline(never)]
 pub fn validate_runtime_accounts(
     program: &ProgramView<'_>,
     accounts: &[AccountView],
     group_lengths: &[u8],
+) -> RunResult<RunLayout> {
+    validate_runtime_accounts_inner(program, accounts, group_lengths, None)
+}
+
+/// Two-loop runtime account validation for `RunAsGrant` with an active `PolicyVault` PDA.
+#[inline(never)]
+pub fn validate_runtime_accounts_grant(
+    program: &ProgramView<'_>,
+    accounts: &[AccountView],
+    group_lengths: &[u8],
+    active_vault: &[u8; 32],
+) -> RunResult<RunLayout> {
+    validate_runtime_accounts_inner(program, accounts, group_lengths, Some(active_vault))
+}
+
+#[inline(always)]
+fn validate_runtime_accounts_inner(
+    program: &ProgramView<'_>,
+    accounts: &[AccountView],
+    group_lengths: &[u8],
+    active_vault: Option<&[u8; 32]>,
 ) -> RunResult<RunLayout> {
     let fixed = program.header.fixed_account_count();
     let stride = program.header.batch_stride();
@@ -737,7 +860,7 @@ pub fn validate_runtime_accounts(
         .zip(&program.accounts[..fixed])
         .enumerate()
     {
-        validate_account(program, account, constraint, idx)?;
+        validate_account(program, account, constraint, idx, active_vault)?;
         if (constraint.flags & ACCOUNT_STRICT_READONLY) != 0 && account.is_writable() {
             strict_ro_mask |= 1u64 << idx;
         }
@@ -749,7 +872,7 @@ pub fn validate_runtime_accounts(
         let mut runtime_idx = fixed;
         for chunk in accounts[fixed..declared].chunks_exact(stride) {
             for (account, constraint) in chunk.iter().zip(row_constraints) {
-                validate_account(program, account, constraint, runtime_idx)?;
+                validate_account(program, account, constraint, runtime_idx, None)?;
                 if (constraint.flags & ACCOUNT_STRICT_READONLY) != 0 && account.is_writable() {
                     strict_ro_mask |= 1u64 << runtime_idx;
                 }
@@ -769,19 +892,32 @@ pub fn validate_runtime_accounts(
 /// Validates a single account against its `AccountConstraint` v2 without borrowing account data
 /// unless a discriminator pin (`disc_len > 0`) is declared.
 ///
-/// Exact semantic equivalent of `ballista_common::kernel::check_account_constraint`, except
-/// missing `ACCOUNT_SIGNER` returns `ProgramError::MissingRequiredSignature` and any other
-/// mismatch returns `AccountConstraintFailed(runtime_idx)`. Never rejects `is_writable()` on
-/// `ACCOUNT_STRICT_READONLY` slots (enforced on CPI writable metas in [`invoke_cpi`]).
+/// Exact semantic equivalent of `ballista_common::kernel::check_account_constraint_ex`, except
+/// missing `ACCOUNT_VAULT_SIGNER` vault context returns `BallistaError::GrantRequired`, missing
+/// `ACCOUNT_SIGNER` returns `ProgramError::MissingRequiredSignature`, and any other mismatch
+/// returns `AccountConstraintFailed(runtime_idx)`. Never rejects `is_writable()` on
+/// `ACCOUNT_STRICT_READONLY` slots (enforced on CPI writable metas in [`invoke_cpi_build`]).
 #[inline(always)]
 pub fn validate_account(
     program: &ProgramView<'_>,
     account: &AccountView,
     constraint: &AccountConstraint,
     runtime_idx: usize,
+    active_vault: Option<&[u8; 32]>,
 ) -> RunResult<()> {
     let flags = constraint.flags;
     if flags != 0 {
+        if (flags & ACCOUNT_VAULT_SIGNER) != 0 {
+            let Some(vault) = active_vault else {
+                return Err(BallistaError::GrantRequired.into());
+            };
+            if !pubkey_eq(account.address().as_array(), vault) {
+                return Err(RunError::VmAt(
+                    BallistaError::AccountConstraintFailed,
+                    clamp(runtime_idx),
+                ));
+            }
+        }
         if (flags & ACCOUNT_SIGNER) != 0 && !account.is_signer() {
             return Err(ProgramError::MissingRequiredSignature.into());
         }
@@ -889,6 +1025,8 @@ pub struct Scratch<'data> {
     groups: [(u8, u8); MAX_ACCOUNT_GROUPS],
     strict_ro_mask: u64,
     cache_cpi: Option<usize>,
+    cache_cpi_vault: bool,
+    check_writable: bool,
     built: bool,
     data_invariant: bool,
     built_call: Option<BuiltCall<'data>>,
@@ -904,7 +1042,7 @@ struct BuiltCall<'data> {
 }
 
 impl<'data> Scratch<'data> {
-    pub fn new(program: &ProgramView<'data>, layout: &RunLayout) -> Self {
+    pub fn new(program: &ProgramView<'data>, layout: &RunLayout, has_writable_guard: bool) -> Self {
         let (metas, views, data) = if program.cpis.is_empty() {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -944,6 +1082,8 @@ impl<'data> Scratch<'data> {
             groups: layout.groups,
             strict_ro_mask: layout.strict_ro_mask,
             cache_cpi: None,
+            cache_cpi_vault: false,
+            check_writable: has_writable_guard || layout.strict_ro_mask != 0,
             built: false,
             data_invariant: false,
             built_call: None,
@@ -986,6 +1126,120 @@ pub fn run<'data>(
     } else {
         execute_and_emit(program, &inputs, &layout, runtime_accounts, origin)
     }
+}
+
+/// Top-level execution helper for `RunAsGrant`: holds a shared borrow of `grant_pda` throughout
+/// VM execution, flushes dirty `grant.state` back to `grant_pda` BEFORE verifying Lighthouse
+/// post-conditions, and returns `(iterations, expanded, executed)` so the caller can auto-close
+/// `grant_pda` and emit `BEV2` afterwards.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn run_grant<'data>(
+    program: &ProgramView<'data>,
+    run_flags: RunFlags,
+    run_data: &'data [u8],
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+    grant_pda: &mut AccountView,
+    grant_ctx: &mut GrantExecContext<'data>,
+) -> Result<(usize, u8, u64), ProgramError> {
+    let (group_lengths, after_groups) =
+        split_group_prefix(program, run_data).map_err(RunError::before_execution)?;
+    let layout = validate_runtime_accounts_grant(
+        program,
+        runtime_accounts,
+        group_lengths,
+        &grant_ctx.vault_addr,
+    )
+    .map_err(RunError::before_execution)?;
+    crate::profile::mark(crate::profile::TAG_ACCOUNTS_VALIDATED);
+    let (inputs, trailer_bytes) = RunInputs::parse(
+        program,
+        after_groups,
+        layout.iterations,
+        group_lengths.len(),
+        run_flags,
+    )
+    .map_err(RunError::before_execution)?;
+    crate::profile::mark(crate::profile::TAG_INPUTS_PARSED);
+
+    let (expanded, executed) = if run_flags.has_trailer() {
+        run_grant_with_trailer(
+            program,
+            &inputs,
+            &layout,
+            runtime_accounts,
+            origin,
+            grant_pda,
+            grant_ctx,
+            trailer_bytes,
+        )?
+    } else {
+        let pair = {
+            let _grant_borrow = grant_pda.try_borrow()?;
+            execute_program_grant(
+                program,
+                &inputs,
+                &layout,
+                runtime_accounts,
+                origin,
+                grant_ctx,
+            )?
+        };
+        flush_grant_state_if_dirty(grant_pda, grant_ctx)?;
+        pair
+    };
+    Ok((layout.iterations, expanded, executed))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_grant_with_trailer<'data>(
+    program: &ProgramView<'data>,
+    inputs: &RunInputs<'data>,
+    layout: &RunLayout,
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+    grant_pda: &mut AccountView,
+    grant_ctx: &mut GrantExecContext<'data>,
+    trailer_bytes: &'data [u8],
+) -> Result<(u8, u64), ProgramError> {
+    let (parsed_trailer, snapshots) = trailer::parse_and_snapshot(trailer_bytes, runtime_accounts)
+        .map_err(RunError::before_execution)?;
+    let pair = {
+        let _grant_borrow = grant_pda.try_borrow()?;
+        execute_program_grant(
+            program,
+            inputs,
+            layout,
+            runtime_accounts,
+            origin,
+            grant_ctx,
+        )?
+    };
+    // Flush dirty `grant.state` BEFORE Lighthouse post-conditions verify account state.
+    flush_grant_state_if_dirty(grant_pda, grant_ctx)?;
+    trailer::verify_post_conditions(&parsed_trailer, &snapshots, runtime_accounts)
+        .map_err(RunError::before_execution)?;
+    Ok(pair)
+}
+
+#[inline(never)]
+fn flush_grant_state_if_dirty(
+    grant_pda: &mut AccountView,
+    grant_ctx: &GrantExecContext<'_>,
+) -> ProgramResult {
+    if !grant_ctx.state_dirty {
+        return Ok(());
+    }
+    let state_len = grant_ctx.state_len as usize;
+    let mut data = grant_pda.try_borrow_mut()?;
+    let end = GRANT_ACCOUNT_HEADER_LEN + state_len;
+    let dst = data
+        .get_mut(GRANT_ACCOUNT_HEADER_LEN..end)
+        .ok_or(BallistaError::InvalidGrantAccount)?;
+    dst.copy_from_slice(&grant_ctx.state_buf[..state_len]);
+    Ok(())
 }
 
 /// Out-of-line wrapper entered ONLY when `RUN_FLAG_HAS_TRAILER != 0`, isolating the 512B
@@ -1038,7 +1292,7 @@ fn execute_program<'data>(
     if nw64 <= 16 && h.regs_w128() == 0 && h.regs_pk() == 0 && h.regs_bytes() == 0 {
         let mut w64 = [0u64; 16];
         crate::profile::mark(crate::profile::TAG_REGISTERS_ALLOCATED);
-        let mut scratch = Scratch::new(program, layout);
+        let mut scratch = Scratch::new(program, layout, origin.has_writable_guard());
         crate::profile::mark(crate::profile::TAG_STATE_ALLOCATED);
         let mut machine = Machine {
             program,
@@ -1048,6 +1302,7 @@ fn execute_program<'data>(
             scratch: &mut scratch,
             iterations: layout.iterations,
             origin,
+            grant: None,
             loop_remaining: 0,
             loop_start: 0,
             loop_pass: 0,
@@ -1058,7 +1313,26 @@ fn execute_program<'data>(
         crate::profile::mark(crate::profile::TAG_EXECUTED);
         return Ok((scratch.expanded, scratch.executed));
     }
-    execute_program_heap(program, inputs, layout, runtime_accounts, origin)
+    execute_program_heap(program, inputs, layout, runtime_accounts, origin, None)
+}
+
+#[inline(never)]
+fn execute_program_grant<'data>(
+    program: &ProgramView<'data>,
+    inputs: &RunInputs<'data>,
+    layout: &RunLayout,
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+    grant: &mut GrantExecContext<'data>,
+) -> Result<(u8, u64), ProgramError> {
+    execute_program_heap(
+        program,
+        inputs,
+        layout,
+        runtime_accounts,
+        origin,
+        Some(grant),
+    )
 }
 
 #[inline(never)]
@@ -1068,6 +1342,7 @@ fn execute_program_heap<'data>(
     layout: &RunLayout,
     runtime_accounts: &'data [AccountView],
     origin: RunOrigin<'data>,
+    grant: Option<&mut GrantExecContext<'data>>,
 ) -> Result<(u8, u64), ProgramError> {
     let h = program.header;
     let mut w64 = if h.regs_w64() == 0 {
@@ -1092,7 +1367,7 @@ fn execute_program_heap<'data>(
     };
     crate::profile::mark(crate::profile::TAG_REGISTERS_ALLOCATED);
 
-    let mut scratch = Scratch::new(program, layout);
+    let mut scratch = Scratch::new(program, layout, origin.has_writable_guard());
     crate::profile::mark(crate::profile::TAG_STATE_ALLOCATED);
 
     let mut machine = Machine {
@@ -1103,6 +1378,7 @@ fn execute_program_heap<'data>(
         scratch: &mut scratch,
         iterations: layout.iterations,
         origin,
+        grant,
         loop_remaining: 0,
         loop_start: 0,
         loop_pass: 0,
@@ -1114,7 +1390,7 @@ fn execute_program_heap<'data>(
     Ok((scratch.expanded, scratch.executed))
 }
 
-/// Encodes the 48-byte `BEV2` run event (spec §5.4).
+/// Encodes the 48-byte `BEV2` run event (spec §5.4 and Phase 2 §4.6).
 pub fn encode_event(
     iterations: usize,
     expanded: u8,
@@ -1125,14 +1401,17 @@ pub fn encode_event(
     event[0..4].copy_from_slice(&RUN_EVENT_MAGIC);
     event[4] = RUN_EVENT_VERSION;
     event[5] = match origin {
-        RunOrigin::Stored { .. } => 0,
-        RunOrigin::Inline => 1,
+        RunOrigin::Stored { .. } => RUN_EVENT_ORIGIN_STORED,
+        RunOrigin::Inline => RUN_EVENT_ORIGIN_INLINE,
+        RunOrigin::Grant { .. } => RUN_EVENT_ORIGIN_GRANT,
     };
     event[6] = u8::try_from(iterations).unwrap_or(u8::MAX);
     event[7] = expanded;
     event[8..16].copy_from_slice(&executed.to_le_bytes());
-    if let RunOrigin::Stored { address, .. } = origin {
-        event[16..48].copy_from_slice(address.as_ref());
+    match origin {
+        RunOrigin::Stored { address, .. } => event[16..48].copy_from_slice(address.as_ref()),
+        RunOrigin::Grant(g) => event[16..48].copy_from_slice(g.grant.as_ref()),
+        RunOrigin::Inline => {}
     }
     event
 }
@@ -1147,7 +1426,7 @@ struct LogSlice {
 
 /// Logs the single-slice 48-byte `BEV2` run event via `sol_log_data`.
 #[inline(always)]
-fn emit_run_event(event: &[u8]) {
+pub(crate) fn emit_run_event(event: &[u8]) {
     #[cfg(target_os = "solana")]
     // SAFETY: `slice` points to the live `event` buffer.
     unsafe {
@@ -1191,6 +1470,7 @@ struct Machine<'run, 'data> {
     scratch: &'run mut Scratch<'data>,
     iterations: usize,
     origin: RunOrigin<'data>,
+    grant: Option<&'run mut GrantExecContext<'data>>,
     /// Active loop state lives on `Machine` so `dispatch` keeps its 4 hot loop values
     /// (`machine`, `pc`, `cur_code.ptr`, `cur_code.len`) in SBF's 4 callee-saved registers
     /// `r6..r9` without stack spills.
@@ -1583,6 +1863,10 @@ fn dispatch<'data>(machine: &mut Machine<'_, 'data>) -> ProgramResult {
             }
 
             OP_ACCOUNT_META => {
+                if f1 >= META_GRANT_OWNER {
+                    pc = exec_phase2(machine, pc, cur_code.len())?;
+                    continue;
+                }
                 let res = match f1 {
                     META_LOOP_INDEX => {
                         if machine.loop_remaining == 0 {
@@ -1659,12 +1943,14 @@ fn dispatch<'data>(machine: &mut Machine<'_, 'data>) -> ProgramResult {
                 };
                 if run_cpi {
                     let cpi_idx = f1 as usize;
-                    let cpi_res =
-                        if machine.scratch.built && machine.scratch.cache_cpi == Some(cpi_idx) {
-                            invoke_cpi_reused(machine)
-                        } else {
-                            invoke_cpi_build(machine, cpi_idx)
-                        };
+                    let cpi_res = if machine.scratch.built
+                        && !machine.scratch.cache_cpi_vault
+                        && machine.scratch.cache_cpi == Some(cpi_idx)
+                    {
+                        invoke_cpi_reused(machine)
+                    } else {
+                        invoke_cpi_build::<false>(machine, cpi_idx)
+                    };
                     if let Err(e) = cpi_res {
                         return Err(dispatch_err(e, cur_code, pc));
                     }
@@ -1772,7 +2058,18 @@ fn exec_extended<'data>(
                         .program
                         .account_constraint(f1, row_base.is_some())
                         .ok_or(BallistaError::InvalidRuntimeAccount)?;
-                    validate_account(machine.program, account, constraint, runtime_idx)
+                    let active_vault = if (f1 & ITERATION_ACCOUNT_BIT) == 0 {
+                        machine.origin.active_vault_bytes()
+                    } else {
+                        None
+                    };
+                    validate_account(
+                        machine.program,
+                        account,
+                        constraint,
+                        runtime_idx,
+                        active_vault,
+                    )
                 });
             (r, 1)
         }
@@ -1849,7 +2146,7 @@ fn exec_extended<'data>(
             (r, 2)
         }
         OP_CLOCK => {
-            let r = Clock::get()
+            let r = read_clock()
                 .map_err(RunError::from)
                 .and_then(|clock| {
                     let value = match f1 {
@@ -1915,6 +2212,105 @@ fn exec_extended<'data>(
             });
             (r, 2)
         }
+        _ => return exec_phase2(machine, pc, cur_end),
+    };
+
+    if let Err(e) = res {
+        return Err(e.at(pc, w0));
+    }
+    Ok(pc.wrapping_add(words))
+}
+
+/// Dedicated out-of-line router for Phase 2 opcodes (`OP_ACCOUNT_META` `8..=14` and `38..=42`),
+/// keeping `exec_extended` register pressure and prologue cost identical to Commit 1.
+#[cold]
+#[inline(never)]
+fn exec_phase2<'data>(
+    machine: &mut Machine<'_, 'data>,
+    pc: usize,
+    cur_end: usize,
+) -> Result<usize, ProgramError> {
+    let cur_code = &machine.program.code[..cur_end];
+    let w0 = u32::from_le_bytes(cur_code[pc]);
+    let (op, f1, f2, f3) = unpack_b4(w0);
+    let load_w = |idx: usize| -> RunResult<u32> {
+        cur_code
+            .get(idx)
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| BallistaError::InvalidTemplateProgram.into())
+    };
+
+    let (res, words): (RunResult<()>, usize) = match op {
+        OP_ACCOUNT_META => (
+            exec_grant_meta(f1, f2, f3, machine.grant.as_deref(), &mut machine.regs),
+            1,
+        ),
+        OP_INVOKE_VAULT_SIGNED => {
+            let r = if f3 != 0 {
+                Err(BallistaError::InvalidTemplateProgram.into())
+            } else if machine.grant.is_none() {
+                Err(BallistaError::GrantRequired.into())
+            } else {
+                let slot = machine.scratch.expanded;
+                machine.scratch.expanded = machine.scratch.expanded.saturating_add(1);
+                machine.scratch.last_invoked = None;
+                let run_cpi = if f2 == NO_INDEX {
+                    Ok(true)
+                } else {
+                    machine.regs.get_w64(f2).map(|v| v != 0)
+                };
+                run_cpi.and_then(|do_run| {
+                    if do_run {
+                        let cpi_idx = f1 as usize;
+                        if machine.scratch.built
+                            && machine.scratch.cache_cpi_vault
+                            && machine.scratch.cache_cpi == Some(cpi_idx)
+                        {
+                            invoke_cpi_reused_vault(machine)?;
+                        } else {
+                            invoke_cpi_build::<true>(machine, cpi_idx)?;
+                        }
+                        if slot < 64 {
+                            machine.scratch.executed |= 1u64 << slot;
+                        }
+                    }
+                    Ok(())
+                })
+            };
+            (r, 1)
+        }
+        OP_READ_BOUND_PARAM => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_read_bound_param(f1, f2, f3, w1, machine.grant.as_deref(), &mut machine.regs)
+            });
+            (r, 2)
+        }
+        OP_READ_GRANT_STATE => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_read_grant_state(f1, f2, f3, w1, machine.grant.as_deref(), &mut machine.regs)
+            });
+            (r, 2)
+        }
+        OP_WRITE_GRANT_STATE => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_write_grant_state(
+                    f1,
+                    f2,
+                    f3,
+                    w1,
+                    machine.grant.as_deref_mut(),
+                    &machine.regs,
+                )
+            });
+            (r, 2)
+        }
+        OP_DUTCH_BOUNTY => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_dutch_bounty(f1, f2, f3, w1, machine.grant.as_deref(), &mut machine.regs)
+            });
+            (r, 2)
+        }
         _ => (Err(BallistaError::InvalidTemplateProgram.into()), 1),
     };
 
@@ -1922,6 +2318,221 @@ fn exec_extended<'data>(
         return Err(e.at(pc, w0));
     }
     Ok(pc.wrapping_add(words))
+}
+
+#[cold]
+#[inline(never)]
+fn exec_grant_meta(
+    sub: u8,
+    dst: u8,
+    arg: u8,
+    grant: Option<&GrantExecContext<'_>>,
+    regs: &mut Regs<'_, '_>,
+) -> RunResult<()> {
+    if !(META_GRANT_OWNER..=META_GRANT_MAX_RUNS).contains(&sub) || arg != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let ctx = grant.ok_or(BallistaError::GrantRequired)?;
+    match sub {
+        META_GRANT_OWNER => regs.set_pk(dst, ctx.owner),
+        META_GRANT_DELEGATE => regs.set_pk(dst, ctx.delegate),
+        META_GRANT_CALLER => regs.set_pk(dst, ctx.caller),
+        META_GRANT_READY_SLOT => regs.set_w64(dst, ctx.ready_slot),
+        META_GRANT_EXPIRY_TS => regs.set_w64(dst, ctx.expiry_ts as u64),
+        META_GRANT_RUNS_USED => regs.set_w64(dst, ctx.runs_used_before as u64),
+        META_GRANT_MAX_RUNS => regs.set_w64(dst, ctx.max_runs as u64),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn exec_read_bound_param<'data>(
+    sub_flags: u8,
+    dst: u8,
+    arg3: u8,
+    w1: u32,
+    grant: Option<&GrantExecContext<'data>>,
+    regs: &mut Regs<'_, 'data>,
+) -> RunResult<()> {
+    if arg3 != 0 || (sub_flags & 0x30) != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let kind = sub_flags & READ_KIND_MASK;
+    if kind > READ_BYTES {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let dyn_off = (sub_flags & READ_FLAG_DYN_OFFSET) != 0;
+    let dyn_len = (sub_flags & READ_FLAG_DYN_LEN) != 0;
+    if kind != READ_BYTES && dyn_len {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let ctx = grant.ok_or(BallistaError::GrantRequired)?;
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+    let offset = if dyn_off {
+        if w1_1 != 0 {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        }
+        usize::try_from(regs.get_w64(w1_0)?).map_err(|_| BallistaError::BoundParamsOutOfRange)?
+    } else {
+        u16::from_le_bytes([w1_0, w1_1]) as usize
+    };
+    if kind == READ_BYTES {
+        let len = if dyn_len {
+            if w1_3 != 0 {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            let d = usize::try_from(regs.get_w64(w1_2)?)
+                .map_err(|_| BallistaError::BoundParamsOutOfRange)?;
+            if d == 0 || d > MAX_BOUND_PARAMS_BYTES {
+                return Err(BallistaError::BoundParamsOutOfRange.into());
+            }
+            d
+        } else {
+            let s = u16::from_le_bytes([w1_2, w1_3]) as usize;
+            if s == 0 || s > MAX_BOUND_PARAMS_BYTES {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            s
+        };
+        let slice = offset
+            .checked_add(len)
+            .and_then(|end| ctx.bound_params.get(offset..end))
+            .ok_or(BallistaError::BoundParamsOutOfRange)?;
+        return regs.set_bytes(dst, BytesSlice::Borrowed(slice));
+    }
+    if w1_2 != 0 || w1_3 != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    decode_scalar_into(
+        kind,
+        ctx.bound_params,
+        offset,
+        dst,
+        regs,
+        BallistaError::BoundParamsOutOfRange,
+    )
+}
+
+#[inline(never)]
+fn exec_read_grant_state(
+    kind: u8,
+    dst: u8,
+    arg3: u8,
+    w1: u32,
+    grant: Option<&GrantExecContext<'_>>,
+    regs: &mut Regs<'_, '_>,
+) -> RunResult<()> {
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+    if kind >= READ_BYTES || arg3 != 0 || w1_2 != 0 || w1_3 != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let ctx = grant.ok_or(BallistaError::GrantRequired)?;
+    let offset = u16::from_le_bytes([w1_0, w1_1]) as usize;
+    let state = &ctx.state_buf[..ctx.state_len as usize];
+    decode_scalar_into(
+        kind,
+        state,
+        offset,
+        dst,
+        regs,
+        BallistaError::GrantStateOutOfBounds,
+    )
+}
+
+#[inline(never)]
+fn exec_write_grant_state(
+    kind: u8,
+    src: u8,
+    arg3: u8,
+    w1: u32,
+    grant: Option<&mut GrantExecContext<'_>>,
+    regs: &Regs<'_, '_>,
+) -> RunResult<()> {
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+    if kind >= READ_BYTES || arg3 != 0 || w1_2 != 0 || w1_3 != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let Some((_, width)) = read_scalar_spec(kind) else {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    };
+    let ctx = grant.ok_or(BallistaError::GrantRequired)?;
+    let offset = u16::from_le_bytes([w1_0, w1_1]) as usize;
+    let state_len = ctx.state_len as usize;
+    let end = offset
+        .checked_add(width)
+        .filter(|&e| e <= state_len)
+        .ok_or(BallistaError::GrantStateOutOfBounds)?;
+    let dst = &mut ctx.state_buf[offset..end];
+    match kind {
+        READ_BOOL => dst[0] = u8::from(regs.get_w64(src)? != 0),
+        READ_U8 => {
+            dst[0] = u8::try_from(regs.get_w64(src)?).map_err(|_| BallistaError::ArithmeticOverflow)?;
+        }
+        READ_U16 => {
+            let v = u16::try_from(regs.get_w64(src)?)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        READ_U32 => {
+            let v = u32::try_from(regs.get_w64(src)?)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        READ_I32 => {
+            let v = i32::try_from(regs.get_w64(src)? as i64)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        READ_U64 | READ_I64 => {
+            dst.copy_from_slice(&regs.get_w64(src)?.to_le_bytes());
+        }
+        READ_U128 | READ_I128 => {
+            dst.copy_from_slice(&regs.get_w128(src)?.to_le_bytes());
+        }
+        READ_PUBKEY => {
+            dst.copy_from_slice(&regs.get_pk(src)?);
+        }
+        _ => return Err(BallistaError::InvalidTemplateProgram.into()),
+    }
+    ctx.state_dirty = true;
+    Ok(())
+}
+
+#[inline(never)]
+fn exec_dutch_bounty(
+    flags: u8,
+    dst: u8,
+    min_reg: u8,
+    w1: u32,
+    grant: Option<&GrantExecContext<'_>>,
+    regs: &mut Regs<'_, '_>,
+) -> RunResult<()> {
+    let (max_reg, dur_reg, ready_reg, w1_3) = unpack_b4(w1);
+    if (flags & !DUTCH_FLAGS_MASK) != 0 || w1_3 != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let explicit_ready = (flags & DUTCH_FLAG_EXPLICIT_READY_SLOT) != 0;
+    let ready_slot = if explicit_ready {
+        regs.get_w64(ready_reg)?
+    } else {
+        if ready_reg != 0 {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        }
+        grant.ok_or(BallistaError::GrantRequired)?.ready_slot
+    };
+    let min_bounty = regs.get_w64(min_reg)?;
+    let max_bounty = regs.get_w64(max_reg)?;
+    let duration_slots = regs.get_w64(dur_reg)?;
+    let current_slot = read_clock().map_err(RunError::from)?.slot;
+    let bounty = compute_dutch_bounty(
+        min_bounty,
+        max_bounty,
+        ready_slot,
+        duration_slots,
+        current_slot,
+    )
+    .ok_or(BallistaError::InvalidDutchBounty)?;
+    regs.set_w64(dst, bounty)
 }
 
 #[inline(never)]
@@ -2806,7 +3417,16 @@ fn exec_output<'data>(
         return Err(BallistaError::InvalidTemplateProgram.into());
     }
     if is_emit {
-        emit_two_slices(origin.emit_origin_slice(), output);
+        match origin {
+            RunOrigin::Stored { address, .. } => emit_two_slices(address.as_ref(), output),
+            RunOrigin::Inline => emit_two_slices(&INLINE_EMIT_ORIGIN, output),
+            RunOrigin::Grant(g) => {
+                let mut origin_buf = [0u8; GRANT_EMIT_ORIGIN_LEN];
+                origin_buf[..32].copy_from_slice(g.template.as_ref());
+                origin_buf[32..64].copy_from_slice(g.grant.as_ref());
+                emit_two_slices(&origin_buf, output);
+            }
+        }
     } else {
         pinocchio::cpi::set_return_data(output);
     }
@@ -2815,38 +3435,63 @@ fn exec_output<'data>(
 
 #[cold]
 #[inline(never)]
+fn is_writable_cpi_target_allowed_origin(
+    addr: &[u8; 32],
+    origin: &RunOrigin<'_>,
+    strict_ro_mask: u64,
+    accounts: &[AccountView],
+) -> bool {
+    check_writable_vault_cpi_target_masked(
+        addr,
+        true,
+        origin.template_guard_bytes(),
+        origin.grant_guard_bytes(),
+        strict_ro_mask,
+        |idx| accounts.get(idx).map(|ro| ro.address().as_array()),
+    )
+}
+
+#[cfg(test)]
 fn is_writable_cpi_target_allowed(
     addr: &[u8; 32],
     template_addr: Option<&[u8; 32]>,
-    mut strict_ro_mask: u64,
+    grant_addr: Option<&[u8; 32]>,
+    strict_ro_mask: u64,
     accounts: &[AccountView],
 ) -> bool {
-    if let Some(tpl) = template_addr {
-        if pubkey_eq(addr, tpl) {
-            return false;
-        }
-    }
-    while strict_ro_mask != 0 {
-        let idx = strict_ro_mask.trailing_zeros() as usize;
-        strict_ro_mask &= strict_ro_mask - 1;
-        if let Some(ro) = accounts.get(idx) {
-            if pubkey_eq(addr, ro.address().as_array()) {
-                return false;
-            }
-        }
-    }
-    true
+    let tpl_addr = template_addr.map(|b| Address::new_from_array(*b));
+    let grt_addr = grant_addr.map(|b| Address::new_from_array(*b));
+    let zero_addr = Address::new_from_array([0u8; 32]);
+    let grant_origin = grt_addr.as_ref().map(|g| GrantOrigin {
+        template: tpl_addr.as_ref().unwrap_or(&zero_addr),
+        template_writable: tpl_addr.is_some(),
+        grant: g,
+        vault: &zero_addr,
+    });
+    let origin = match (&grant_origin, &tpl_addr) {
+        (Some(g), _) => RunOrigin::Grant(g),
+        (None, Some(t)) => RunOrigin::Stored {
+            address: t,
+            writable: true,
+        },
+        (None, None) => RunOrigin::Inline,
+    };
+    is_writable_cpi_target_allowed_origin(addr, &origin, strict_ro_mask, accounts)
 }
 
-/// Encodes CPI instruction data segments into `scratch.data`.
+/// Encodes CPI instruction data segments into `machine.scratch.data` (5 scalar regs, 0 stack args).
 #[inline(never)]
 fn encode_cpi_data<'data>(
-    program: &ProgramView<'data>,
-    regs: &Regs<'_, 'data>,
+    machine: &mut Machine<'_, 'data>,
     segments: &[DataSegment],
     max_data_len: usize,
-    scratch: &mut Scratch<'data>,
 ) -> RunResult<()> {
+    let Machine {
+        program,
+        regs,
+        scratch,
+        ..
+    } = machine;
     let Scratch {
         data, return_bufs, ..
     } = scratch;
@@ -2860,204 +3505,284 @@ fn encode_cpi_data<'data>(
     Ok(())
 }
 
-/// Lean cached-loop CPI path: zero `Vec::reserve`, zero group/authorization/segment-encoding code
-/// in its frame so SBF register pressure stays minimal on repeated batch invocations.
+/// Lean cached-loop CPI path for standard `OP_INVOKE` (`signers = &[]`): zero `Vec::reserve`,
+/// zero group/authorization/segment-encoding code in its frame so SBF register pressure stays
+/// minimal on repeated batch invocations.
 #[inline(never)]
 fn invoke_cpi_reused<'data>(machine: &mut Machine<'_, 'data>) -> RunResult<()> {
     crate::profile::setup_begin();
-    let program = machine.program;
-    let accounts = machine.accounts;
     let row_base = machine.row_opt();
-    let template_guard = machine.origin.template_guard_bytes();
-    let scratch = &mut *machine.scratch;
-    let Some(call) = scratch.built_call else {
+    let Some(call) = machine.scratch.built_call else {
         return Err(BallistaError::InvalidTemplateProgram.into());
     };
     rebind_row_accounts(
-        program,
-        accounts,
+        machine.program,
+        machine.accounts,
         call.records,
         row_base,
-        template_guard,
-        scratch.strict_ro_mask,
-        scratch,
+        &machine.origin,
+        machine.scratch,
     )?;
-    if !scratch.data_invariant {
-        encode_cpi_data(
-            program,
-            &machine.regs,
-            call.segments,
-            call.max_data_len,
-            scratch,
-        )?;
+    if !machine.scratch.data_invariant {
+        encode_cpi_data(machine, call.segments, call.max_data_len)?;
     }
     let program_account = match call.program {
         Some(account) => account,
-        None => resolve_account(program, accounts, call.program_account, row_base)?,
+        None => resolve_account(
+            machine.program,
+            machine.accounts,
+            call.program_account,
+            row_base,
+        )?,
     };
     let instruction = InstructionView {
         program_id: program_account.address(),
-        accounts: scratch.metas.as_slice(),
-        data: scratch.data.as_slice(),
+        accounts: machine.scratch.metas.as_slice(),
+        data: machine.scratch.data.as_slice(),
     };
     crate::profile::setup_end();
     crate::profile::cpi_begin();
-    let invoked = dispatch_invoke(&instruction, scratch.views.as_slice());
+    let invoked = dispatch_invoke(&instruction, machine.scratch.views.as_slice());
     crate::profile::cpi_end();
     invoked?;
-    scratch.last_invoked = Some(program_account.address());
+    machine.scratch.last_invoked = Some(program_account.address());
+    Ok(())
+}
+
+/// Cached-loop CPI path for `OP_INVOKE_VAULT_SIGNED` (signs strictly with active vault seeds).
+#[inline(never)]
+fn invoke_cpi_reused_vault<'data>(machine: &mut Machine<'_, 'data>) -> RunResult<()> {
+    crate::profile::setup_begin();
+    let row_base = machine.row_opt();
+    if machine.grant.is_none() {
+        return Err(BallistaError::GrantRequired.into());
+    }
+    let Some(call) = machine.scratch.built_call else {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    };
+    rebind_row_accounts(
+        machine.program,
+        machine.accounts,
+        call.records,
+        row_base,
+        &machine.origin,
+        machine.scratch,
+    )?;
+    if !machine.scratch.data_invariant {
+        encode_cpi_data(machine, call.segments, call.max_data_len)?;
+    }
+    let program_account = match call.program {
+        Some(account) => account,
+        None => resolve_account(
+            machine.program,
+            machine.accounts,
+            call.program_account,
+            row_base,
+        )?,
+    };
+    let instruction = InstructionView {
+        program_id: program_account.address(),
+        accounts: machine.scratch.metas.as_slice(),
+        data: machine.scratch.data.as_slice(),
+    };
+    let grant_ctx = machine
+        .grant
+        .as_deref()
+        .ok_or(BallistaError::GrantRequired)?;
+    crate::profile::setup_end();
+    crate::profile::cpi_begin();
+    let invoked = invoke_with_vault_signer(&instruction, machine.scratch.views.as_slice(), grant_ctx);
+    crate::profile::cpi_end();
+    invoked?;
+    machine.scratch.last_invoked = Some(program_account.address());
     Ok(())
 }
 
 #[inline(never)]
-fn invoke_cpi_build<'data>(machine: &mut Machine<'_, 'data>, cpi_index: usize) -> RunResult<()> {
+fn invoke_cpi_build<'data, const VAULT_SIGNED: bool>(
+    machine: &mut Machine<'_, 'data>,
+    cpi_index: usize,
+) -> RunResult<()> {
     crate::profile::setup_begin();
-    let program = machine.program;
-    let accounts = machine.accounts;
-    let regs = &machine.regs;
     let row_base = machine.row_opt();
-    let template_guard = machine.origin.template_guard_bytes();
-    let scratch = &mut *machine.scratch;
-    let strict_ro_mask = scratch.strict_ro_mask;
-    let check_writable = template_guard.is_some() || strict_ro_mask != 0;
-    let cacheable = scratch.cache_cpi == Some(cpi_index);
-
-    let descriptor = program
-        .cpis
-        .get(cpi_index)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    let account_len = descriptor.account_len as usize;
-    if account_len > MAX_CPI_ACCOUNTS {
-        return Err(BallistaError::InvalidTemplateProgram.into());
-    }
-    let account_end = descriptor
-        .account_start()
-        .checked_add(account_len)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    let records = program
-        .cpi_accounts
-        .get(descriptor.account_start()..account_end)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    let segment_end = descriptor
-        .segment_start()
-        .checked_add(descriptor.segment_len as usize)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    let segments = program
-        .data_segments
-        .get(descriptor.segment_start()..segment_end)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-
-    scratch.built = false;
-    scratch.metas.clear();
-    scratch.views.clear();
-
-    if scratch.metas.capacity() < account_len {
-        scratch.metas.reserve(account_len);
-        scratch.views.reserve(account_len);
-    }
-    let fixed_count = program.header.fixed_account_count();
-    let stride = program.header.batch_stride();
-    let metas_spare = &mut scratch.metas.spare_capacity_mut()[..account_len];
-    let views_spare = &mut scratch.views.spare_capacity_mut()[..account_len];
-    for (i, record) in records.iter().enumerate() {
-        let (acct_idx, constraint_idx) = if (record.account & ITERATION_ACCOUNT_BIT) == 0 {
-            let idx = record.account as usize;
-            if idx >= fixed_count {
-                return Err(BallistaError::InvalidRuntimeAccount.into());
-            }
-            (idx, idx)
+    let (records, segments, max_data_len, program_reference, cacheable) = {
+        let Machine {
+            program,
+            accounts,
+            scratch,
+            origin,
+            grant,
+            ..
+        } = machine;
+        let active_vault = if VAULT_SIGNED {
+            Some(&grant.as_deref().ok_or(BallistaError::GrantRequired)?.vault_addr)
         } else {
-            let base = row_base.ok_or(BallistaError::InvalidRuntimeAccount)?;
-            let off = (record.account & !ITERATION_ACCOUNT_BIT) as usize;
-            if off >= stride {
-                return Err(BallistaError::InvalidRuntimeAccount.into());
-            }
-            (base.wrapping_add(off), fixed_count.wrapping_add(off))
+            None
         };
-        let account = accounts
-            .get(acct_idx)
-            .ok_or(BallistaError::InvalidRuntimeAccount)?;
-        let constraint = program
-            .accounts
-            .get(constraint_idx)
-            .ok_or(BallistaError::InvalidTemplateProgram)?;
-        let dyn_w = (record.flags & ACCOUNT_DYNAMIC_WRITABLE) != 0;
-        let auth = authorize_cpi_account_flags(
-            constraint.flags,
-            record.flags,
-            if dyn_w { account.is_writable() } else { false },
-        )
-        .map_err(|_| BallistaError::InvalidTemplateProgram)?;
-        if auth.is_writable
-            && check_writable
-            && !is_writable_cpi_target_allowed(
-                account.address().as_array(),
-                template_guard,
-                strict_ro_mask,
-                accounts,
-            )
-        {
-            return Err(BallistaError::StrictReadonlyViolation.into());
-        }
-        metas_spare[i].write(InstructionAccount::new(
-            account.address(),
-            auth.is_writable,
-            auth.is_signer,
-        ));
-        views_spare[i].write(account);
-    }
-    // SAFETY: the loop initialized `0..account_len` in both empty `Vec`s.
-    unsafe {
-        scratch.metas.set_len(account_len);
-        scratch.views.set_len(account_len);
-    }
+        let strict_ro_mask = scratch.strict_ro_mask;
+        let check_writable = scratch.check_writable;
+        let cacheable =
+            scratch.cache_cpi_vault == VAULT_SIGNED && scratch.cache_cpi == Some(cpi_index);
 
-    if let Some(group) = descriptor.account_group() {
-        if group >= program.header.account_group_count() {
+        let descriptor = program
+            .cpis
+            .get(cpi_index)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+        let account_len = descriptor.account_len as usize;
+        if account_len > MAX_CPI_ACCOUNTS {
             return Err(BallistaError::InvalidTemplateProgram.into());
         }
-        let (start, len) = scratch.groups[group];
-        let total = account_len + len as usize;
-        if total > MAX_CPI_ACCOUNTS {
-            return Err(RunError::VmAt(
-                BallistaError::CpiAccountLimitExceeded,
-                clamp(total),
-            ));
+        let account_end = descriptor
+            .account_start()
+            .checked_add(account_len)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+        let records = program
+            .cpi_accounts
+            .get(descriptor.account_start()..account_end)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+        let segment_end = descriptor
+            .segment_start()
+            .checked_add(descriptor.segment_len as usize)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+        let segments = program
+            .data_segments
+            .get(descriptor.segment_start()..segment_end)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+
+        scratch.built = false;
+        scratch.metas.clear();
+        scratch.views.clear();
+
+        if scratch.metas.capacity() < account_len {
+            scratch.metas.reserve(account_len);
+            scratch.views.reserve(account_len);
         }
-        let range = start as usize..start as usize + len as usize;
-        let group_accounts = accounts
-            .get(range)
-            .ok_or(BallistaError::InvalidRuntimeAccount)?;
-        for account in group_accounts {
-            let is_w = account.is_writable();
-            if is_w
-                && check_writable
-                && !is_writable_cpi_target_allowed(
+        let fixed_count = program.header.fixed_account_count();
+        let stride = program.header.batch_stride();
+        let metas_spare = &mut scratch.metas.spare_capacity_mut()[..account_len];
+        let views_spare = &mut scratch.views.spare_capacity_mut()[..account_len];
+        let mut has_vault_signer = false;
+        for (i, record) in records.iter().enumerate() {
+            let (acct_idx, constraint_idx) = if (record.account & ITERATION_ACCOUNT_BIT) == 0 {
+                let idx = record.account as usize;
+                if idx >= fixed_count {
+                    return Err(BallistaError::InvalidRuntimeAccount.into());
+                }
+                (idx, idx)
+            } else {
+                let base = row_base.ok_or(BallistaError::InvalidRuntimeAccount)?;
+                let off = (record.account & !ITERATION_ACCOUNT_BIT) as usize;
+                if off >= stride {
+                    return Err(BallistaError::InvalidRuntimeAccount.into());
+                }
+                (base.wrapping_add(off), fixed_count.wrapping_add(off))
+            };
+            let account = accounts
+                .get(acct_idx)
+                .ok_or(BallistaError::InvalidRuntimeAccount)?;
+            let constraint = program
+                .accounts
+                .get(constraint_idx)
+                .ok_or(BallistaError::InvalidTemplateProgram)?;
+            let dyn_w = (record.flags & ACCOUNT_DYNAMIC_WRITABLE) != 0;
+            let auth = authorize_cpi_account_flags_ex(
+                constraint.flags,
+                record.flags,
+                if dyn_w { account.is_writable() } else { false },
+                VAULT_SIGNED,
+            )
+            .map_err(|_| BallistaError::InvalidTemplateProgram)?;
+            if VAULT_SIGNED {
+                authorize_vault_cpi_signer(
                     account.address().as_array(),
-                    template_guard,
+                    record.flags,
+                    active_vault,
+                )
+                .map_err(|_| BallistaError::InvalidVaultAccount)?;
+                if (record.flags & ACCOUNT_VAULT_SIGNER) != 0 {
+                    has_vault_signer = true;
+                }
+            }
+            if auth.is_writable
+                && check_writable
+                && !is_writable_cpi_target_allowed_origin(
+                    account.address().as_array(),
+                    origin,
                     strict_ro_mask,
                     accounts,
                 )
             {
                 return Err(BallistaError::StrictReadonlyViolation.into());
             }
-            scratch.metas.push(InstructionAccount::new(
+            metas_spare[i].write(InstructionAccount::new(
                 account.address(),
-                is_w,
-                false,
+                auth.is_writable,
+                auth.is_signer,
             ));
-            scratch.views.push(account);
+            views_spare[i].write(account);
         }
-    }
+        if VAULT_SIGNED && !has_vault_signer {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        }
+        // SAFETY: the loop initialized `0..account_len` in both empty `Vec`s.
+        unsafe {
+            scratch.metas.set_len(account_len);
+            scratch.views.set_len(account_len);
+        }
 
-    let max_data_len = descriptor.max_data_len();
-    encode_cpi_data(program, regs, segments, max_data_len, scratch)?;
+        if let Some(group) = descriptor.account_group() {
+            if group >= program.header.account_group_count() {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            let (start, len) = scratch.groups[group];
+            let total = account_len + len as usize;
+            if total > MAX_CPI_ACCOUNTS {
+                return Err(RunError::VmAt(
+                    BallistaError::CpiAccountLimitExceeded,
+                    clamp(total),
+                ));
+            }
+            let range = start as usize..start as usize + len as usize;
+            let group_accounts = accounts
+                .get(range)
+                .ok_or(BallistaError::InvalidRuntimeAccount)?;
+            for account in group_accounts {
+                let is_w = account.is_writable();
+                if is_w
+                    && check_writable
+                    && !is_writable_cpi_target_allowed_origin(
+                        account.address().as_array(),
+                        origin,
+                        strict_ro_mask,
+                        accounts,
+                    )
+                {
+                    return Err(BallistaError::StrictReadonlyViolation.into());
+                }
+                scratch.metas.push(InstructionAccount::new(
+                    account.address(),
+                    is_w,
+                    false,
+                ));
+                scratch.views.push(account);
+            }
+        }
 
-    let program_reference = descriptor.program_account;
-    let program_account = resolve_account(program, accounts, program_reference, row_base)?;
+        (
+            records,
+            segments,
+            descriptor.max_data_len(),
+            descriptor.program_account,
+            cacheable,
+        )
+    };
+
+    encode_cpi_data(machine, segments, max_data_len)?;
+
+    let program_account = resolve_account(machine.program, machine.accounts, program_reference, row_base)?;
     if cacheable {
-        scratch.built = true;
-        scratch.built_call = Some(BuiltCall {
+        machine.scratch.built = true;
+        machine.scratch.built_call = Some(BuiltCall {
             records,
             segments,
             max_data_len,
@@ -3068,27 +3793,74 @@ fn invoke_cpi_build<'data>(machine: &mut Machine<'_, 'data>, cpi_index: usize) -
 
     let instruction = InstructionView {
         program_id: program_account.address(),
-        accounts: scratch.metas.as_slice(),
-        data: scratch.data.as_slice(),
+        accounts: machine.scratch.metas.as_slice(),
+        data: machine.scratch.data.as_slice(),
     };
     crate::profile::setup_end();
     crate::profile::cpi_begin();
-    let invoked = dispatch_invoke(&instruction, scratch.views.as_slice());
+    let invoked = if VAULT_SIGNED {
+        let ctx = machine
+            .grant
+            .as_deref()
+            .ok_or(BallistaError::GrantRequired)?;
+        invoke_with_vault_signer(&instruction, machine.scratch.views.as_slice(), ctx)
+    } else {
+        dispatch_invoke(&instruction, machine.scratch.views.as_slice())
+    };
     crate::profile::cpi_end();
     invoked?;
-    scratch.last_invoked = Some(program_account.address());
+    machine.scratch.last_invoked = Some(program_account.address());
     Ok(())
 }
 
+/// Out-of-line vault-signed CPI helper so `[Seed; 5]` stays off `invoke_cpi_build`'s stack frame.
+#[inline(never)]
+fn invoke_with_vault_signer(
+    instruction: &InstructionView,
+    views: &[&AccountView],
+    grant_ctx: &GrantExecContext<'_>,
+) -> ProgramResult {
+    let seeds = [
+        Seed::from(VAULT_SEED),
+        Seed::from(grant_ctx.owner.as_ref()),
+        Seed::from(grant_ctx.policy_template.as_ref()),
+        Seed::from(grant_ctx.salt_le.as_ref()),
+        Seed::from(grant_ctx.vault_bump.as_ref()),
+    ];
+    let signer = Signer::from(seeds.as_slice());
+    dispatch_invoke_signed(instruction, views, &[signer])
+}
+
 /// Tiered stack trampolines (`<8>`, `<16>`, `<32>`, `<64>`) pulling 95% of CPIs away from the
-/// 4 KiB SBF stack cliff. Never passes PDA signer seeds (`&[]`).
-#[inline(always)]
-fn dispatch_invoke(instruction: &InstructionView, views: &[&AccountView]) -> ProgramResult {
+/// 4 KiB SBF stack cliff. Standard `OP_INVOKE` NEVER passes PDA signer seeds (`&[]`).
+#[cfg_attr(feature = "spec-api", inline(never))]
+#[cfg_attr(not(feature = "spec-api"), inline(always))]
+pub fn dispatch_invoke(instruction: &InstructionView, views: &[&AccountView]) -> ProgramResult {
     match instruction.accounts.len() {
         0..=8 => invoke_bounded::<8>(instruction, views),
         9..=16 => invoke_bounded::<16>(instruction, views),
         17..=32 => invoke_bounded::<32>(instruction, views),
         33..=MAX_CPI_ACCOUNTS => invoke_bounded::<MAX_CPI_ACCOUNTS>(instruction, views),
+        _ => Err(ProgramError::InvalidArgument),
+    }
+}
+
+/// Tiered stack trampolines (`<8>`, `<16>`, `<32>`, `<64>`) with explicit PDA `signers`.
+/// Used by `OP_INVOKE_VAULT_SIGNED` and `VaultOwnerInvoke` with `PolicyVault` seeds only.
+#[cfg_attr(feature = "spec-api", inline(never))]
+#[cfg_attr(not(feature = "spec-api"), inline(always))]
+pub fn dispatch_invoke_signed(
+    instruction: &InstructionView,
+    views: &[&AccountView],
+    signers: &[Signer],
+) -> ProgramResult {
+    match instruction.accounts.len() {
+        0..=8 => invoke_bounded_signed::<8>(instruction, views, signers),
+        9..=16 => invoke_bounded_signed::<16>(instruction, views, signers),
+        17..=32 => invoke_bounded_signed::<32>(instruction, views, signers),
+        33..=MAX_CPI_ACCOUNTS => {
+            invoke_bounded_signed::<MAX_CPI_ACCOUNTS>(instruction, views, signers)
+        }
         _ => Err(ProgramError::InvalidArgument),
     }
 }
@@ -3113,7 +3885,7 @@ fn invoke_bounded<const N: usize>(
         CpiAccount::init_from_account_view(view, info);
     }
     // SAFETY: the loop initialized `0..count` (`count <= N`), no writable account is borrowed,
-    // and Ballista never signs template CPIs (`&[]`).
+    // and standard `OP_INVOKE` NEVER passes PDA signer seeds (`&[]`).
     unsafe {
         invoke_signed_unchecked(
             instruction,
@@ -3124,21 +3896,53 @@ fn invoke_bounded<const N: usize>(
     Ok(())
 }
 
+#[inline(never)]
+fn invoke_bounded_signed<const N: usize>(
+    instruction: &InstructionView,
+    views: &[&AccountView],
+    signers: &[Signer],
+) -> ProgramResult {
+    let count = instruction.accounts.len();
+    if count > N {
+        return Err(ProgramError::InvalidArgument);
+    }
+    if views.len() < count {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let mut infos = [const { MaybeUninit::<CpiAccount>::uninit() }; N];
+    for ((info, meta), view) in infos.iter_mut().zip(instruction.accounts).zip(views) {
+        if meta.is_writable {
+            view.check_borrow_mut()?;
+        }
+        CpiAccount::init_from_account_view(view, info);
+    }
+    // SAFETY: the loop initialized `0..count` (`count <= N`), no writable account is borrowed,
+    // and `signers` carries `PolicyVault` seeds for `OP_INVOKE_VAULT_SIGNED` / `VaultOwnerInvoke`.
+    unsafe {
+        invoke_signed_unchecked(
+            instruction,
+            core::slice::from_raw_parts(infos.as_ptr().cast::<CpiAccount>(), count),
+            signers,
+        );
+    }
+    Ok(())
+}
+
 /// Rebinds row-account slots on a cached single-CPI loop iteration, refreshing
-/// `ACCOUNT_DYNAMIC_WRITABLE` flags and enforcing `template` / `STRICT_READONLY` protection ONLY
-/// on newly rebound writable row slots (fixed & group slots were validated on pass 0).
-#[allow(clippy::too_many_arguments)]
+/// `ACCOUNT_DYNAMIC_WRITABLE` flags and enforcing `template` / `grant` / `STRICT_READONLY`
+/// protection ONLY on newly rebound writable row slots (fixed & group slots were validated on
+/// pass 0).
 #[inline(always)]
 fn rebind_row_accounts<'data>(
     program: &ProgramView<'data>,
     accounts: &'data [AccountView],
     records: &[CpiAccountRecord],
     row_base: Option<usize>,
-    template_guard: Option<&[u8; 32]>,
-    strict_ro_mask: u64,
+    origin: &RunOrigin<'data>,
     scratch: &mut Scratch<'data>,
 ) -> RunResult<()> {
-    let check_writable = template_guard.is_some() || strict_ro_mask != 0;
+    let strict_ro_mask = scratch.strict_ro_mask;
+    let check_writable = scratch.check_writable;
     let metas = scratch.metas.as_mut_slice();
     let views = scratch.views.as_mut_slice();
     for (i, record) in records.iter().enumerate() {
@@ -3157,9 +3961,9 @@ fn rebind_row_accounts<'data>(
         }
         if meta.is_writable
             && check_writable
-            && !is_writable_cpi_target_allowed(
+            && !is_writable_cpi_target_allowed_origin(
                 account.address().as_array(),
-                template_guard,
+                origin,
                 strict_ro_mask,
                 accounts,
             )
@@ -3174,8 +3978,17 @@ fn rebind_row_accounts<'data>(
 
 #[inline(never)]
 fn setup_loop_cache(program: &ProgramView<'_>, body: &[[u8; 4]], scratch: &mut Scratch<'_>) {
-    let (cache_cpi, data_invariant) = loop_cache_plan(program, body);
-    scratch.cache_cpi = cache_cpi;
+    let (cache_entry, data_invariant) = loop_cache_plan(program, body);
+    match cache_entry {
+        Some((cpi_idx, is_vault)) => {
+            scratch.cache_cpi = Some(cpi_idx);
+            scratch.cache_cpi_vault = is_vault;
+        }
+        None => {
+            scratch.cache_cpi = None;
+            scratch.cache_cpi_vault = false;
+        }
+    }
     scratch.data_invariant = data_invariant;
     scratch.built = false;
     scratch.built_call = None;
@@ -3184,6 +3997,7 @@ fn setup_loop_cache(program: &ProgramView<'_>, body: &[[u8; 4]], scratch: &mut S
 #[inline(always)]
 fn finish_loop(scratch: &mut Scratch<'_>) {
     scratch.cache_cpi = None;
+    scratch.cache_cpi_vault = false;
     scratch.built = false;
     scratch.data_invariant = false;
     scratch.built_call = None;
@@ -3219,8 +4033,8 @@ impl WrittenRegs {
     }
 }
 
-fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<usize>, bool) {
-    let mut only_cpi: Option<usize> = None;
+fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<(usize, bool)>, bool) {
+    let mut only_cpi: Option<(usize, bool)> = None;
     let mut written = WrittenRegs::default();
     let mut pc = 0usize;
 
@@ -3233,11 +4047,12 @@ fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<usize
         let (_, dst_r3, _, _, sub_r3) = unpack_r3(w0);
 
         match op {
-            OP_INVOKE => {
+            OP_INVOKE | OP_INVOKE_VAULT_SIGNED => {
                 let idx = f1 as usize;
+                let is_vault = op == OP_INVOKE_VAULT_SIGNED;
                 match only_cpi {
-                    None => only_cpi = Some(idx),
-                    Some(prev) if prev == idx => {}
+                    None => only_cpi = Some((idx, is_vault)),
+                    Some((prev, prev_vault)) if prev == idx && prev_vault == is_vault => {}
                     Some(_) => return (None, false),
                 }
             }
@@ -3294,15 +4109,24 @@ fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<usize
             }
             OP_ACCOUNT_META => {
                 let bank = match f1 {
-                    META_KEY | META_OWNER => BANK_PK,
+                    META_KEY | META_OWNER | META_GRANT_OWNER | META_GRANT_DELEGATE
+                    | META_GRANT_CALLER => BANK_PK,
                     _ => BANK_W64,
                 };
                 written.mark(bank, f2);
             }
-            OP_READ_ACCOUNT | OP_READ_BYTES | OP_IX_READ => {
+            OP_READ_ACCOUNT | OP_READ_BYTES | OP_IX_READ | OP_READ_BOUND_PARAM => {
                 let kind = f1 & READ_KIND_MASK;
                 let bank = match kind {
                     READ_BYTES => BANK_BYTES,
+                    READ_PUBKEY => BANK_PK,
+                    READ_U128 | READ_I128 => BANK_W128,
+                    _ => BANK_W64,
+                };
+                written.mark(bank, f2);
+            }
+            OP_READ_GRANT_STATE => {
+                let bank = match f1 {
                     READ_PUBKEY => BANK_PK,
                     READ_U128 | READ_I128 => BANK_W128,
                     _ => BANK_W64,
@@ -3315,7 +4139,7 @@ fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<usize
             OP_SHA256 => written.mark(BANK_PK, f1),
             OP_VERIFY_MERKLE => written.mark(BANK_W64, f2),
             OP_DERIVE_PDA | OP_CREATE_PDA => written.mark(BANK_PK, f2),
-            OP_CLOCK => written.mark(BANK_W64, f2),
+            OP_CLOCK | OP_DUTCH_BOUNTY => written.mark(BANK_W64, f2),
             OP_IX_META => {
                 let bank = match f1 {
                     IX_META_PROGRAM | IX_META_ACCT_KEY => BANK_PK,
@@ -3328,7 +4152,7 @@ fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<usize
         pc = pc.wrapping_add(word_len);
     }
 
-    let Some(cpi_idx) = only_cpi else {
+    let Some((cpi_idx, is_vault)) = only_cpi else {
         return (None, false);
     };
     let invariant = program.cpis.get(cpi_idx).is_some_and(|desc| {
@@ -3348,7 +4172,7 @@ fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<usize
             }
         })
     });
-    (Some(cpi_idx), invariant)
+    (Some((cpi_idx, is_vault)), invariant)
 }
 
 /// Destination for encoded segment bytes: `Vec<u8>` (CPI / SHA-256 / EMIT / SET_RETURN_DATA)
@@ -3604,6 +4428,24 @@ mod tests {
         assert_eq!(&inline[0..4], b"BEV2");
         assert_eq!(inline[5], 1);
         assert_eq!(&inline[16..48], &[0u8; 32]);
+
+        let grant_addr = Address::new_from_array([0x55; 32]);
+        let vault_addr = Address::new_from_array([0x66; 32]);
+        let g_origin = GrantOrigin {
+            template: &tpl,
+            template_writable: false,
+            grant: &grant_addr,
+            vault: &vault_addr,
+        };
+        let grant_ev = encode_event(2, 3, 0b101, RunOrigin::Grant(&g_origin));
+        assert_eq!(grant_ev.len(), 48);
+        assert_eq!(&grant_ev[0..4], b"BEV2");
+        assert_eq!(grant_ev[4], 2);
+        assert_eq!(grant_ev[5], RUN_EVENT_ORIGIN_GRANT);
+        assert_eq!(grant_ev[6], 2);
+        assert_eq!(grant_ev[7], 3);
+        assert_eq!(&grant_ev[8..16], &0b101u64.to_le_bytes());
+        assert_eq!(&grant_ev[16..48], &[0x55; 32]);
     }
 
     #[test]
@@ -4013,10 +4855,13 @@ mod tests {
 
     #[test]
     fn validate_account_and_writable_cpi_target_match_common_kernel() {
-        use ballista_common::kernel::{check_account_constraint, check_writable_cpi_target_masked};
+        use ballista_common::kernel::{
+            check_account_constraint_ex, check_writable_vault_cpi_target_masked,
+        };
 
         let disc = [0x11, 0x22, 0x33, 0x44];
         let pinned_addr = [0x10; 32];
+        let vault_addr = [0x55; 32];
         let owner_a = TOKEN_PROGRAM_ADDRESS;
         let owner_b = TOKEN_2022_PROGRAM_ADDRESS;
         let other = [0x99; 32];
@@ -4035,6 +4880,8 @@ mod tests {
         );
         // Slot 2: executable + STRICT_READONLY
         let _s2 = b.account(ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY, None, None, 0);
+        // Slot 3: ACCOUNT_VAULT_SIGNER + ACCOUNT_WRITABLE
+        let _s3 = b.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let bytes = b.build().expect("build");
         let prog = ProgramView::parse(&bytes).expect("parse");
 
@@ -4051,51 +4898,61 @@ mod tests {
             (pinned_addr, other, true, true, false, &good_data),
             (pinned_addr, owner_a, true, true, false, &short_data),
             (pinned_addr, owner_a, true, true, false, &bad_disc),
+            (vault_addr, SYSTEM_PROGRAM_ADDRESS, false, true, false, &[]),
+            (vault_addr, SYSTEM_PROGRAM_ADDRESS, false, false, false, &[]),
             (other, other, false, false, true, &[]),
             (other, other, false, true, true, &[]),
             (other, other, false, false, false, &[]),
         ];
 
-        for (slot_idx, constraint) in prog.accounts.iter().enumerate() {
-            for &(addr, owner, signer, writable, exec, data) in cases {
-                let mut acct = TestAccount::new_full(addr, owner, signer, writable, exec, 0, data);
-                let view = acct.view();
-                let runtime_res = validate_account(&prog, &view, constraint, slot_idx);
-                let kernel_ok = check_account_constraint(
-                    constraint,
-                    signer,
-                    writable,
-                    exec,
-                    &addr,
-                    &owner,
-                    data,
-                    prog.pubkeys,
-                    prog.blob,
-                );
-                if kernel_ok {
-                    assert_eq!(runtime_res, Ok(()));
-                } else if (constraint.flags & ACCOUNT_SIGNER) != 0 && !signer {
-                    assert_eq!(
-                        runtime_res,
-                        Err(ProgramError::MissingRequiredSignature.into())
+        for vault_opt in [None, Some(&vault_addr), Some(&other)] {
+            for (slot_idx, constraint) in prog.accounts.iter().enumerate() {
+                for &(addr, owner, signer, writable, exec, data) in cases {
+                    let mut acct =
+                        TestAccount::new_full(addr, owner, signer, writable, exec, 0, data);
+                    let view = acct.view();
+                    let runtime_res = validate_account(&prog, &view, constraint, slot_idx, vault_opt);
+                    let kernel_ok = check_account_constraint_ex(
+                        constraint,
+                        signer,
+                        writable,
+                        exec,
+                        &addr,
+                        &owner,
+                        data,
+                        prog.pubkeys,
+                        prog.blob,
+                        vault_opt,
                     );
-                } else {
-                    assert_eq!(
-                        runtime_res,
-                        Err(RunError::VmAt(
-                            BallistaError::AccountConstraintFailed,
-                            slot_idx as u16
-                        ))
-                    );
+                    if kernel_ok {
+                        assert_eq!(runtime_res, Ok(()));
+                    } else if (constraint.flags & ACCOUNT_VAULT_SIGNER) != 0 && vault_opt.is_none()
+                    {
+                        assert_eq!(runtime_res, Err(RunError::Vm(BallistaError::GrantRequired)));
+                    } else if (constraint.flags & ACCOUNT_SIGNER) != 0 && !signer {
+                        assert_eq!(
+                            runtime_res,
+                            Err(ProgramError::MissingRequiredSignature.into())
+                        );
+                    } else {
+                        assert_eq!(
+                            runtime_res,
+                            Err(RunError::VmAt(
+                                BallistaError::AccountConstraintFailed,
+                                slot_idx as u16
+                            ))
+                        );
+                    }
                 }
             }
         }
 
-        // Check `is_writable_cpi_target_allowed` == `kernel::check_writable_cpi_target_masked`.
+        // Check `is_writable_cpi_target_allowed` == `kernel::check_writable_vault_cpi_target_masked`.
         let k0 = [0xAA; 32];
         let k1 = [0xBB; 32];
         let k2 = [0xCC; 32];
         let tpl = [0xDD; 32];
+        let grant = [0xEE; 32];
         let mut a0 = TestAccount::new(k0, SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
         let mut a1 = TestAccount::new(k1, SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
         let mut a2 = TestAccount::new(k2, SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
@@ -4104,19 +4961,235 @@ mod tests {
 
         for mask in 0u64..8 {
             for tpl_opt in [None, Some(&tpl)] {
-                for probe in [&k0, &k1, &k2, &tpl, &other] {
-                    let runtime_ok =
-                        is_writable_cpi_target_allowed(probe, tpl_opt, mask, &views);
-                    let kernel_ok = check_writable_cpi_target_masked(
-                        probe,
-                        true,
-                        tpl_opt,
-                        mask,
-                        |idx| all_addrs.get(idx).copied(),
-                    );
-                    assert_eq!(runtime_ok, kernel_ok, "mask={mask} tpl={tpl_opt:?}");
+                for grant_opt in [None, Some(&grant)] {
+                    for probe in [&k0, &k1, &k2, &tpl, &grant, &other] {
+                        let runtime_ok =
+                            is_writable_cpi_target_allowed(probe, tpl_opt, grant_opt, mask, &views);
+                        let kernel_ok = check_writable_vault_cpi_target_masked(
+                            probe,
+                            true,
+                            tpl_opt,
+                            grant_opt,
+                            mask,
+                            |idx| all_addrs.get(idx).copied(),
+                        );
+                        assert_eq!(
+                            runtime_ok, kernel_ok,
+                            "mask={mask} tpl={tpl_opt:?} grant={grant_opt:?}"
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn dutch_bounty_explicit_ready_slot_and_loop_cache_plan() {
+        let mut b = ProgramBuilder::new();
+        let in_min = b.input(INPUT_U64, 0);
+        let in_max = b.input(INPUT_U64, 0);
+        let in_dur = b.input(INPUT_U64, 0);
+        let in_ready = b.input(INPUT_U64, 0);
+        let in_exp = b.input(INPUT_U64, 0);
+
+        let min = b.load_input(in_min);
+        let max = b.load_input(in_max);
+        let dur = b.load_input(in_dur);
+        let ready = b.load_input(in_ready);
+        let exp = b.load_input(in_exp);
+        let bounty = b.dutch_bounty(min, max, dur, Some(ready));
+        let ok = b.cmp64(CMP_EQ, bounty, exp);
+        b.require(ok);
+        let prog = b.build().expect("build");
+
+        let run_case = |slot: u64, min: u64, max: u64, dur: u64, ready: u64, exp: u64| {
+            test_clock::set(slot, 1_700_000_000, 1);
+            let mut data = Vec::with_capacity(40);
+            data.extend_from_slice(&min.to_le_bytes());
+            data.extend_from_slice(&max.to_le_bytes());
+            data.extend_from_slice(&dur.to_le_bytes());
+            data.extend_from_slice(&ready.to_le_bytes());
+            data.extend_from_slice(&exp.to_le_bytes());
+            verify_and_run(&prog, RunFlags::NONE, &data, &[], RunOrigin::Inline)
+        };
+
+        // slot < ready -> min
+        assert_eq!(run_case(90, 100, 1_100, 100, 100, 100), Ok(()));
+        // slot == ready -> min
+        assert_eq!(run_case(100, 100, 1_100, 100, 100, 100), Ok(()));
+        // mid-ramp: 100 + floor(1000 * 37 / 100) = 470
+        assert_eq!(run_case(137, 100, 1_100, 100, 100, 470), Ok(()));
+        // slot >= ready + dur -> max
+        assert_eq!(run_case(250, 100, 1_100, 100, 100, 1_100), Ok(()));
+        // dur == 0 -> max (even when slot < ready)
+        assert_eq!(run_case(50, 100, 1_100, 0, 100, 1_100), Ok(()));
+        // large 64-bit values forcing `mul64` + `divlu` (high != 0)
+        let large_min = 1_000_000_000_000u64;
+        let large_max = u64::MAX - 10;
+        let large_dur = 1_000_000_000u64;
+        let large_ready = u64::MAX - 500_000_000;
+        let large_slot = large_ready + 123_456_789;
+        let expected_large = large_min
+            + (((large_max - large_min) as u128 * 123_456_789u128) / large_dur as u128) as u64;
+        assert_eq!(
+            run_case(
+                large_slot,
+                large_min,
+                large_max,
+                large_dur,
+                large_ready,
+                expected_large
+            ),
+            Ok(())
+        );
+        // min > max -> InvalidDutchBounty
+        let err = run_case(150, 200, 100, 50, 100, 0).unwrap_err();
+        let ProgramError::Custom(code) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(
+            decode_error(code).0,
+            BallistaError::InvalidDutchBounty.code()
+        );
+
+        // Verify `loop_cache_plan` refuses mixing OP_INVOKE and OP_INVOKE_VAULT_SIGNED, and tracks
+        // Phase 2 opcode register writes for `data_invariant`.
+        let mut lb = ProgramBuilder::new();
+        let callee = lb.account(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ADDRESS), None, 0);
+        let vault = lb.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+        let amt = lb.const_u64(1);
+        let cnt = lb.const_u64(2);
+        let lit = lb.blob(&[2, 0, 0, 0]);
+        let cpi_plain = lb.cpi(
+            callee,
+            &[(vault, ACCOUNT_WRITABLE)],
+            &[Segment::Literal(lit), Segment::Register(DATA_REG_U64, amt)],
+        );
+        let cpi_vault = lb.cpi(
+            callee,
+            &[(vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE)],
+            &[Segment::Literal(lit), Segment::Register(DATA_REG_U64, amt)],
+        );
+        lb.mark_carry_limits();
+        let start1 = lb.pc();
+        lb.repeat(cnt, 4, |b| {
+            b.invoke_vault_signed(cpi_vault, None);
+        });
+        let end1 = lb.pc();
+        let start2 = lb.pc();
+        lb.repeat(cnt, 4, |b| {
+            b.invoke(cpi_plain, None);
+            b.invoke_vault_signed(cpi_vault, None);
+        });
+        let end2 = lb.pc();
+        let bytes = lb.build().expect("build");
+        let pv = ProgramView::parse(&bytes).expect("parse");
+        // Pure vault-signed single-CPI loop with invariant register -> cached as vault_signed=true.
+        assert_eq!(
+            loop_cache_plan(&pv, &pv.code[start1 + 2..end1]),
+            (Some((cpi_vault as usize, true)), true)
+        );
+        // Mixed OP_INVOKE + OP_INVOKE_VAULT_SIGNED -> never cached.
+        assert_eq!(
+            loop_cache_plan(&pv, &pv.code[start2 + 2..end2]),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn vault_and_grant_opcodes_require_grant_context_when_executed_directly() {
+        let vault_key = [0x44; 32];
+        let mut b = ProgramBuilder::new();
+        let callee = b.account(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ADDRESS), None, 0);
+        let vault = b.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+        let lit = b.blob(&[1, 2, 3, 4]);
+        let cpi = b.cpi(
+            callee,
+            &[(vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE)],
+            &[Segment::Literal(lit)],
+        );
+        b.invoke_vault_signed(cpi, None);
+        let prog = b.build().expect("build");
+        let pv = ProgramView::parse(&prog).expect("parse");
+        pv.verify(crate::ID.as_array(), TEMPLATE_FLAG_IMMUTABLE, None)
+            .expect("verify");
+
+        // Direct `run()` without Grant origin rejects ACCOUNT_VAULT_SIGNER with GrantRequired(0).
+        let mut c_view = TestAccount::new_full(SYSTEM_PROGRAM_ADDRESS, [0; 32], false, false, true, 0, &[]);
+        let mut v_view = TestAccount::new(vault_key, SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
+        let accts = [c_view.view(), v_view.view()];
+        assert_eq!(
+            run(&pv, RunFlags::NONE, &[], &accts, RunOrigin::Inline),
+            Err(vm_error(BallistaError::GrantRequired, 0))
+        );
+
+        // OP_INVOKE_VAULT_SIGNED also enforces grant_pda immutability (StrictReadonlyViolation).
+        let grant_key = [0x77; 32];
+        let mut b2 = ProgramBuilder::new();
+        let callee2 = b2.account(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ADDRESS), None, 0);
+        let vault2 = b2.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+        let victim = b2.account(ACCOUNT_WRITABLE, None, None, 0);
+        let lit2 = b2.blob(&[1, 2, 3, 4]);
+        let cpi2 = b2.cpi(
+            callee2,
+            &[
+                (vault2, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE),
+                (victim, ACCOUNT_WRITABLE),
+            ],
+            &[Segment::Literal(lit2)],
+        );
+        b2.invoke_vault_signed(cpi2, None);
+        let prog2 = b2.build().expect("build");
+        let pv2 = ProgramView::parse(&prog2).expect("parse");
+        pv2.verify(crate::ID.as_array(), TEMPLATE_FLAG_IMMUTABLE, None)
+            .expect("verify");
+
+        let tpl_addr = Address::new_from_array([0x11; 32]);
+        let grant_addr = Address::new_from_array(grant_key);
+        let vault_addr = Address::new_from_array(vault_key);
+        let mut grant_acct = TestAccount::new(grant_key, crate::ID.to_bytes(), false, true, 1000, &[0u8; 200]);
+        let mut victim_acct = TestAccount::new(grant_key, crate::ID.to_bytes(), false, true, 1000, &[0u8; 200]);
+        let mut grant_ctx = GrantExecContext {
+            owner: [0x22; 32],
+            policy_template: [0x11; 32],
+            delegate: [0x33; 32],
+            caller: [0x33; 32],
+            vault_addr: vault_key,
+            salt_le: [0, 0],
+            vault_bump: [255],
+            max_runs: 1,
+            runs_used_before: 0,
+            expiry_ts: 0,
+            ready_slot: 0,
+            state_len: 0,
+            state_dirty: false,
+            bound_params: &[],
+            state_buf: [0u8; MAX_GRANT_STATE_LEN],
+        };
+        let mut grant_view = grant_acct.view();
+        let rt_accts = [c_view.view(), v_view.view(), victim_acct.view()];
+        let g_origin = GrantOrigin {
+            template: &tpl_addr,
+            template_writable: false,
+            grant: &grant_addr,
+            vault: &vault_addr,
+        };
+        let err = run_grant(
+            &pv2,
+            RunFlags::NONE,
+            &[],
+            &rt_accts,
+            RunOrigin::Grant(&g_origin),
+            &mut grant_view,
+            &mut grant_ctx,
+        )
+        .unwrap_err();
+        let ProgramError::Custom(code) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(
+            decode_error(code).0,
+            BallistaError::StrictReadonlyViolation.code()
+        );
     }
 }

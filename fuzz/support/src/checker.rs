@@ -1,25 +1,29 @@
-//! Independent reference checker for `BVM2` + Lighthouse v2 verification guarantees.
+//! Independent reference checker for `BVM2` + Lighthouse v2 + Phase 2 `PolicyVault` verification
+//! guarantees.
 //!
 //! Written independently of `ballista_common::template::verify` and reading only the owned
 //! [`Program`] model:
 //!
 //! - Validates all 48B `ProgramHeader` limits, 16B `AccountConstraint` v2 rules (mutually
-//!   exclusive writability flags, two owners, 1..=8B discriminators), and 4B `InputDescriptor` v2
-//!   rules.
+//!   exclusive writability flags, `ACCOUNT_VAULT_SIGNER` fixed-only and mutual exclusions, two
+//!   owners, 1..=8B discriminators), and 4B `InputDescriptor` v2 rules.
 //! - Validates EVERY `CpiDescriptor` and EVERY `CpiAccountRecord` (including dead/unreferenced
 //!   entries with `0xFF`/`0xFE` or illegal flags), plus complete reference coverage across ALL 5
 //!   tables (`cpis`, `cpi_accounts`, `data_segments`, `consts_u64`, `pubkeys`).
-//! - Decodes and verifies all 37 `BVM2` opcodes (`1..=37`), 4 typed register banks + `carry_limit_*`
+//! - Decodes and verifies all 42 `BVM2` opcodes (`1..=42`), 4 typed register banks + `carry_limit_*`
 //!   loop partitioning, structured `IF`/`ELSE`/`ENDIF`, `FOREACH`/`REPEAT`, `BREAK_IF`,
 //!   `SIGNED_DELTA`, `REVALIDATE_ACCOUNT`, `READ_BYTES`/`SLICE_BYTES`/`CAPTURE_RETURN_DATA`,
-//!   `SHA256`/`VERIFY_MERKLE`, `GUARD_SIGNER_GROUP`, `OP_EMIT`/`OP_SET_RETURN_DATA`, static WC-CU
-//!   (`<= 400_000`), and full `CapabilityManifest` derivation.
+//!   `SHA256`/`VERIFY_MERKLE`, `GUARD_SIGNER_GROUP`, `OP_EMIT`/`OP_SET_RETURN_DATA`, Phase 2
+//!   `OP_INVOKE_VAULT_SIGNED` / `OP_READ_BOUND_PARAM` / `OP_READ_GRANT_STATE` /
+//!   `OP_WRITE_GRANT_STATE` / `OP_DUTCH_BOUNTY` / `META_GRANT_*`, `grant_state_clock_tainted`
+//!   laundering prevention, Strict Vault Gate, static WC-CU (`<= 400_000`), and full
+//!   `CapabilityManifest` derivation.
 
 use core::fmt;
 
 use crate::model::{unpack_b4, unpack_r3, word_len, Account, Cpi, Program, Segment};
 
-/// All 37 `BVM2` opcode numbers (`1..=37`).
+/// All 42 `BVM2` opcode numbers (`1..=42`).
 pub mod op {
     pub const LOAD_INPUT: u8 = 1;
     pub const CONST: u8 = 2;
@@ -58,6 +62,11 @@ pub mod op {
     pub const GUARD_SIGNER_GROUP: u8 = 35;
     pub const EMIT: u8 = 36;
     pub const SET_RETURN_DATA: u8 = 37;
+    pub const INVOKE_VAULT_SIGNED: u8 = 38;
+    pub const READ_BOUND_PARAM: u8 = 39;
+    pub const READ_GRANT_STATE: u8 = 40;
+    pub const WRITE_GRANT_STATE: u8 = 41;
+    pub const DUTCH_BOUNTY: u8 = 42;
 }
 
 /// SVM-aligned `BVM2` limits.
@@ -93,6 +102,8 @@ pub mod limit {
     pub const SHA256_SEGMENTS: usize = 32;
     pub const OUTPUT_SEGMENTS: usize = 64;
     pub const EMIT_TAG: usize = 4;
+    pub const GRANT_STATE: usize = 128;
+    pub const BOUND_PARAMS: usize = 1_024;
 }
 
 pub const NONE: u8 = 0xFF;
@@ -102,9 +113,11 @@ pub const WRITABLE: u8 = 1 << 1;
 pub const EXECUTABLE: u8 = 1 << 2;
 pub const DYNAMIC_WRITABLE: u8 = 1 << 3;
 pub const STRICT_READONLY: u8 = 1 << 4;
-pub const ACCOUNT_FLAGS_MASK: u8 = SIGNER | WRITABLE | EXECUTABLE | DYNAMIC_WRITABLE | STRICT_READONLY;
+pub const VAULT_SIGNER: u8 = 1 << 5;
+pub const ACCOUNT_FLAGS_MASK: u8 =
+    SIGNER | WRITABLE | EXECUTABLE | DYNAMIC_WRITABLE | STRICT_READONLY | VAULT_SIGNER;
 pub const WRITABILITY_MASK: u8 = WRITABLE | DYNAMIC_WRITABLE | STRICT_READONLY;
-pub const CPI_ACCOUNT_FLAGS_MASK: u8 = SIGNER | WRITABLE | DYNAMIC_WRITABLE;
+pub const CPI_ACCOUNT_FLAGS_MASK: u8 = SIGNER | WRITABLE | DYNAMIC_WRITABLE | VAULT_SIGNER;
 pub const FLAG_EMIT_EVENT: u8 = 1 << 0;
 
 pub const BANK_W64: u8 = 0;
@@ -135,6 +148,13 @@ pub const CAP_NO_DYNAMIC_WRITABLE: u32 = 1 << 8;
 pub const CAP_STRICT_READONLY_COMPLETE: u32 = 1 << 9;
 pub const CAP_ZERO_CPI: u32 = 1 << 10;
 pub const CAP_IMMUTABLE: u32 = 1 << 11;
+pub const CAP_VAULT_ELIGIBLE: u32 = 1 << 12;
+pub const CAP_VAULT_ELIGIBLE_REQUIREMENTS: u32 = CAP_IMMUTABLE
+    | CAP_ALL_PROGRAMS_PINNED
+    | CAP_ALL_READS_PINNED
+    | CAP_NO_SELF_REENTRY
+    | CAP_NO_CLOCK_BRANCH
+    | CAP_NO_UNSCANNED_GROUPS;
 pub const CAP_FORWARDS_UNSCANNED_GROUP: u32 = 1 << 16;
 pub const CAP_DELEGATES_SIGNER_TO_CPI: u32 = 1 << 17;
 pub const CAP_USES_INTROSPECTION: u32 = 1 << 18;
@@ -143,6 +163,11 @@ pub const CAP_USES_EMIT: u32 = 1 << 20;
 pub const CAP_USES_RETURN_DATA: u32 = 1 << 21;
 pub const CAP_HAS_BATCH: u32 = 1 << 22;
 pub const CAP_HAS_GROUPS: u32 = 1 << 23;
+pub const CAP_USES_VAULT_SIGNING: u32 = 1 << 24;
+pub const CAP_USES_GRANT_STATE: u32 = 1 << 25;
+pub const CAP_USES_DUTCH_BOUNTY: u32 = 1 << 26;
+pub const CAP_VAULT_FEATURE_MASK: u32 =
+    CAP_USES_VAULT_SIGNING | CAP_USES_GRANT_STATE | CAP_USES_DUTCH_BOUNTY;
 
 /// Static register type tracked across the 4 typed register banks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,6 +210,7 @@ pub struct Env {
     pub guarded_row: [u16; limit::ACCOUNT_GROUPS],
     pub has_invoked: bool,
     pub has_set_return_data: bool,
+    pub grant_state_clock_tainted: bool,
 }
 
 impl Env {
@@ -198,6 +224,7 @@ impl Env {
             guarded_row: [0; limit::ACCOUNT_GROUPS],
             has_invoked: false,
             has_set_return_data: false,
+            grant_state_clock_tainted: false,
         }
     }
 
@@ -339,6 +366,7 @@ impl Env {
         }
         self.has_invoked &= other.has_invoked;
         self.has_set_return_data |= other.has_set_return_data;
+        self.grant_state_clock_tainted |= other.grant_state_clock_tainted;
     }
 }
 
@@ -564,7 +592,7 @@ pub fn check(
     checker.records()?;
     checker.walk()?;
     checker.unreferenced()?;
-    checker.finalize_manifest();
+    checker.finalize_manifest()?;
     Ok(checker.report)
 }
 
@@ -584,6 +612,8 @@ struct LoopCtx<'a> {
     pre_loop_env: &'a Env,
     written_carried: CarriedMasks,
     tainted_carried: CarriedMasks,
+    wrote_grant_state: bool,
+    grant_state_tainted: bool,
 }
 
 #[derive(Clone)]
@@ -623,6 +653,9 @@ struct Checker<'p> {
     uses_introspection: bool,
     uses_emit: bool,
     uses_return_data: bool,
+    uses_vault_signing: bool,
+    uses_grant_state: bool,
+    uses_dutch_bounty: bool,
     // Probe for negative mutations.
     probe: Option<usize>,
     probed: Option<Env>,
@@ -653,6 +686,9 @@ impl<'p> Checker<'p> {
             uses_introspection: false,
             uses_emit: (p.header.flags & FLAG_EMIT_EVENT) != 0,
             uses_return_data: false,
+            uses_vault_signing: false,
+            uses_grant_state: false,
+            uses_dutch_bounty: false,
             probe: None,
             probed: None,
         }
@@ -804,9 +840,12 @@ impl<'p> Checker<'p> {
 
         for (index, account) in p.accounts.iter().enumerate() {
             let detail = || format!("account {index}: {account:?}");
+            let vault_ok = (account.flags & VAULT_SIGNER == 0)
+                || (index < self.fixed && (account.flags & (SIGNER | EXECUTABLE)) == 0);
             ensure(
                 account.flags & !ACCOUNT_FLAGS_MASK == 0
                     && (account.flags & WRITABILITY_MASK).count_ones() <= 1
+                    && vault_ok
                     && account.reserved == [0; 3],
                 "format.account",
                 None,
@@ -877,7 +916,8 @@ impl<'p> Checker<'p> {
             let detail = || format!("cpi_account {index}: {rec:?}");
             ensure(
                 rec.flags & !CPI_ACCOUNT_FLAGS_MASK == 0
-                    && !(rec.flags & WRITABLE != 0 && rec.flags & DYNAMIC_WRITABLE != 0),
+                    && !(rec.flags & WRITABLE != 0 && rec.flags & DYNAMIC_WRITABLE != 0)
+                    && !(rec.flags & SIGNER != 0 && rec.flags & VAULT_SIGNER != 0),
                 "cpi-account.flags",
                 None,
                 detail,
@@ -1259,6 +1299,7 @@ impl<'p> Checker<'p> {
     ) -> Check<(usize, u32)> {
         let pre_loop_env = env.clone();
         let pre_taint = pre_loop_env.carried_taint(&self.p.header);
+        let pre_grant_tainted = pre_loop_env.grant_state_clock_tainted;
 
         let mut body_env = pre_loop_env.clone();
         body_env.clear_scratch(&self.p.header);
@@ -1266,6 +1307,8 @@ impl<'p> Checker<'p> {
             pre_loop_env: &pre_loop_env,
             written_carried: CarriedMasks::default(),
             tainted_carried: CarriedMasks::default(),
+            wrote_grant_state: false,
+            grant_state_tainted: false,
         };
         let (body_cpis, body_cu) = self.walk_block(
             body_start,
@@ -1279,15 +1322,23 @@ impl<'p> Checker<'p> {
 
         let mut total_taint = pre_taint;
         total_taint.or_assign(ctx.tainted_carried);
+        let mut total_grant_tainted =
+            pre_grant_tainted || body_env.grant_state_clock_tainted || ctx.grant_state_tainted;
 
-        if self.no_clock_branch && !total_taint.is_subset_of(pre_taint) {
+        if self.no_clock_branch
+            && (!total_taint.is_subset_of(pre_taint)
+                || (total_grant_tainted && !pre_grant_tainted))
+        {
             let mut pass2_env = pre_loop_env.clone();
             pass2_env.clear_scratch(&self.p.header);
             pass2_env.apply_carried_taint(&self.p.header, total_taint);
+            pass2_env.grant_state_clock_tainted = total_grant_tainted;
             let mut ctx2 = LoopCtx {
                 pre_loop_env: &pre_loop_env,
                 written_carried: CarriedMasks::default(),
                 tainted_carried: CarriedMasks::default(),
+                wrote_grant_state: false,
+                grant_state_tainted: false,
             };
             let _ = self.walk_block(
                 body_start,
@@ -1300,17 +1351,27 @@ impl<'p> Checker<'p> {
             )?;
             let mut after2 = total_taint;
             after2.or_assign(ctx2.tainted_carried);
+            let after2_grant_tainted = total_grant_tainted
+                || pass2_env.grant_state_clock_tainted
+                || ctx2.grant_state_tainted;
 
-            if self.no_clock_branch && !after2.is_subset_of(total_taint) {
+            if self.no_clock_branch
+                && (!after2.is_subset_of(total_taint)
+                    || (after2_grant_tainted && !total_grant_tainted))
+            {
                 let mut conservative = after2;
                 conservative.or_assign(ctx.written_carried);
+                let conservative_grant_tainted = after2_grant_tainted || ctx.wrote_grant_state;
                 let mut pass3_env = pre_loop_env.clone();
                 pass3_env.clear_scratch(&self.p.header);
                 pass3_env.apply_carried_taint(&self.p.header, conservative);
+                pass3_env.grant_state_clock_tainted = conservative_grant_tainted;
                 let mut ctx3 = LoopCtx {
                     pre_loop_env: &pre_loop_env,
                     written_carried: CarriedMasks::default(),
                     tainted_carried: CarriedMasks::default(),
+                    wrote_grant_state: false,
+                    grant_state_tainted: false,
                 };
                 let _ = self.walk_block(
                     body_start,
@@ -1322,13 +1383,16 @@ impl<'p> Checker<'p> {
                     false,
                 )?;
                 total_taint = conservative;
+                total_grant_tainted = conservative_grant_tainted;
             } else {
                 total_taint = after2;
+                total_grant_tainted = after2_grant_tainted;
             }
         }
 
         *env = pre_loop_env;
         env.apply_carried_taint(&self.p.header, total_taint);
+        env.grant_state_clock_tainted = total_grant_tainted;
         env.clear_scratch(&self.p.header);
 
         let loop_cpis = body_cpis * max_passes;
@@ -1827,6 +1891,48 @@ impl<'p> Checker<'p> {
                         pc,
                     )?;
                 }
+                8..=10 => {
+                    self.uses_grant_state = true;
+                    self.write_reg(
+                        env,
+                        f2,
+                        Slot {
+                            ty: Ty::Pubkey,
+                            max_len: 0,
+                            tainted: false,
+                        },
+                        loop_ctx,
+                        pc,
+                    )?;
+                }
+                11 | 13 | 14 => {
+                    self.uses_grant_state = true;
+                    self.write_reg(
+                        env,
+                        f2,
+                        Slot {
+                            ty: Ty::U64,
+                            max_len: 0,
+                            tainted: false,
+                        },
+                        loop_ctx,
+                        pc,
+                    )?;
+                }
+                12 => {
+                    self.uses_grant_state = true;
+                    self.write_reg(
+                        env,
+                        f2,
+                        Slot {
+                            ty: Ty::I64,
+                            max_len: 0,
+                            tainted: false,
+                        },
+                        loop_ctx,
+                        pc,
+                    )?;
+                }
                 _ => return fail("format.account-meta-sub", at, f1.to_string()),
             },
 
@@ -2226,7 +2332,7 @@ impl<'p> Checker<'p> {
                 }
             }
 
-            op::INVOKE => {
+            op::INVOKE | op::INVOKE_VAULT_SIGNED => {
                 ensure(
                     !env.has_set_return_data,
                     "output.return-data-before-call",
@@ -2239,7 +2345,11 @@ impl<'p> Checker<'p> {
                         self.no_clock_branch = false;
                     }
                 }
-                self.invoke(f1 as usize, scope, env, pc)?;
+                let is_vault_signed = opcode == op::INVOKE_VAULT_SIGNED;
+                self.invoke(f1 as usize, scope, env, pc, is_vault_signed)?;
+                if is_vault_signed {
+                    self.uses_vault_signing = true;
+                }
                 env.has_invoked = true;
                 cpis = 1;
             }
@@ -2339,6 +2449,155 @@ impl<'p> Checker<'p> {
                 env.has_set_return_data = true;
             }
 
+            op::READ_BOUND_PARAM => {
+                self.uses_grant_state = true;
+                let kind = f1 & 0x0F;
+                let dyn_off = (f1 & 0x80) != 0;
+                let dyn_len = (f1 & 0x40) != 0;
+                let mut tainted = false;
+                if dyn_off {
+                    tainted |= self.require_reg(env, BANK_W64, w1_0, Ty::U64, pc)?.tainted;
+                }
+                if kind == 10 {
+                    let max_len = if dyn_len {
+                        tainted |= self.require_reg(env, BANK_W64, w1_2, Ty::U64, pc)?.tainted;
+                        limit::BOUND_PARAMS
+                    } else {
+                        let static_len = u16::from_le_bytes([w1_2, w1_3]) as usize;
+                        ensure(
+                            (1..=limit::BOUND_PARAMS).contains(&static_len),
+                            "limits.bound-param-read",
+                            at,
+                            || static_len.to_string(),
+                        )?;
+                        if !dyn_off {
+                            let off = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                            ensure(
+                                off.checked_add(static_len)
+                                    .is_some_and(|e| e <= limit::BOUND_PARAMS),
+                                "bounds.bound-param",
+                                at,
+                                || format!("{off}+{static_len} > {}", limit::BOUND_PARAMS),
+                            )?;
+                        }
+                        static_len
+                    };
+                    self.write_reg(
+                        env,
+                        f2,
+                        Slot {
+                            ty: Ty::Bytes,
+                            max_len,
+                            tainted,
+                        },
+                        loop_ctx,
+                        pc,
+                    )?;
+                } else {
+                    let Some((ty, width)) = read_scalar_kind(kind) else {
+                        return fail("format.read-kind", at, kind.to_string());
+                    };
+                    if !dyn_off {
+                        let off = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                        ensure(
+                            off.checked_add(width)
+                                .is_some_and(|e| e <= limit::BOUND_PARAMS),
+                            "bounds.bound-param",
+                            at,
+                            || format!("{off}+{width} > {}", limit::BOUND_PARAMS),
+                        )?;
+                    }
+                    self.write_reg(
+                        env,
+                        f2,
+                        Slot {
+                            ty,
+                            max_len: 0,
+                            tainted,
+                        },
+                        loop_ctx,
+                        pc,
+                    )?;
+                }
+            }
+
+            op::READ_GRANT_STATE => {
+                self.uses_grant_state = true;
+                let Some((ty, width)) = read_scalar_kind(f1) else {
+                    return fail("format.read-kind", at, f1.to_string());
+                };
+                let off = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                ensure(
+                    off.checked_add(width)
+                        .is_some_and(|e| e <= limit::GRANT_STATE),
+                    "bounds.grant-state",
+                    at,
+                    || format!("{off}+{width} > {}", limit::GRANT_STATE),
+                )?;
+                self.write_reg(
+                    env,
+                    f2,
+                    Slot {
+                        ty,
+                        max_len: 0,
+                        tainted: env.grant_state_clock_tainted,
+                    },
+                    loop_ctx,
+                    pc,
+                )?;
+            }
+
+            op::WRITE_GRANT_STATE => {
+                self.uses_grant_state = true;
+                let Some((ty, width)) = read_scalar_kind(f1) else {
+                    return fail("format.read-kind", at, f1.to_string());
+                };
+                let off = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                ensure(
+                    off.checked_add(width)
+                        .is_some_and(|e| e <= limit::GRANT_STATE),
+                    "bounds.grant-state",
+                    at,
+                    || format!("{off}+{width} > {}", limit::GRANT_STATE),
+                )?;
+                let src = self.require_reg(env, ty.bank(), f2, ty, pc)?;
+                if let Some(ctx) = loop_ctx {
+                    ctx.wrote_grant_state = true;
+                    if src.tainted {
+                        ctx.grant_state_tainted = true;
+                    }
+                }
+                if src.tainted {
+                    env.grant_state_clock_tainted = true;
+                }
+            }
+
+            op::DUTCH_BOUNTY => {
+                self.no_clock = false;
+                self.uses_dutch_bounty = true;
+                let explicit_ready = (f1 & 1) != 0;
+                if !explicit_ready {
+                    self.uses_grant_state = true;
+                }
+                self.require_reg(env, BANK_W64, f3, Ty::U64, pc)?;
+                self.require_reg(env, BANK_W64, w1_0, Ty::U64, pc)?;
+                self.require_reg(env, BANK_W64, w1_1, Ty::U64, pc)?;
+                if explicit_ready {
+                    self.require_reg(env, BANK_W64, w1_2, Ty::U64, pc)?;
+                }
+                self.write_reg(
+                    env,
+                    f2,
+                    Slot {
+                        ty: Ty::U64,
+                        max_len: 0,
+                        tainted: true,
+                    },
+                    loop_ctx,
+                    pc,
+                )?;
+            }
+
             _ => return fail("format.unknown-opcode", at, opcode.to_string()),
         }
 
@@ -2346,7 +2605,14 @@ impl<'p> Checker<'p> {
         Ok((cpis, cu))
     }
 
-    fn invoke(&mut self, index: usize, scope: Scope, env: &Env, pc: usize) -> Check {
+    fn invoke(
+        &mut self,
+        index: usize,
+        scope: Scope,
+        env: &Env,
+        pc: usize,
+        allow_vault_signer: bool,
+    ) -> Check {
         let p = self.p;
         let at = Some(pc);
         let Some(&cpi) = p.cpis.get(index) else {
@@ -2372,13 +2638,21 @@ impl<'p> Checker<'p> {
 
         let a_start = cpi.account_start as usize;
         let a_end = a_start + cpi.account_len as usize;
+        let mut has_vault_signer = false;
         for rec_idx in a_start..a_end {
             self.used_cpi_accounts[rec_idx] = true;
             let rec = p.cpi_accounts[rec_idx];
             ensure(
                 rec.flags & !CPI_ACCOUNT_FLAGS_MASK == 0
-                    && !(rec.flags & WRITABLE != 0 && rec.flags & DYNAMIC_WRITABLE != 0),
+                    && !(rec.flags & WRITABLE != 0 && rec.flags & DYNAMIC_WRITABLE != 0)
+                    && !(rec.flags & SIGNER != 0 && rec.flags & VAULT_SIGNER != 0),
                 "cpi.account-flags",
+                at,
+                || format!("{rec:?}"),
+            )?;
+            ensure(
+                allow_vault_signer || (rec.flags & VAULT_SIGNER) == 0,
+                "cpi.vault-signer-on-invoke",
                 at,
                 || format!("{rec:?}"),
             )?;
@@ -2394,12 +2668,21 @@ impl<'p> Checker<'p> {
                     )
                 },
             )?;
-            if cpi.group != NONE && (rec.flags & SIGNER) != 0 {
+            if (rec.flags & VAULT_SIGNER) != 0 {
+                has_vault_signer = true;
+            }
+            if cpi.group != NONE && (rec.flags & (SIGNER | VAULT_SIGNER)) != 0 {
                 if !env.is_pair_guarded(cpi.group as usize, rec.account) {
                     self.no_unscanned_groups = false;
                 }
             }
         }
+        ensure(
+            !allow_vault_signer || has_vault_signer,
+            "cpi.vault-invoke-needs-vault-signer",
+            at,
+            || format!("descriptor {index} lacks a VAULT_SIGNER record"),
+        )?;
 
         let s_start = cpi.segment_start as usize;
         let s_len = cpi.segment_len as usize;
@@ -2628,7 +2911,7 @@ impl<'p> Checker<'p> {
         Ok(())
     }
 
-    fn finalize_manifest(&mut self) {
+    fn finalize_manifest(&mut self) -> Check {
         let p = self.p;
         let h = &p.header;
 
@@ -2701,6 +2984,8 @@ impl<'p> Checker<'p> {
         });
         let zero_cpi = p.cpis.is_empty();
         let no_self_reentry = zero_cpi || (self.all_programs_pinned && !self.any_cpi_is_self);
+        let uses_vault_signing =
+            self.uses_vault_signing || p.accounts.iter().any(|a| a.flags & VAULT_SIGNER != 0);
 
         let mut flags = 0u32;
         if self.all_programs_pinned {
@@ -2739,6 +3024,9 @@ impl<'p> Checker<'p> {
         if self.template_flags & TEMPLATE_FLAG_IMMUTABLE != 0 {
             flags |= CAP_IMMUTABLE;
         }
+        if (flags & CAP_VAULT_ELIGIBLE_REQUIREMENTS) == CAP_VAULT_ELIGIBLE_REQUIREMENTS {
+            flags |= CAP_VAULT_ELIGIBLE;
+        }
         if !self.no_unscanned_groups {
             flags |= CAP_FORWARDS_UNSCANNED_GROUP;
         }
@@ -2763,6 +3051,25 @@ impl<'p> Checker<'p> {
         if h.account_groups > 0 {
             flags |= CAP_HAS_GROUPS;
         }
+        if uses_vault_signing {
+            flags |= CAP_USES_VAULT_SIGNING;
+        }
+        if self.uses_grant_state {
+            flags |= CAP_USES_GRANT_STATE;
+        }
+        if self.uses_dutch_bounty {
+            flags |= CAP_USES_DUTCH_BOUNTY;
+        }
+
+        if (flags & CAP_VAULT_FEATURE_MASK) != 0 {
+            let missing = CAP_VAULT_ELIGIBLE_REQUIREMENTS & !flags;
+            ensure(
+                missing == 0,
+                "vault.policy-not-eligible",
+                None,
+                || format!("missing safety caps {missing:#06x}"),
+            )?;
+        }
 
         self.report.manifest = ManifestCheck {
             cap_flags: flags,
@@ -2775,6 +3082,7 @@ impl<'p> Checker<'p> {
             max_cpi_data_len: self.report.max_cpi_data_len as u16,
             callee_set_hash,
         };
+        Ok(())
     }
 
     fn note(
@@ -2942,7 +3250,7 @@ fn check_canonical_word(w0: u32, w1: u32, _w2: u32, pc: usize) -> Check {
             }
         }
         op::ACCOUNT_META => {
-            if f1 > 7 || (f1 == 6 && f3 != 0) {
+            if f1 > 14 || ((f1 == 6 || f1 >= 8) && f3 != 0) {
                 return bad("ACCOUNT_META encoding");
             }
         }
@@ -2989,7 +3297,7 @@ fn check_canonical_word(w0: u32, w1: u32, _w2: u32, pc: usize) -> Check {
                 return bad("SLICE_BYTES unused w1 bytes");
             }
         }
-        op::BYTES_LEN | op::CAPTURE_RETURN_DATA | op::INVOKE => {
+        op::BYTES_LEN | op::CAPTURE_RETURN_DATA | op::INVOKE | op::INVOKE_VAULT_SIGNED => {
             if f3 != 0 {
                 return bad("unused f3");
             }
@@ -3063,12 +3371,58 @@ fn check_canonical_word(w0: u32, w1: u32, _w2: u32, pc: usize) -> Check {
                 return bad("output unused bytes");
             }
         }
+        op::READ_BOUND_PARAM => {
+            if f1 & 0x30 != 0 {
+                return bad_flags("READ_BOUND_PARAM reserved flag bits");
+            }
+            if f3 != 0 {
+                return bad("READ_BOUND_PARAM f3 != 0");
+            }
+            let kind = f1 & 0x0F;
+            if kind > 10 {
+                return bad("READ_BOUND_PARAM kind > 10");
+            }
+            let dyn_off = (f1 & 0x80) != 0;
+            let dyn_len = (f1 & 0x40) != 0;
+            if kind != 10 && dyn_len {
+                return bad_flags("READ_BOUND_PARAM DYN_LEN on scalar");
+            }
+            if dyn_off && w1_1 != 0 {
+                return bad("READ_BOUND_PARAM dyn_off w1_1 != 0");
+            }
+            if kind != 10 {
+                if w1_2 != 0 || w1_3 != 0 {
+                    return bad("READ_BOUND_PARAM scalar w1_2/w1_3 != 0");
+                }
+            } else if dyn_len && w1_3 != 0 {
+                return bad("READ_BOUND_PARAM dyn_len w1_3 != 0");
+            }
+        }
+        op::READ_GRANT_STATE | op::WRITE_GRANT_STATE => {
+            if f1 >= 10 {
+                return bad("GRANT_STATE kind >= 10");
+            }
+            if f3 != 0 || w1_2 != 0 || w1_3 != 0 {
+                return bad("GRANT_STATE unused bytes");
+            }
+        }
+        op::DUTCH_BOUNTY => {
+            if f1 & !0x01 != 0 {
+                return bad_flags("DUTCH_BOUNTY flags");
+            }
+            if w1_3 != 0 {
+                return bad("DUTCH_BOUNTY w1_3 != 0");
+            }
+            if (f1 & 0x01) == 0 && w1_2 != 0 {
+                return bad("DUTCH_BOUNTY implicit ready w1_2 != 0");
+            }
+        }
         _ => return fail("format.unknown-opcode", at, opcode.to_string()),
     }
     Ok(())
 }
 
-/// Independent static per-instruction WC-CU cost from §6.6 of the `BVM2` spec.
+/// Independent static per-instruction WC-CU cost from §6.6 of the `BVM2` spec and Phase 2 §4.4.
 fn instruction_cu(w0: u32, extra_len: usize) -> u32 {
     let (opcode, f1, _, _) = unpack_b4(w0);
     let (_, _, _, _, sub_r3) = unpack_r3(w0);
@@ -3114,8 +3468,10 @@ fn instruction_cu(w0: u32, extra_len: usize) -> u32 {
                 90
             }
         }
-        op::READ_BYTES | op::SLICE_BYTES => 60,
+        op::READ_BYTES | op::SLICE_BYTES | op::READ_BOUND_PARAM | op::READ_GRANT_STATE => 60,
+        op::WRITE_GRANT_STATE => 70,
         op::CAPTURE_RETURN_DATA => 250,
+        op::DUTCH_BOUNTY => 260,
         op::IX_META | op::IX_READ => 150,
         op::SHA256 => 200u32.saturating_add(extra_len as u32),
         op::VERIFY_MERKLE => {
@@ -3129,6 +3485,7 @@ fn instruction_cu(w0: u32, extra_len: usize) -> u32 {
         op::CREATE_PDA => 600,
         op::DERIVE_PDA => 5_000,
         op::INVOKE => 1_500,
+        op::INVOKE_VAULT_SIGNED => 1_800,
         op::GUARD_SIGNER_GROUP => 5_270,
         op::EMIT | op::SET_RETURN_DATA => 300u32.saturating_add(extra_len as u32),
         _ => 0,

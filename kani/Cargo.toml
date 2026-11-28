@@ -1,19 +1,18 @@
-# Kani proof workspace. Kept out of the root workspace, as `certora/` is, so the release build, its
-# lock file and its dependency policy are untouched. Run from here: `cargo kani -p ballista-kani`.
-# See README.md for the per-harness commands and bounds.
+# Kani proof workspace for `BVM2` + Phase 2 (`PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY`).
+# Kept out of the root workspace so the release build, its lock file, and its dependency policy
+# stay untouched.
+#
+# Offline CI / property-test mirrors:
+#   cargo test --offline --manifest-path kani/Cargo.toml
+# Full symbolic bounded model checking (requires initialized `~/.kani`):
+#   cargo kani --manifest-path kani/Cargo.toml -p ballista-kani
 [workspace]
 resolver = "2"
-members = ["ballista-lib", "proofs"]
+members = ["proofs"]
 
 [workspace.dependencies]
-pinocchio = { version = "=0.11.2", features = ["cpi"] }
-pinocchio-system = "=0.6.1"
-solana-address = { version = "=2.7.0", features = ["curve25519", "decode"] }
-solana-sha256-hasher = { version = "=3.1.0", features = ["sha2"] }
-ballista = { path = "ballista-lib", features = ["no-entrypoint", "spec-api"] }
 ballista-common = { path = "../common" }
 
 [profile.dev]
-# The program ships with overflow checks on (see the root `[profile.release]`). Kani checks
-# arithmetic overflow regardless; this keeps a plain `cargo build` of the harness crate honest too.
+# Keep arithmetic overflow checks active in both plain `cargo test` and `cargo kani`.
 overflow-checks = true

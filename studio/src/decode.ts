@@ -7,8 +7,15 @@ import { disassembleTemplate } from './bvm2/disassemble.js';
 import { parseBytesText, type TextEncodingKind } from './bvm2/textbytes.js';
 import { decodePostConditionTrailer, type PostCondition } from './bvm2/trailer.js';
 import { type VerifyResult, verifyProgram } from './bvm2/verify.js';
-import { type CapabilityManifest, detectTemplatePayload, type TemplateAccountHeader } from './bvm2/wire.js';
-import { TEMPLATE_FLAG_IMMUTABLE } from './bvm2/constants.js';
+import {
+  type CapabilityManifest,
+  decodeGrantAccount,
+  type DecodedGrantAccount,
+  detectTemplatePayload,
+  looksLikeGrantAccount,
+  type TemplateAccountHeader,
+} from './bvm2/wire.js';
+import { CAP_IMMUTABLE, CAP_VAULT_ELIGIBLE, TEMPLATE_FLAG_IMMUTABLE } from './bvm2/constants.js';
 import { decompileBvm2ToGraph } from './graph/decompiler.js';
 import type { StudioGraph } from './graph/types.js';
 import { explainTemplate } from './nl/explain.js';
@@ -18,10 +25,11 @@ export interface DecodeResult {
   ok: boolean;
   error?: string;
   encoding: TextEncodingKind;
-  payloadKind: 'program' | 'templateAccount';
+  payloadKind: 'program' | 'templateAccount' | 'grantAccount';
   rawBytes: Uint8Array;
   program: Uint8Array;
   header?: TemplateAccountHeader;
+  grantAccount?: DecodedGrantAccount;
   headerIssues: string[];
   verify?: VerifyResult;
   manifest?: CapabilityManifest;
@@ -38,7 +46,7 @@ export function decodeBytesText(text: string): { bytes: Uint8Array; encoding: Te
   return parseBytesText(text);
 }
 
-/** Decodes pasted template text (and an optional trailer) into a full verification + NL result. */
+/** Decodes pasted template / GrantAccount text (and an optional trailer) into a full verification + NL result. */
 export function decodePastedTemplate(text: string, trailerText?: string): DecodeResult {
   const parsed = parseBytesText(text);
   const base = {
@@ -50,11 +58,26 @@ export function decodePastedTemplate(text: string, trailerText?: string): Decode
     return {
       ...base,
       ok: false,
-      error: parsed.encoding === 'empty' ? 'Paste BVM2 bytecode or a TemplateAccount as hex or base64.' : (parsed.error ?? 'Not hex or base64'),
+      error: parsed.encoding === 'empty' ? 'Paste BVM2 bytecode, a TemplateAccount, or a GrantAccount (200–328 B) as hex or base64.' : (parsed.error ?? 'Not hex or base64'),
       payloadKind: 'program',
       program: new Uint8Array(0),
       toGraph: () => {
         throw new Error('Nothing to decompile');
+      },
+    };
+  }
+  if (looksLikeGrantAccount(parsed.bytes)) {
+    const grantAccount = decodeGrantAccount(parsed.bytes);
+    return {
+      ...base,
+      ok: grantAccount.issues.length === 0,
+      error: grantAccount.issues.length > 0 ? grantAccount.issues.join('; ') : undefined,
+      payloadKind: 'grantAccount',
+      program: new Uint8Array(0),
+      grantAccount,
+      headerIssues: grantAccount.issues,
+      toGraph: () => {
+        throw new Error('GrantAccount holds policy grant parameters/state, not BVM2 program code');
       },
     };
   }
@@ -76,8 +99,27 @@ export function decodePastedTemplate(text: string, trailerText?: string): Decode
   }
   // Mutability lives in the CreateTemplate flags (the 128-byte header), not in the bytecode: for
   // bare BVM2 verify with flags 0 so CAP_IMMUTABLE is never fabricated, and report it as unknown.
+  // If a bare Policy Vault template fails *only* because bare bytecode omits CAP_IMMUTABLE,
+  // preview its verification assuming immutable creation while keeping mutability = 'unknown'.
   const templateFlags = det.header ? det.header.flags & TEMPLATE_FLAG_IMMUTABLE : undefined;
-  const verify = verifyProgram(det.program, { templateFlags: templateFlags ?? 0 });
+  let verify = verifyProgram(det.program, { templateFlags: templateFlags ?? 0 });
+  if (
+    templateFlags === undefined &&
+    !verify.ok &&
+    verify.error?.name === 'VaultPolicyNotEligible' &&
+    verify.error.context === CAP_IMMUTABLE
+  ) {
+    const preview = verifyProgram(det.program, { templateFlags: TEMPLATE_FLAG_IMMUTABLE });
+    if (preview.ok && preview.manifest) {
+      verify = {
+        ...preview,
+        manifest: {
+          ...preview.manifest,
+          capFlags: (preview.manifest.capFlags & ~(CAP_IMMUTABLE | CAP_VAULT_ELIGIBLE)) >>> 0,
+        },
+      };
+    }
+  }
   let disassembly: string | undefined;
   if (verify.parsed) {
     try {

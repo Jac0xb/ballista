@@ -1,27 +1,27 @@
-//! Certora Solana Prover specifications for Ballista.
+//! Certora Solana Prover specifications for Ballista `BVM2` + Phase 2.
 //!
-//! Each `#[rule]` function is compiled into this crate's SBF binary together with the program
-//! itself (built with `no-entrypoint`). The prover analyzes the binary and explores every rule for
-//! all nondeterministic values. Rules never run on-chain.
+//! Each `#[rule]` function compiles into this crate's SBF binary targeting `ballista-common`'s
+//! isolated `#![forbid(unsafe_code)]` Security Kernel (`common/src/kernel.rs`) and zero-copy
+//! `BVM2` / `GrantAccount` / Lighthouse v2 parsers. Every rule models **full symbolic `Address`
+//! equality** (accounts may arbitrarily alias), keeps return structs in whole `u64` words, and
+//! pairs safety properties with `cvlr_satisfy!` reachability rules and violating twins.
 //!
 //! Organisation:
 //!
-//! - `rules::arithmetic`: checked arithmetic, comparisons, casts and multiply-divide.
-//! - `rules::errors`: error codes round-trip and partition into runtime, verifier, and foreign.
-//! - `rules::parser`: the parser rejects foreign payloads and never returns inconsistent views.
-//! - `rules::accounts`: account constraints are enforced exactly, and account reads are typed.
-//! - `rules::registry`: registry entries open only as the run names them, and fields need an open.
-//! - `rules::returndata`: return data comes from the invoked program.
-//! - `rules::ceiling`: a CPI asks only for privileges its accounts' declarations require.
-//! - `rules::typing`: whatever the verifier accepts for one instruction, the executor runs without
-//!   a structural error (`rules::oracle` splits the errors) and leaves the recorded types.
-//! - `rules::lifecycle`: finalized templates are immutable and unfinalized ones never run.
-//! - `rules::diagnostics`: what the prover's memory model follows, with expected results.
-//! - `rules::symbolic` and `rules::util`: inputs built at the widths the program reads them.
-//! - `mocks`: a stand-in for `sol_get_return_data`, which the prover does not model.
-//!
-//! Each conf in this crate's directory states what its rules are expected to do; see
-//! `certora/README.md`.
+//! - `rules::kernel`: lifecycle immutability, `RunChecked`, CPI privilege ceiling &
+//!   `ACCOUNT_VAULT_SIGNER`, symbolic account aliasing (`STRICT_READONLY`, `template_pda`,
+//!   `grant_pda`), Strict Vault Gate, `CreateGrant` / `RunAsGrant` / `RevokeGrant` / `CloseGrant`
+//!   (anti-rent-theft & self-alias guard), `VaultOwnerInvoke` (anti-self-reentry & privilege
+//!   ceiling), `OP_DUTCH_BOUNTY` (`mul64` + `divlu`), and pure-`match` canonical instruction decode.
+//! - `rules::errors`: `encode_error`/`decode_error` round-trip and disjoint runtime (`6000..=6051`,
+//!   52 codes) vs verifier (`6100..=6138`, 39 codes) error ranges.
+//! - `rules::parser`: `BVM2` `ProgramView::parse` (9 sections), `GrantAccount::parse` (7 strict
+//!   invariants), and `PostConditionTrailer::parse_for_accounts` (all 7 Lighthouse v2 kinds).
+//! - `rules::account_constraint`: `AccountConstraint` v2 (`ACCOUNT_VAULT_SIGNER`, 2-owner pins,
+//!   1..=8B discriminator pin, and `ACCOUNT_STRICT_READONLY` tx-wide writability tolerance).
+//! - `rules::util`: `pick!`, unconstrained symbolic addresses (`nondet_pubkey`), and word-width
+//!   pubkey equality helpers.
 
-pub mod mocks;
+#![forbid(unsafe_code)]
+
 pub mod rules;

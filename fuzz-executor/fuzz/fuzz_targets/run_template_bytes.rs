@@ -1,7 +1,7 @@
 //! Coverage-guided native fuzzing of the `BVM2` executor on raw template bytes.
 #![no_main]
 
-use ballista::processor::execute::{self, RunOrigin};
+use ballista::processor::execute::{self, GrantExecContext, GrantOrigin, RunOrigin};
 use ballista_common::instruction::{RunFlags, IX_RUN};
 use ballista_common::template::*;
 use ballista_fuzz_gen::source::{Gen, SplitMix64};
@@ -70,13 +70,21 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-fn synthesize(program: &ProgramView, constraint: &AccountConstraint, index: usize, g: &mut Gen) -> AccountBuf {
+fn synthesize(
+    program: &ProgramView,
+    constraint: &AccountConstraint,
+    index: usize,
+    vault_addr: Option<[u8; 32]>,
+    g: &mut Gen,
+) -> AccountBuf {
     let pubkey = |i: u8| program.pubkeys.get(i as usize).map(|r| r.bytes);
     let mut address = [0u8; 32];
     address[0] = 0xf0;
     address[1..9].copy_from_slice(&(index as u64).to_le_bytes());
     let address = if constraint.address_index != NO_INDEX {
         pubkey(constraint.address_index).unwrap_or(address)
+    } else if (constraint.flags & ACCOUNT_VAULT_SIGNER) != 0 {
+        vault_addr.unwrap_or(address)
     } else {
         address
     };
@@ -103,12 +111,15 @@ fn synthesize(program: &ProgramView, constraint: &AccountConstraint, index: usiz
         }
     }
     let honest = !g.chance(1, 10);
+    let writable = honest
+        && ((constraint.flags & ACCOUNT_WRITABLE) != 0
+            || ((constraint.flags & ACCOUNT_DYNAMIC_WRITABLE) != 0 && g.chance(1, 2)));
     AccountBuf::new(
         address,
         owner,
         1_000_000_000,
         honest && constraint.flags & ACCOUNT_SIGNER != 0,
-        honest && constraint.flags & ACCOUNT_WRITABLE != 0,
+        writable,
         constraint.flags & ACCOUNT_EXECUTABLE != 0,
         &data,
     )
@@ -135,18 +146,49 @@ fn encode_input(descriptor: &InputDescriptor, g: &mut Gen, out: &mut Vec<u8>) {
 
 fuzz_target!(|data: &[u8]| {
     let Ok(program) = ProgramView::parse(data) else { return };
-    if program.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None).is_err() {
-        return;
-    }
+    let is_grant = match program.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None) {
+        Ok(_) => false,
+        Err(TemplateError::VaultPolicyNotEligible(_))
+            if program
+                .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+                .is_ok() =>
+        {
+            true
+        }
+        Err(_) => return,
+    };
+
     let mut source = SplitMix64::new(fnv(data));
     let mut g = Gen::new(&mut source);
     let header = program.header;
     let fixed = header.fixed_account_count();
     let stride = header.batch_stride();
 
+    let owner = [0x22u8; 32];
+    let delegate = [0x33u8; 32];
+    let salt: u16 = 1;
+    let grant_id: u16 = 1;
+    let ballista_id = Address::new_from_array(BALLISTA_PROGRAM_ADDRESS);
+    let template_addr = Address::new_from_array([0x7e; 32]);
+    let (vault_addr, vault_bump) = Address::find_program_address(
+        &[VAULT_SEED, &owner, &salt.to_le_bytes()],
+        &ballista_id,
+    );
+    let (grant_addr, grant_bump) = Address::find_program_address(
+        &[GRANT_SEED, &owner, &salt.to_le_bytes(), &grant_id.to_le_bytes()],
+        &ballista_id,
+    );
+    let vault_bytes = is_grant.then_some(vault_addr.to_bytes());
+
     let mut bufs = Vec::new();
     for index in 0..fixed {
-        bufs.push(synthesize(&program, &program.accounts[index], index, &mut g));
+        bufs.push(synthesize(
+            &program,
+            &program.accounts[index],
+            index,
+            vault_bytes,
+            &mut g,
+        ));
     }
     let iterations = if stride == 0 {
         0
@@ -156,7 +198,13 @@ fuzz_target!(|data: &[u8]| {
     for row in 0..iterations {
         for offset in 0..stride {
             let index = fixed + row * stride + offset;
-            bufs.push(synthesize(&program, &program.accounts[fixed + offset], index, &mut g));
+            bufs.push(synthesize(
+                &program,
+                &program.accounts[fixed + offset],
+                index,
+                vault_bytes,
+                &mut g,
+            ));
         }
     }
     let mut run_data = Vec::new();
@@ -187,12 +235,85 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let accounts: Vec<AccountView> = bufs.iter_mut().map(|buf| buf.view()).collect();
-    let template_addr = Address::new_from_array([0x7e; 32]);
-    let _ = execute::run(
-        &program,
-        RunFlags::NONE,
-        &run_data,
-        &accounts,
-        RunOrigin::Stored(&template_addr),
-    );
+    if is_grant {
+        let state_len = g.below(MAX_GRANT_STATE_LEN + 1) as u8;
+        let state_bytes = g.bytes(state_len as usize);
+        let bp_len = g.below(129);
+        let bound_params = g.bytes(bp_len);
+        let grant_hdr = GrantAccountHeader::new(
+            grant_bump,
+            vault_bump,
+            0,
+            state_len,
+            salt,
+            grant_id,
+            owner,
+            template_addr.to_bytes(),
+            [0x44; 32],
+            delegate,
+            EMPTY_BOUND_PARAMS_HASH,
+            10,
+            0,
+            0,
+        )
+        .expect("valid grant header");
+        let mut grant_data = Vec::with_capacity(GRANT_ACCOUNT_HEADER_LEN + state_len as usize);
+        grant_data.extend_from_slice(grant_hdr.as_bytes());
+        grant_data.extend_from_slice(&state_bytes);
+        let mut grant_buf = AccountBuf::new(
+            grant_addr.to_bytes(),
+            BALLISTA_PROGRAM_ADDRESS,
+            1_000_000_000,
+            false,
+            true,
+            false,
+            &grant_data,
+        );
+        let mut grant_view = grant_buf.view();
+        let mut state_buf = [0u8; MAX_GRANT_STATE_LEN];
+        state_buf[..state_len as usize].copy_from_slice(&state_bytes);
+        let mut grant_ctx = GrantExecContext {
+            owner,
+            policy_template: template_addr.to_bytes(),
+            delegate,
+            caller: delegate,
+            vault_addr: vault_addr.to_bytes(),
+            salt_le: salt.to_le_bytes(),
+            vault_bump: [vault_bump],
+            max_runs: 10,
+            runs_used_before: 0,
+            expiry_ts: 0,
+            ready_slot: 0,
+            state_len,
+            state_dirty: false,
+            bound_params: &bound_params,
+            state_buf,
+        };
+        let grant_origin = GrantOrigin {
+            template: &template_addr,
+            template_writable: false,
+            grant: &grant_addr,
+            vault: &vault_addr,
+        };
+        let _ = execute::run_grant(
+            &program,
+            RunFlags::NONE,
+            &run_data,
+            &accounts,
+            RunOrigin::Grant(&grant_origin),
+            &mut grant_view,
+            &mut grant_ctx,
+        );
+    } else {
+        let _ = execute::run(
+            &program,
+            RunFlags::NONE,
+            &run_data,
+            &accounts,
+            RunOrigin::Stored {
+                address: &template_addr,
+                writable: false,
+            },
+        );
+    }
 });

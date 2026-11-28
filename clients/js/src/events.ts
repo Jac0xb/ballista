@@ -1,5 +1,5 @@
 import { encodeBase58 } from './base58.js';
-import { INLINE_EMIT_ORIGIN } from './wire.js';
+import { GRANT_EMIT_ORIGIN_LENGTH, INLINE_EMIT_ORIGIN } from './wire.js';
 
 /** The `BEV2` run event's exact byte length: `BEV2` (4) + ver (1) + origin (1) + rows (1) + expanded (1) + executed (8) + origin_id (32) = 48 bytes. */
 export const RUN_EVENT_LENGTH = 48;
@@ -9,31 +9,36 @@ const RUN_EVENT_MAGIC = [0x42, 0x45, 0x56, 0x32] as const;
 
 export const RUN_EVENT_ORIGIN_STORED = 0;
 export const RUN_EVENT_ORIGIN_INLINE = 1;
+export const RUN_EVENT_ORIGIN_GRANT = 2;
 
 /** Ballista's `BEV2` run event, logged when `emitEvent: true` after a successful run. */
 export interface RunEvent {
   /** Bytecode / event version (`2`). */
   version: number;
-  /** Whether the run executed a stored template account (`stored`) or ephemeral bytecode (`inline`). */
-  origin: 'stored' | 'inline';
+  /** Whether the run executed a stored template (`stored`), ephemeral bytecode (`inline`), or a PolicyVault grant (`grant`). */
+  origin: 'stored' | 'inline' | 'grant';
   /** The batch rows the run was given (`0..=64`). A `repeat` loop's passes are not counted. */
   iterations: number;
   /** The invokes the run reached, counting each loop pass (`0..=64`). */
   expanded: number;
   /** Bit `n` is set if reached invoke `n` ran, and clear if its `when` skipped it. */
   executed: bigint;
-  /** Raw 32-byte `origin_id` (`template.address()` when stored, all zeroes when inline). */
+  /** Raw 32-byte `origin_id` (`template.address()` when stored, `[0;32]`/hash when inline, `grant_pda.address()` when grant). */
   originId: Uint8Array;
-  /** The stored template account address (base58), or `undefined` for `RunInline`. */
+  /** The stored template account address (base58), set when `origin === 'stored'`. */
   templateAddress?: string;
+  /** The `GrantAccount` PDA address (base58), set when `origin === 'grant'`. */
+  grantAddress?: string;
 }
 
 /** A template-attributed `OP_EMIT` data log (2 slices: `[origin, payload]`). */
 export interface EmitEvent {
-  /** Whether the emit came from a stored template (`stored`) or `RunInline` (`inline`). */
-  origin: 'stored' | 'inline';
-  /** The stored template account address (base58), or `undefined` when `origin === 'inline'`. */
+  /** Whether the emit came from a stored template (`stored`), `RunInline` (`inline`), or `RunAsGrant` (`grant`). */
+  origin: 'stored' | 'inline' | 'grant';
+  /** The stored template account address (base58), set when `origin === 'stored'` or `origin === 'grant'`. */
   templateAddress?: string;
+  /** The `GrantAccount` PDA address (base58), set when `origin === 'grant'`. */
+  grantAddress?: string;
   /** The emitted payload bytes (starting with the template's 4+ byte non-`BEV` literal tag). */
   data: Uint8Array;
 }
@@ -51,10 +56,12 @@ export function decodeRunEvent(data: Uint8Array): RunEvent | undefined {
     return undefined;
   }
   const originByte = data[5]!;
-  if (originByte !== RUN_EVENT_ORIGIN_STORED && originByte !== RUN_EVENT_ORIGIN_INLINE) {
-    return undefined;
-  }
-  const origin: 'stored' | 'inline' = originByte === RUN_EVENT_ORIGIN_STORED ? 'stored' : 'inline';
+  let origin: 'stored' | 'inline' | 'grant';
+  if (originByte === RUN_EVENT_ORIGIN_STORED) origin = 'stored';
+  else if (originByte === RUN_EVENT_ORIGIN_INLINE) origin = 'inline';
+  else if (originByte === RUN_EVENT_ORIGIN_GRANT) origin = 'grant';
+  else return undefined;
+
   const originId = data.slice(16, RUN_EVENT_LENGTH);
   return {
     version: data[4]!,
@@ -64,13 +71,16 @@ export function decodeRunEvent(data: Uint8Array): RunEvent | undefined {
     executed: new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(8, true),
     originId,
     ...(origin === 'stored' ? { templateAddress: encodeBase58(originId) } : {}),
+    ...(origin === 'grant' ? { grantAddress: encodeBase58(originId) } : {}),
   };
 }
 
 /**
  * Decodes Ballista's template-attributed 2-slice `OP_EMIT` log line (`[origin, payload]`), where
- * `origin` is the 32-byte template address for `Run`/`RunChecked` or ASCII `"INLINE"` (6 bytes)
- * for `RunInline`.
+ * `origin` is:
+ * - 32 bytes (`template.address()`) for `Run` / `RunChecked`
+ * - 6 bytes (`"INLINE"`) for `RunInline`
+ * - 64 bytes (`template.address()[32] || grant_pda.address()[32]`) for `RunAsGrant`
  */
 export function decodeEmitEvent(fields: readonly Uint8Array[]): EmitEvent | undefined {
   if (fields.length !== 2) return undefined;
@@ -80,6 +90,14 @@ export function decodeEmitEvent(fields: readonly Uint8Array[]): EmitEvent | unde
     return {
       origin: 'stored',
       templateAddress: encodeBase58(originSlice),
+      data: payload,
+    };
+  }
+  if (originSlice.length === GRANT_EMIT_ORIGIN_LENGTH) {
+    return {
+      origin: 'grant',
+      templateAddress: encodeBase58(originSlice.subarray(0, 32)),
+      grantAddress: encodeBase58(originSlice.subarray(32, 64)),
       data: payload,
     };
   }

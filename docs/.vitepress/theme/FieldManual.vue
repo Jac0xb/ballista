@@ -7,7 +7,7 @@ import TemplateGallery from './TemplateGallery.vue';
 const steps = [
   { call: 'defineTemplate()', text: 'Describe accounts, inputs, checks, branches, and calls.' },
   { call: 'planTemplateUpload() / RunInline', text: 'Store once (closable or immutable) with a verified CapabilityManifest—or run inline at zero rent.' },
-  { call: 'buildRunCheckedInstruction()', text: 'Pin payload hash and safety flags, attach optional Lighthouse post-conditions, and run atomically.' },
+  { call: 'RunChecked / PolicyVault & Grant', text: 'Enforce hashes, capabilities, Lighthouse post-conditions, or scoped vault grants atomically.' },
 ];
 </script>
 
@@ -18,10 +18,11 @@ const steps = [
       <div class="cover-copy">
         <p class="cover-description">
           Zero-deploy, zero-audit trust compression for Solana. Compile bounded <code>BVM2</code> workflows,
-          verify their safety manifest on chain, and bound outcomes with Lighthouse v2 post-conditions.
+          delegate safely with <code>PolicyVault</code>s &amp; Grants, and bound outcomes with Lighthouse v2 post-conditions.
         </p>
         <div class="cover-links">
           <a class="start-link" :href="withBase('/guide/getting-started')">Get started <span aria-hidden="true">↗</span></a>
+          <a class="plain-link" :href="withBase('/guide/policy-vaults')">Policy vaults</a>
           <a class="plain-link" :href="withBase('/guide/studio')">Ballista Studio</a>
           <a class="plain-link" :href="withBase('/guide/mental-model')">How it works</a>
         </div>

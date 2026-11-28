@@ -1,10 +1,10 @@
 # Limits
 
-Every limit enforced by the `BVM2` program, SDK compilers, and the Solana runtime. Values match `common/src/template/wire.rs` and `common/src/template/trailer.rs`.
+Every limit enforced by the `BVM2` + Phase 2 program, SDK compilers, and the Solana runtime. Values match `common/src/template/{wire,account,trailer}.rs`.
 
 ## Program limits
 
-Enforced on chain during `CreateTemplate`, `FinalizeTemplate`, `RunInline`, and every run:
+Enforced on chain during `CreateTemplate`, `FinalizeTemplate`, `RunInline`, `CreateGrant`, `RunAsGrant`, `VaultOwnerInvoke`, and every run:
 
 ### Accounts & groups
 
@@ -12,11 +12,25 @@ Enforced on chain during `CreateTemplate`, `FinalizeTemplate`, `RunInline`, and 
 | --- | --- | ---: |
 | Total accounts per instruction (`entrypoint!`) / `RunInline` runtime accounts | `MAX_RUNTIME_ACCOUNTS` | **64** |
 | Runtime accounts on `Run` / `RunChecked` (excluding `template`) | `MAX_RUNTIME_ACCOUNTS - 1` | **63** |
+| Runtime accounts on `RunAsGrant` (excluding 4 prefix accounts, or 5 with `AUTO_CLOSE_ON_EXHAUST`) | — | **60** (or **59**) |
+| CPI accounts on `VaultOwnerInvoke` (excluding `owner`, `vault_pda`, `target_program`) | `MAX_RUNTIME_ACCOUNTS - 3` | **61** |
 | Accounts per batch row | `MAX_BATCH_STRIDE` | **16** (min 1) |
 | Account groups per template | `MAX_ACCOUNT_GROUPS` | **8** |
 | Accounts per CPI (declared + forwarded group) | `MAX_CPI_ACCOUNTS` | **64** |
 | Owner pins per `AccountConstraint` v2 | — | **2** |
 | Discriminator pin length per `AccountConstraint` v2 | `MAX_DISC_LEN` | **8 bytes** (1..=8 when enabled) |
+
+### Policy vaults & grants
+
+| Limit | Constant | Maximum |
+| --- | --- | ---: |
+| `PolicyVault` PDA account data | — | **0 bytes** (System-owned, 0 rent) |
+| `GrantAccountHeader` v1 size | `GRANT_ACCOUNT_HEADER_LEN` | **200 bytes** (exact, 8B-aligned) |
+| Inline mutable `grant.state` per `GrantAccount` | `MAX_GRANT_STATE_LEN` | **128 bytes** (total `GrantAccount` `200..=328 B`) |
+| `bound_params` per `RunAsGrant` (hashed via `SHA-256`) | `MAX_BOUND_PARAMS_BYTES` | **1,024 bytes** |
+| Vault salts per `(owner, policy_template)` | `u16` | **65,536** (`0..=65,535`) |
+| Grant IDs per `vault_pda` | `u16` | **65,536** (`0..=65,535`) |
+| `OP_EMIT` origin slice on `RunAsGrant` | `GRANT_EMIT_ORIGIN_LEN` | **64 bytes** (`template[32] \|\| grant_pda[32]`) |
 
 ### CPIs, compute & control flow
 
@@ -24,7 +38,7 @@ Enforced on chain during `CreateTemplate`, `FinalizeTemplate`, `RunInline`, and 
 | --- | --- | ---: |
 | CPI descriptors per template | `MAX_CPI_DESCRIPTORS` | **64** |
 | Worst-case expanded CPIs across loops & branches | `MAX_EXPANDED_CPIS` | **64** |
-| Instruction data per CPI | `MAX_CPI_DATA_LEN` | **4,096 bytes** |
+| Instruction data per CPI (including `VaultOwnerInvoke`) | `MAX_CPI_DATA_LEN` | **4,096 bytes** |
 | Static worst-case VM compute units | `MAX_WORST_CASE_VM_CU` | **400,000 CU** |
 | Loops per template (`forEach` + `repeat`, non-nested) | `MAX_LOOPS` | **8** |
 | Count-loop `max` passes (`repeat`) | — | **255** (min 1) |
@@ -38,7 +52,7 @@ Enforced on chain during `CreateTemplate`, `FinalizeTemplate`, `RunInline`, and 
 | Row inputs per batch row | `MAX_ROW_INPUTS` | **8** |
 | Total input values (`fixed + max_iter * row`) | `MAX_INPUT_VALUES` | **256** |
 | Encoded `run_inputs` (group lengths + input values) | `MAX_INPUT_BYTES` | **1,024 bytes** |
-| Single `bytes` value (input, literal, read, emit, return data, sha256) | `MAX_RETURN_DATA_LEN` | **1,024 bytes** |
+| Single `bytes` value (input, literal, read, bound param, emit, return data, sha256) | `MAX_RETURN_DATA_LEN` | **1,024 bytes** |
 | Caller-attached Lighthouse post-conditions per run | `MAX_POST_CONDITIONS` | **16** (min 1 when flag set) |
 | Caller-attached post-condition trailer bytes | `MAX_TRAILER_BYTES` | **512 bytes** |
 | `PC_ACCOUNT_DATA_EQ` expected slice length | — | **64 bytes** (min 1) |
@@ -50,7 +64,7 @@ Enforced on chain during `CreateTemplate`, `FinalizeTemplate`, `RunInline`, and 
 | Stored `BVM2` template payload | `MAX_TEMPLATE_PAYLOAD_LEN` | **10,240 bytes** |
 | Ephemeral `RunInline` `BVM2` payload | `MAX_INLINE_PAYLOAD_LEN` | **4,096 bytes** |
 | Code words (4-byte aligned) | `MAX_CODE_WORDS` | **1,024 words** (4,096 B) |
-| Decoded VM instructions | `MAX_VM_INSTRUCTIONS` | **512** (min 1) |
+| Decoded VM instructions (`42` opcodes) | `MAX_VM_INSTRUCTIONS` | **512** (min 1) |
 | `w64` bank registers (`bool`, `u64`, `i64`) | `MAX_REGS_W64` | **64** |
 | `w128` bank registers (`u128`, `i128`) | `MAX_REGS_W128` | **32** |
 | `pk` bank registers (`pubkey`) | `MAX_REGS_PK` | **32** |
@@ -93,13 +107,13 @@ A legacy or version 0 transaction holds at most **1,232 bytes**. With the creato
 | Legacy | **1,023 bytes** | **959 bytes** |
 | Version 0 | **1,021 bytes** | **957 bytes** |
 
-Under `BVM2`, **every one of the 12 flagship protocol templates compiles to 526–920 bytes** and uploads in **one transaction** (compared to 2 transactions in `BVM1` for `jupiterOracleCheckedSwap`, `signedQuoteSettlement`, and `jupiterDailyCapSwap`).
+Under `BVM2`, **all 12 flagship protocol templates (526–920 B) and all 3 flagship Policy Vault templates (336–840 B)** upload in **one transaction**.
 
 For `RunInline`, v0 transactions comfortably carry **~250–400 byte** templates alongside accounts and inputs; Solana's 4,096-byte version 1 transactions will carry full multi-protocol templates inline (`MAX_INLINE_PAYLOAD_LEN = 4,096`).
 
 ### Accounts per transaction {#accounts-per-transaction}
 
-Solana caps transaction locks at **64 accounts** total (lookup tables included). On a stored `Run`/`RunChecked`, Ballista and the template account use 2 slots (leaving up to 62 runtime accounts, or 61 if the fee payer is distinct). On `RunInline`, Ballista uses 1 slot (leaving up to 63 runtime accounts).
+Solana caps transaction locks at **64 accounts** total (lookup tables included). On a stored `Run`/`RunChecked`, Ballista and the template account use 2 slots (leaving up to 62 runtime accounts, or 61 if the fee payer is distinct). On `RunInline`, Ballista uses 1 slot (leaving up to 63 runtime accounts). On `RunAsGrant`, prefix accounts use 4 slots (or 5 with `AUTO_CLOSE_ON_EXHAUST`) plus Ballista itself, leaving up to 59 (or 58) unique runtime accounts when `vault_pda` or `caller` is reused.
 
 ### Instruction trace {#instruction-trace}
 
@@ -111,13 +125,13 @@ Solana nests calls at most **5 frames** deep (Frame 1 = top-level transaction in
 
 ### Compute {#compute}
 
-Simulate the exact transaction and set a compute-unit limit with headroom (`createComputeUnitProvider` in `@jac0xb/ballista/kit` defaults to +10% margin). Measured `BVM2` baselines in Mollusk (`fixtures/cu-profile.json`): **653 CU** fixed stored-run cost (**2,066 CU** empty `RunInline`), **357 CU** per Lighthouse SOL post-condition (**0 CU** when unused), **105 CU/member** for `GUARD_SIGNER_GROUP`, **966 CU** for a 4-level sorted Merkle proof (**369 CU** for 32-byte `SHA256`), **~300 CU/bump** for PDA derivation (**1,222 CU** bump search / **671 CU** supplied bump), and **0.00 CU/iter** loop snapshot overhead. Note that `sol_log_data` charges 100 CU per call + 100 CU per slice + 1 CU per byte (so 2-slice `OP_EMIT` adds ~300 CU + 1 CU/byte).
+Simulate the exact transaction and set a compute-unit limit with headroom (`createComputeUnitProvider` in `@jac0xb/ballista/kit` defaults to +10% margin). Measured Phase 2 `BVM2` baselines in Mollusk (`fixtures/cu-ceilings.json`, `fixtures/cu-profile.json`, `benches/compute_units.md`): **642 CU** empty stored run, **2,205 CU** empty `RunInline`, **2,545 CU** empty `RunAsGrant`, **2,881 CU** single transfer (**3,399 CU** with 2-rule Lighthouse trailer; **0 CU** when unused), **4,648 CU** `CreateGrant` (16 B state), **8,606 CU** AI agent `RunAsGrant`, **2,190 CU** `VaultOwnerInvoke`, **1,103 CU** `RevokeGrant`, **1,226 CU** `CloseGrant`, **1,984 CU** `OP_INVOKE_VAULT_SIGNED` (System transfer), **366 CU** `OP_DUTCH_BOUNTY`, **194 CU** `OP_READ_BOUND_PARAM` / `OP_WRITE_GRANT_STATE`, **180 CU** `OP_READ_GRANT_STATE`, **105 CU/member** `GUARD_SIGNER_GROUP`, **966 CU** 4-level sorted Merkle proof, **~300 CU/bump** PDA derivation, and **0.00 CU/iter** loop snapshot overhead. Note that `sol_log_data` charges 100 CU per call + 100 CU per slice + 1 CU per byte.
 
 ## Static vs runtime enforcement {#static-versus-runtime}
 
-- **Static (`CreateTemplate`, `FinalizeTemplate`, `RunInline`):** Payload size, section tiling, canonical ISA encodings, all 4 register banks and `carry_limit_*`, `IF`/`ELSE` and loop nesting, dead table records across all 5 tables, static account read bounds, worst-case CPI count (`<= 64`), worst-case CPI/output/hash byte lengths, and `worst_case_vm_cu <= 400,000`.
-- **Runtime (every run):** `RunChecked` `payload_hash` & `required_cap_flags`, runtime account count and exact batch row count (`min..=max`), every `AccountConstraint` v2 (including 2 owners and 1–8 B discriminator), streaming `run_inputs` validation, `PostConditionTrailer` pre-snapshots and post-assertions, dynamic offsets/lengths, `REPEAT` counts, `GUARD_SIGNER_GROUP` scans, `STRICT_READONLY` CPI target checks, and CPI account count (`<= 64`).
+- **Static (`CreateTemplate`, `FinalizeTemplate`, `RunInline`):** Payload size, section tiling, canonical 42-opcode encodings, all 4 register banks and `carry_limit_*`, `IF`/`ELSE` and loop nesting, clock-taint laundering through `grant.state`, Strict Vault Gate (`CAP_VAULT_ELIGIBLE`), dead table records across all 5 tables, static account/bound-param/grant-state bounds, worst-case CPI count (`<= 64`), worst-case CPI/output/hash byte lengths, and `worst_case_vm_cu <= 400,000`.
+- **Runtime (every run):** `RunChecked` `payload_hash` & `required_cap_flags`, `RunAsGrant` authorization (`CAP_VAULT_ELIGIBLE`, `template_payload_hash`, revoked/delegate/expiry/ready_slot/max_runs, `sha256(bound_params)`), runtime account count and exact batch row count (`min..=max`), every `AccountConstraint` v2 (including `ACCOUNT_VAULT_SIGNER`, 2 owners, and 1–8 B discriminator), streaming `run_inputs` validation, `PostConditionTrailer` pre-snapshots and post-assertions, dynamic offsets/lengths, `REPEAT` counts, `GUARD_SIGNER_GROUP` scans, `STRICT_READONLY` / `grant_pda` / `template_pda` writable-CPI checks, `OP_DUTCH_BOUNTY` `min <= max`, and CPI account count (`<= 64`).
 
 ## Heap & stack
 
-`Scratch` allocates zero CPI buffers for zero-CPI templates, right-sizes CPI buffers to `max_cpi_accounts` / `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and carries **no loop snapshot**. CPI execution uses tiered `invoke_bounded::<8/16/32/64>` monomorphizations, and the 512-byte post-condition snapshot buffer is isolated in an `#[inline(never)]` frame entered only when `RUN_FLAG_HAS_TRAILER` is set—staying comfortably inside SBPF v0's 4 KiB stack frame and 32 KiB default heap.
+`Scratch` allocates zero CPI buffers for zero-CPI templates, right-sizes CPI buffers to `max_cpi_accounts` / `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and carries **no loop snapshot**. CPI execution uses tiered `invoke_bounded::<8/16/32/64>` and `invoke_bounded_signed::<8/16/32/64>` monomorphizations. Phase 2 opcodes (`exec_phase2`) and the 512-byte post-condition snapshot buffer live in isolated `#[inline(never)]` frames — keeping the entire stripped `308,696 B` SBF ELF at **0 LLVM stack-frame warnings** (inside SBPF v0's 4 KiB stack frame and 32 KiB default heap) and **0 `__multi3` / `__udivti3` / `__divti3` call sites**.

@@ -442,6 +442,30 @@ fn rewrite_expr(expr: &Expr, ctx: &RewriteContext<'_>) -> Expr {
             offset: Box::new(rewrite_expr(offset, ctx)),
             length: Box::new(rewrite_length(length, ctx)),
         },
+        Node::GrantMeta(field) => Node::GrantMeta(*field),
+        Node::ReadBoundParam { offset, ty } => Node::ReadBoundParam {
+            offset: Box::new(rewrite_offset(offset, ctx)),
+            ty: *ty,
+        },
+        Node::ReadBoundParamBytes { offset, length } => Node::ReadBoundParamBytes {
+            offset: Box::new(rewrite_offset(offset, ctx)),
+            length: Box::new(rewrite_length(length, ctx)),
+        },
+        Node::ReadGrantState { offset, ty } => Node::ReadGrantState {
+            offset: *offset,
+            ty: *ty,
+        },
+        Node::DutchBounty {
+            min,
+            max,
+            duration,
+            ready_slot,
+        } => Node::DutchBounty {
+            min: Box::new(rewrite_expr(min, ctx)),
+            max: Box::new(rewrite_expr(max, ctx)),
+            duration: Box::new(rewrite_expr(duration, ctx)),
+            ready_slot: ready_slot.as_ref().map(|r| Box::new(rewrite_expr(r, ctx))),
+        },
         Node::Invalid(msg) => Node::Invalid(msg.clone()),
     })
 }
@@ -525,12 +549,14 @@ fn rewrite_steps(steps: &[Step], ctx: &RewriteContext<'_>) -> Vec<Step> {
             }
             StepNode::Invoke(invoke) => out.push(Step(StepNode::Invoke(Invoke {
                 program: rewrite_account_ref(&invoke.program, ctx.account_map),
+                vault_signed: invoke.vault_signed,
                 accounts: invoke
                     .accounts
                     .iter()
                     .map(|a| InvokeAccount {
                         account: rewrite_account_ref(&a.account, ctx.account_map),
                         signer: a.signer,
+                        vault_signer: a.vault_signer,
                         writable: a.writable,
                         dynamic_writable: a.dynamic_writable,
                     })
@@ -546,6 +572,14 @@ fn rewrite_steps(steps: &[Step], ctx: &RewriteContext<'_>) -> Vec<Step> {
                 program_address: invoke.program_address,
                 label,
             }))),
+            StepNode::WriteGrantState {
+                offset, ty, value, ..
+            } => out.push(Step(StepNode::WriteGrantState {
+                offset: *offset,
+                ty: *ty,
+                value: rewrite_expr(value, ctx),
+                label,
+            })),
             StepNode::Emit { parts, .. } => out.push(Step(StepNode::Emit {
                 parts: rewrite_data_parts(parts, ctx),
                 label,

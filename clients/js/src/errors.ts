@@ -1,12 +1,13 @@
 import type { CompiledTemplate, SourceMapEntry } from './compiler.js';
 import { BALLISTA_PROGRAM_ADDRESS } from './instructions.js';
+import { capabilityFlag } from './wire.js';
 
-/** First runtime error code; kinds follow `RUNTIME_ERROR_NAMES` in order (`6000..=6033`). */
+/** First runtime error code; kinds follow `RUNTIME_ERROR_NAMES` in order (`6000..=6051`). */
 export const RUNTIME_ERROR_BASE = 6000;
-/** First verifier error code; kinds follow `VERIFIER_ERROR_NAMES` in order (`6100..=6137`). */
+/** First verifier error code; kinds follow `VERIFIER_ERROR_NAMES` in order (`6100..=6138`). */
 export const VERIFIER_ERROR_BASE = 6100;
 
-/** Runtime failures raised by the program, in code order (`6000..=6033`). Shared with Rust via `fixtures/`. */
+/** Runtime failures raised by the program, in code order (`6000..=6051`). Shared with Rust via `fixtures/`. */
 export const RUNTIME_ERROR_NAMES = [
   'InvalidInstructionData',
   'InvalidTemplateAccount',
@@ -42,9 +43,27 @@ export const RUNTIME_ERROR_NAMES = [
   'InvalidPostCondition',
   'PostConditionFailed',
   'AccountNotWritable',
+  'InvalidGrantAccount',
+  'InvalidGrantOwner',
+  'InvalidGrantDelegate',
+  'GrantRevoked',
+  'GrantExpired',
+  'GrantNotReady',
+  'GrantExhausted',
+  'GrantNotExpired',
+  'InvalidRentRecipient',
+  'BoundParamsHashMismatch',
+  'TemplateNotVaultEligible',
+  'GrantRequired',
+  'InvalidVaultAccount',
+  'SelfReentryForbidden',
+  'BoundParamsOutOfRange',
+  'GrantStateOutOfBounds',
+  'InvalidDutchBounty',
+  'GrantTemplateMismatch',
 ] as const;
 
-/** Verifier failures raised at create, finalize, and runInline, in code order (`6100..=6137`). */
+/** Verifier failures raised at create, finalize, and runInline, in code order (`6100..=6138`). */
 export const VERIFIER_ERROR_NAMES = [
   'Truncated',
   'PayloadTooLarge',
@@ -84,7 +103,30 @@ export const VERIFIER_ERROR_NAMES = [
   'InvalidOutput',
   'InvalidIntrospection',
   'InvalidAccountGroup',
+  'VaultPolicyNotEligible',
 ] as const;
+
+const VAULT_ELIGIBILITY_CAP_LABELS: readonly (readonly [number, string])[] = [
+  [capabilityFlag.allProgramsPinned, 'CAP_ALL_PROGRAMS_PINNED'],
+  [capabilityFlag.allReadsPinned, 'CAP_ALL_READS_PINNED'],
+  [capabilityFlag.noSelfReentry, 'CAP_NO_SELF_REENTRY'],
+  [capabilityFlag.noClockBranch, 'CAP_NO_CLOCK_BRANCH'],
+  [capabilityFlag.noUnscannedGroups, 'CAP_NO_UNSCANNED_GROUPS'],
+  [capabilityFlag.immutable, 'CAP_IMMUTABLE'],
+];
+
+/** Decodes the 16-bit `missing_mask` context of `VaultPolicyNotEligible` (`6138`) into human-readable capability names. */
+export function decodeMissingVaultCapabilities(missingMask: number): string[] {
+  const names: string[] = [];
+  let knownBits = 0;
+  for (const [bit, label] of VAULT_ELIGIBILITY_CAP_LABELS) {
+    knownBits |= bit;
+    if ((missingMask & bit) !== 0) names.push(label);
+  }
+  const unknown = missingMask & ~knownBits & 0xffff;
+  if (unknown !== 0) names.push(`0x${unknown.toString(16)}`);
+  return names;
+}
 
 export type RuntimeErrorName = (typeof RUNTIME_ERROR_NAMES)[number];
 export type VerifierErrorName = (typeof VERIFIER_ERROR_NAMES)[number];
@@ -185,6 +227,8 @@ export interface RunErrorExplanation {
   row?: number;
   /** Post-condition index (`0..15`), when a caller-attached post-condition failed or was invalid. */
   postCondition?: number;
+  /** Human-readable missing capabilities when `error.name === 'VaultPolicyNotEligible'`. */
+  missingCapabilities?: string[];
   /** Set when the failure originated in a deeper nested Ballista invocation (`height > expectedHeight`). */
   nestedHeight?: number;
   message: string;
@@ -211,6 +255,20 @@ const NON_PC_RUNTIME_ERRORS = new Set<RuntimeErrorName>([
   'HashMismatch',
   'CapabilityMismatch',
   'AccountNotWritable',
+  'InvalidGrantAccount',
+  'InvalidGrantOwner',
+  'InvalidGrantDelegate',
+  'GrantRevoked',
+  'GrantExpired',
+  'GrantNotReady',
+  'GrantExhausted',
+  'GrantNotExpired',
+  'InvalidRentRecipient',
+  'BoundParamsHashMismatch',
+  'TemplateNotVaultEligible',
+  'InvalidVaultAccount',
+  'SelfReentryForbidden',
+  'GrantTemplateMismatch',
 ]);
 
 /**
@@ -247,6 +305,18 @@ export function explainRunError(
   }
 
   if (error.source === 'verifier') {
+    if (error.name === 'VaultPolicyNotEligible') {
+      const missingCapabilities = decodeMissingVaultCapabilities(error.context);
+      const maskHex = `0x${error.context.toString(16).padStart(4, '0')}`;
+      return {
+        error,
+        missingCapabilities,
+        message:
+          missingCapabilities.length > 0
+            ? `${error.name}: missing ${missingCapabilities.join(', ')} (mask ${maskHex})`
+            : `${error.name} (verifier context 0)`,
+      };
+    }
     return { error, message: `${error.name} (verifier context ${error.context})` };
   }
 
@@ -292,6 +362,14 @@ export function explainRunError(
         postCondition: error.context,
         message: `${error.name}: post-condition #${error.context} failed`,
       };
+    case 'GrantRequired': {
+      if (error.context === 0) {
+        return { error, message: `${error.name}: vault or grant template requires RunAsGrant` };
+      }
+      const step = compiled.sourceMap.find((entry) => entry.pc === error.context);
+      const where = step ? ` at ${step.path}${step.label ? ` (${step.label})` : ''}` : ` at instruction ${error.context}`;
+      return { error, ...(step ? { step } : {}), message: `${error.name}${where}` };
+    }
     default: {
       if (NON_PC_RUNTIME_ERRORS.has(error.name as RuntimeErrorName)) {
         return { error, message: error.name };

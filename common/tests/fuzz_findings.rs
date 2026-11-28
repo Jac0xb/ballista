@@ -177,3 +177,115 @@ fn non_canonical_const_bool_and_unknown_opcode_rejected() {
     b.code_mut()[0] = pack_b4(OP_CONST, 0, r, 2); // bool arg=2 is non-canonical
     assert_eq!(verify(&b), Err(TemplateError::InvalidInstruction(0)));
 }
+
+#[test]
+fn phase2_vault_cpi_reference_coverage_and_canonicality_guards() {
+    use ballista_common::template::{
+        ACCOUNT_VAULT_SIGNER, OP_DUTCH_BOUNTY, OP_READ_BOUND_PARAM, OP_READ_GRANT_STATE,
+        OP_WRITE_GRANT_STATE, READ_BYTES, READ_U64, TEMPLATE_FLAG_IMMUTABLE,
+    };
+
+    // Vault CPI marks its descriptor, cpi_accounts, and segments as referenced.
+    let mut b = ProgramBuilder::new();
+    let sys = b.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(SYSTEM_PROGRAM_ADDRESS),
+        None,
+        0,
+    );
+    let vault = b.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+    let dest = b.account(ACCOUNT_WRITABLE, None, None, 0);
+    let amt = b.const_u64(5);
+    let disc = b.blob(&[2, 0, 0, 0]);
+    let cpi = b.cpi(
+        sys,
+        &[
+            (vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE),
+            (dest, ACCOUNT_WRITABLE),
+        ],
+        &[
+            Segment::Literal(disc),
+            Segment::Register(DATA_REG_U64, amt),
+        ],
+    );
+    b.invoke_vault_signed(cpi, None);
+    let bytes = b.build().unwrap();
+    assert!(ProgramView::parse(&bytes)
+        .unwrap()
+        .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+        .is_ok());
+
+    // Stray unreferenced CpiAccountRecord still rejected even with OP_INVOKE_VAULT_SIGNED.
+    let mut b_stray = b.clone();
+    b_stray.cpi_accounts_mut().push(CpiAccountRecord {
+        account: dest,
+        flags: 0,
+    });
+    assert_eq!(
+        ProgramView::parse(&b_stray.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidCpiAccount(2))
+    );
+
+    // ACCOUNT_VAULT_SIGNER | ACCOUNT_EXECUTABLE rejected.
+    let mut b_exec = ProgramBuilder::new();
+    b_exec.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_EXECUTABLE, None, None, 0);
+    let ok = b_exec.const_bool(true);
+    b_exec.require(ok);
+    assert_eq!(
+        ProgramView::parse(&b_exec.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidAccountConstraint(0))
+    );
+
+    // Non-canonical READ_BOUND_PARAM dirty f3 rejected.
+    let mut b_bp = ProgramBuilder::new();
+    let _ = b_bp.read_bound_param_scalar(READ_U64, 0);
+    b_bp.code_mut()[0] = pack_b4(OP_READ_BOUND_PARAM, READ_U64, 0, 1);
+    assert_eq!(
+        ProgramView::parse(&b_bp.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidInstruction(0))
+    );
+
+    // READ_GRANT_STATE / WRITE_GRANT_STATE refuse READ_BYTES.
+    let mut b_rg = ProgramBuilder::new();
+    let _ = b_rg.read_grant_state(READ_U64, 0);
+    b_rg.code_mut()[0] = pack_b4(OP_READ_GRANT_STATE, READ_BYTES, 0, 0);
+    assert_eq!(
+        ProgramView::parse(&b_rg.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidInstruction(0))
+    );
+
+    let mut b_wg = ProgramBuilder::new();
+    let v = b_wg.const_u64(1);
+    let pc = b_wg.write_grant_state(READ_U64, 0, v);
+    b_wg.code_mut()[pc] = pack_b4(OP_WRITE_GRANT_STATE, READ_BYTES, v, 0);
+    assert_eq!(
+        ProgramView::parse(&b_wg.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidInstruction(pc))
+    );
+
+    // OP_DUTCH_BOUNTY with dirty w1_3 byte rejected.
+    let mut b_db = ProgramBuilder::new();
+    let r0 = b_db.const_u64(1);
+    let r1 = b_db.const_u64(2);
+    let r2 = b_db.const_u64(3);
+    let _ = b_db.dutch_bounty(r0, r1, r2, None);
+    let db_pc = b_db.code_mut().len() - 2;
+    b_db.code_mut()[db_pc] = pack_b4(OP_DUTCH_BOUNTY, 0, 3, r0);
+    b_db.code_mut()[db_pc + 1] = pack_b4(r1, r2, 0, 1);
+    assert_eq!(
+        ProgramView::parse(&b_db.build().unwrap())
+            .unwrap()
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None),
+        Err(TemplateError::InvalidInstruction(db_pc))
+    );
+}

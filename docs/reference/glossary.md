@@ -1,20 +1,20 @@
 # Glossary
 
-Short definitions of Solana and Ballista `BVM2` terms used throughout these docs.
+Short definitions of Solana and Ballista `BVM2` + Phase 2 terms used throughout these docs.
 
 ## Solana terms
 
 ### CPI
 
-Cross-program invocation: one program calling another inside the same transaction. Every call a template makes is a CPI from Ballista (`invoke_signed_unchecked(..., &[])`).
+Cross-program invocation: one program calling another inside the same transaction. Plain `OP_INVOKE` calls run with zero PDA signer seeds (`invoke_bounded(..., &[])`). Inside `RunAsGrant`, `OP_INVOKE_VAULT_SIGNED` signs strictly with the active `PolicyVault` PDA's seeds.
 
 ### PDA
 
-Program-derived address: an off-curve address derived from a program ID, seeds, and a bump (`255..=1`). Ballista derives PDAs via `sol_sha256` + `sol_curve_validate_point` (~300 CU per bump attempt) solely to compare addresses (`assertPda`), never to sign template CPIs; see [Signing](/guide/trust-model#signing).
+Program-derived address: an off-curve address derived from a program ID, seeds, and a bump (`255..=1`). Ballista derives PDAs via `sol_sha256` + `sol_curve_validate_point` (~300 CU per bump attempt). `assertPda` only compares addresses; PDA signing occurs strictly in the four places listed under [Signing](/guide/trust-model#signing).
 
 ### ATA
 
-Associated token account: the canonical token account PDA for `(owner, tokenProgram, mint)`. `assertAta` verifies it on chain.
+Associated token account: the canonical token account PDA for `(owner, tokenProgram, mint)`. `assertAta` verifies it on chain. `PolicyVault` PDAs own ATAs natively with `allowOwnerOffCurve = true`.
 
 ### Lamports
 
@@ -22,7 +22,7 @@ The smallest unit of SOL (`1 SOL = 1,000,000,000 lamports`).
 
 ### Rent
 
-The rent-exempt minimum lamports an on-chain account must hold for its byte size. Closable templates (`immutable: false`, default) and unfinished uploads (`CancelTemplate`) return 100% of rent to the creator; `IMMUTABLE` templates keep their rent locked permanently; `RunInline` requires zero rent.
+The rent-exempt minimum lamports an on-chain account must hold for its byte size. Closable templates (`immutable: false`), unfinished uploads (`CancelTemplate`), and all `GrantAccount`s (`CloseGrant` / `AUTO_CLOSE_ON_EXHAUST`) return 100% of rent; `IMMUTABLE` templates keep rent locked permanently; `RunInline` and `PolicyVault` PDAs require **0 rent**.
 
 ### Compute units
 
@@ -36,11 +36,39 @@ Leading bytes that identify an instruction or account type. Anchor uses 8 bytes 
 
 Read-only account `Sysvar1nstructions1111111111111111111111111` listing all instructions in the transaction; see [Introspection](/reference/language#introspection).
 
-## Ballista `BVM2` terms
+## Ballista `BVM2` & Phase 2 terms
 
 ### Template
 
-A compiled `BVM2` bytecode payload declaring accounts, inputs, optional batch rows/groups, and steps. It can be stored on chain once (`CreateTemplate` / chunked upload) or executed ephemerally (`RunInline`).
+A compiled `BVM2` bytecode payload declaring accounts, inputs, optional batch rows/groups, and steps. It can be stored on chain once (`CreateTemplate` / chunked upload), attached to a `PolicyVault`, or executed ephemerally (`RunInline`).
+
+### PolicyVault
+
+A pure System-owned, 0-byte, zero-rent PDA at `["vault", owner, policy_template, salt_le]` owned by one single `owner` (EOA, hardware wallet, or Squads v4 Vault PDA). Holds native SOL, ATAs, Kamino obligations, and Orca positions natively, isolated per `(owner, policy_template, salt)`. See [Policy vaults, grants & intents](/guide/policy-vaults).
+
+### GrantAccount
+
+A 100%-closable Ballista-owned PDA at `["grant", vault_pda, grant_id_le]` storing a 200-byte `GrantAccountHeader` (`disc = 2, ver = 1`) plus `0..=128` bytes of inline mutable policy state. Binds `delegate` (or `PUBLIC_DELEGATE`), `max_runs`, `ready_slot`, `expiry_ts`, `template_payload_hash`, and `bound_params_hash`.
+
+### `RunAsGrant`
+
+Instruction `12`: authorizes a `GrantAccount`, verifies `SHA-256(bound_params)`, runs the `CAP_VAULT_ELIGIBLE` template with `PolicyVault` signing and inline `grant.state`, checks any Lighthouse post-condition trailer, optionally auto-closes on exhaust (`AUTO_CLOSE_ON_EXHAUST`), and emits `BEV2` (`origin = 2`) and 64-byte `OP_EMIT` origin slices.
+
+### `VaultOwnerInvoke`
+
+Instruction `13`: mandatory unconditional escape hatch allowing a `PolicyVault`'s `owner` to invoke any non-Ballista program (`SelfReentryForbidden`, `6047`) signed by `vault_pda` to rescue native SOL, tokens, Kamino obligations, or Orca positions regardless of template or grant state.
+
+### Strict Vault Gate (`CAP_VAULT_ELIGIBLE`)
+
+Verifier check (`kernel::check_strict_vault_gate`) rejecting any template using vault signing, grant state, or `OP_DUTCH_BOUNTY` unless all six requirements hold (`CAP_IMMUTABLE | CAP_ALL_PROGRAMS_PINNED | CAP_ALL_READS_PINNED | CAP_NO_SELF_REENTRY | CAP_NO_CLOCK_BRANCH | CAP_NO_UNSCANNED_GROUPS`), else failing with `VaultPolicyNotEligible` (`6138`).
+
+### Bound parameters (`bound_params`)
+
+Up to `1,024` bytes of little-endian policy parameters committed by `SHA-256` in `grant.bound_params_hash` at `CreateGrant`, supplied on `RunAsGrant`, authenticated before step 0 (`BoundParamsHashMismatch`, `6043`), and read by templates via `OP_READ_BOUND_PARAM`.
+
+### Dutch bounty (`OP_DUTCH_BOUNTY`)
+
+Opcode `42`: deterministic linear solver bounty ramping from `min_bounty` at `ready_slot` (defaulting to `grant.ready_slot`) to `max_bounty` over `duration_slots`, implemented with overflow-free native 64-bit `mul64` + `divlu` (zero `__multi3`/`__udivti3`) and marked `clock_tainted`.
 
 ### CapabilityManifest
 
@@ -56,7 +84,7 @@ Instruction `8`: verifies and executes ephemeral `BVM2` bytecode carried directl
 
 ### Post-condition trailer
 
-A compact caller-attached binary block (`1..=16` assertions, `<= 512 B`) appended after `run_inputs` when `RUN_FLAG_HAS_TRAILER` is set. Ballista snapshots pre-state before instruction 0 and checks post-state after execution in Frame 1, enabling safe runs of untrusted templates. See [`RunInline` & Lighthouse trailers](/guide/inline-and-trailers).
+A compact caller-attached binary block (`1..=16` assertions, `<= 512 B`) appended after `run_inputs` when `RUN_FLAG_HAS_TRAILER` is set on `Run`, `RunChecked`, `RunInline`, or `RunAsGrant`. Ballista snapshots pre-state before instruction 0 and checks post-state after execution in Frame 1. See [`RunInline` & Lighthouse trailers](/guide/inline-and-trailers).
 
 ### Merkle allowlist
 
@@ -68,7 +96,7 @@ A reusable compile-time template fragment (`defineModule` / `TemplateModule`) sp
 
 ### Step
 
-One item in a template's step list: `let`/`snapshot`, `assign`, `require`, `if`/`else`, `forEach`, `repeat`, `breakIf`, `revalidateAccount`, `captureReturnData`, `guardSignerGroup`, `invoke`, `emit`, `setReturnData`, or compile-time `inline`.
+One item in a template's step list: `let`/`snapshot`, `assign`, `require`, `if`/`else`, `forEach`, `repeat`, `breakIf`, `revalidateAccount`, `captureReturnData`, `guardSignerGroup`, `invoke`, `invokeVaultSigned`, `writeGrantState`, `emit`, `setReturnData`, or compile-time `inline`.
 
 ### Run input
 
@@ -80,11 +108,11 @@ A repeated row of 1–16 accounts (and up to 8 row inputs) processed by `step.fo
 
 ### Account group
 
-A caller-sized list of remaining accounts (up to 8 groups per template) forwarded to a CPI. Protect signer-delegating group CPIs with `step.guardSignerGroup`.
+A caller-sized list of remaining accounts (up to 8 groups per template) forwarded to a CPI. Protect signer- or vault-signer-delegating group CPIs with `step.guardSignerGroup`.
 
 ### Runtime accounts
 
-Accounts passed to a run excluding the template PDA: fixed accounts, batch rows, then account-group members (`<= 63` on `Run`/`RunChecked`, `<= 64` on `RunInline`).
+Accounts passed to a run excluding prefix accounts (`template` on `Run`/`RunChecked`, none on `RunInline`, or 4/5 grant prefix accounts on `RunAsGrant`): fixed accounts, batch rows, then account-group members.
 
 ### Register bank
 
@@ -92,8 +120,8 @@ One of four untagged typed register banks (`w64` ≤ 64, `w128` ≤ 32, `pk` ≤
 
 ### Verifier
 
-The linear-time static checker (`ProgramView::verify` + `common/src/kernel.rs`) that validates `BVM2` payloads before `CreateTemplate`, `FinalizeTemplate`, or `RunInline` and computes `CapabilityManifest`.
+The linear-time static checker (`ProgramView::verify` + `common/src/kernel.rs`) that validates `BVM2` payloads before `CreateTemplate`, `FinalizeTemplate`, or `RunInline`, enforces the Strict Vault Gate, and computes `CapabilityManifest`.
 
 ### Finalize
 
-The verification step that stamps `CapabilityManifest` and locks a stored template's bytecode against edits. Closable templates (`immutable: false`) can later be closed with `CloseTemplate` to reclaim rent; `IMMUTABLE` templates (`immutable: true`) stay permanent.
+The verification step that stamps `CapabilityManifest` and locks a stored template's bytecode against edits. Closable templates (`immutable: false`) can later be closed with `CloseTemplate` to reclaim rent; `IMMUTABLE` templates (`immutable: true`) stay permanent and are required for `PolicyVault`s.

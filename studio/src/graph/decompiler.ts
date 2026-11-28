@@ -28,6 +28,7 @@ import {
   CONST_U64,
   DATA_KIND_NAMES,
   DATA_LITERAL,
+  DUTCH_FLAG_EXPLICIT_READY_SLOT,
   EQ_FIXED_FLAG_BYTES,
   EQ_FIXED_FLAG_NE,
   GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
@@ -35,6 +36,7 @@ import {
   INPUT_TYPE_NAMES,
   ITERATION_ACCOUNT_BIT,
   MERKLE_FLAG_POSITIONAL,
+  META_GRANT_OWNER,
   MUL_DIV_FLAG_ROUND_UP,
   NO_INDEX,
   OP_ACCOUNT_META,
@@ -49,6 +51,7 @@ import {
   OP_CONST,
   OP_CREATE_PDA,
   OP_DERIVE_PDA,
+  OP_DUTCH_BOUNTY,
   OP_ELSE,
   OP_EMIT,
   OP_EQ_FIXED,
@@ -56,6 +59,7 @@ import {
   OP_GUARD_SIGNER_GROUP,
   OP_IF,
   OP_INVOKE,
+  OP_INVOKE_VAULT_SIGNED,
   OP_IX_META,
   OP_IX_READ,
   OP_LOAD_INPUT,
@@ -63,7 +67,9 @@ import {
   OP_MUL_DIV,
   OP_POW10,
   OP_READ_ACCOUNT,
+  OP_READ_BOUND_PARAM,
   OP_READ_BYTES,
+  OP_READ_GRANT_STATE,
   OP_REPEAT,
   OP_REQUIRE,
   OP_REVALIDATE_ACCOUNT,
@@ -73,6 +79,7 @@ import {
   OP_SIGNED_DELTA,
   OP_SLICE_BYTES,
   OP_VERIFY_MERKLE,
+  OP_WRITE_GRANT_STATE,
   POW10_FLAG_U64,
   PROGRAM_FLAG_EMIT_EVENT,
   READ_BYTES,
@@ -87,6 +94,7 @@ import {
   ACCOUNT_EXECUTABLE,
   ACCOUNT_SIGNER,
   ACCOUNT_STRICT_READONLY,
+  ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABLE,
   TEMPLATE_FLAG_IMMUTABLE,
 } from '../bvm2/constants.js';
@@ -97,7 +105,7 @@ import { detectTemplatePayload, type ParsedInstruction, type ParsedProgram, pars
 import { accountFacts, describeAccountRole, suggestAccountNames, suggestInputNames } from '../nl/naming.js';
 import { fieldAt, identifyInstruction, knownProgram } from '../nl/registry.js';
 import { GraphBuilder, type PartSpec } from './builder.js';
-import type { AccountMetaField, CompareOp, CpiAccountConfig, MathOp, NodeConfig, StudioGraph, ValueType } from './types.js';
+import type { AccountMetaField, CompareOp, CpiAccountConfig, GrantMetaField, MathOp, NodeConfig, StudioGraph, ValueType } from './types.js';
 
 export interface DecompileOptions {
   header?: TemplateAccountHeader;
@@ -146,6 +154,7 @@ const OP_SYMBOL: Partial<Record<MathOp, string>> = { add: '+', sub: '−', mul: 
 const CMP_OPS: CompareOp[] = ['eq', 'ne', 'lt', 'lte', 'gt', 'gte'];
 const CMP_SYMBOL: Record<CompareOp, string> = { eq: '=', ne: '≠', lt: '<', lte: '≤', gt: '>', gte: '≥' };
 const META_FIELDS: AccountMetaField[] = ['key', 'owner', 'lamports', 'dataLen', 'isEmpty', 'isWritable', 'loopIndex', 'groupLen'];
+const GRANT_META_FIELDS: GrantMetaField[] = ['owner', 'delegate', 'caller', 'readySlot', 'expiryTs', 'runsUsed', 'maxRuns'];
 
 class Decompiler {
   readonly insts: ParsedInstruction[];
@@ -479,6 +488,10 @@ class Decompiler {
         return place('select', {}, { cond: W(f3), a: this.prod(bank, w10, ctx), b: this.prod(bank, w11, ctx) }, 'select');
       }
       case OP_ACCOUNT_META: {
+        if (f1 >= META_GRANT_OWNER) {
+          const grantField = GRANT_META_FIELDS[f1 - META_GRANT_OWNER] ?? 'owner';
+          return place('grantMeta', { grantField }, {}, `grant.${grantField}`);
+        }
         const field = META_FIELDS[f1] ?? 'lamports';
         const cfg: NodeConfig = { field };
         let label: string;
@@ -492,6 +505,31 @@ class Decompiler {
         }
         const stateful = field === 'lamports' || field === 'dataLen' || field === 'isEmpty' || field === 'owner';
         return place('accountMeta', cfg, {}, label, stateful);
+      }
+      case OP_READ_BOUND_PARAM: {
+        const kind = f1 & READ_KIND_MASK;
+        const dynOff = (f1 & READ_FLAG_DYN_OFFSET) !== 0;
+        const dynLen = (f1 & READ_FLAG_DYN_LEN) !== 0;
+        const off = w10 | (w11 << 8);
+        const len = w12 | (w13 << 8);
+        const readType = (READ_KIND_NAMES[kind] ?? 'u64') as ReadTypeName | 'bytes';
+        const cfg: NodeConfig = { offset: dynOff ? 0 : off, readType };
+        if (kind === READ_BYTES && !dynLen) cfg.length = len;
+        const inputs: Record<string, string | undefined> = {};
+        if (dynOff) inputs.offset = W(w10);
+        if (kind === READ_BYTES && dynLen) inputs.length = W(w12);
+        return place('readBoundParam', cfg, inputs, `boundParam @${dynOff ? 'dyn' : off} (${readType})`);
+      }
+      case OP_READ_GRANT_STATE: {
+        const off = w10 | (w11 << 8);
+        const readType = (READ_KIND_NAMES[f1] ?? 'u64') as ReadTypeName;
+        return place('readGrantState', { offset: off, readType }, {}, `grantState @${off} (${readType})`, true);
+      }
+      case OP_DUTCH_BOUNTY: {
+        const explicitReadySlot = (f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) !== 0;
+        const inputs: Record<string, string | undefined> = { min: W(f3), max: W(w10), duration: W(w11) };
+        if (explicitReadySlot) inputs.readySlot = W(w12);
+        return place('dutchBounty', { explicitReadySlot }, inputs, 'Dutch bounty');
       }
       case OP_READ_ACCOUNT: {
         const kind = f1 & READ_KIND_MASK;
@@ -622,12 +660,15 @@ class Decompiler {
         });
         break;
       }
-      case OP_INVOKE: {
+      case OP_INVOKE:
+      case OP_INVOKE_VAULT_SIGNED: {
+        const isVault = op === OP_INVOKE_VAULT_SIGNED;
         const cpi = this.p.cpis[f1]!;
         const program = this.acctRef(cpi.programAccount);
         const accounts: CpiAccountConfig[] = this.p.cpiAccounts.slice(cpi.accountStart, cpi.accountStart + cpi.accountLen).map((r) => {
           const c: CpiAccountConfig = { account: this.acctRef(r.account) };
           if ((r.flags & ACCOUNT_SIGNER) !== 0) c.signer = true;
+          if ((r.flags & ACCOUNT_VAULT_SIGNER) !== 0) c.vaultSigner = true;
           if ((r.flags & ACCOUNT_WRITABLE) !== 0) c.writable = true;
           if ((r.flags & ACCOUNT_DYNAMIC_WRITABLE) !== 0) c.dynamicWritable = true;
           return c;
@@ -638,7 +679,7 @@ class Decompiler {
         const first = parts[0];
         const ix = identifyInstruction(progFacts.address, first && 'lit' in first ? (first.lit as Uint8Array) : undefined);
         const progLabel = knownProgram(progFacts.address)?.short ?? program;
-        id = this.b.invoke({
+        const spec = {
           program,
           accounts,
           data: parts,
@@ -646,7 +687,16 @@ class Decompiler {
           when: f2 !== NO_INDEX ? this.prod(BANK_W64, f2, ctx) : undefined,
           instruction: ix?.name,
           label: `${progLabel} · ${ix?.name ?? `cpi${f1}`}`,
-        });
+        };
+        id = isVault ? this.b.invokeVault(spec) : this.b.invoke(spec);
+        break;
+      }
+      case OP_WRITE_GRANT_STATE: {
+        const off = w10 | (w11 << 8);
+        const readType = (READ_KIND_NAMES[f1] ?? 'u64') as ReadTypeName;
+        const ty = instructionOperands(this.p, inst).reads[0];
+        const src = this.prod(ty ? ty.bank : BANK_W64, f2, ctx);
+        id = this.b.writeGrantState(off, readType, src, `Write state @${off}`);
         break;
       }
       case OP_EMIT:
@@ -681,6 +731,7 @@ class Decompiler {
       const facts = accountFacts(this.p, i);
       const spec = {
         signer: (c.flags & ACCOUNT_SIGNER) !== 0,
+        vaultSigner: (c.flags & ACCOUNT_VAULT_SIGNER) !== 0,
         writable: (c.flags & ACCOUNT_WRITABLE) !== 0,
         executable: (c.flags & ACCOUNT_EXECUTABLE) !== 0,
         dynamicWritable: (c.flags & ACCOUNT_DYNAMIC_WRITABLE) !== 0,

@@ -5,7 +5,7 @@
 //! return data, account data after a CPI, syscalls like `SHA256`/`VERIFY_MERKLE`/`DERIVE_PDA`,
 //! introspection) are tracked as `Val::Opaque`.
 
-use ballista_common::kernel::instruction_word_len;
+use ballista_common::kernel::{compute_dutch_bounty, instruction_word_len};
 use ballista_common::template::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +65,8 @@ const BYTES_OUT_OF_RANGE: u32 = 6027;
 const WRITABLE_ACCOUNT_BYTES_READ: u32 = 6028;
 const STRICT_READONLY_VIOLATION: u32 = 6029;
 const SIGNER_GROUP_VIOLATION: u32 = 6030;
+const GRANT_REQUIRED: u32 = 6045;
+const INVALID_DUTCH_BOUNTY: u32 = 6050;
 
 fn fails(reason: &'static str, kind: u32) -> Prediction {
     Prediction::Fails(Failure {
@@ -399,7 +401,7 @@ impl<A: Accounts> Model<'_, A> {
                     _ => return Err(Prediction::Indeterminate("break_if non-bool")),
                 },
                 _ => {
-                    if op == OP_INVOKE {
+                    if op == OP_INVOKE || op == OP_INVOKE_VAULT_SIGNED {
                         self.uncertain = true;
                     }
                     self.step(regs, pc, w0, wlen, loop_ctx)
@@ -655,6 +657,40 @@ impl<A: Accounts> Model<'_, A> {
                 self.return_data = self.encode_segments(regs, segs)?;
                 self.sets_return_data = true;
             }
+            OP_INVOKE_VAULT_SIGNED | OP_READ_BOUND_PARAM | OP_READ_GRANT_STATE
+            | OP_WRITE_GRANT_STATE => {
+                return Err(fails("grant required", GRANT_REQUIRED));
+            }
+            OP_DUTCH_BOUNTY => {
+                let explicit_ready = (f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) != 0;
+                if !explicit_ready {
+                    return Err(fails("dutch bounty requires grant", GRANT_REQUIRED));
+                }
+                let (max_r, dur_r, ready_r, _) = unpack_b4(w1);
+                let v = match (
+                    &regs.w64[f3 as usize],
+                    &regs.w64[max_r as usize],
+                    &regs.w64[dur_r as usize],
+                    &regs.w64[ready_r as usize],
+                ) {
+                    (Val::U64(min_b), Val::U64(max_b), Val::U64(dur), Val::U64(ready)) => {
+                        let bounty =
+                            compute_dutch_bounty(*min_b, *max_b, *ready, *dur, self.clock_slot)
+                                .ok_or_else(|| fails("invalid dutch bounty", INVALID_DUTCH_BOUNTY))?;
+                        Val::U64(bounty)
+                    }
+                    (a, b, c, d)
+                        if matches!(a, Val::Opaque)
+                            || matches!(b, Val::Opaque)
+                            || matches!(c, Val::Opaque)
+                            || matches!(d, Val::Opaque) =>
+                    {
+                        Val::Opaque
+                    }
+                    _ => return Err(Prediction::Indeterminate("dutch bounty type")),
+                };
+                self.set_val(regs, BANK_W64, f2, v);
+            }
             _ => return Err(Prediction::Indeterminate("unknown opcode")),
         }
         Ok(())
@@ -707,6 +743,9 @@ impl<A: Accounts> Model<'_, A> {
             META_IS_WRITABLE => {
                 let idx = self.resolve(arg, loop_ctx)?;
                 Ok((BANK_W64, self.accounts.is_writable(idx).map(Val::Bool).unwrap_or(Val::Opaque)))
+            }
+            META_GRANT_OWNER..=META_GRANT_MAX_RUNS => {
+                Err(fails("grant metadata requires grant", GRANT_REQUIRED))
             }
             _ => {
                 if self.mutated {
@@ -1516,7 +1555,7 @@ impl<A: Accounts> Model<'_, A> {
             };
             accounts.push(ExpectedMeta {
                 address,
-                signer: (rec.flags & ACCOUNT_SIGNER) != 0,
+                signer: (rec.flags & (ACCOUNT_SIGNER | ACCOUNT_VAULT_SIGNER)) != 0,
                 writable,
             });
         }

@@ -5,6 +5,7 @@ import {
   ACCOUNT_EXECUTABLE,
   ACCOUNT_SIGNER,
   ACCOUNT_STRICT_READONLY,
+  ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABLE,
   INSTRUCTIONS_SYSVAR_ID,
   INPUT_TYPE_NAMES,
@@ -96,6 +97,7 @@ export function suggestAccountName(f: AccountFacts): string {
     if (ownerProg) return `${PROGRAM_SLOT_NAMES[ownerProg.short] ?? camel(ownerProg.short)}Account`;
   }
   if ((f.flags & ACCOUNT_EXECUTABLE) !== 0) return f.address ? 'program' : 'unpinnedProgram';
+  if ((f.flags & ACCOUNT_VAULT_SIGNER) !== 0) return 'vault';
   if ((f.flags & ACCOUNT_SIGNER) !== 0) return (f.flags & ACCOUNT_WRITABLE) !== 0 ? 'payer' : 'signer';
   if (f.address) return 'pinnedAccount';
   return (f.flags & (ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE)) !== 0 ? 'writableAccount' : 'account';
@@ -107,6 +109,7 @@ export function describeAccountRole(f: AccountFacts, name?: string): string {
   if (prog) return `${prog.name}${(f.flags & ACCOUNT_EXECUTABLE) !== 0 ? ' (program)' : ''}`;
   if (f.layout) return f.layout.name;
   if ((f.flags & ACCOUNT_EXECUTABLE) !== 0) return f.address ? `pinned program ${short(f.address)}` : 'caller-chosen (unpinned) program';
+  if ((f.flags & ACCOUNT_VAULT_SIGNER) !== 0) return (f.flags & ACCOUNT_WRITABLE) !== 0 ? 'PolicyVault PDA signer (writable / holds SOL)' : 'PolicyVault PDA signer';
   if ((f.flags & ACCOUNT_SIGNER) !== 0) return (f.flags & ACCOUNT_WRITABLE) !== 0 ? 'signing wallet (pays / writable)' : 'signing wallet';
   if (f.owners.length > 0) return `account owned by ${f.owners.map((o) => knownProgram(o)?.short ?? short(o)).join(' or ')}`;
   return name ? `unconstrained account “${name}”` : 'unconstrained account';
@@ -115,6 +118,7 @@ export function describeAccountRole(f: AccountFacts, name?: string): string {
 export function accountFlagLabels(flags: number): string[] {
   const out: string[] = [];
   if ((flags & ACCOUNT_SIGNER) !== 0) out.push('signer');
+  if ((flags & ACCOUNT_VAULT_SIGNER) !== 0) out.push('vault signer');
   if ((flags & ACCOUNT_WRITABLE) !== 0) out.push('writable');
   if ((flags & ACCOUNT_DYNAMIC_WRITABLE) !== 0) out.push('dynamic-writable');
   if ((flags & ACCOUNT_STRICT_READONLY) !== 0) out.push('strict read-only');

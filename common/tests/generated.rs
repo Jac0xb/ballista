@@ -1,11 +1,15 @@
 //! Generated `BVM2` programs verify by construction. Run with `--features proptest`.
 
-use ballista_common::kernel::instruction_word_len;
+use ballista_common::kernel::{instruction_word_len, is_vault_eligible};
 use ballista_common::template::{
-    disassemble, generate::any_program, ProgramView, TemplateAccount, TemplateAccountHeader,
-    BALLISTA_PROGRAM_ADDRESS, OP_BREAK_IF, OP_ELSE, OP_EMIT, OP_FOREACH, OP_GUARD_SIGNER_GROUP,
-    OP_IF, OP_REPEAT, OP_SET_RETURN_DATA, OP_SHA256, OP_SIGNED_DELTA, OP_VERIFY_MERKLE,
-    TEMPLATE_FLAG_IMMUTABLE,
+    disassemble,
+    generate::{any_program, any_vault_policy_program},
+    ProgramView, TemplateAccount, TemplateAccountHeader, TemplateError, BALLISTA_PROGRAM_ADDRESS,
+    CAP_IMMUTABLE, CAP_USES_DUTCH_BOUNTY, CAP_USES_GRANT_STATE, CAP_USES_VAULT_SIGNING,
+    CAP_VAULT_ELIGIBLE, OP_BREAK_IF, OP_DUTCH_BOUNTY, OP_ELSE, OP_EMIT, OP_FOREACH,
+    OP_GUARD_SIGNER_GROUP, OP_IF, OP_INVOKE_VAULT_SIGNED, OP_READ_BOUND_PARAM, OP_READ_GRANT_STATE,
+    OP_REPEAT, OP_SET_RETURN_DATA, OP_SHA256, OP_SIGNED_DELTA, OP_VERIFY_MERKLE,
+    OP_WRITE_GRANT_STATE, TEMPLATE_FLAG_IMMUTABLE,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -68,6 +72,40 @@ proptest! {
         prop_assert!(core::ptr::eq(slow.pubkeys, fast.pubkeys));
         prop_assert!(core::ptr::eq(slow.blob, fast.blob));
     }
+
+    #[test]
+    fn generated_vault_policies_pass_strict_gate_when_immutable_and_reject_when_mutable(
+        program in any_vault_policy_program()
+    ) {
+        let parsed = ProgramView::parse(&program.bytes).expect("generated vault program parses");
+        let manifest = parsed
+            .verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+            .expect("immutable vault policy verifies");
+        prop_assert!(is_vault_eligible(manifest.cap_flags()));
+        prop_assert_ne!(manifest.cap_flags() & CAP_VAULT_ELIGIBLE, 0);
+        prop_assert_eq!(
+            (manifest.cap_flags() & CAP_USES_VAULT_SIGNING) != 0,
+            program.uses_vault_signing
+        );
+        prop_assert_eq!(
+            (manifest.cap_flags() & CAP_USES_GRANT_STATE) != 0,
+            program.uses_grant_state
+        );
+        prop_assert_eq!(
+            (manifest.cap_flags() & CAP_USES_DUTCH_BOUNTY) != 0,
+            program.uses_dutch_bounty
+        );
+
+        // Removing TEMPLATE_FLAG_IMMUTABLE MUST fail the Strict Vault Gate with CAP_IMMUTABLE missing.
+        prop_assert_eq!(
+            parsed.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None),
+            Err(TemplateError::VaultPolicyNotEligible(CAP_IMMUTABLE as u16))
+        );
+
+        let text = disassemble(&parsed, Some(&manifest));
+        prop_assert!(text.contains("INVOKE_VAULT_SIGNED"));
+        prop_assert!(text.contains("VS"));
+    }
 }
 
 fn opcodes(program: &ProgramView<'_>) -> Vec<u8> {
@@ -119,6 +157,47 @@ fn generated_programs_reach_every_bvm2_shape() {
         .zip(&shapes)
         .filter(|(count, (_, floor, _))| *count < floor)
         .map(|(count, (what, floor, _))| format!("{count} of 256 programs {what}, under {floor}"))
+        .collect();
+    assert!(short.is_empty(), "{}", short.join("\n"));
+}
+
+#[test]
+fn generated_vault_policies_reach_every_phase2_opcode() {
+    let shapes: [(&str, usize, fn(&[u8]) -> bool); 5] = [
+        ("invoke vault-signed CPI", 256, |ops| {
+            ops.contains(&OP_INVOKE_VAULT_SIGNED)
+        }),
+        ("read bound params", 256, |ops| {
+            ops.contains(&OP_READ_BOUND_PARAM)
+        }),
+        ("read grant state", 100, |ops| {
+            ops.contains(&OP_READ_GRANT_STATE)
+        }),
+        ("write grant state", 100, |ops| {
+            ops.contains(&OP_WRITE_GRANT_STATE)
+        }),
+        ("compute Dutch bounty", 64, |ops| {
+            ops.contains(&OP_DUTCH_BOUNTY)
+        }),
+    ];
+    let mut runner = TestRunner::deterministic();
+    let mut seen = [0usize; 5];
+    for _ in 0..256 {
+        let program = any_vault_policy_program()
+            .new_tree(&mut runner)
+            .unwrap()
+            .current();
+        let parsed = ProgramView::parse(&program.bytes).unwrap();
+        let ops = opcodes(&parsed);
+        for (count, (_, _, reaches)) in seen.iter_mut().zip(&shapes) {
+            *count += usize::from(reaches(&ops));
+        }
+    }
+    let short: Vec<String> = seen
+        .iter()
+        .zip(&shapes)
+        .filter(|(count, (_, floor, _))| *count < floor)
+        .map(|(count, (what, floor, _))| format!("{count} of 256 vault programs {what}, under {floor}"))
         .collect();
     assert!(short.is_empty(), "{}", short.join("\n"));
 }

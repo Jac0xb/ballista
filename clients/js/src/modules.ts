@@ -142,7 +142,28 @@ function rewriteExpression(expr: Expression, ctx: RewriteContext): Expression {
     case 'clock':
     case 'loopIndex':
     case 'returnData':
+    case 'grantMeta':
+    case 'readGrantState':
       return expr;
+    case 'readBoundParam':
+      return {
+        ...expr,
+        offset: typeof expr.offset === 'number' ? expr.offset : rewriteExpression(expr.offset, ctx),
+      };
+    case 'readBoundParamBytes':
+      return {
+        ...expr,
+        offset: typeof expr.offset === 'number' ? expr.offset : rewriteExpression(expr.offset, ctx),
+        length: typeof expr.length === 'number' ? expr.length : rewriteExpression(expr.length, ctx),
+      };
+    case 'dutchBounty':
+      return {
+        kind: 'dutchBounty',
+        min: rewriteExpression(expr.min, ctx),
+        max: rewriteExpression(expr.max, ctx),
+        duration: rewriteExpression(expr.duration, ctx),
+        ...(expr.readySlot ? { readySlot: rewriteExpression(expr.readySlot, ctx) } : {}),
+      };
     case 'accountGroupLength':
       return { kind: 'accountGroupLength', group: ctx.groupMap.get(expr.group) ?? expr.group };
     case 'accountField':
@@ -327,14 +348,24 @@ function rewriteSteps(steps: readonly Step[], ctx: RewriteContext): Step[] {
         });
         break;
       case 'invoke':
+      case 'invokeVaultSigned':
         out.push({
-          kind: 'invoke',
+          kind: item.kind,
           program: rewriteAccountRef(item.program, ctx.accountMap),
           accounts: item.accounts.map((a) => ({ ...a, account: rewriteAccountRef(a.account, ctx.accountMap) })),
           data: rewriteDataParts(item.data, ctx),
           ...(item.when ? { when: rewriteExpression(item.when, ctx) } : {}),
           ...(item.accountGroup ? { accountGroup: ctx.groupMap.get(item.accountGroup) ?? item.accountGroup } : {}),
           ...(item.programAddress ? { programAddress: item.programAddress } : {}),
+          ...(label ? { label } : {}),
+        });
+        break;
+      case 'writeGrantState':
+        out.push({
+          kind: 'writeGrantState',
+          offset: item.offset,
+          type: item.type,
+          value: rewriteExpression(item.value, ctx),
           ...(label ? { label } : {}),
         });
         break;

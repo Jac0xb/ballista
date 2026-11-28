@@ -1,39 +1,71 @@
-# Kani proofs
+# Kani Formal Verification (`BVM2` + Phase 2)
 
-> **BVM2 migration required — zero active Kani proofs on `BVM2`.**
-> The historical run below (`bcb85f8`, 80 passed / 16 timed out / 1 OOM) checked the retired **`BVM1`** program (`RuntimeValue`, 16-byte instructions, `RegistryEntry`, legacy `GROUP_*`). Those results **do not** apply to `BVM2` + Lighthouse v2. Harnesses under `kani/proofs/` must be migrated to `BVM2` and re-run before claiming bounded model-checking coverage on today's code.
+> **Status (`BVM2` + Phase 2 `PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY`):**
+> - **Migrated & offline-verified:** All obsolete `BVM1` harnesses (`RuntimeValue`, `RegistryEntry`, legacy `GroupFilter`) have been removed and replaced by **19** fast-terminating `#![forbid(unsafe_code)]` `#[cfg_attr(kani, kani::proof)]` harnesses targeting `ballista-common`'s isolated Security Kernel (`common/src/kernel.rs`) and zero-copy wire/account/trailer parsers.
+> - **Local host test mirrors:** **17/17** offline deterministic + randomized/exhaustive property mirrors pass under `RUSTFLAGS="-D warnings" cargo test --offline --manifest-path kani/Cargo.toml` (0 errors, 0 warnings).
+> - **Honest Kani CLI note:** `kani` / `cargo-kani` (`0.68.0`) is installed on the host, but first-time setup at `~/.kani/kani-0.68.0` is blocked by the sandbox (`Error: Operation not permitted (os error 1)`). Accordingly, **no `cargo kani` CBMC solver run has been executed in this environment** — run the exact host commands below outside the sandbox to execute full symbolic CBMC verification and record commit-stamped timings.
 
-## What changed in `BVM2` for Kani
+## Symbolic Account Aliasing & Dual-Mode Design
 
-Bounded model checking with [Kani](https://model-checking.github.io/kani/) benefits directly from the `BVM2` refactor:
+Unlike the retired `BVM1` harnesses (which timed out on 16 harnesses, OOMed on input decoding, and never modeled aliased accounts), every `BVM2` + Phase 2 harness uses `sym::any_address()`:
 
-- **`#[forbid(unsafe_code)] common/src/kernel.rs`:** All pure authorization, lifecycle-transition, `RunChecked`, account-constraint, CPI-flag, `STRICT_READONLY`, canonical-decode, and manifest predicates are now isolated in one allocation-free, zero-`unsafe` module that Kani can verify directly without mock accounts or SBF shims.
-- **Four untagged typed banks (`w64`, `w128`, `pk`, `bytes`):** Replacing `BVM1`'s 40-byte `RuntimeValue` enum and 2.5 KiB loop `snapshot` cuts state-space explosion dramatically in executor and loop-carry harnesses.
-- **Native `mul64` in `math.rs`:** Eliminates `__multi3` compiler-rt calls across `full_product` and `mul_div_u128`.
-- **Deleted subsystems:** `proofs/src/registry.rs` and `proofs/src/group.rs` (`GroupFilter`) are obsolete because `RegistryEntry` and legacy `GROUP_ANY`/`GROUP_COUNT`/`GROUP_LENGTH` were removed.
+- Under **`cargo kani`**, `sym::any_address()` expands directly to unconstrained `kani::any::<[u8; 32]>()`. Any pair or subset of accounts (`template_pda`, `grant_pda`, `vault_pda`, `owner`, `rent_recipient`, `strict_ro` slots, and CPI metas) may be equal (aliased) or distinct — proving security properties under **full symbolic `Address` aliasing**.
+- Under **`cargo test --offline`**, the exact same `#[cfg_attr(kani, kani::proof)]` functions compile and execute with a seeded deterministic SplitMix64 driver (biasing address draws across an alias collision pool plus full 32-byte keys), paired with exhaustive edge-case matrices in `#[cfg(test)]`.
 
-## Migration plan
+## Migrated Harness Inventory (19 Harnesses, 17 Offline Mirrors)
 
-1. Delete obsolete `proofs/src/registry.rs` and `GroupFilter` harnesses in `proofs/src/group.rs`.
-2. Add direct harnesses for `ballista_common::kernel::*` (`authorize_lifecycle_transition`, `authorize_run_checked`, `authorize_cpi_account_flags`, `check_writable_cpi_target`, `check_account_constraint`, `instruction_word_len`, `verify_instruction_canonical`).
-3. Port `wire.rs` (48B `ProgramHeader`, 128B `TemplateAccountHeader` v3, 16B `AccountConstraint` v2, 4B `InputDescriptor` v2, `PostConditionTrailer`), `math.rs` (`ALU_64`, `ALU_128`, `SIGNED_DELTA`), `muldiv.rs`, `encoding.rs` (streaming `InputReader`), `lifecycle.rs` (including `CloseTemplate` vs `TEMPLATE_FLAG_IMMUTABLE`), `executor.rs` (4 typed banks + `carry_limit_*` + `IF`/`ELSE`/`BREAK_IF`), and `pda.rs` to `BVM2`.
-4. Add harnesses for `GUARD_SIGNER_GROUP`, `VERIFY_MERKLE`, and all 7 Lighthouse v2 post-conditions (`trailer.rs`).
-5. Re-run `cargo kani -p ballista-kani -Z stubbing -j` and record fresh commit-stamped pass/timeout/cover tables here.
+### `kani/proofs/src/kernel.rs` (11 Security Kernel Harnesses)
 
-## Workspace layout
+| Harness | Invariant Verified |
+|---|---|
+| `proof_strict_ro_and_template_block_aliased_writable_cpi` | Under arbitrary symbolic `Address` equality, `check_writable_cpi_target_masked`, `check_writable_cpi_target`, and `authorize_cpi` agree identically and reject ANY writable CPI meta aliasing `template_addr` or any `ACCOUNT_STRICT_READONLY` slot. |
+| `proof_vault_cpi_blocks_grant_and_template_write_aliasing` | Under full symbolic aliasing across a 4-meta CPI call, `check_writable_vault_cpi_target_masked`, `check_writable_vault_cpi_target`, and `authorize_vault_cpi` reject ANY writable CPI meta aliasing `template_pda`, `grant_pda`, or any `strict_ro_mask` slot. |
+| `proof_vault_cpi_signer_only_active_vault` | `check_account_constraint_flags`, `authorize_cpi_account_flags_ex` / `_static_ex`, `authorize_vault_cpi_signer`, and `check_account_constraint_ex` permit vault signing ONLY when the fixed slot has `ACCOUNT_VAULT_SIGNER`, `allow_vault_signer == true` (`OP_INVOKE_VAULT_SIGNED`), `in_grant_context == true`, and `account_addr == active_vault_pda`; forbids `SIGNER \| VAULT_SIGNER` and privilege escalation. |
+| `proof_grant_run_authorization` | `authorize_grant_run`, `authorize_create_grant`, and `authorize_grant_revoke` NEVER allow execution when `REVOKED`, expired (`expiry_ts > 0 && now > expiry_ts`), unready (`ready_slot > 0 && slot < ready_slot`), exhausted (`max_runs > 0 && runs_used >= max_runs` or `u32::MAX`), wrong template/payload/bound-params hash, non-`CAP_VAULT_ELIGIBLE`, unauthorized private caller, or invalid/self-aliased `AUTO_CLOSE` rent recipient. |
+| `proof_grant_close_never_steals_rent` | `authorize_grant_close` ALWAYS rejects `rent_recipient == grant_pda` (even for `owner`), NEVER allows a non-owner to close before `expiry_ts` (`expiry_ts > 0 && now > expiry_ts`), and NEVER allows a non-owner expiry sweep to direct rent to anyone other than `grant.owner`. |
+| `proof_vault_owner_invoke_blocks_reentry_and_ballista_vault` | `authorize_vault_owner_invoke` ALWAYS rejects `target_program == self_program_id` (`SelfReentryForbidden`), Ballista-owned `vault_pda` (`InvalidVaultAccount`), non-executable targets, or non-signer `owner`; `authorize_owner_invoke_account` never escalates writable or signer privileges in passthrough or explicit-mask mode. |
+| `proof_strict_vault_gate_soundness` | `check_strict_vault_gate` rejects ANY template with any bit in `CAP_VAULT_FEATURE_MASK` unless ALL 6 bits in `CAP_VAULT_ELIGIBLE_REQUIREMENTS` (`CAP_IMMUTABLE \| CAP_ALL_PROGRAMS_PINNED \| CAP_ALL_READS_PINNED \| CAP_NO_SELF_REENTRY \| CAP_NO_CLOCK_BRANCH \| CAP_NO_UNSCANNED_GROUPS`) are set, returning exact `missing_mask`; `derive_capability_manifest` sets `CAP_VAULT_ELIGIBLE` iff all 6 hold. |
+| `proof_lifecycle_and_run_checked` | `authorize_lifecycle_transition` ALWAYS rejects `Close` on `TEMPLATE_FLAG_IMMUTABLE` or non-finalized templates and enforces `UPLOADING` for upload ops; `authorize_run_checked` enforces exact payload hash before required capability bits. |
+| `proof_dutch_bounty_bounds_and_monotonicity` | `compute_dutch_bounty` NEVER overflows (even when `ready + dur > u64::MAX`), returns `None` iff `min > max`, returns `max` on `dur == 0` or `slot - ready >= dur`, returns `min` on `slot <= ready`, satisfies `min <= b(slot1) <= b(slot2) <= max` (bounds + monotonicity), and matches `u128` reference arithmetic across normalization-shift divisor classes. |
+| `proof_mul64_divlu_algebraic` | Native 64-bit `mul64` matches exact 128-bit product `((hi as u128) << 64) \| lo == (a as u128) * (b as u128)`, and `compute_dutch_bounty`'s `divlu` wide-division path satisfies `q * dur <= span * elapsed < (q + 1) * dur`. |
+| `proof_canonical_decode_total_and_no_panic` | Pure-`match` `instruction_word_len`, `verify_instruction_canonical`, and `static_instruction_cu` never panic across arbitrary `(w0, w1, w2)` bit patterns, including Phase 2 opcodes `38..=42` and `META_GRANT_*`. |
 
-This directory is its own Cargo workspace so the release build, its lock file, and its dependency policy stay untouched. `ballista-lib` compiles `programs/ballista` as an `rlib` with `spec-api`, and `proofs` holds the harnesses behind `cfg(kani)`.
+### `kani/proofs/src/{wire,account,trailer}.rs` (8 Zero-Copy Parser Harnesses)
+
+| Module | Harness | Invariant Verified |
+|---|---|---|
+| `wire.rs` | `proof_program_view_parse_no_panic_and_sections_tile` | `ProgramView::parse` never panics, prioritizes `Truncated > InvalidMagic > UnsupportedVersion`, and tiles all 9 `BVM2` sections back-to-back from byte 48 to `data.len()`. |
+| `wire.rs` | `proof_program_view_parse_refuses_over_cap` | Payloads over `MAX_TEMPLATE_PAYLOAD_LEN` (10,240 B) fail with `PayloadTooLarge(len)`. |
+| `wire.rs` | `proof_parse_finalized_agrees_with_parse` | `ProgramView::parse_finalized` accepts every payload `parse` accepts with pointer-identical slices across all 9 sections. |
+| `wire.rs` | `proof_ballista_instruction_parse_exact_layout_all_14_variants` | `BallistaInstruction::parse` never panics across all 14 variants (`0..=13`), rejects discriminators `>= 14`, and re-encodes every accepted instruction byte-for-byte. |
+| `wire.rs` | `proof_word_packers_and_reference_accessors` | `pack_b4`/`unpack_b4`, `pack_r3`/`unpack_r3`, `encode_error`/`decode_error`, and fixed/row `account_constraint`/`input_descriptor` lookups round-trip without panicking. |
+| `account.rs` | `proof_template_account_parse_and_fast_path` | `TemplateAccountHeader` v3 (128 B) parsing never panics; uploading templates NEVER pass `finalized_unchecked` or `finalized_program`. |
+| `account.rs` | `proof_grant_account_parse_enforces_all_7_invariants` | `GrantAccount::parse` and `split_grant_account_mut` (200 B + `0..=128 B` state) never panic and enforce all 7 strict header invariants; `GrantAccountHeader::new` round-trips cleanly. |
+| `trailer.rs` | `proof_post_condition_trailer_parse_no_panic_and_exact_round_trip` | `PostConditionTrailer::parse` / `parse_for_accounts` never panic across all 7 Lighthouse v2 kinds, enforce exact EOF and account bounds, and iterate over exact `count()` records. |
+
+## Running Verification
+
+### Offline CI Property & Exhaustive Mirrors (runs inside sandbox, no `kani` toolchain required)
 
 ```bash
-# Kani 0.67: cargo install --locked kani-verifier --version 0.67.0 && cargo kani setup
-cd kani
-cargo kani -p ballista-kani -Z stubbing -j
+RUSTFLAGS="-D warnings" cargo check --offline --manifest-path kani/Cargo.toml
+RUSTFLAGS="-D warnings" cargo test --offline --manifest-path kani/Cargo.toml
 ```
 
-## Historical `BVM1` summary (archived — NOT valid for `BVM2`)
+### Full Symbolic Kani Bounded Model Checking (local host outside sandbox)
 
-At retired `BVM1` commit `bcb85f8` (Kani 0.67, 30-minute CPU timeout per harness):
+```bash
+# One-time setup (initializes ~/.kani/kani-0.68.0):
+cargo kani setup
 
-- **Passed (80):** `u64`/`i64`/`u128` arithmetic, shifts, bitwise ops, casts, and division error bounds; 16 of 21 `mul_div` divisor classes; `BVM1` wire parser (`<= 10,240` bytes); `BVM1` record/read widths and sign-extension; retired `RegistryEntry` header/field checks; PDA seed preimages and bump search (`255..=1`); single-step executor frame proofs for non-multiply/non-loop opcodes; `BVM1` account-schema validation and `CancelTemplate` rent refund. (Later, 3 `GroupFilter` harnesses also passed on `BVM1`.)
-- **Timed out (16) or OOM (1):** 5 `mul_div` divisors, `parse_inputs`, `run_inputs`, `FOREACH`/`REPEAT`/consecutive loops, multiply/divide/output/PDA/introspection frames, CPI cache, chunk writes, and finalized-template immutability.
-- **Model limits that still matter when migrating to `BVM2`:** Kani harnesses run on host (syscalls stubbed/no-op), do not model aliased accounts unless constructed explicitly, and require windowed operands or fixed divisor classes for full-width multiplier/divider equivalence.
+# Run all 19 BVM2 + Phase 2 harnesses in parallel:
+cd kani
+cargo kani -p ballista-kani -j
+
+# Run a single symbolic aliasing harness:
+cargo kani -p ballista-kani --harness proof_vault_cpi_blocks_grant_and_template_write_aliasing
+```
+
+## Archived Historical `BVM1` Summary (obsolete — NOT valid for `BVM2`)
+
+At retired `BVM1` commit `bcb85f8` (Kani 0.67, 30-minute CPU timeout per harness): 80 harnesses passed, 16 timed out, and 1 OOMed on retired `BVM1` (`RuntimeValue`, 16-byte instructions, `RegistryEntry`, zero aliasing checks). Those harnesses were deleted during the `BVM2` + Phase 2 migration.

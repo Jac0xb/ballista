@@ -23,6 +23,7 @@ import {
   ACCOUNT_EXECUTABLE,
   ACCOUNT_SIGNER,
   ACCOUNT_STRICT_READONLY,
+  ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABLE,
   ALU_FLAG_IMM_RHS,
   BANK_BYTES,
@@ -32,17 +33,20 @@ import {
   CMP_FLAG_BOOL,
   CMP_FLAG_IMM_RHS,
   CMP_FLAG_SIGNED,
+  DUTCH_FLAG_EXPLICIT_READY_SLOT,
   EQ_FIXED_FLAG_BYTES,
   EQ_FIXED_FLAG_NE,
   GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
   GUARD_FLAG_REQUIRE_SORTED_UNIQUE,
   ITERATION_ACCOUNT_BIT,
+  MAX_BOUND_PARAMS_BYTES,
   MAX_CODE_WORDS,
   MAX_CONSTS_U64,
   MAX_CPI_ACCOUNTS,
   MAX_CPI_DATA_LENGTH,
   MAX_CPI_DESCRIPTORS,
   MAX_EXPANDED_CPIS,
+  MAX_GRANT_STATE_LENGTH,
   MAX_PDA_SEEDS,
   MAX_PDA_SEED_LENGTH,
   MAX_PUBKEYS,
@@ -87,6 +91,7 @@ import {
   readKindCode,
   signedDeltaMode,
   type CapabilityManifest,
+  type ComputeManifestOptions,
   type RegisterBank,
 } from './wire.js';
 
@@ -404,6 +409,19 @@ function analyzeAst(steps: readonly Step[]): {
         visitExpr(expr.offset);
         if (typeof expr.length !== 'number') visitExpr(expr.length);
         return;
+      case 'readBoundParam':
+        if (typeof expr.offset !== 'number') visitExpr(expr.offset);
+        return;
+      case 'readBoundParamBytes':
+        if (typeof expr.offset !== 'number') visitExpr(expr.offset);
+        if (typeof expr.length !== 'number') visitExpr(expr.length);
+        return;
+      case 'dutchBounty':
+        visitExpr(expr.min);
+        visitExpr(expr.max);
+        visitExpr(expr.duration);
+        if (expr.readySlot) visitExpr(expr.readySlot);
+        return;
       default:
         return;
     }
@@ -417,6 +435,7 @@ function analyzeAst(steps: readonly Step[]): {
           break;
         case 'let':
         case 'assign':
+        case 'writeGrantState':
           visitExpr(s.value);
           break;
         case 'if':
@@ -428,6 +447,7 @@ function analyzeAst(steps: readonly Step[]): {
           visitExpr(s.condition);
           break;
         case 'invoke':
+        case 'invokeVaultSigned':
           hasCpis = true;
           visitParts(s.data);
           if (s.when) visitExpr(s.when);
@@ -556,7 +576,7 @@ class Compiler {
     this.hasCpis = analysis.hasCpis;
   }
 
-  compile(): CompiledTemplate {
+  compile(options: ComputeManifestOptions = {}): CompiledTemplate {
     // 1. Hoist used fixed inputs before the first step.
     for (const [name, definition] of this.inputEntries) {
       if (!this.inputUses.has(name)) continue;
@@ -720,7 +740,7 @@ class Compiler {
     }
 
     const parsed = parseProgram(bytes);
-    const manifest = computeCapabilityManifest(parsed);
+    const manifest = computeCapabilityManifest(parsed, options);
     if (manifest.maxExpandedCpis > MAX_EXPANDED_CPIS) {
       throw new RangeError(`Template can expand to ${manifest.maxExpandedCpis} CPIs; maximum is ${MAX_EXPANDED_CPIS}`);
     }
@@ -730,7 +750,7 @@ class Compiler {
       );
     }
 
-    const stats = inspectTemplate(bytes);
+    const stats = inspectTemplate(bytes, options);
     return {
       template: this.template,
       bytes,
@@ -806,6 +826,7 @@ class Compiler {
     const writer = new Writer();
     const flags =
       (constraint.signer ? ACCOUNT_SIGNER : 0) |
+      (constraint.vaultSigner ? ACCOUNT_VAULT_SIGNER : 0) |
       (constraint.writable ? ACCOUNT_WRITABLE : 0) |
       (constraint.executable ? ACCOUNT_EXECUTABLE : 0) |
       (constraint.dynamicWritable ? ACCOUNT_DYNAMIC_WRITABLE : 0) |
@@ -1099,9 +1120,28 @@ class Compiler {
         });
       } else if (current.kind === 'emit' || current.kind === 'setReturnData') {
         this.compileOutput(current, loop, bindings);
-      } else if (current.kind === 'invoke') {
-        this.compileInvoke(current, loop, bindings);
+      } else if (current.kind === 'invoke' || current.kind === 'invokeVaultSigned') {
+        this.compileInvoke(current, current.kind === 'invokeVaultSigned', loop, bindings);
         if (!current.when) this.hasInvoked = true;
+      } else if (current.kind === 'writeGrantState') {
+        const width = readWidth[current.type];
+        if (!Number.isInteger(current.offset) || current.offset < 0 || current.offset + width > MAX_GRANT_STATE_LENGTH) {
+          throw new RangeError(
+            `writeGrantState ${current.type} at offset ${current.offset} exceeds ${MAX_GRANT_STATE_LENGTH} bytes`,
+          );
+        }
+        const val = this.compileExpression(current.value, loop, bindings);
+        const expected = readResultType[current.type];
+        requireType(val, expected, `writeGrantState (${current.type})`);
+        const kind = readKindCode[current.type];
+        const off = current.offset;
+        this.pushIr(2, opcode.writeGrantState, {
+          reads: [{ bank: val.bank, vreg: val.vreg }],
+          encode: (phys) => [
+            packB4(opcode.writeGrantState, kind, phys(val.bank, val.vreg), 0),
+            packB4(off & 0xff, (off >>> 8) & 0xff, 0, 0),
+          ],
+        });
       } else {
         throw new TypeError(`Unexpanded step kind: ${current.kind}`);
       }
@@ -1109,13 +1149,18 @@ class Compiler {
     }
   }
 
-  compileInvoke(current: Extract<Step, { kind: 'invoke' }>, loop: LoopKind | undefined, bindings: Bindings): void {
+  compileInvoke(
+    current: Extract<Step, { kind: 'invoke' | 'invokeVaultSigned' }>,
+    isVaultSigned: boolean,
+    loop: LoopKind | undefined,
+    bindings: Bindings,
+  ): void {
     if (this.returnDataSet) {
-      throw new TypeError('invoke cannot follow setReturnData: invoking a program clears the return data');
+      throw new TypeError(`${current.kind} cannot follow setReturnData: invoking a program clears the return data`);
     }
     const programAccount = this.encodeAccountReference(current.program, loop);
     const programConstraint = this.constraintFor(current.program, loop);
-    this.requirePinnedProgram(current.program, programConstraint, 'Invoke program');
+    this.requirePinnedProgram(current.program, programConstraint, isVaultSigned ? 'InvokeVaultSigned program' : 'Invoke program');
     if (
       current.programAddress &&
       programConstraint.address &&
@@ -1128,9 +1173,19 @@ class Compiler {
     if (current.accounts.length > MAX_CPI_ACCOUNTS) throw new RangeError('CPI passes more than 64 accounts');
 
     const accountStart = this.cpiAccounts.length;
+    let vaultSignerCount = 0;
     for (const acc of current.accounts) {
       const ref = this.encodeAccountReference(acc.account, loop);
       const constraint = this.constraintFor(acc.account, loop);
+      if (acc.signer && acc.vaultSigner) {
+        throw new TypeError('CPI account cannot set both signer and vaultSigner');
+      }
+      if (acc.vaultSigner && !isVaultSigned) {
+        throw new TypeError('CPI vaultSigner account requires step.invokeVaultSigned, not step.invoke');
+      }
+      if (acc.vaultSigner && !constraint.vaultSigner) {
+        throw new TypeError('CPI vaultSigner is not declared vaultSigner: true in its account schema');
+      }
       if (acc.signer && !constraint.signer) throw new TypeError('CPI signer is not required by its account schema');
       if (acc.writable && !constraint.writable) {
         throw new TypeError('CPI writable account is not writable in its schema');
@@ -1138,11 +1193,16 @@ class Compiler {
       if (acc.dynamicWritable && !constraint.dynamicWritable) {
         throw new TypeError('CPI dynamicWritable account is not dynamicWritable in its schema');
       }
+      if (acc.vaultSigner) vaultSignerCount += 1;
       const flags =
         (acc.signer ? ACCOUNT_SIGNER : 0) |
+        (acc.vaultSigner ? ACCOUNT_VAULT_SIGNER : 0) |
         (acc.writable ? ACCOUNT_WRITABLE : 0) |
         (acc.dynamicWritable ? ACCOUNT_DYNAMIC_WRITABLE : 0);
       this.cpiAccounts.push(Uint8Array.of(ref, flags));
+    }
+    if (isVaultSigned && vaultSignerCount === 0) {
+      throw new TypeError('invokeVaultSigned requires at least one account with vaultSigner: true');
     }
 
     const { segmentStart, maxLength: maxDataLen } = this.compileDataParts(current.data, loop, bindings);
@@ -1163,14 +1223,15 @@ class Compiler {
     let guard: ExpressionResult | undefined;
     if (current.when) {
       guard = this.compileExpression(current.when, loop, bindings);
-      requireType(guard, 'bool', 'invoke guard');
+      requireType(guard, 'bool', `${current.kind} guard`);
     }
     const guardVreg = guard?.vreg;
-    this.pushIr(1, opcode.invoke, {
+    const op = isVaultSigned ? opcode.invokeVaultSigned : opcode.invoke;
+    this.pushIr(1, op, {
       reads: guard ? [{ bank: BANK_W64, vreg: guard.vreg }] : [],
       segRange: [segmentStart, current.data.length],
       encode: (phys) => [
-        packB4(opcode.invoke, cpiIndex, guardVreg !== undefined ? phys(BANK_W64, guardVreg) : NO_INDEX, 0),
+        packB4(op, cpiIndex, guardVreg !== undefined ? phys(BANK_W64, guardVreg) : NO_INDEX, 0),
       ],
     });
   }
@@ -2015,6 +2076,176 @@ class Compiler {
         return { bank: BANK_BYTES, vreg: dst.vreg, type: 'bytes', maxLength };
       }
 
+      case 'grantMeta': {
+        const map = {
+          owner: [accountMetaSub.grantOwner, 'pubkey'],
+          delegate: [accountMetaSub.grantDelegate, 'pubkey'],
+          caller: [accountMetaSub.grantCaller, 'pubkey'],
+          readySlot: [accountMetaSub.grantReadySlot, 'u64'],
+          expiryTs: [accountMetaSub.grantExpiryTs, 'i64'],
+          runsUsed: [accountMetaSub.grantRunsUsed, 'u64'],
+          maxRuns: [accountMetaSub.grantMaxRuns, 'u64'],
+        } as const;
+        const [sub, type] = map[current.field];
+        const dst = this.allocVreg(type);
+        this.pushIr(1, opcode.accountMeta, {
+          write: dst,
+          reads: [],
+          encode: (phys) => [packB4(opcode.accountMeta, sub, phys(dst.bank, dst.vreg), 0)],
+        });
+        return { bank: dst.bank, vreg: dst.vreg, type, maxLength: 0 };
+      }
+
+      case 'readBoundParam': {
+        const type = readResultType[current.type];
+        const kind = readKindCode[current.type];
+        const dst = this.allocVreg(type);
+        if (typeof current.offset === 'number') {
+          if (current.offset < 0 || current.offset + readWidth[current.type] > MAX_BOUND_PARAMS_BYTES) {
+            throw new RangeError(
+              `readBoundParam ${current.type} at offset ${current.offset} exceeds ${MAX_BOUND_PARAMS_BYTES} bytes`,
+            );
+          }
+          const off = current.offset;
+          this.pushIr(2, opcode.readBoundParam, {
+            write: dst,
+            reads: [],
+            encode: (phys) => [
+              packB4(opcode.readBoundParam, kind, phys(dst.bank, dst.vreg), 0),
+              packB4(off & 0xff, (off >>> 8) & 0xff, 0, 0),
+            ],
+          });
+        } else {
+          const off = this.compileExpression(current.offset, loop, bindings);
+          requireType(off, 'u64', 'readBoundParam offset');
+          this.pushIr(2, opcode.readBoundParam, {
+            write: dst,
+            reads: [{ bank: BANK_W64, vreg: off.vreg }],
+            encode: (phys) => [
+              packB4(opcode.readBoundParam, kind | READ_FLAG_DYN_OFFSET, phys(dst.bank, dst.vreg), 0),
+              packB4(phys(BANK_W64, off.vreg), 0, 0, 0),
+            ],
+          });
+        }
+        return { bank: dst.bank, vreg: dst.vreg, type, maxLength: 0 };
+      }
+
+      case 'readBoundParamBytes': {
+        let subFlags: number = readKindCode.bytes;
+        const reads: VRegRef[] = [];
+        let dynOffVreg: number | undefined;
+        let staticOff = 0;
+        if (typeof current.offset === 'number') {
+          if (current.offset < 0 || current.offset > MAX_BOUND_PARAMS_BYTES) {
+            throw new RangeError(`readBoundParamBytes offset ${current.offset} out of range`);
+          }
+          staticOff = current.offset;
+        } else {
+          const off = this.compileExpression(current.offset, loop, bindings);
+          requireType(off, 'u64', 'readBoundParamBytes offset');
+          subFlags |= READ_FLAG_DYN_OFFSET;
+          dynOffVreg = off.vreg;
+          reads.push({ bank: BANK_W64, vreg: off.vreg });
+        }
+        let dynLenVreg: number | undefined;
+        let staticLen = 0;
+        let maxLength = MAX_BOUND_PARAMS_BYTES;
+        if (typeof current.length === 'number') {
+          if (current.length < 1 || current.length > MAX_BOUND_PARAMS_BYTES) {
+            throw new RangeError(`readBoundParamBytes length ${current.length} must be 1..=${MAX_BOUND_PARAMS_BYTES}`);
+          }
+          staticLen = current.length;
+          maxLength = current.length;
+        } else {
+          const len = this.compileExpression(current.length, loop, bindings);
+          requireType(len, 'u64', 'readBoundParamBytes length');
+          subFlags |= READ_FLAG_DYN_LEN;
+          dynLenVreg = len.vreg;
+          reads.push({ bank: BANK_W64, vreg: len.vreg });
+        }
+        if (dynOffVreg === undefined && dynLenVreg === undefined && staticOff + staticLen > MAX_BOUND_PARAMS_BYTES) {
+          throw new RangeError(
+            `readBoundParamBytes [${staticOff}..${staticOff + staticLen}] exceeds ${MAX_BOUND_PARAMS_BYTES} bytes`,
+          );
+        }
+        const dst = this.allocVreg('bytes');
+        this.pushIr(2, opcode.readBoundParam, {
+          write: dst,
+          reads,
+          encode: (phys) => {
+            const offLo = dynOffVreg !== undefined ? phys(BANK_W64, dynOffVreg) : staticOff & 0xff;
+            const offHi = dynOffVreg !== undefined ? 0 : (staticOff >>> 8) & 0xff;
+            const lenLo = dynLenVreg !== undefined ? phys(BANK_W64, dynLenVreg) : staticLen & 0xff;
+            const lenHi = dynLenVreg !== undefined ? 0 : (staticLen >>> 8) & 0xff;
+            return [
+              packB4(opcode.readBoundParam, subFlags, phys(BANK_BYTES, dst.vreg), 0),
+              packB4(offLo, offHi, lenLo, lenHi),
+            ];
+          },
+        });
+        return { bank: BANK_BYTES, vreg: dst.vreg, type: 'bytes', maxLength };
+      }
+
+      case 'readGrantState': {
+        const width = readWidth[current.type];
+        if (!Number.isInteger(current.offset) || current.offset < 0 || current.offset + width > MAX_GRANT_STATE_LENGTH) {
+          throw new RangeError(
+            `readGrantState ${current.type} at offset ${current.offset} exceeds ${MAX_GRANT_STATE_LENGTH} bytes`,
+          );
+        }
+        const type = readResultType[current.type];
+        const kind = readKindCode[current.type];
+        const dst = this.allocVreg(type);
+        const off = current.offset;
+        this.pushIr(2, opcode.readGrantState, {
+          write: dst,
+          reads: [],
+          encode: (phys) => [
+            packB4(opcode.readGrantState, kind, phys(dst.bank, dst.vreg), 0),
+            packB4(off & 0xff, (off >>> 8) & 0xff, 0, 0),
+          ],
+        });
+        return { bank: dst.bank, vreg: dst.vreg, type, maxLength: 0 };
+      }
+
+      case 'dutchBounty': {
+        const min = this.compileExpression(current.min, loop, bindings);
+        const max = this.compileExpression(current.max, loop, bindings);
+        const duration = this.compileExpression(current.duration, loop, bindings);
+        requireType(min, 'u64', 'dutchBounty min');
+        requireType(max, 'u64', 'dutchBounty max');
+        requireType(duration, 'u64', 'dutchBounty duration');
+        const reads: VRegRef[] = [
+          { bank: BANK_W64, vreg: min.vreg },
+          { bank: BANK_W64, vreg: max.vreg },
+          { bank: BANK_W64, vreg: duration.vreg },
+        ];
+        let flags = 0;
+        let readyVreg: number | undefined;
+        if (current.readySlot !== undefined) {
+          const ready = this.compileExpression(current.readySlot, loop, bindings);
+          requireType(ready, 'u64', 'dutchBounty readySlot');
+          flags = DUTCH_FLAG_EXPLICIT_READY_SLOT;
+          readyVreg = ready.vreg;
+          reads.push({ bank: BANK_W64, vreg: ready.vreg });
+        }
+        const dst = this.allocVreg('u64');
+        this.pushIr(2, opcode.dutchBounty, {
+          write: dst,
+          reads,
+          encode: (phys) => [
+            packB4(opcode.dutchBounty, flags, phys(BANK_W64, dst.vreg), phys(BANK_W64, min.vreg)),
+            packB4(
+              phys(BANK_W64, max.vreg),
+              phys(BANK_W64, duration.vreg),
+              readyVreg !== undefined ? phys(BANK_W64, readyVreg) : 0,
+              0,
+            ),
+          ],
+        });
+        return { bank: BANK_W64, vreg: dst.vreg, type: 'u64', maxLength: 0 };
+      }
+
       case 'binary':
         return this.compileBinary(current, loop, bindings);
     }
@@ -2552,12 +2783,15 @@ class Compiler {
   }
 }
 
-export function compileTemplate(input: TemplateInput | Template): CompiledTemplate {
+export function compileTemplate(
+  input: TemplateInput | Template,
+  options: ComputeManifestOptions = {},
+): CompiledTemplate {
   const parsed = TemplateSchema.parse(input);
   const expanded = expandInlineModules(parsed);
   // Re-validate merged template limits (accounts, inputs, groups, loops, if depth).
   const validated = TemplateSchema.parse(expanded);
-  return new Compiler(validated).compile();
+  return new Compiler(validated).compile(options);
 }
 
 function fixedKey(name: string): string {

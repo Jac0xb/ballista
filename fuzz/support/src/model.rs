@@ -261,11 +261,13 @@ pub const fn unpack_r3(w: u32) -> (u8, u8, u8, u8, u8) {
     )
 }
 
-/// Independent pure-`match` word length (`1`, `2`, or `3` 4-byte words) for `BVM2` opcodes `1..=37`.
+/// Independent pure-`match` word length (`1`, `2`, or `3` 4-byte words) for `BVM2` opcodes `1..=42`.
 pub const fn word_len(w0: u32) -> Option<usize> {
     let op = (w0 & 0xFF) as u8;
     match op {
-        1 | 3 | 7 | 8 | 11 | 13 | 14 | 15 | 16 | 17 | 19 | 20 | 22 | 25 | 26 | 31 | 34 => Some(1),
+        1 | 3 | 7 | 8 | 11 | 13 | 14 | 15 | 16 | 17 | 19 | 20 | 22 | 25 | 26 | 31 | 34 | 38 => {
+            Some(1)
+        }
         2 => {
             let kind = ((w0 >> 8) & 0xFF) as u8;
             match kind {
@@ -282,7 +284,8 @@ pub const fn word_len(w0: u32) -> Option<usize> {
                 Some(1)
             }
         }
-        6 | 12 | 18 | 21 | 23 | 24 | 27 | 28 | 29 | 30 | 32 | 33 | 36 | 37 => Some(2),
+        6 | 12 | 18 | 21 | 23 | 24 | 27 | 28 | 29 | 30 | 32 | 33 | 36 | 37 | 39 | 40 | 41
+        | 42 => Some(2),
         35 => Some(3),
         _ => None,
     }

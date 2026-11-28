@@ -409,6 +409,11 @@ fn expression(node: &Json) -> Built<Expr> {
         "instructionData" => &["kind", "sysvar", "index", "offset", "type"],
         "instructionDataBytes" => &["kind", "sysvar", "index", "offset", "length"],
         "accountDataBytes" => &["kind", "account", "offset", "length"],
+        "grantMeta" => &["kind", "field"],
+        "readBoundParam" => &["kind", "offset", "type"],
+        "readBoundParamBytes" => &["kind", "offset", "length"],
+        "readGrantState" => &["kind", "offset", "type"],
+        "dutchBounty" => &["kind", "min", "max", "duration", "readySlot"],
         other => return Err(format!("expression kind {other}")),
     };
     node.only(shape)?;
@@ -587,6 +592,37 @@ fn expression(node: &Json) -> Built<Expr> {
             offset_arg(node.field("offset")?)?,
             length_arg(node.field("length")?)?,
         ),
+        "grantMeta" => match node.field("field")?.text()? {
+            "owner" => expr::grant_owner(),
+            "delegate" => expr::grant_delegate(),
+            "caller" => expr::grant_caller(),
+            "readySlot" => expr::grant_ready_slot(),
+            "expiryTs" => expr::grant_expiry_ts(),
+            "runsUsed" => expr::grant_runs_used(),
+            "maxRuns" => expr::grant_max_runs(),
+            other => return Err(format!("grantMeta field {other}")),
+        },
+        "readBoundParam" => expr::read_bound_param(
+            offset_arg(node.field("offset")?)?,
+            read_type(node.field("type")?)?,
+        ),
+        "readBoundParamBytes" => expr::read_bound_param_bytes(
+            offset_arg(node.field("offset")?)?,
+            length_arg(node.field("length")?)?,
+        ),
+        "readGrantState" => expr::read_grant_state(
+            node.field("offset")?.integer()?,
+            read_type(node.field("type")?)?,
+        ),
+        "dutchBounty" => {
+            let min = boxed(node, "min")?;
+            let max = boxed(node, "max")?;
+            let duration = boxed(node, "duration")?;
+            match node.get("readySlot") {
+                Some(ready) => expr::dutch_bounty_with_ready_slot(min, max, duration, expression(ready)?),
+                None => expr::dutch_bounty(min, max, duration),
+            }
+        }
         _ => unreachable!(),
     })
 }
@@ -643,7 +679,7 @@ fn one_step(node: &Json) -> Built<Step> {
             "allowSignerWritable",
             "label",
         ],
-        "invoke" => &[
+        "invoke" | "invokeVaultSigned" => &[
             "kind",
             "program",
             "accounts",
@@ -653,6 +689,7 @@ fn one_step(node: &Json) -> Built<Step> {
             "programAddress",
             "label",
         ],
+        "writeGrantState" => &["kind", "offset", "type", "value", "label"],
         "emit" | "setReturnData" => &["kind", "parts", "label"],
         "forEach" => &["kind", "steps", "carry", "label"],
         "repeat" => &["kind", "count", "max", "steps", "carry", "label"],
@@ -714,23 +751,38 @@ fn one_step(node: &Json) -> Built<Step> {
         }
         "emit" => step::emit(parts(node, "parts")?),
         "setReturnData" => step::set_return_data(parts(node, "parts")?),
-        "invoke" => {
-            let mut invoke = step::invoke(reference(node.field("program")?)?);
+        "writeGrantState" => step::write_grant_state(
+            node.field("offset")?.integer()?,
+            read_type(node.field("type")?)?,
+            boxed(node, "value")?,
+        ),
+        "invoke" | "invokeVaultSigned" => {
+            let program = reference(node.field("program")?)?;
+            let mut invoke = if kind == "invokeVaultSigned" {
+                step::invoke_vault_signed(program)
+            } else {
+                step::invoke(program)
+            };
             for entry in node.field("accounts")?.items()? {
-                let entry = entry.only(&["account", "signer", "writable", "dynamicWritable"])?;
+                let entry = entry.only(&[
+                    "account",
+                    "signer",
+                    "vaultSigner",
+                    "writable",
+                    "dynamicWritable",
+                ])?;
                 let acct = reference(entry.field("account")?)?;
                 let signer = entry.optional_flag("signer")?;
+                let vault_signer = entry.optional_flag("vaultSigner")?;
                 let writable = entry.optional_flag("writable")?;
                 let dynamic = entry.optional_flag("dynamicWritable")?;
-                if dynamic {
-                    invoke = if signer {
-                        invoke.dynamic_writable_signer(acct)
-                    } else {
-                        invoke.dynamic_writable(acct)
-                    };
-                } else {
-                    invoke = invoke.account(acct, signer, writable);
-                }
+                invoke = invoke.account_with_vault_signer(
+                    acct,
+                    signer,
+                    vault_signer,
+                    writable,
+                    dynamic,
+                );
             }
             invoke = invoke.data_parts(parts(node, "data")?);
             if let Some(when) = node.get("when") {
@@ -766,6 +818,7 @@ fn one_step(node: &Json) -> Built<Step> {
 fn constraint(node: &Json) -> Built<Account> {
     let node = node.only(&[
         "signer",
+        "vaultSigner",
         "writable",
         "dynamicWritable",
         "strictReadonly",
@@ -780,6 +833,9 @@ fn constraint(node: &Json) -> Built<Account> {
     let mut built = Account::new();
     if node.optional_flag("signer")? {
         built = built.signer();
+    }
+    if node.optional_flag("vaultSigner")? {
+        built = built.vault_signer();
     }
     if node.optional_flag("writable")? {
         built = built.writable();

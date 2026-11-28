@@ -1,4 +1,4 @@
-//! Wire-level Ballista instruction parser (`0..=8`) and header types.
+//! Wire-level Ballista instruction parser (`0..=13`) and header types.
 
 use alloc::vec::Vec;
 use core::{fmt, mem::size_of};
@@ -7,6 +7,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 pub use crate::template::trailer::*;
 use crate::template::{
+    GRANT_CREATE_FLAGS_MASK, MAX_BOUND_PARAMS_BYTES, MAX_CPI_DATA_LEN, MAX_GRANT_STATE_LEN,
     MAX_INLINE_PAYLOAD_LEN, MAX_INPUT_BYTES, MAX_TEMPLATE_PAYLOAD_LEN, MAX_TRAILER_BYTES,
     TEMPLATE_FLAGS_MASK,
 };
@@ -20,6 +21,16 @@ pub const IX_CLOSE_TEMPLATE: u8 = 5;
 pub const IX_RUN: u8 = 6;
 pub const IX_RUN_CHECKED: u8 = 7;
 pub const IX_RUN_INLINE: u8 = 8;
+pub const IX_CREATE_GRANT: u8 = 9;
+pub const IX_REVOKE_GRANT: u8 = 10;
+pub const IX_CLOSE_GRANT: u8 = 11;
+pub const IX_RUN_AS_GRANT: u8 = 12;
+pub const IX_VAULT_OWNER_INVOKE: u8 = 13;
+
+/// `VaultOwnerInvoke` flag bit 0: supply explicit `(writable_mask: u64, signer_mask: u64)` instead
+/// of passthrough privileges.
+pub const VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS: u8 = 1 << 0;
+pub const VAULT_OWNER_INVOKE_FLAGS_MASK: u8 = VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS;
 
 /// Run flag bit 0: caller appended a Lighthouse v2 post-condition trailer after `run_inputs`.
 pub const RUN_FLAG_HAS_TRAILER: u8 = 1 << 0;
@@ -116,6 +127,173 @@ impl RunInlineHeader {
     }
 }
 
+/// Fixed 90-byte header immediately following the `IX_CREATE_GRANT` discriminator.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
+)]
+pub struct CreateGrantHeader {
+    pub salt_le: [u8; 2],
+    pub grant_id_le: [u8; 2],
+    pub flags: u8,
+    pub state_len: u8,
+    pub max_runs_le: [u8; 4],
+    pub expiry_ts_le: [u8; 8],
+    pub ready_slot_le: [u8; 8],
+    pub delegate: [u8; 32],
+    pub bound_params_hash: [u8; 32],
+}
+
+pub const CREATE_GRANT_HEADER_LEN: usize = size_of::<CreateGrantHeader>();
+const _: () = assert!(CREATE_GRANT_HEADER_LEN == 90);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, salt_le) == 0);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, grant_id_le) == 2);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, flags) == 4);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, state_len) == 5);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, max_runs_le) == 6);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, expiry_ts_le) == 10);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, ready_slot_le) == 18);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, delegate) == 26);
+const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, bound_params_hash) == 58);
+
+impl CreateGrantHeader {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        salt: u16,
+        grant_id: u16,
+        flags: u8,
+        state_len: u8,
+        max_runs: u32,
+        expiry_ts: i64,
+        ready_slot: u64,
+        delegate: [u8; 32],
+        bound_params_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            salt_le: salt.to_le_bytes(),
+            grant_id_le: grant_id.to_le_bytes(),
+            flags,
+            state_len,
+            max_runs_le: max_runs.to_le_bytes(),
+            expiry_ts_le: expiry_ts.to_le_bytes(),
+            ready_slot_le: ready_slot.to_le_bytes(),
+            delegate,
+            bound_params_hash,
+        }
+    }
+
+    pub const fn salt(&self) -> u16 {
+        u16::from_le_bytes(self.salt_le)
+    }
+    pub const fn grant_id(&self) -> u16 {
+        u16::from_le_bytes(self.grant_id_le)
+    }
+    pub const fn max_runs(&self) -> u32 {
+        u32::from_le_bytes(self.max_runs_le)
+    }
+    pub const fn expiry_ts(&self) -> i64 {
+        i64::from_le_bytes(self.expiry_ts_le)
+    }
+    pub const fn ready_slot(&self) -> u64 {
+        u64::from_le_bytes(self.ready_slot_le)
+    }
+}
+
+/// Fixed 3-byte header immediately following the `IX_RUN_AS_GRANT` discriminator.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
+)]
+pub struct RunAsGrantHeader {
+    pub run_flags: u8,
+    pub bound_params_len_le: [u8; 2],
+}
+
+pub const RUN_AS_GRANT_HEADER_LEN: usize = size_of::<RunAsGrantHeader>();
+const _: () = assert!(RUN_AS_GRANT_HEADER_LEN == 3);
+
+impl RunAsGrantHeader {
+    pub const fn new(run_flags: RunFlags, bound_params_len: u16) -> Self {
+        Self {
+            run_flags: run_flags.0,
+            bound_params_len_le: bound_params_len.to_le_bytes(),
+        }
+    }
+
+    pub const fn bound_params_len(&self) -> usize {
+        u16::from_le_bytes(self.bound_params_len_le) as usize
+    }
+}
+
+/// Fixed 36-byte header immediately following the `IX_VAULT_OWNER_INVOKE` discriminator.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
+)]
+pub struct VaultOwnerInvokeHeader {
+    pub policy_template: [u8; 32],
+    pub salt_le: [u8; 2],
+    pub vault_bump: u8,
+    pub flags: u8,
+}
+
+pub const VAULT_OWNER_INVOKE_HEADER_LEN: usize = size_of::<VaultOwnerInvokeHeader>();
+const _: () = assert!(VAULT_OWNER_INVOKE_HEADER_LEN == 36);
+const _: () = assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, policy_template) == 0);
+const _: () = assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, salt_le) == 32);
+const _: () = assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, vault_bump) == 34);
+const _: () = assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, flags) == 35);
+
+impl VaultOwnerInvokeHeader {
+    pub const fn new(policy_template: [u8; 32], salt: u16, vault_bump: u8, flags: u8) -> Self {
+        Self {
+            policy_template,
+            salt_le: salt.to_le_bytes(),
+            vault_bump,
+            flags,
+        }
+    }
+
+    pub const fn salt(&self) -> u16 {
+        u16::from_le_bytes(self.salt_le)
+    }
+
+    pub const fn explicit_masks(&self) -> bool {
+        (self.flags & VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS) != 0
+    }
+}
+
+/// Optional 16-byte explicit privilege masks immediately following [`VaultOwnerInvokeHeader`] when
+/// `VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS` is set.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
+)]
+pub struct VaultOwnerInvokeMasks {
+    pub writable_mask_le: [u8; 8],
+    pub signer_mask_le: [u8; 8],
+}
+
+pub const VAULT_OWNER_INVOKE_MASKS_LEN: usize = size_of::<VaultOwnerInvokeMasks>();
+const _: () = assert!(VAULT_OWNER_INVOKE_MASKS_LEN == 16);
+
+impl VaultOwnerInvokeMasks {
+    pub const fn new(writable_mask: u64, signer_mask: u64) -> Self {
+        Self {
+            writable_mask_le: writable_mask.to_le_bytes(),
+            signer_mask_le: signer_mask.to_le_bytes(),
+        }
+    }
+
+    pub const fn writable_mask(&self) -> u64 {
+        u64::from_le_bytes(self.writable_mask_le)
+    }
+
+    pub const fn signer_mask(&self) -> u64 {
+        u64::from_le_bytes(self.signer_mask_le)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BallistaInstruction<'data> {
     CreateTemplate {
@@ -151,6 +329,33 @@ pub enum BallistaInstruction<'data> {
         run_flags: RunFlags,
         program_bytes: &'data [u8],
         run_data: &'data [u8],
+    },
+    CreateGrant {
+        salt: u16,
+        grant_id: u16,
+        flags: u8,
+        state_len: u8,
+        max_runs: u32,
+        expiry_ts: i64,
+        ready_slot: u64,
+        delegate: &'data [u8; 32],
+        bound_params_hash: &'data [u8; 32],
+        initial_state: &'data [u8],
+    },
+    RevokeGrant,
+    CloseGrant,
+    RunAsGrant {
+        run_flags: RunFlags,
+        bound_params: &'data [u8],
+        run_data: &'data [u8],
+    },
+    VaultOwnerInvoke {
+        policy_template: &'data [u8; 32],
+        salt: u16,
+        vault_bump: u8,
+        flags: u8,
+        explicit_masks: Option<(u64, u64)>,
+        cpi_data: &'data [u8],
     },
 }
 
@@ -262,6 +467,85 @@ impl<'data> BallistaInstruction<'data> {
                     run_data,
                 })
             }
+            IX_CREATE_GRANT => {
+                let (header, initial_state) = CreateGrantHeader::ref_from_prefix(remaining)
+                    .map_err(|_| InstructionError::Truncated)?;
+                if header.flags & !GRANT_CREATE_FLAGS_MASK != 0 {
+                    return Err(InstructionError::InvalidFlags(header.flags));
+                }
+                let state_len = header.state_len as usize;
+                if state_len > MAX_GRANT_STATE_LEN {
+                    return Err(InstructionError::InvalidLength(state_len));
+                }
+                if !initial_state.is_empty() && initial_state.len() != state_len {
+                    return Err(InstructionError::InvalidLength(initial_state.len()));
+                }
+                Ok(Self::CreateGrant {
+                    salt: header.salt(),
+                    grant_id: header.grant_id(),
+                    flags: header.flags,
+                    state_len: header.state_len,
+                    max_runs: header.max_runs(),
+                    expiry_ts: header.expiry_ts(),
+                    ready_slot: header.ready_slot(),
+                    delegate: &header.delegate,
+                    bound_params_hash: &header.bound_params_hash,
+                    initial_state,
+                })
+            }
+            IX_REVOKE_GRANT => {
+                require_empty(remaining)?;
+                Ok(Self::RevokeGrant)
+            }
+            IX_CLOSE_GRANT => {
+                require_empty(remaining)?;
+                Ok(Self::CloseGrant)
+            }
+            IX_RUN_AS_GRANT => {
+                let (header, rest) = RunAsGrantHeader::ref_from_prefix(remaining)
+                    .map_err(|_| InstructionError::Truncated)?;
+                let run_flags = RunFlags::from_raw(header.run_flags)?;
+                let bp_len = header.bound_params_len();
+                if bp_len > MAX_BOUND_PARAMS_BYTES {
+                    return Err(InstructionError::InvalidLength(bp_len));
+                }
+                let (bound_params, run_data) = rest
+                    .split_at_checked(bp_len)
+                    .ok_or(InstructionError::Truncated)?;
+                if run_data.len() > run_flags.max_run_data_len() {
+                    return Err(InstructionError::InvalidLength(run_data.len()));
+                }
+                Ok(Self::RunAsGrant {
+                    run_flags,
+                    bound_params,
+                    run_data,
+                })
+            }
+            IX_VAULT_OWNER_INVOKE => {
+                let (header, rest) = VaultOwnerInvokeHeader::ref_from_prefix(remaining)
+                    .map_err(|_| InstructionError::Truncated)?;
+                if header.flags & !VAULT_OWNER_INVOKE_FLAGS_MASK != 0 {
+                    return Err(InstructionError::InvalidFlags(header.flags));
+                }
+                let (explicit_masks, cpi_data) = if header.explicit_masks() {
+                    let (masks, cpi_data) = VaultOwnerInvokeMasks::ref_from_prefix(rest)
+                        .map_err(|_| InstructionError::Truncated)?;
+                    (Some((masks.writable_mask(), masks.signer_mask())), cpi_data)
+                } else {
+                    (None, rest)
+                };
+                if cpi_data.len() > MAX_CPI_DATA_LEN {
+                    return Err(InstructionError::InvalidLength(cpi_data.len()));
+                }
+                Ok(Self::VaultOwnerInvoke {
+                    policy_template: &header.policy_template,
+                    salt: header.salt(),
+                    vault_bump: header.vault_bump,
+                    flags: header.flags,
+                    explicit_masks,
+                    cpi_data,
+                })
+            }
             _ => Err(InstructionError::UnknownDiscriminator(discriminator)),
         }
     }
@@ -349,6 +633,85 @@ pub fn encode_run_inline(run_flags: RunFlags, program_bytes: &[u8], run_data: &[
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn encode_create_grant(
+    salt: u16,
+    grant_id: u16,
+    flags: u8,
+    state_len: u8,
+    max_runs: u32,
+    expiry_ts: i64,
+    ready_slot: u64,
+    delegate: &[u8; 32],
+    bound_params_hash: &[u8; 32],
+    initial_state: &[u8],
+) -> Vec<u8> {
+    let header = CreateGrantHeader::new(
+        salt,
+        grant_id,
+        flags,
+        state_len,
+        max_runs,
+        expiry_ts,
+        ready_slot,
+        *delegate,
+        *bound_params_hash,
+    );
+    let mut out = Vec::with_capacity(1 + CREATE_GRANT_HEADER_LEN + initial_state.len());
+    out.push(IX_CREATE_GRANT);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(initial_state);
+    out
+}
+
+pub fn encode_revoke_grant() -> Vec<u8> {
+    alloc::vec![IX_REVOKE_GRANT]
+}
+
+pub fn encode_close_grant() -> Vec<u8> {
+    alloc::vec![IX_CLOSE_GRANT]
+}
+
+pub fn encode_run_as_grant(run_flags: RunFlags, bound_params: &[u8], run_data: &[u8]) -> Vec<u8> {
+    let header = RunAsGrantHeader::new(run_flags, bound_params.len() as u16);
+    let mut out =
+        Vec::with_capacity(1 + RUN_AS_GRANT_HEADER_LEN + bound_params.len() + run_data.len());
+    out.push(IX_RUN_AS_GRANT);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(bound_params);
+    out.extend_from_slice(run_data);
+    out
+}
+
+pub fn encode_vault_owner_invoke(
+    policy_template: &[u8; 32],
+    salt: u16,
+    vault_bump: u8,
+    explicit_masks: Option<(u64, u64)>,
+    cpi_data: &[u8],
+) -> Vec<u8> {
+    let flags = if explicit_masks.is_some() {
+        VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS
+    } else {
+        0
+    };
+    let header = VaultOwnerInvokeHeader::new(*policy_template, salt, vault_bump, flags);
+    let extra = if explicit_masks.is_some() {
+        VAULT_OWNER_INVOKE_MASKS_LEN
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(1 + VAULT_OWNER_INVOKE_HEADER_LEN + extra + cpi_data.len());
+    out.push(IX_VAULT_OWNER_INVOKE);
+    out.extend_from_slice(header.as_bytes());
+    if let Some((w_mask, s_mask)) = explicit_masks {
+        let masks = VaultOwnerInvokeMasks::new(w_mask, s_mask);
+        out.extend_from_slice(masks.as_bytes());
+    }
+    out.extend_from_slice(cpi_data);
+    out
+}
+
 fn read_u8(data: &[u8]) -> Result<(u8, &[u8]), InstructionError> {
     let (&byte, remaining) = data.split_first().ok_or(InstructionError::Truncated)?;
     Ok((byte, remaining))
@@ -402,10 +765,13 @@ impl core::error::Error for InstructionError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::template::TEMPLATE_FLAG_IMMUTABLE;
+    use crate::template::{
+        EMPTY_BOUND_PARAMS_HASH, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE,
+        GRANT_FLAG_REVOKED, TEMPLATE_FLAG_IMMUTABLE,
+    };
 
     #[test]
-    fn round_trips_all_nine_instructions() {
+    fn round_trips_all_fourteen_instructions() {
         let hash = [9u8; 32];
         let create = encode_create_template(7, TEMPLATE_FLAG_IMMUTABLE, &hash, &[1, 2, 3]);
         assert_eq!(
@@ -481,6 +847,123 @@ mod tests {
                 run_data: &[0xCC],
             })
         );
+
+        // 9: CreateGrant (with empty initial_state for zero-init AND explicit initial_state).
+        let delegate = [0x55u8; 32];
+        let cg_zero = encode_create_grant(
+            3,
+            7,
+            GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+            16,
+            5,
+            1_700_000_000,
+            42_000,
+            &delegate,
+            &EMPTY_BOUND_PARAMS_HASH,
+            &[],
+        );
+        assert_eq!(cg_zero.len(), 1 + CREATE_GRANT_HEADER_LEN);
+        assert_eq!(
+            BallistaInstruction::parse(&cg_zero),
+            Ok(BallistaInstruction::CreateGrant {
+                salt: 3,
+                grant_id: 7,
+                flags: GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+                state_len: 16,
+                max_runs: 5,
+                expiry_ts: 1_700_000_000,
+                ready_slot: 42_000,
+                delegate: &delegate,
+                bound_params_hash: &EMPTY_BOUND_PARAMS_HASH,
+                initial_state: &[],
+            })
+        );
+
+        let init_state = [0x11, 0x22, 0x33, 0x44];
+        let cg_init = encode_create_grant(
+            0,
+            1,
+            GRANT_FLAG_PUBLIC_DELEGATE,
+            4,
+            0,
+            0,
+            0,
+            &[0u8; 32],
+            &hash,
+            &init_state,
+        );
+        assert_eq!(cg_init.len(), 1 + CREATE_GRANT_HEADER_LEN + 4);
+        assert_eq!(
+            BallistaInstruction::parse(&cg_init),
+            Ok(BallistaInstruction::CreateGrant {
+                salt: 0,
+                grant_id: 1,
+                flags: GRANT_FLAG_PUBLIC_DELEGATE,
+                state_len: 4,
+                max_runs: 0,
+                expiry_ts: 0,
+                ready_slot: 0,
+                delegate: &[0u8; 32],
+                bound_params_hash: &hash,
+                initial_state: &init_state,
+            })
+        );
+
+        // 10..=11: RevokeGrant, CloseGrant.
+        assert_eq!(
+            BallistaInstruction::parse(&encode_revoke_grant()),
+            Ok(BallistaInstruction::RevokeGrant)
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&encode_close_grant()),
+            Ok(BallistaInstruction::CloseGrant)
+        );
+
+        // 12: RunAsGrant.
+        let rag = encode_run_as_grant(RunFlags::HAS_TRAILER, &[0xDE, 0xAD], &[0xBE, 0xEF]);
+        assert_eq!(rag.len(), 1 + RUN_AS_GRANT_HEADER_LEN + 2 + 2);
+        assert_eq!(
+            BallistaInstruction::parse(&rag),
+            Ok(BallistaInstruction::RunAsGrant {
+                run_flags: RunFlags::HAS_TRAILER,
+                bound_params: &[0xDE, 0xAD],
+                run_data: &[0xBE, 0xEF],
+            })
+        );
+
+        // 13: VaultOwnerInvoke (passthrough & explicit masks).
+        let tpl = [0x77u8; 32];
+        let voi_pass = encode_vault_owner_invoke(&tpl, 9, 253, None, &[1, 2, 3, 4]);
+        assert_eq!(voi_pass.len(), 1 + VAULT_OWNER_INVOKE_HEADER_LEN + 4);
+        assert_eq!(
+            BallistaInstruction::parse(&voi_pass),
+            Ok(BallistaInstruction::VaultOwnerInvoke {
+                policy_template: &tpl,
+                salt: 9,
+                vault_bump: 253,
+                flags: 0,
+                explicit_masks: None,
+                cpi_data: &[1, 2, 3, 4],
+            })
+        );
+
+        let voi_masked =
+            encode_vault_owner_invoke(&tpl, 11, 250, Some((0x0F, 0x05)), &[0xAA, 0xBB]);
+        assert_eq!(
+            voi_masked.len(),
+            1 + VAULT_OWNER_INVOKE_HEADER_LEN + VAULT_OWNER_INVOKE_MASKS_LEN + 2
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&voi_masked),
+            Ok(BallistaInstruction::VaultOwnerInvoke {
+                policy_template: &tpl,
+                salt: 11,
+                vault_bump: 250,
+                flags: VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS,
+                explicit_masks: Some((0x0F, 0x05)),
+                cpi_data: &[0xAA, 0xBB],
+            })
+        );
     }
 
     #[test]
@@ -528,9 +1011,108 @@ mod tests {
             )),
             Err(InstructionError::InvalidLength(MAX_INLINE_PAYLOAD_LEN + 1))
         );
+
+        // Phase 2 instruction validation errors.
         assert_eq!(
-            BallistaInstruction::parse(&[9]),
-            Err(InstructionError::UnknownDiscriminator(9))
+            BallistaInstruction::parse(&[IX_CREATE_GRANT]),
+            Err(InstructionError::Truncated)
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&encode_create_grant(
+                0,
+                0,
+                GRANT_FLAG_REVOKED,
+                0,
+                0,
+                0,
+                0,
+                &hash,
+                &EMPTY_BOUND_PARAMS_HASH,
+                &[]
+            )),
+            Err(InstructionError::InvalidFlags(GRANT_FLAG_REVOKED))
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&encode_create_grant(
+                0,
+                0,
+                0,
+                (MAX_GRANT_STATE_LEN + 1) as u8,
+                0,
+                0,
+                0,
+                &hash,
+                &EMPTY_BOUND_PARAMS_HASH,
+                &[]
+            )),
+            Err(InstructionError::InvalidLength(MAX_GRANT_STATE_LEN + 1))
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&encode_create_grant(
+                0,
+                0,
+                0,
+                8,
+                0,
+                0,
+                0,
+                &hash,
+                &EMPTY_BOUND_PARAMS_HASH,
+                &[1, 2, 3]
+            )),
+            Err(InstructionError::InvalidLength(3))
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&[IX_REVOKE_GRANT, 0]),
+            Err(InstructionError::TrailingBytes)
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&[IX_CLOSE_GRANT, 0]),
+            Err(InstructionError::TrailingBytes)
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&encode_run_as_grant(
+                RunFlags::NONE,
+                &alloc::vec![0; MAX_BOUND_PARAMS_BYTES + 1],
+                &[]
+            )),
+            Err(InstructionError::InvalidLength(MAX_BOUND_PARAMS_BYTES + 1))
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&encode_run_as_grant(
+                RunFlags::NONE,
+                &[],
+                &alloc::vec![0; MAX_INPUT_BYTES + 1]
+            )),
+            Err(InstructionError::InvalidLength(MAX_INPUT_BYTES + 1))
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&encode_vault_owner_invoke(
+                &hash,
+                0,
+                255,
+                None,
+                &alloc::vec![0; MAX_CPI_DATA_LEN + 1]
+            )),
+            Err(InstructionError::InvalidLength(MAX_CPI_DATA_LEN + 1))
+        );
+        let mut bad_voi = encode_vault_owner_invoke(&hash, 0, 255, None, &[]);
+        bad_voi[1 + 35] = 0x02;
+        assert_eq!(
+            BallistaInstruction::parse(&bad_voi),
+            Err(InstructionError::InvalidFlags(0x02))
+        );
+        // Explicit masks flag set without 16 mask bytes -> Truncated.
+        let mut trunc_voi = encode_vault_owner_invoke(&hash, 0, 255, None, &[]);
+        trunc_voi[1 + 35] = VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS;
+        assert_eq!(
+            BallistaInstruction::parse(&trunc_voi),
+            Err(InstructionError::Truncated)
+        );
+
+        assert_eq!(
+            BallistaInstruction::parse(&[14]),
+            Err(InstructionError::UnknownDiscriminator(14))
         );
     }
 }

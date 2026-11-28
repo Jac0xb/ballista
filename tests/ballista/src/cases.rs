@@ -4,18 +4,20 @@
 //! the SDK compiles to. `benches/compute_units.rs` benches them; `ceilings.rs` asserts none of
 //! them costs more than the committed ceiling.
 use ballista_common::instruction::{
-    encode_create_template, encode_post_conditions, encode_run, encode_run_inline, PostCondition,
-    RunFlags, IX_RUN,
+    encode_close_grant, encode_create_grant, encode_create_template, encode_post_conditions,
+    encode_revoke_grant, encode_run, encode_run_as_grant, encode_run_inline,
+    encode_vault_owner_invoke, PostCondition, RunFlags, IX_RUN,
 };
 use ballista_common::template::{
-    ProgramBuilder, ProgramView, Segment, TemplateAccountHeader, ACCOUNT_EXECUTABLE,
-    ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY, ACCOUNT_WRITABLE, ALU128_CAST_U64_TO_U128,
-    ALU64_ADD_U64, ALU64_BIT_AND_U64, ALU64_BIT_OR_U64, ALU64_BIT_XOR_U64, ALU64_BOOL_AND,
-    ALU64_CAST_I64_TO_U64, ALU64_REM_U64, ALU64_SHL_U64, ALU64_SHR_U64, BANK_W64, CMP_EQ,
-    CMP_GTE, CMP_LT, CMP_LTE, DATA_REG_U64, INPUT_BYTES, INPUT_U64, INSTRUCTIONS_SYSVAR_ID,
+    GrantAccountHeader, ProgramBuilder, ProgramView, Segment, TemplateAccountHeader,
+    ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY, ACCOUNT_WRITABLE,
+    ALU128_CAST_U64_TO_U128, ALU64_ADD_U64, ALU64_BIT_AND_U64, ALU64_BIT_OR_U64,
+    ALU64_BIT_XOR_U64, ALU64_BOOL_AND, ALU64_CAST_I64_TO_U64, ALU64_REM_U64, ALU64_SHL_U64,
+    ALU64_SHR_U64, BANK_W64, CMP_EQ, CMP_GTE, CMP_LT, CMP_LTE, DATA_REG_U64,
+    EMPTY_BOUND_PARAMS_HASH, GRANT_SEED, INPUT_BYTES, INPUT_U64, INSTRUCTIONS_SYSVAR_ID,
     IX_META_ACCT_COUNT, IX_META_ACCT_FLAGS, IX_META_ACCT_KEY, IX_META_COUNT, IX_META_CURRENT_IDX,
     IX_META_DATA_LEN, IX_META_PROGRAM, MUL_DIV_FLAG_IS_U128, MUL_DIV_FLAG_ROUND_UP, READ_I32,
-    READ_U64, READ_U8,
+    READ_U64, READ_U8, TEMPLATE_FLAG_IMMUTABLE, VAULT_SEED,
 };
 use mollusk_svm::{program::loader_keys::LOADER_V3, Mollusk};
 use solana_account::Account;
@@ -61,6 +63,7 @@ pub fn base_mollusk() -> Mollusk {
 /// A Mollusk instance with the program and a late clock, matching the other harnesses.
 pub fn mollusk() -> Mollusk {
     let mut mollusk = Mollusk::default();
+    mollusk.sysvars.clock.slot = 1_050;
     mollusk.sysvars.clock.unix_timestamp = 1_800_000_000;
     mollusk.add_program_with_loader_and_elf(&ID, &LOADER_V3, BALLISTA_ELF);
     mollusk
@@ -107,6 +110,24 @@ pub fn cases() -> Vec<(&'static str, Case)> {
             "run, merkle allowlist 4-level proof, no cpi",
             merkle_allowlist_case(creator, 15),
         ),
+        (
+            "create grant, ai agent vault",
+            create_grant_ai_agent_case(creator, 17),
+        ),
+        (
+            "run as grant, ai agent payment vault",
+            run_as_grant_ai_agent_case(creator, 18),
+        ),
+        (
+            "run as grant, dutch bounty, no cpi",
+            run_as_grant_dutch_bounty_case(creator, 19),
+        ),
+        (
+            "vault owner invoke, system transfer",
+            vault_owner_invoke_case(creator, 20),
+        ),
+        ("revoke grant", revoke_grant_case(creator, 21)),
+        ("close grant, owner", close_grant_case(creator, 22)),
     ]
 }
 
@@ -799,4 +820,359 @@ fn merkle_allowlist_case(creator: Pubkey, template_id: u16) -> Case {
         )],
         inputs,
     )
+}
+
+fn decode_hex_str(hex: &str) -> Vec<u8> {
+    hex.trim()
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn finalized_immutable_template(
+    creator: &Pubkey,
+    template_id: u16,
+    payload: &[u8],
+) -> (Pubkey, Account, [u8; 32]) {
+    let (address, bump) = Pubkey::find_program_address(
+        &[TEMPLATE_SEED, creator.as_ref(), &template_id.to_le_bytes()],
+        &ID,
+    );
+    let hash = solana_sha256_hasher::hash(payload).to_bytes();
+    let view = ProgramView::parse(payload).expect("valid BVM2 payload");
+    let manifest = view
+        .verify(&ID.to_bytes(), TEMPLATE_FLAG_IMMUTABLE, Some(&hashv))
+        .expect("immutable payload verifies");
+    let header = TemplateAccountHeader::new_finalized(
+        creator.to_bytes(),
+        template_id,
+        bump,
+        TEMPLATE_FLAG_IMMUTABLE,
+        payload.len(),
+        hash,
+        manifest,
+    )
+    .expect("header");
+    let mut data = header.as_bytes().to_vec();
+    data.extend_from_slice(payload);
+    let mut account = Account::new(10_000_000, data.len(), &ID);
+    account.data = data;
+    (address, account, hash)
+}
+
+fn find_vault_pda(owner: &Pubkey, template: &Pubkey, salt: u16) -> (Pubkey, u8) {
+    Pubkey::find_program_address(
+        &[
+            VAULT_SEED,
+            owner.as_ref(),
+            template.as_ref(),
+            &salt.to_le_bytes(),
+        ],
+        &ID,
+    )
+}
+
+fn find_grant_pda(vault: &Pubkey, grant_id: u16) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[GRANT_SEED, vault.as_ref(), &grant_id.to_le_bytes()], &ID)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn existing_grant_account(
+    owner: &Pubkey,
+    template: &Pubkey,
+    payload_hash: [u8; 32],
+    salt: u16,
+    grant_id: u16,
+    flags: u8,
+    state_len: u8,
+    delegate: [u8; 32],
+    bound_params_hash: [u8; 32],
+    max_runs: u32,
+    expiry_ts: i64,
+    ready_slot: u64,
+) -> (Pubkey, u8, Pubkey, Account) {
+    let (vault_pda, vault_bump) = find_vault_pda(owner, template, salt);
+    let (grant_pda, grant_bump) = find_grant_pda(&vault_pda, grant_id);
+    let header = GrantAccountHeader::new(
+        grant_bump,
+        vault_bump,
+        flags,
+        state_len,
+        salt,
+        grant_id,
+        owner.to_bytes(),
+        template.to_bytes(),
+        payload_hash,
+        delegate,
+        bound_params_hash,
+        max_runs,
+        expiry_ts,
+        ready_slot,
+    )
+    .expect("grant header");
+    let mut data = Vec::with_capacity(header.as_bytes().len() + state_len as usize);
+    data.extend_from_slice(header.as_bytes());
+    data.resize(data.len() + state_len as usize, 0);
+    let mut account = Account::new(3_000_000, data.len(), &ID);
+    account.data = data;
+    (vault_pda, vault_bump, grant_pda, account)
+}
+
+fn ai_agent_payload() -> Vec<u8> {
+    decode_hex_str(include_str!("../../../fixtures/ai-agent-payment-vault.hex"))
+}
+
+/// Phase 2 `CreateGrant` for the AI Agent Payment Vault (16 B inline state).
+fn create_grant_ai_agent_case(creator: Pubkey, template_id: u16) -> Case {
+    let payload = ai_agent_payload();
+    let (template, template_account, _) =
+        finalized_immutable_template(&creator, template_id, &payload);
+    let (owner, owner_account) = funded(template_id * 100 + 1);
+    let delegate = key(template_id * 100 + 2);
+    let (vault_pda, _) = find_vault_pda(&owner, &template, 0);
+    let (grant_pda, _) = find_grant_pda(&vault_pda, 0);
+    let data = encode_create_grant(
+        0,
+        0,
+        0,
+        16,
+        0,
+        0,
+        0,
+        &delegate.to_bytes(),
+        &EMPTY_BOUND_PARAMS_HASH,
+        &[],
+    );
+    Case {
+        instruction: Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new(owner, true),
+                AccountMeta::new(owner, true),
+                AccountMeta::new_readonly(template, false),
+                AccountMeta::new(grant_pda, false),
+                AccountMeta::new_readonly(system_program::id(), false),
+            ],
+            data,
+        },
+        accounts: vec![
+            (owner, owner_account),
+            (template, template_account),
+            (grant_pda, Account::new(0, 0, &system_program::id())),
+            mollusk_svm::program::keyed_account_for_system_program(),
+        ],
+    }
+}
+
+/// Phase 2 `RunAsGrant` on `fixtures/ai-agent-payment-vault.hex` (branchless 24h cap + vault CPI).
+fn run_as_grant_ai_agent_case(creator: Pubkey, template_id: u16) -> Case {
+    let payload = ai_agent_payload();
+    let (template, template_account, payload_hash) =
+        finalized_immutable_template(&creator, template_id, &payload);
+    let owner = key(template_id * 100 + 1);
+    let (delegate, delegate_account) = funded(template_id * 100 + 2);
+    let (recipient, recipient_account) = funded(template_id * 100 + 3);
+    let mut bound_params = Vec::with_capacity(56);
+    bound_params.extend_from_slice(&100_000u64.to_le_bytes());
+    bound_params.extend_from_slice(&500_000u64.to_le_bytes());
+    bound_params.extend_from_slice(&86_400i64.to_le_bytes());
+    bound_params.extend_from_slice(recipient.as_ref());
+    let bp_hash = solana_sha256_hasher::hash(&bound_params).to_bytes();
+
+    let (vault_pda, _, grant_pda, grant_account) = existing_grant_account(
+        &owner,
+        &template,
+        payload_hash,
+        0,
+        0,
+        0,
+        16,
+        delegate.to_bytes(),
+        bp_hash,
+        0,
+        0,
+        0,
+    );
+    let data = encode_run_as_grant(RunFlags::NONE, &bound_params, &50_000u64.to_le_bytes());
+    Case {
+        instruction: Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new_readonly(template, false),
+                AccountMeta::new(grant_pda, false),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new_readonly(delegate, true),
+                AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new(recipient, false),
+            ],
+            data,
+        },
+        accounts: vec![
+            (template, template_account),
+            (grant_pda, grant_account),
+            (vault_pda, Account::new(1_000_000_000, 0, &system_program::id())),
+            (delegate, delegate_account),
+            mollusk_svm::program::keyed_account_for_system_program(),
+            (recipient, recipient_account),
+        ],
+    }
+}
+
+/// Phase 2 `RunAsGrant` exercising `OP_DUTCH_BOUNTY` linear interpolation at midpoint slot `1050`.
+fn run_as_grant_dutch_bounty_case(creator: Pubkey, template_id: u16) -> Case {
+    let mut b = ProgramBuilder::new();
+    let min = b.read_bound_param_scalar(READ_U64, 0);
+    let max = b.read_bound_param_scalar(READ_U64, 8);
+    let dur = b.read_bound_param_scalar(READ_U64, 16);
+    let bounty = b.dutch_bounty(min, max, dur, None);
+    let expected = b.const_u64(30_000);
+    let ok = b.cmp64(CMP_EQ, bounty, expected);
+    b.require(ok);
+    let payload = b.build().expect("builds");
+
+    let (template, template_account, payload_hash) =
+        finalized_immutable_template(&creator, template_id, &payload);
+    let owner = key(template_id * 100 + 1);
+    let (delegate, delegate_account) = funded(template_id * 100 + 2);
+    let mut bound_params = Vec::with_capacity(24);
+    bound_params.extend_from_slice(&10_000u64.to_le_bytes());
+    bound_params.extend_from_slice(&50_000u64.to_le_bytes());
+    bound_params.extend_from_slice(&100u64.to_le_bytes());
+    let bp_hash = solana_sha256_hasher::hash(&bound_params).to_bytes();
+
+    let (vault_pda, _, grant_pda, grant_account) = existing_grant_account(
+        &owner,
+        &template,
+        payload_hash,
+        0,
+        0,
+        0,
+        0,
+        delegate.to_bytes(),
+        bp_hash,
+        0,
+        0,
+        1_000, // midpoint at clock.slot = 1_050 -> 30_000
+    );
+    let data = encode_run_as_grant(RunFlags::NONE, &bound_params, &[]);
+    Case {
+        instruction: Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new_readonly(template, false),
+                AccountMeta::new(grant_pda, false),
+                AccountMeta::new_readonly(vault_pda, false),
+                AccountMeta::new_readonly(delegate, true),
+            ],
+            data,
+        },
+        accounts: vec![
+            (template, template_account),
+            (grant_pda, grant_account),
+            (vault_pda, Account::new(1_000_000, 0, &system_program::id())),
+            (delegate, delegate_account),
+        ],
+    }
+}
+
+/// Phase 2 `VaultOwnerInvoke` owner escape hatch rescuing native SOL via `System::Transfer`.
+fn vault_owner_invoke_case(creator: Pubkey, template_id: u16) -> Case {
+    let (template, _) = Pubkey::find_program_address(
+        &[TEMPLATE_SEED, creator.as_ref(), &template_id.to_le_bytes()],
+        &ID,
+    );
+    let (owner, owner_account) = funded(template_id * 100 + 1);
+    let (recipient, recipient_account) = funded(template_id * 100 + 2);
+    let (vault_pda, vault_bump) = find_vault_pda(&owner, &template, 0);
+    let mut cpi_data = vec![2u8, 0, 0, 0];
+    cpi_data.extend_from_slice(&1_000u64.to_le_bytes());
+    let data = encode_vault_owner_invoke(&template.to_bytes(), 0, vault_bump, None, &cpi_data);
+    Case {
+        instruction: Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new_readonly(owner, true),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new(recipient, false),
+            ],
+            data,
+        },
+        accounts: vec![
+            (owner, owner_account),
+            (vault_pda, Account::new(1_000_000_000, 0, &system_program::id())),
+            mollusk_svm::program::keyed_account_for_system_program(),
+            (recipient, recipient_account),
+        ],
+    }
+}
+
+/// Phase 2 `RevokeGrant` marking a grant permanently revoked.
+fn revoke_grant_case(creator: Pubkey, template_id: u16) -> Case {
+    let payload = ai_agent_payload();
+    let (template, _, payload_hash) = finalized_immutable_template(&creator, template_id, &payload);
+    let (owner, owner_account) = funded(template_id * 100 + 1);
+    let delegate = key(template_id * 100 + 2);
+    let (_, _, grant_pda, grant_account) = existing_grant_account(
+        &owner,
+        &template,
+        payload_hash,
+        0,
+        0,
+        0,
+        16,
+        delegate.to_bytes(),
+        EMPTY_BOUND_PARAMS_HASH,
+        0,
+        0,
+        0,
+    );
+    Case {
+        instruction: Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new_readonly(owner, true),
+                AccountMeta::new(grant_pda, false),
+            ],
+            data: encode_revoke_grant(),
+        },
+        accounts: vec![(owner, owner_account), (grant_pda, grant_account)],
+    }
+}
+
+/// Phase 2 `CloseGrant` wiping a 216 B grant account and refunding rent to `owner`.
+fn close_grant_case(creator: Pubkey, template_id: u16) -> Case {
+    let payload = ai_agent_payload();
+    let (template, _, payload_hash) = finalized_immutable_template(&creator, template_id, &payload);
+    let (owner, owner_account) = funded(template_id * 100 + 1);
+    let delegate = key(template_id * 100 + 2);
+    let (_, _, grant_pda, grant_account) = existing_grant_account(
+        &owner,
+        &template,
+        payload_hash,
+        0,
+        0,
+        0,
+        16,
+        delegate.to_bytes(),
+        EMPTY_BOUND_PARAMS_HASH,
+        0,
+        0,
+        0,
+    );
+    Case {
+        instruction: Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new_readonly(owner, true),
+                AccountMeta::new(grant_pda, false),
+                AccountMeta::new(owner, false),
+            ],
+            data: encode_close_grant(),
+        },
+        accounts: vec![(owner, owner_account), (grant_pda, grant_account)],
+    }
 }

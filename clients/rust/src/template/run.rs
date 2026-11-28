@@ -12,6 +12,9 @@ use solana_program::{
     pubkey::Pubkey,
 };
 
+use crate::grant::{
+    decode_missing_vault_capabilities, run_as_grant_for_program, GrantError, RunAsGrantParams,
+};
 use crate::logs::failed_invocation;
 use crate::trailer::{
     encode_post_condition_specs, PostConditionBuilder, PostConditionSpec, TrailerError,
@@ -50,6 +53,12 @@ impl std::error::Error for RunError {}
 
 impl From<TrailerError> for RunError {
     fn from(err: TrailerError) -> Self {
+        RunError::new(err.to_string())
+    }
+}
+
+impl From<GrantError> for RunError {
+    fn from(err: GrantError) -> Self {
         RunError::new(err.to_string())
     }
 }
@@ -232,6 +241,29 @@ impl CompiledTemplate {
         self.run(Pubkey::default())
     }
 
+    /// Starts a `RunAsGrant` (`IX_RUN_AS_GRANT = 12`) builder binding runtime accounts, inputs,
+    /// authenticated `bound_params`, optional `rent_recipient` (for `AUTO_CLOSE_ON_EXHAUST`), and
+    /// optional Lighthouse v2 post-conditions by name.
+    pub fn run_as_grant(
+        &self,
+        template: Pubkey,
+        grant: Pubkey,
+        vault: Pubkey,
+        caller: Pubkey,
+    ) -> RunAsGrant<'_> {
+        RunAsGrant {
+            run: self.run(template),
+            grant,
+            vault,
+            caller,
+            public_delegate: false,
+            caller_writable: false,
+            vault_writable: None,
+            rent_recipient: None,
+            bound_params: Vec::new(),
+        }
+    }
+
     /// Starts a run only to encode its inputs with [`Run::encode_inputs`].
     pub fn run_inputs(&self) -> Run<'_> {
         self.run(Pubkey::default())
@@ -380,7 +412,11 @@ impl<'a> Run<'a> {
         Ok(bytes)
     }
 
-    fn collect_runtime_accounts(&self, max_runtime_accounts: usize) -> Result<Vec<AccountMeta>, RunError> {
+    fn collect_runtime_accounts(
+        &self,
+        max_runtime_accounts: usize,
+        default_vault: Option<Pubkey>,
+    ) -> Result<Vec<AccountMeta>, RunError> {
         let compiled = self.compiled;
         let definition = &compiled.template;
         let mut metas = Vec::new();
@@ -394,9 +430,29 @@ impl<'a> Run<'a> {
             }
         }
         for (name, declared) in &definition.accounts {
-            let binding = find_binding(&self.accounts, name)
-                .ok_or_else(|| RunError::new(format!("Missing account binding: {name}")))?;
-            metas.push(binding_to_meta(binding, declared, name)?);
+            let binding = match find_binding(&self.accounts, name) {
+                Some(binding) => {
+                    if declared.vault_signer {
+                        if let Some(expected_vault) = default_vault {
+                            if binding.address != expected_vault {
+                                return Err(RunError::new(format!(
+                                    "Vault signer account {name} does not match RunAsGrant vault address"
+                                )));
+                            }
+                        }
+                    }
+                    binding.clone()
+                }
+                None if declared.vault_signer && default_vault.is_some() => AccountBinding {
+                    name: name.clone(),
+                    address: default_vault.unwrap(),
+                    writable: None,
+                },
+                None => {
+                    return Err(RunError::new(format!("Missing account binding: {name}")));
+                }
+            };
+            metas.push(binding_to_meta(&binding, declared, name)?);
         }
 
         let (max_rows, min_rows, row_accounts) = match &definition.batch {
@@ -473,7 +529,7 @@ impl<'a> Run<'a> {
 
     /// Builds a `Run` (`IX_RUN = 6`) instruction (with trailer if post-conditions were attached).
     pub fn instruction(&self) -> Result<Instruction, RunError> {
-        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS - 1)?;
+        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS - 1, None)?;
         let inputs = self.encode_inputs()?;
         match self.encode_trailer(metas.len())? {
             Some(trailer) => Ok(crate::run_instruction_with_trailer_for_program(
@@ -505,7 +561,7 @@ impl<'a> Run<'a> {
         expected_payload_hash: [u8; 32],
         required_cap_flags: u32,
     ) -> Result<Instruction, RunError> {
-        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS - 1)?;
+        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS - 1, None)?;
         let inputs = self.encode_inputs()?;
         match self.encode_trailer(metas.len())? {
             Some(trailer) => Ok(crate::run_checked_instruction_with_trailer_for_program(
@@ -538,7 +594,7 @@ impl<'a> Run<'a> {
                 payload.len()
             )));
         }
-        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS)?;
+        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS, None)?;
         let inputs = self.encode_inputs()?;
         match self.encode_trailer(metas.len())? {
             Some(trailer) => Ok(crate::run_inline_instruction_with_trailer_for_program(
@@ -555,6 +611,156 @@ impl<'a> Run<'a> {
                 &self.program_id,
             )),
         }
+    }
+}
+
+/// Fluent `RunAsGrant` (`IX_RUN_AS_GRANT = 12`) builder started from
+/// [`CompiledTemplate::run_as_grant`].
+#[derive(Clone, Debug)]
+pub struct RunAsGrant<'a> {
+    run: Run<'a>,
+    grant: Pubkey,
+    vault: Pubkey,
+    caller: Pubkey,
+    public_delegate: bool,
+    caller_writable: bool,
+    vault_writable: Option<bool>,
+    rent_recipient: Option<Pubkey>,
+    bound_params: Vec<u8>,
+}
+
+impl<'a> RunAsGrant<'a> {
+    /// Runs under the deployment at `program_id` instead of [`crate::ID`].
+    pub fn program(mut self, program_id: Pubkey) -> Self {
+        self.run = self.run.program(program_id);
+        self
+    }
+
+    /// Marks the grant as `GRANT_FLAG_PUBLIC_DELEGATE` so prefix slot 3 (`caller`) need not sign.
+    pub fn public_delegate(mut self, public: bool) -> Self {
+        self.public_delegate = public;
+        self
+    }
+
+    /// Sets explicit writability on prefix slot 3 (`caller`).
+    pub fn caller_writable(mut self, writable: bool) -> Self {
+        self.caller_writable = writable;
+        self
+    }
+
+    /// Overrides prefix slot 2 (`vault`) writability; otherwise auto-inferred from runtime accounts.
+    pub fn vault_writable(mut self, writable: bool) -> Self {
+        self.vault_writable = Some(writable);
+        self
+    }
+
+    /// Supplies prefix slot 4 (`rent_recipient`, writable) required by `GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST`.
+    pub fn rent_recipient(mut self, recipient: Pubkey) -> Self {
+        self.rent_recipient = Some(recipient);
+        self
+    }
+
+    /// Supplies the authenticated `bound_params` bytes matching `grant.bound_params_hash`.
+    pub fn bound_params(mut self, bound_params: impl AsRef<[u8]>) -> Self {
+        self.bound_params = bound_params.as_ref().to_vec();
+        self
+    }
+
+    /// Sets input `name`.
+    pub fn input(mut self, name: impl Into<String>, value: impl Into<RunValue>) -> Self {
+        self.run = self.run.input(name, value);
+        self
+    }
+
+    /// Binds fixed account `name` to `address`.
+    pub fn account(mut self, name: impl Into<String>, address: Pubkey) -> Self {
+        self.run = self.run.account(name, address);
+        self
+    }
+
+    /// Binds a `dynamic_writable` fixed account `name` to `address` with runtime writability
+    /// `writable`.
+    pub fn account_writable(
+        mut self,
+        name: impl Into<String>,
+        address: Pubkey,
+        writable: bool,
+    ) -> Self {
+        self.run = self.run.account_writable(name, address, writable);
+        self
+    }
+
+    /// Adds a batch row.
+    pub fn row(mut self, row: Row) -> Self {
+        self.run = self.run.row(row);
+        self
+    }
+
+    /// Adds batch rows, in order.
+    pub fn rows(mut self, rows: impl IntoIterator<Item = Row>) -> Self {
+        self.run = self.run.rows(rows);
+        self
+    }
+
+    /// Sets the members of account group `name`.
+    pub fn group(
+        mut self,
+        name: impl Into<String>,
+        members: impl IntoIterator<Item = AccountMeta>,
+    ) -> Self {
+        self.run = self.run.group(name, members);
+        self
+    }
+
+    /// Appends a single caller-attached Lighthouse v2 post-condition.
+    pub fn post_condition(mut self, condition: PostConditionSpec) -> Self {
+        self.run = self.run.post_condition(condition);
+        self
+    }
+
+    /// Appends caller-attached Lighthouse v2 post-conditions in order.
+    pub fn post_conditions(
+        mut self,
+        conditions: impl IntoIterator<Item = PostConditionSpec>,
+    ) -> Self {
+        self.run = self.run.post_conditions(conditions);
+        self
+    }
+
+    /// Appends all post-conditions from a [`PostConditionBuilder`].
+    pub fn trailer(mut self, builder: PostConditionBuilder) -> Self {
+        self.run = self.run.trailer(builder);
+        self
+    }
+
+    /// Encodes only the run's input bytes.
+    pub fn encode_inputs(&self) -> Result<Vec<u8>, RunError> {
+        self.run.encode_inputs()
+    }
+
+    /// Builds the `RunAsGrant` (`IX_RUN_AS_GRANT = 12`) instruction.
+    pub fn instruction(&self) -> Result<Instruction, RunError> {
+        let prefix_count = if self.rent_recipient.is_some() { 5 } else { 4 };
+        let metas = self
+            .run
+            .collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS - prefix_count, Some(self.vault))?;
+        let input_bytes = self.run.encode_inputs()?;
+        let trailer_bytes = self.run.encode_trailer(metas.len())?;
+        let params = RunAsGrantParams {
+            template: self.run.template,
+            grant_pda: self.grant,
+            vault_pda: self.vault,
+            caller: self.caller,
+            public_delegate: self.public_delegate,
+            caller_writable: self.caller_writable,
+            vault_writable: self.vault_writable,
+            rent_recipient: self.rent_recipient,
+            runtime_accounts: metas,
+            bound_params: self.bound_params.clone(),
+            input_bytes,
+            trailer_bytes,
+        };
+        Ok(run_as_grant_for_program(&params, &self.run.program_id)?)
     }
 }
 
@@ -703,6 +909,8 @@ pub struct RunErrorExplanation {
     pub row: Option<usize>,
     /// Post-condition index (`0..16`), when a caller-attached post-condition failed or was invalid.
     pub post_condition: Option<usize>,
+    /// Human-readable missing capabilities when `error.name == "VaultPolicyNotEligible"` (`6138`).
+    pub missing_capabilities: Option<Vec<String>>,
     /// Set when the failure originated in a deeper nested Ballista invocation (`height >
     /// expected_height`), preventing misattribution to the outer template's source map.
     pub nested_height: Option<usize>,
@@ -745,13 +953,28 @@ fn is_non_pc_runtime_error(name: &str) -> bool {
             | "HashMismatch"
             | "CapabilityMismatch"
             | "AccountNotWritable"
+            | "InvalidGrantAccount"
+            | "InvalidGrantOwner"
+            | "InvalidGrantDelegate"
+            | "GrantRevoked"
+            | "GrantExpired"
+            | "GrantNotReady"
+            | "GrantExhausted"
+            | "GrantNotExpired"
+            | "InvalidRentRecipient"
+            | "BoundParamsHashMismatch"
+            | "TemplateNotVaultEligible"
+            | "InvalidVaultAccount"
+            | "SelfReentryForbidden"
+            | "GrantTemplateMismatch"
     )
 }
 
 /// Maps a failed run's custom error code back to `compiled`: the authoring step for VM word-PC
 /// failures, the account for `AccountConstraintFailed`, the fixed or row input for
-/// `InvalidRunInputs`, the CPI account total for `CpiAccountLimitExceeded`, or the post-condition
-/// index for trailer failures (`InvalidPostCondition` / `PostConditionFailed`).
+/// `InvalidRunInputs`, the CPI account total for `CpiAccountLimitExceeded`, the post-condition
+/// index for trailer failures (`InvalidPostCondition` / `PostConditionFailed`), or the decoded
+/// missing capabilities for `VaultPolicyNotEligible` (`6138`).
 ///
 /// Mirrors `clients/js/src/errors.ts:explainRunError`, including nested-run height filtering.
 pub fn explain_run_error<S: AsRef<str>>(
@@ -780,6 +1003,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                 input: None,
                 row: None,
                 post_condition: None,
+                missing_capabilities: None,
                 nested_height: Some(inv.height),
                 message: format!(
                     "{} in nested Ballista invocation at height {} (context {})",
@@ -790,6 +1014,30 @@ pub fn explain_run_error<S: AsRef<str>>(
     }
 
     if error.source == ErrorSource::Verifier {
+        if error.name == "VaultPolicyNotEligible" {
+            let missing = decode_missing_vault_capabilities(error.context);
+            let message = if missing.is_empty() {
+                format!("{} (verifier context 0)", error.name)
+            } else {
+                format!(
+                    "{}: missing {} (mask 0x{:04x})",
+                    error.name,
+                    missing.join(", "),
+                    error.context
+                )
+            };
+            return Some(RunErrorExplanation {
+                error,
+                step: None,
+                account: None,
+                input: None,
+                row: None,
+                post_condition: None,
+                missing_capabilities: Some(missing),
+                nested_height: None,
+                message,
+            });
+        }
         return Some(RunErrorExplanation {
             error,
             step: None,
@@ -797,6 +1045,7 @@ pub fn explain_run_error<S: AsRef<str>>(
             input: None,
             row: None,
             post_condition: None,
+            missing_capabilities: None,
             nested_height: None,
             message: format!("{} (verifier context {})", error.name, error.context),
         });
@@ -812,6 +1061,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                     input: None,
                     row: None,
                     post_condition: None,
+                    missing_capabilities: None,
                     nested_height: None,
                     message: format!(
                         "{}: malformed group prefix, trailing input bytes, or input overflow",
@@ -827,6 +1077,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                     input: Some(input.clone()),
                     row: None,
                     post_condition: None,
+                    missing_capabilities: None,
                     nested_height: None,
                     message: format!("{}: input {input} could not be decoded", error.name),
                 });
@@ -843,6 +1094,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                     input: Some(input.clone()),
                     row: Some(row),
                     post_condition: None,
+                    missing_capabilities: None,
                     nested_height: None,
                     message: format!(
                         "{}: row input {input} in row {row} could not be decoded",
@@ -857,6 +1109,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                 input: None,
                 row: None,
                 post_condition: None,
+                missing_capabilities: None,
                 nested_height: None,
                 message: format!("{}: unexpected trailing input bytes", error.name),
             })
@@ -868,6 +1121,7 @@ pub fn explain_run_error<S: AsRef<str>>(
             input: None,
             row: None,
             post_condition: None,
+            missing_capabilities: None,
             nested_height: None,
             message: format!(
                 "{}: {} runtime accounts or iterations were supplied",
@@ -887,6 +1141,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                 input: None,
                 row: None,
                 post_condition: None,
+                missing_capabilities: None,
                 nested_height: None,
                 message: format!(
                     "{}: account {where_str} does not satisfy its constraint",
@@ -901,6 +1156,7 @@ pub fn explain_run_error<S: AsRef<str>>(
             input: None,
             row: None,
             post_condition: None,
+            missing_capabilities: None,
             nested_height: None,
             message: format!(
                 "{}: CPI attempted to pass {} accounts (maximum is 64)",
@@ -916,6 +1172,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                     input: None,
                     row: None,
                     post_condition: None,
+                    missing_capabilities: None,
                     nested_height: None,
                     message: format!("{}: malformed post-condition trailer", error.name),
                 })
@@ -927,6 +1184,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                     input: None,
                     row: None,
                     post_condition: Some(context),
+                    missing_capabilities: None,
                     nested_height: None,
                     message: format!("{}: post-condition #{context} is invalid", error.name),
                 })
@@ -939,9 +1197,47 @@ pub fn explain_run_error<S: AsRef<str>>(
             input: None,
             row: None,
             post_condition: Some(context),
+            missing_capabilities: None,
             nested_height: None,
             message: format!("{}: post-condition #{context} failed", error.name),
         }),
+        "GrantRequired" => {
+            if error.context == 0 {
+                return Some(RunErrorExplanation {
+                    error,
+                    step: None,
+                    account: None,
+                    input: None,
+                    row: None,
+                    post_condition: None,
+                    missing_capabilities: None,
+                    nested_height: None,
+                    message: format!(
+                        "{}: vault or grant template requires RunAsGrant",
+                        error.name
+                    ),
+                });
+            }
+            let step = compiled.source(context).cloned();
+            let message = match &step {
+                Some(s) => match &s.label {
+                    Some(label) => format!("{} at {} ({label})", error.name, s.path),
+                    None => format!("{} at {}", error.name, s.path),
+                },
+                None => format!("{} at instruction {}", error.name, error.context),
+            };
+            Some(RunErrorExplanation {
+                error,
+                step,
+                account: None,
+                input: None,
+                row: None,
+                post_condition: None,
+                missing_capabilities: None,
+                nested_height: None,
+                message,
+            })
+        }
         _ => {
             if is_non_pc_runtime_error(error.name) {
                 return Some(RunErrorExplanation {
@@ -951,6 +1247,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                     input: None,
                     row: None,
                     post_condition: None,
+                    missing_capabilities: None,
                     nested_height: None,
                     message: error.name.to_string(),
                 });
@@ -970,6 +1267,7 @@ pub fn explain_run_error<S: AsRef<str>>(
                 input: None,
                 row: None,
                 post_condition: None,
+                missing_capabilities: None,
                 nested_height: None,
                 message,
             })

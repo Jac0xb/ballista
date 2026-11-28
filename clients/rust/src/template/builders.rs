@@ -135,10 +135,11 @@ pub mod step {
         }
     }
 
-    /// Invokes the program in account `program`.
+    /// Invokes the program in account `program` (`OP_INVOKE`).
     pub fn invoke(program: impl Into<AccountRef>) -> Invoke {
         Invoke {
             program: program.into(),
+            vault_signed: false,
             accounts: Vec::new(),
             data: Vec::new(),
             when: None,
@@ -146,6 +147,33 @@ pub mod step {
             program_address: None,
             label: None,
         }
+    }
+
+    /// Invokes the program in account `program` signed by the active `RunAsGrant` `PolicyVault`
+    /// PDA (`OP_INVOKE_VAULT_SIGNED`). Requires at least one CPI account passed via
+    /// `.vault_signer(...)`, `.writable_vault_signer(...)`, or `.dynamic_writable_vault_signer(...)`.
+    pub fn invoke_vault_signed(program: impl Into<AccountRef>) -> Invoke {
+        Invoke {
+            program: program.into(),
+            vault_signed: true,
+            accounts: Vec::new(),
+            data: Vec::new(),
+            when: None,
+            account_group: None,
+            program_address: None,
+            label: None,
+        }
+    }
+
+    /// Writes a scalar or pubkey expression to `grant.state` at byte `offset` (`0..128`)
+    /// (`OP_WRITE_GRANT_STATE`, `RunAsGrant` only).
+    pub fn write_grant_state(offset: u16, ty: ReadType, value: impl Into<Expr>) -> Step {
+        Step(StepNode::WriteGrantState {
+            offset: i64::from(offset),
+            ty,
+            value: value.into(),
+            label: None,
+        })
     }
 
     /// Logs the parts as a template-attributed 2-slice `OP_EMIT` (`[origin, payload]`). The first
@@ -283,6 +311,11 @@ pub mod account {
     /// An account that signs: `{ signer: true }`.
     pub fn signer() -> Account {
         Account::new().signer()
+    }
+
+    /// A fixed `PolicyVault` PDA authority slot: `{ vaultSigner: true }`.
+    pub fn vault_signer() -> Account {
+        Account::new().vault_signer()
     }
 
     /// A writable account: `{ writable: true }`.

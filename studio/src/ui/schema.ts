@@ -17,6 +17,7 @@ const expanded = new Set<string>();
 function accountFlags(a: StudioAccount): string[] {
   const f: string[] = [];
   if (a.signer) f.push('signer');
+  if (a.vaultSigner) f.push('vault-signer');
   if (a.writable) f.push('writable');
   if (a.dynamicWritable) f.push('dyn-writable');
   if (a.strictReadonly) f.push('read-only');
@@ -61,7 +62,7 @@ export function createSchemaPanel(ctx: AppContext): { el: HTMLElement; render: (
       h('button', { type: 'button', class: 'chev-btn', title: open ? 'Collapse' : 'Expand', 'aria-expanded': open ? 'true' : 'false', onClick: () => (open ? expanded.delete(a.id) : expanded.add(a.id), render()) }, icon(open ? 'chevronDown' : 'chevronRight', 14)),
       h('span', { class: 'slot-chip mono', title: a.kind === 'row' ? 'Row account slot (repeats per batch row)' : 'Fixed account slot' }, a.kind === 'row' ? `r${i}` : `a${i}`),
       textInput({ fkey: k('name'), value: a.name, className: 'name-input', placeholder: 'name', onInput: (v) => v.trim() && upd({ name: v.trim() }, 'name') }),
-      h('span', { class: 'flag-mini' }, ...flags.map((f) => h('span', { class: `fm fm-${f}`, title: f }, f === 'signer' ? 'S' : f === 'writable' ? 'W' : f === 'dyn-writable' ? 'D' : f === 'read-only' ? 'R' : 'X'))),
+      h('span', { class: 'flag-mini' }, ...flags.map((f) => h('span', { class: `fm fm-${f}`, title: f }, f === 'signer' ? 'S' : f === 'vault-signer' ? 'VS' : f === 'writable' ? 'W' : f === 'dyn-writable' ? 'D' : f === 'read-only' ? 'R' : 'X'))),
       h(
         'span',
         { class: 'srow-actions' },
@@ -79,6 +80,7 @@ export function createSchemaPanel(ctx: AppContext): { el: HTMLElement; render: (
             'div',
             { class: 'flag-row' },
             flagChip('signer', a.signer, (v) => upd({ signer: v }), { tone: 'amber', title: 'Must sign the transaction' }),
+            flagChip('vault signer', !!a.vaultSigner, (v) => upd({ vaultSigner: v }), { tone: 'emerald', title: 'PolicyVault PDA signed via OP_INVOKE_VAULT_SIGNED (fixed account only)' }),
             flagChip('writable', a.writable, (v) => upd({ writable: v }), { tone: 'rose', title: 'Statically writable' }),
             flagChip('dyn-writable', a.dynamicWritable, (v) => upd({ dynamicWritable: v }), { tone: 'violet', title: 'Caller decides writability at run time' }),
             flagChip('strict read-only', a.strictReadonly, (v) => upd({ strictReadonly: v }), { tone: 'emerald', title: 'Must be passed read-only' }),

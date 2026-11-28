@@ -45,7 +45,7 @@ const budgeted = compileTemplate(
 );
 
 describe('error decoding', () => {
-  test('splits all 34 runtime (6000..=6033) and 38 verifier (6100..=6137) codes into kind and context', () => {
+  test('splits all 52 runtime (6000..=6051) and 39 verifier (6100..=6138) codes into kind and context', () => {
     expect(decodeBallistaError(6000)).toMatchObject({ name: 'InvalidInstructionData', source: 'runtime' });
     expect(decodeBallistaError(6001)).toMatchObject({ name: 'InvalidTemplateAccount', source: 'runtime' });
     expect(decodeBallistaError(6005)).toMatchObject({ name: 'TemplateImmutable', source: 'runtime' });
@@ -68,7 +68,13 @@ describe('error decoding', () => {
     expect(decodeBallistaError(((0xffff << 16) | 6031) >>> 0)).toMatchObject({ name: 'InvalidPostCondition', context: 0xffff });
     expect(decodeBallistaError((2 << 16) | 6032)).toMatchObject({ name: 'PostConditionFailed', context: 2 });
     expect(decodeBallistaError(6033)).toMatchObject({ name: 'AccountNotWritable', source: 'runtime' });
-    expect(decodeBallistaError(6034)).toBeUndefined();
+    expect(decodeBallistaError(6034)).toMatchObject({ name: 'InvalidGrantAccount', source: 'runtime' });
+    expect(decodeBallistaError(6045)).toMatchObject({ name: 'GrantRequired', source: 'runtime' });
+    expect(decodeBallistaError((6 << 16) | 6048)).toMatchObject({ name: 'BoundParamsOutOfRange', context: 6, source: 'runtime' });
+    expect(decodeBallistaError((7 << 16) | 6049)).toMatchObject({ name: 'GrantStateOutOfBounds', context: 7, source: 'runtime' });
+    expect(decodeBallistaError((9 << 16) | 6050)).toMatchObject({ name: 'InvalidDutchBounty', context: 9, source: 'runtime' });
+    expect(decodeBallistaError(6051)).toMatchObject({ name: 'GrantTemplateMismatch', source: 'runtime' });
+    expect(decodeBallistaError(6052)).toBeUndefined();
     expect(decodeBallistaError(6099)).toBeUndefined();
 
     expect(decodeBallistaError((3 << 16) | 6115)).toMatchObject({ name: 'InvalidCpi', context: 3, source: 'verifier' });
@@ -80,7 +86,12 @@ describe('error decoding', () => {
     expect(decodeBallistaError((5 << 16) | 6135)).toMatchObject({ name: 'InvalidOutput', context: 5, source: 'verifier' });
     expect(decodeBallistaError(6136)).toMatchObject({ name: 'InvalidIntrospection', source: 'verifier' });
     expect(decodeBallistaError(6137)).toMatchObject({ name: 'InvalidAccountGroup', source: 'verifier' });
-    expect(decodeBallistaError(6138)).toBeUndefined();
+    expect(decodeBallistaError((0x0810 << 16) | 6138)).toMatchObject({
+      name: 'VaultPolicyNotEligible',
+      context: 0x0810,
+      source: 'verifier',
+    });
+    expect(decodeBallistaError(6139)).toBeUndefined();
     expect(decodeBallistaError(1)).toBeUndefined();
     expect(decodeBallistaError(-1)).toBeUndefined();
   });

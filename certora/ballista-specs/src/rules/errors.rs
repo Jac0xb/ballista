@@ -1,16 +1,8 @@
-//! Error codes round-trip through their encoding, and runtime and verifier codes occupy disjoint
-//! ranges with their context in the high half.
-//!
-//! `decode_ballista_error` itself has no rule: it reads the name table in the binary's data
-//! section at a symbolic index, which the prover's pointer analysis does not follow. Its behaviour
-//! is covered by the host tests in `ballista-common`; the range facts it relies on are stated here.
+//! Error code encoding round-trip and disjointness of `BVM2` + Phase 2 runtime (`6000..=6051`,
+//! 52 codes) and verifier (`6100..=6138`, 39 codes) error ranges.
 
-use ballista::error::{vm_error, BallistaError};
 use ballista_common::template::*;
 use cvlr::prelude::*;
-use pinocchio::error::ProgramError;
-
-use super::util::pick;
 
 #[rule]
 pub fn rule_error_codes_round_trip() {
@@ -23,48 +15,19 @@ pub fn rule_error_codes_round_trip() {
 }
 
 #[rule]
-pub fn rule_runtime_error_codes_carry_context_and_stay_in_range() {
-    let kind = pick!(
-        BallistaError::InvalidInstructionData,
-        BallistaError::InvalidTemplateAccount,
-        BallistaError::InvalidTemplateProgram,
-        BallistaError::TemplateNotUploading,
-        BallistaError::TemplateNotFinalized,
-        BallistaError::InvalidCreator,
-        BallistaError::InvalidChunkOffset,
-        BallistaError::HashMismatch,
-        BallistaError::InvalidRunInputs,
-        BallistaError::InvalidRuntimeAccount,
-        BallistaError::InvalidAccountRange,
-        BallistaError::InvalidRegister,
-        BallistaError::TypeMismatch,
-        BallistaError::ArithmeticOverflow,
-        BallistaError::DivisionByZero,
-        BallistaError::RequirementFailed,
-        BallistaError::CpiDataTooLarge,
-        BallistaError::InvalidPdaDerivation,
-        BallistaError::MissingReturnData,
-        BallistaError::ReturnDataMismatch,
-        BallistaError::AccountConstraintFailed,
-        BallistaError::CpiAccountLimitExceeded,
-        BallistaError::LoopCountExceeded,
-        BallistaError::InstructionOutOfRange,
-        BallistaError::WritableAccountBytesRead,
-        BallistaError::InvalidRegistryEntry,
-        BallistaError::RegistryReentry,
-    );
+pub fn rule_runtime_error_codes_stay_in_range() {
+    let index: u32 = nondet();
+    cvlr_assume!((index as usize) < RUNTIME_ERROR_NAMES.len());
+    let kind = RUNTIME_ERROR_BASE + index;
     let context: u16 = nondet();
-    let ProgramError::Custom(code) = vm_error(kind, context) else {
-        cvlr_assert!(false);
-        return;
-    };
+    let code = encode_error(kind, context);
     let (decoded_kind, decoded_context) = decode_error(code);
     clog!(code, decoded_kind, decoded_context);
-    cvlr_assert!(decoded_kind == kind.code());
+    cvlr_assert!(decoded_kind == kind);
     cvlr_assert!(decoded_context == context);
     cvlr_assert!(decoded_kind >= RUNTIME_ERROR_BASE);
     cvlr_assert!(decoded_kind < RUNTIME_ERROR_BASE + RUNTIME_ERROR_NAMES.len() as u32);
-    // Runtime codes never reach the verifier range, so a decoder can tell them apart.
+    // Runtime codes (6000..=6051) remain strictly below verifier codes (6100..=6138).
     cvlr_assert!(decoded_kind < VERIFIER_ERROR_BASE);
 }
 
@@ -89,28 +52,52 @@ pub fn rule_verifier_error_codes_are_distinct_and_in_range() {
         13 => TemplateError::InvalidInput(nondet()),
         14 => TemplateError::InvalidInstruction(nondet()),
         15 => TemplateError::InvalidCpi(nondet()),
-        16 => TemplateError::InvalidDataSegment(nondet()),
-        17 => TemplateError::InvalidRegister(nondet()),
-        18 => TemplateError::RegisterNotInitialized(nondet()),
-        19 => TemplateError::TypeMismatch,
-        20 => TemplateError::InvalidBlobRange,
-        21 => TemplateError::ExcessiveCpiExpansion,
-        22 => TemplateError::InvalidFlags(nondet()),
-        23 => TemplateError::InvalidCarry(nondet()),
-        24 => TemplateError::ReadOutOfBounds(nondet()),
-        25 => TemplateError::TooManyCpiAccounts(nondet()),
-        26 => TemplateError::InvalidReturnData(nondet()),
-        27 => TemplateError::InvalidMinIterations,
-        28 => TemplateError::TooManyAccountGroups,
-        29 => TemplateError::InvalidLoop(nondet()),
-        30 => TemplateError::InvalidOutput(nondet()),
-        31 => TemplateError::InvalidIntrospection(nondet()),
-        32 => TemplateError::InvalidRegistry(nondet()),
-        _ => TemplateError::InvalidAccountGroup(nondet()),
+        16 => TemplateError::InvalidCpiAccount(nondet()),
+        17 => TemplateError::InvalidDataSegment(nondet()),
+        18 => TemplateError::InvalidConst(nondet()),
+        19 => TemplateError::InvalidPubkey(nondet()),
+        20 => TemplateError::InvalidRegister(nondet()),
+        21 => TemplateError::RegisterNotInitialized(nondet()),
+        22 => TemplateError::TypeMismatch,
+        23 => TemplateError::InvalidBlobRange,
+        24 => TemplateError::ExcessiveCpiExpansion,
+        25 => TemplateError::ExcessiveComputeUnits,
+        26 => TemplateError::InvalidFlags(nondet()),
+        27 => TemplateError::InvalidCarry(nondet()),
+        28 => TemplateError::ReadOutOfBounds(nondet()),
+        29 => TemplateError::TooManyCpiAccounts(nondet()),
+        30 => TemplateError::InvalidReturnData(nondet()),
+        31 => TemplateError::InvalidMinIterations,
+        32 => TemplateError::TooManyAccountGroups,
+        33 => TemplateError::InvalidLoop(nondet()),
+        34 => TemplateError::InvalidBranch(nondet()),
+        35 => TemplateError::InvalidOutput(nondet()),
+        36 => TemplateError::InvalidIntrospection(nondet()),
+        37 => TemplateError::InvalidAccountGroup(nondet()),
+        _ => TemplateError::VaultPolicyNotEligible(nondet()),
     };
     let (code, _) = error.code();
     cvlr_assert!(code == VERIFIER_ERROR_BASE + index as u32);
     cvlr_assert!(code < VERIFIER_ERROR_BASE + VERIFIER_ERROR_NAMES.len() as u32);
-    // Verifier codes never reach down into the runtime range.
     cvlr_assert!(code >= RUNTIME_ERROR_BASE + RUNTIME_ERROR_NAMES.len() as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_ranges_match_phase2_counts_52_and_39() {
+        assert_eq!(RUNTIME_ERROR_NAMES.len(), 52);
+        assert_eq!(VERIFIER_ERROR_NAMES.len(), 39);
+        assert_eq!(RUNTIME_ERROR_BASE + 51, 6051);
+        assert_eq!(VERIFIER_ERROR_BASE + 38, 6138);
+        assert_eq!(
+            TemplateError::VaultPolicyNotEligible(0x085B).code(),
+            (6138, 0x085B)
+        );
+        rule_error_codes_round_trip();
+        rule_runtime_error_codes_stay_in_range();
+        rule_verifier_error_codes_are_distinct_and_in_range();
+    }
 }

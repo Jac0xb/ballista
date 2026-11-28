@@ -6,7 +6,7 @@ import type { AppContext } from './context.js';
 import { h } from './dom.js';
 import { icon, KIND_GLYPH } from './icons.js';
 
-const ORDER: NodeCategory[] = ['inputs', 'accounts', 'logic', 'control', 'security', 'cpi'];
+const ORDER: NodeCategory[] = ['inputs', 'accounts', 'logic', 'control', 'security', 'vault', 'cpi'];
 
 export function createPalette(ctx: AppContext): HTMLElement {
   let query = '';

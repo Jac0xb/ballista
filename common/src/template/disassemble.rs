@@ -256,6 +256,9 @@ fn fmt_account_flags(flags: u8) -> String {
     if (flags & ACCOUNT_SIGNER) != 0 {
         parts.push("S");
     }
+    if (flags & ACCOUNT_VAULT_SIGNER) != 0 {
+        parts.push("VS");
+    }
     if (flags & ACCOUNT_WRITABLE) != 0 {
         parts.push("W");
     }
@@ -623,6 +626,13 @@ fn format_instruction(program: &ProgramView<'_>, w0: u32, w1: u32, w2: u32) -> S
             META_IS_WRITABLE => format!("ACCOUNT_IS_WRITABLE w{f2}, {}", fmt_acct_ref(f3)),
             META_LOOP_INDEX => format!("LOOP_INDEX w{f2}"),
             META_GROUP_LEN => format!("GROUP_LEN w{f2}, g{f3}"),
+            META_GRANT_OWNER => format!("GRANT_OWNER k{f2}"),
+            META_GRANT_DELEGATE => format!("GRANT_DELEGATE k{f2}"),
+            META_GRANT_CALLER => format!("GRANT_CALLER k{f2}"),
+            META_GRANT_READY_SLOT => format!("GRANT_READY_SLOT w{f2}"),
+            META_GRANT_EXPIRY_TS => format!("GRANT_EXPIRY_TS w{f2}"),
+            META_GRANT_RUNS_USED => format!("GRANT_RUNS_USED w{f2}"),
+            META_GRANT_MAX_RUNS => format!("GRANT_MAX_RUNS w{f2}"),
             _ => format!("ACCOUNT_META_{f1} w{f2}, {}", fmt_acct_ref(f3)),
         },
         OP_READ_ACCOUNT => {
@@ -797,6 +807,60 @@ fn format_instruction(program: &ProgramView<'_>, w0: u32, w1: u32, w2: u32) -> S
         OP_SET_RETURN_DATA => {
             let start = u16::from_le_bytes([w1_0, w1_1]) as usize;
             format!("SET_RETURN_DATA segs[{start}..{}]", start + f2 as usize)
+        }
+        OP_INVOKE_VAULT_SIGNED => {
+            if f2 == NO_INDEX {
+                format!("INVOKE_VAULT_SIGNED cpi{f1}")
+            } else {
+                format!("INVOKE_VAULT_SIGNED cpi{f1}, when=w{f2}")
+            }
+        }
+        OP_READ_BOUND_PARAM => {
+            let kind = f1 & READ_KIND_MASK;
+            let dyn_off = (f1 & READ_FLAG_DYN_OFFSET) != 0;
+            let dyn_len = (f1 & READ_FLAG_DYN_LEN) != 0;
+            let off_s = if dyn_off {
+                format!("w{w1_0}")
+            } else {
+                format!("{}", u16::from_le_bytes([w1_0, w1_1]))
+            };
+            if kind == READ_BYTES {
+                let len_s = if dyn_len {
+                    format!("w{w1_2}")
+                } else {
+                    format!("{}", u16::from_le_bytes([w1_2, w1_3]))
+                };
+                format!("READ_BOUND_PARAM_BYTES b{f2}, off={off_s}, len={len_s}")
+            } else {
+                format!(
+                    "READ_BOUND_PARAM_{} {}, off={off_s}",
+                    fmt_read_kind_upper(kind),
+                    fmt_reg(read_kind_dst_bank(kind), f2)
+                )
+            }
+        }
+        OP_READ_GRANT_STATE => {
+            let off = u16::from_le_bytes([w1_0, w1_1]);
+            format!(
+                "READ_GRANT_STATE_{} {}, off={off}",
+                fmt_read_kind_upper(f1),
+                fmt_reg(read_kind_dst_bank(f1), f2)
+            )
+        }
+        OP_WRITE_GRANT_STATE => {
+            let off = u16::from_le_bytes([w1_0, w1_1]);
+            format!(
+                "WRITE_GRANT_STATE_{} off={off}, {}",
+                fmt_read_kind_upper(f1),
+                fmt_reg(read_kind_dst_bank(f1), f2)
+            )
+        }
+        OP_DUTCH_BOUNTY => {
+            if (f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) != 0 {
+                format!("DUTCH_BOUNTY w{f2}, min=w{f3}, max=w{w1_0}, dur=w{w1_1}, ready=w{w1_2}")
+            } else {
+                format!("DUTCH_BOUNTY w{f2}, min=w{f3}, max=w{w1_0}, dur=w{w1_1}, ready=grant")
+            }
         }
         _ => format!("UNKNOWN_{op}"),
     }

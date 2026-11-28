@@ -6,6 +6,7 @@
  */
 
 export type ThemeName = 'light' | 'dark';
+export type ViewMode = 'flow' | 'stack';
 
 function params(search: string | URLSearchParams | undefined): URLSearchParams {
   if (search instanceof URLSearchParams) return search;
@@ -22,6 +23,12 @@ export function templateFromQuery(search: string | URLSearchParams | undefined):
 export function themeFromQuery(search: string | URLSearchParams | undefined): ThemeName | undefined {
   const t = params(search).get('theme')?.trim().toLowerCase();
   return t === 'light' || t === 'dark' ? t : undefined;
+}
+
+/** The requested canvas view mode (`flow` or `stack`, case-insensitive). */
+export function viewFromQuery(search: string | URLSearchParams | undefined): ViewMode | undefined {
+  const v = params(search).get('view')?.trim().toLowerCase();
+  return v === 'flow' || v === 'stack' ? v : undefined;
 }
 
 /** Current page query string, or `''` outside a browser. */

@@ -281,6 +281,7 @@ export const KNOWN_INSTRUCTIONS: readonly KnownInstruction[] = [
   anchorIx(PUMP_FUN_PROGRAM_ADDRESS, 'sell', 'sell tokens into the bonding curve'),
   { program: TOKEN_PROGRAM_ADDRESS, name: 'transfer', data: Uint8Array.of(3), description: 'transfer tokens' },
   { program: TOKEN_PROGRAM_ADDRESS, name: 'approve', data: Uint8Array.of(4), description: 'approve a delegate' },
+  { program: TOKEN_PROGRAM_ADDRESS, name: 'revoke', data: Uint8Array.of(5), description: 'revoke a delegate' },
   { program: TOKEN_PROGRAM_ADDRESS, name: 'setAuthority', data: Uint8Array.of(6), description: 'change an authority' },
   { program: TOKEN_PROGRAM_ADDRESS, name: 'mintTo', data: Uint8Array.of(7), description: 'mint tokens' },
   { program: TOKEN_PROGRAM_ADDRESS, name: 'burn', data: Uint8Array.of(8), description: 'burn tokens' },
@@ -393,6 +394,18 @@ export const ACCOUNT_PRESETS: readonly AccountPreset[] = [
     title: 'Signer wallet (writable, pays SOL)',
     group: 'Wallets',
     make: () => ({ ...base(), signer: true, writable: true, preset: 'signerWritable', suggestedName: 'payer' }),
+  },
+  {
+    key: 'vaultSigner',
+    title: 'PolicyVault PDA signer (read-only)',
+    group: 'Wallets',
+    make: () => ({ ...base(), vaultSigner: true, strictReadonly: true, preset: 'vaultSigner', suggestedName: 'vault' }),
+  },
+  {
+    key: 'vaultSignerWritable',
+    title: 'PolicyVault PDA signer (writable, holds SOL)',
+    group: 'Wallets',
+    make: () => ({ ...base(), vaultSigner: true, writable: true, preset: 'vaultSignerWritable', suggestedName: 'vault' }),
   },
   {
     key: 'instructionsSysvar',

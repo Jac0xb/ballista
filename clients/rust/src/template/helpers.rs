@@ -45,6 +45,210 @@ pub fn token_transfer(
         .data(data::u64(amount))
 }
 
+/// A vault-signed System program transfer of `lamports` (`u64`) via `OP_INVOKE_VAULT_SIGNED`.
+/// `from` must declare `.vault_signer().writable()`.
+pub fn vault_system_transfer(
+    system_program: impl Into<AccountRef>,
+    from: impl Into<AccountRef>,
+    to: impl Into<AccountRef>,
+    lamports: impl Into<Expr>,
+) -> Invoke {
+    step::invoke_vault_signed(system_program)
+        .program_address(Pubkey::new_from_array(SYSTEM_PROGRAM))
+        .writable_vault_signer(from)
+        .writable(to)
+        .data(data::literal([2, 0, 0, 0]))
+        .data(data::u64(lamports))
+}
+
+/// A vault-signed SPL Token transfer of `amount` (`u64`) via `OP_INVOKE_VAULT_SIGNED`.
+/// `authority` must declare `.vault_signer()`.
+pub fn vault_token_transfer(
+    token_program: impl Into<AccountRef>,
+    source: impl Into<AccountRef>,
+    destination: impl Into<AccountRef>,
+    authority: impl Into<AccountRef>,
+    amount: impl Into<Expr>,
+) -> Invoke {
+    step::invoke_vault_signed(token_program)
+        .program_address(TOKEN_PROGRAM)
+        .writable(source)
+        .writable(destination)
+        .vault_signer(authority)
+        .data(data::literal([3]))
+        .data(data::u64(amount))
+}
+
+/// Rolling window duration accepted by [`GrantDailyLimit::window_seconds`]: a constant seconds
+/// count (`i64` / `u64` / `i32` / `u32`, converted to `expr::i64`) or any `i64` [`Expr`] (such as
+/// `expr::read_bound_param(16, ReadType::I64)`).
+#[derive(Clone, Debug)]
+pub struct WindowSeconds(pub(crate) Expr);
+
+impl From<i64> for WindowSeconds {
+    fn from(seconds: i64) -> Self {
+        Self(expr::i64(seconds))
+    }
+}
+
+impl From<i32> for WindowSeconds {
+    fn from(seconds: i32) -> Self {
+        Self(expr::i64(i64::from(seconds)))
+    }
+}
+
+impl From<u64> for WindowSeconds {
+    fn from(seconds: u64) -> Self {
+        match i64::try_from(seconds) {
+            Ok(v) => Self(expr::i64(v)),
+            Err(_) => Self(Expr::invalid(format!(
+                "windowSeconds {seconds} exceeds i64::MAX"
+            ))),
+        }
+    }
+}
+
+impl From<u32> for WindowSeconds {
+    fn from(seconds: u32) -> Self {
+        Self(expr::i64(i64::from(seconds)))
+    }
+}
+
+impl From<Expr> for WindowSeconds {
+    fn from(expr: Expr) -> Self {
+        Self(expr)
+    }
+}
+
+impl From<&Expr> for WindowSeconds {
+    fn from(expr: &Expr) -> Self {
+        Self(expr.clone())
+    }
+}
+
+/// Branchless rolling-window spend limit stored in 16 bytes of `grant.state`:
+/// `[window_start_ts: i64 (off..off+8), spent_in_window: u64 (off+8..off+16)]`.
+///
+/// Uses `OP_CLOCK(UNIX_TIMESTAMP)` + `OP_SELECT` + `OP_REQUIRE` + `OP_READ/WRITE_GRANT_STATE`
+/// with zero clock-tainted control flow (`CAP_NO_CLOCK_BRANCH` & `CAP_VAULT_ELIGIBLE` preserved).
+/// Converts directly into an iterator of [`Step`]s for `.steps(grant_daily_limit(...))`.
+#[derive(Clone, Debug)]
+pub struct GrantDailyLimit {
+    spend_amount: Expr,
+    daily_limit: Expr,
+    window_seconds: Expr,
+    state_offset: u16,
+    name: String,
+}
+
+/// Creates a branchless rolling-window spend limit helper over 16 bytes of `grant.state`
+/// (default `window_seconds = 86_400`, `state_offset = 0`, `name = "dailyLimit"`).
+pub fn grant_daily_limit(
+    spend_amount: impl Into<Expr>,
+    daily_limit: impl Into<Expr>,
+) -> GrantDailyLimit {
+    GrantDailyLimit {
+        spend_amount: spend_amount.into(),
+        daily_limit: daily_limit.into(),
+        window_seconds: expr::i64(86_400),
+        state_offset: 0,
+        name: "dailyLimit".into(),
+    }
+}
+
+impl GrantDailyLimit {
+    /// Overrides the rolling window duration in seconds (default `86_400` = 24 hours).
+    pub fn window_seconds(mut self, window: impl Into<WindowSeconds>) -> Self {
+        self.window_seconds = window.into().0;
+        self
+    }
+
+    /// Overrides the byte offset in `grant.state` for the 16-byte `(windowStart: i64, spent: u64)`
+    /// record (default `0`, must leave 16 bytes within `128`).
+    pub fn state_offset(mut self, offset: u16) -> Self {
+        self.state_offset = offset;
+        self
+    }
+
+    /// Overrides the variable and step-label prefix (default `"dailyLimit"`).
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Expands the helper into the exact 9 steps emitted by TypeScript `grantDailyLimit`.
+    pub fn steps(&self) -> Vec<Step> {
+        let offset = usize::from(self.state_offset);
+        if offset + 16 > ballista_common::template::MAX_GRANT_STATE_LEN {
+            return vec![Step(StepNode::Invalid(format!(
+                "grantDailyLimit stateOffset {offset} must leave 16 bytes within {}",
+                ballista_common::template::MAX_GRANT_STATE_LEN
+            )))];
+        }
+        let prefix = &self.name;
+        let now_var = format!("{prefix}Now");
+        let start_var = format!("{prefix}WindowStart");
+        let spent_var = format!("{prefix}Spent");
+        let new_window_var = format!("{prefix}IsNewWindow");
+        let next_spent_var = format!("{prefix}NextSpent");
+        let next_window_var = format!("{prefix}NextWindow");
+
+        vec![
+            step::let_(&now_var, expr::clock_unix_timestamp()).label(format!("{prefix}ReadClock")),
+            step::let_(
+                &start_var,
+                expr::read_grant_state(self.state_offset, ReadType::I64),
+            )
+            .label(format!("{prefix}ReadWindowStart")),
+            step::let_(
+                &spent_var,
+                expr::read_grant_state(self.state_offset + 8, ReadType::U64),
+            )
+            .label(format!("{prefix}ReadSpent")),
+            step::let_(
+                &new_window_var,
+                (var(&now_var) - var(&start_var)).gte(self.window_seconds.clone()),
+            )
+            .label(format!("{prefix}CheckWindowRollover")),
+            step::let_(
+                &next_spent_var,
+                expr::select(var(&new_window_var), expr::u64(0), var(&spent_var))
+                    + self.spend_amount.clone(),
+            )
+            .label(format!("{prefix}ComputeNextSpent")),
+            step::let_(
+                &next_window_var,
+                expr::select(var(&new_window_var), var(&now_var), var(&start_var)),
+            )
+            .label(format!("{prefix}ComputeNextWindow")),
+            step::require(var(&next_spent_var).lte(self.daily_limit.clone()))
+                .label(format!("{prefix}WithinCap")),
+            step::write_grant_state(self.state_offset, ReadType::I64, var(&next_window_var))
+                .label(format!("{prefix}WriteWindowStart")),
+            step::write_grant_state(self.state_offset + 8, ReadType::U64, var(&next_spent_var))
+                .label(format!("{prefix}WriteSpent")),
+        ]
+    }
+}
+
+impl IntoIterator for GrantDailyLimit {
+    type Item = Step;
+    type IntoIter = std::vec::IntoIter<Step>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.steps().into_iter()
+    }
+}
+
+impl IntoIterator for &GrantDailyLimit {
+    type Item = Step;
+    type IntoIter = std::vec::IntoIter<Step>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.steps().into_iter()
+    }
+}
+
 /// The accounts an associated token account's creation names.
 #[derive(Clone, Debug)]
 pub struct AtaAccounts {
@@ -345,6 +549,11 @@ fn expr_kind_name(expr: &Expr) -> &'static str {
         Node::InstructionData { .. } => "instructionData",
         Node::InstructionDataBytes { .. } => "instructionDataBytes",
         Node::BytesLength(_) => "bytesLength",
+        Node::GrantMeta(_) => "grantMeta",
+        Node::ReadBoundParam { .. } => "readBoundParam",
+        Node::ReadBoundParamBytes { .. } => "readBoundParamBytes",
+        Node::ReadGrantState { .. } => "readGrantState",
+        Node::DutchBounty { .. } => "dutchBounty",
         Node::Invalid(_) => "invalid",
     }
 }

@@ -1,4 +1,5 @@
 import type { CompiledTemplate } from './compiler.js';
+import { hashBoundParams } from './grant.js';
 import { SYSTEM_PROGRAM_ADDRESS_BYTES } from './helpers.js';
 import type { AccountConstraint, InputDefinition } from './schema.js';
 import {
@@ -7,6 +8,14 @@ import {
   type PostCondition,
 } from './trailer.js';
 import {
+  CAP_FLAGS_MASK,
+  EMPTY_BOUND_PARAMS_HASH,
+  GRANT_CREATE_FLAGS_MASK,
+  GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+  GRANT_FLAG_PUBLIC_DELEGATE,
+  MAX_BOUND_PARAMS_BYTES,
+  MAX_CPI_DATA_LENGTH,
+  MAX_GRANT_STATE_LENGTH,
   MAX_INLINE_PAYLOAD_LENGTH,
   MAX_INPUT_BYTES,
   MAX_RUNTIME_ACCOUNTS,
@@ -17,6 +26,8 @@ import {
   TEMPLATE_ACCOUNT_VERSION,
   TEMPLATE_FLAG_IMMUTABLE,
   TEMPLATE_FLAGS_MASK,
+  VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS,
+  capabilityFlag,
   type CapabilityManifest,
 } from './wire.js';
 
@@ -33,6 +44,11 @@ export const INSTRUCTION_CLOSE_TEMPLATE = 5;
 export const INSTRUCTION_RUN = 6;
 export const INSTRUCTION_RUN_CHECKED = 7;
 export const INSTRUCTION_RUN_INLINE = 8;
+export const INSTRUCTION_CREATE_GRANT = 9;
+export const INSTRUCTION_REVOKE_GRANT = 10;
+export const INSTRUCTION_CLOSE_GRANT = 11;
+export const INSTRUCTION_RUN_AS_GRANT = 12;
+export const INSTRUCTION_VAULT_OWNER_INVOKE = 13;
 
 export interface UploadInstruction {
   kind: 'create' | 'begin' | 'write' | 'finalize';
@@ -603,6 +619,364 @@ export function buildRunInlineInstruction(input: {
   };
 }
 
+// ------------------------------------------------ Phase 2: PolicyVault & Grant Instructions (9..=13)
+
+export interface CreateGrantDataInput {
+  salt: number;
+  grantId: number;
+  /** Raw grant creation flags (`AUTO_CLOSE_ON_EXHAUST | PUBLIC_DELEGATE`). Merged with convenience booleans below. */
+  flags?: number;
+  autoCloseOnExhaust?: boolean;
+  publicDelegate?: boolean;
+  /** Inline `grant.state` byte length (`0..=128`). Defaults to `initialState?.length ?? 0`. */
+  stateLength?: number;
+  /** Optional initial state bytes (must be empty for zero-init, or exact `stateLength` bytes). */
+  initialState?: Uint8Array;
+  /** Max runs (`0` = unlimited; MUST be `> 0` if `autoCloseOnExhaust` is set). Default `0`. */
+  maxRuns?: number;
+  /** Unix timestamp expiry (`0` = no expiry; negative forbidden). Default `0n`. */
+  expiryTs?: bigint | number;
+  /** Earliest slot the grant can run (`0` = immediately ready). Default `0n`. */
+  readySlot?: bigint | number;
+  /** Delegate pubkey (`[0; 32]` iff `publicDelegate`). Defaults to 32 zero bytes when `publicDelegate` is true. */
+  delegate?: Uint8Array;
+  /** Raw bound params bytes (hashed with SHA-256). Mutually exclusive with `boundParamsHash`. */
+  boundParams?: Uint8Array;
+  /** Pre-computed 32-byte `SHA-256(bound_params)`. Defaults to `EMPTY_BOUND_PARAMS_HASH`. */
+  boundParamsHash?: Uint8Array;
+}
+
+const I64_MAX_VALUE = (1n << 63n) - 1n;
+const U64_MAX_VALUE = (1n << 64n) - 1n;
+
+function isZero32(bytes: Uint8Array): boolean {
+  return bytes.length === 32 && bytes.every((b) => b === 0);
+}
+
+/** Encodes `CreateGrant` (`disc = 9`): 1B disc + 90B header + optional `initialState`. */
+export function encodeCreateGrant(input: CreateGrantDataInput): Uint8Array {
+  validateU16(input.salt, 'Vault salt');
+  validateU16(input.grantId, 'Grant ID');
+  let flags = input.flags ?? 0;
+  if (input.autoCloseOnExhaust) flags |= GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST;
+  if (input.publicDelegate) flags |= GRANT_FLAG_PUBLIC_DELEGATE;
+  if (!Number.isInteger(flags) || (flags & ~GRANT_CREATE_FLAGS_MASK) !== 0) {
+    throw new RangeError(`Invalid CreateGrant flags: 0x${flags.toString(16)}`);
+  }
+  const autoClose = (flags & GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST) !== 0;
+  const publicDelegate = (flags & GRANT_FLAG_PUBLIC_DELEGATE) !== 0;
+
+  const initialState = input.initialState ?? new Uint8Array(0);
+  const stateLength = input.stateLength ?? initialState.length;
+  if (!Number.isInteger(stateLength) || stateLength < 0 || stateLength > MAX_GRANT_STATE_LENGTH) {
+    throw new RangeError(`Grant state length must be 0 to ${MAX_GRANT_STATE_LENGTH}`);
+  }
+  if (initialState.length !== 0 && initialState.length !== stateLength) {
+    throw new RangeError(
+      `Grant initialState length (${initialState.length}) must be 0 or equal stateLength (${stateLength})`,
+    );
+  }
+
+  const maxRuns = input.maxRuns ?? 0;
+  if (!Number.isInteger(maxRuns) || maxRuns < 0 || maxRuns > 0xffff_ffff) {
+    throw new RangeError('maxRuns must be a u32');
+  }
+  if (autoClose && maxRuns === 0) {
+    throw new TypeError('AUTO_CLOSE_ON_EXHAUST requires maxRuns > 0');
+  }
+
+  const expiryTs = BigInt(input.expiryTs ?? 0n);
+  if (expiryTs < 0n || expiryTs > I64_MAX_VALUE) {
+    throw new RangeError('expiryTs must be a non-negative i64');
+  }
+  const readySlot = BigInt(input.readySlot ?? 0n);
+  if (readySlot < 0n || readySlot > U64_MAX_VALUE) {
+    throw new RangeError('readySlot must be a u64');
+  }
+
+  const delegate = input.delegate ?? (publicDelegate ? new Uint8Array(32) : undefined);
+  if (!delegate) {
+    throw new TypeError('delegate address is required unless publicDelegate is true');
+  }
+  assertAddress(delegate, 'delegate');
+  if (publicDelegate !== isZero32(delegate)) {
+    throw new TypeError('delegate must be all zeroes if and only if PUBLIC_DELEGATE is set');
+  }
+
+  if (input.boundParams !== undefined && input.boundParamsHash !== undefined) {
+    throw new TypeError('Specify either boundParams or boundParamsHash, not both');
+  }
+  const boundParamsHash =
+    input.boundParamsHash !== undefined
+      ? input.boundParamsHash
+      : input.boundParams !== undefined
+        ? hashBoundParams(input.boundParams)
+        : EMPTY_BOUND_PARAMS_HASH;
+  assertAddress(boundParamsHash, 'boundParamsHash');
+
+  const writer = new Writer();
+  writer.u8(INSTRUCTION_CREATE_GRANT);
+  writer.u16(input.salt);
+  writer.u16(input.grantId);
+  writer.u8(flags);
+  writer.u8(stateLength);
+  writer.u32(maxRuns);
+  writer.bigint(expiryTs, 8);
+  writer.bigint(readySlot, 8);
+  writer.raw(delegate);
+  writer.raw(boundParamsHash);
+  if (initialState.length > 0) writer.raw(initialState);
+  return writer.finish();
+}
+
+export function buildCreateGrantInstruction(
+  input: CreateGrantDataInput & {
+    programAddress: Uint8Array;
+    ownerAddress: Uint8Array;
+    /** Rent payer (`signer, writable`). Defaults to `ownerAddress` (single-wallet UX). */
+    payerAddress?: Uint8Array;
+    ownerWritable?: boolean;
+    templateAddress: Uint8Array;
+    grantAddress: Uint8Array;
+  },
+): InstructionDescriptor {
+  const payerAddress = input.payerAddress ?? input.ownerAddress;
+  assertAddress(input.programAddress, 'program address');
+  assertAddress(input.ownerAddress, 'owner address');
+  assertAddress(payerAddress, 'payer address');
+  assertAddress(input.templateAddress, 'template address');
+  assertAddress(input.grantAddress, 'grant address');
+  return {
+    programAddress: input.programAddress.slice(),
+    accounts: [
+      { address: input.ownerAddress.slice(), signer: true, writable: input.ownerWritable ?? false },
+      { address: payerAddress.slice(), signer: true, writable: true },
+      { address: input.templateAddress.slice(), signer: false, writable: false },
+      { address: input.grantAddress.slice(), signer: false, writable: true },
+      { address: SYSTEM_PROGRAM_ADDRESS_BYTES.slice(), signer: false, writable: false },
+    ],
+    data: encodeCreateGrant(input),
+  };
+}
+
+/** Encodes `RevokeGrant` (`disc = 10`, empty payload). */
+export function encodeRevokeGrant(): Uint8Array {
+  return Uint8Array.of(INSTRUCTION_REVOKE_GRANT);
+}
+
+export function buildRevokeGrantInstruction(input: {
+  programAddress: Uint8Array;
+  ownerAddress: Uint8Array;
+  grantAddress: Uint8Array;
+}): InstructionDescriptor {
+  assertAddress(input.programAddress, 'program address');
+  assertAddress(input.ownerAddress, 'owner address');
+  assertAddress(input.grantAddress, 'grant address');
+  return {
+    programAddress: input.programAddress.slice(),
+    accounts: [
+      { address: input.ownerAddress.slice(), signer: true, writable: false },
+      { address: input.grantAddress.slice(), signer: false, writable: true },
+    ],
+    data: encodeRevokeGrant(),
+  };
+}
+
+/** Encodes `CloseGrant` (`disc = 11`, empty payload). */
+export function encodeCloseGrant(): Uint8Array {
+  return Uint8Array.of(INSTRUCTION_CLOSE_GRANT);
+}
+
+export function buildCloseGrantInstruction(input: {
+  programAddress: Uint8Array;
+  authorityAddress: Uint8Array;
+  grantAddress: Uint8Array;
+  rentRecipientAddress: Uint8Array;
+}): InstructionDescriptor {
+  assertAddress(input.programAddress, 'program address');
+  assertAddress(input.authorityAddress, 'authority address');
+  assertAddress(input.grantAddress, 'grant address');
+  assertAddress(input.rentRecipientAddress, 'rent recipient address');
+  return {
+    programAddress: input.programAddress.slice(),
+    accounts: [
+      { address: input.authorityAddress.slice(), signer: true, writable: false },
+      { address: input.grantAddress.slice(), signer: false, writable: true },
+      { address: input.rentRecipientAddress.slice(), signer: false, writable: true },
+    ],
+    data: encodeCloseGrant(),
+  };
+}
+
+/** Encodes `RunAsGrant` (`disc = 12`): `disc | run_flags:u8 | bound_params_len:u16 | bound_params | run_data`. */
+export function encodeRunAsGrant(
+  compiled: CompiledTemplate,
+  values: Readonly<Record<string, RunInputValue>>,
+  options: RunInputOptions & { boundParams?: Uint8Array } = {},
+): Uint8Array {
+  const boundParams = options.boundParams ?? new Uint8Array(0);
+  if (boundParams.length > MAX_BOUND_PARAMS_BYTES) {
+    throw new RangeError(`boundParams (${boundParams.length} B) exceed maximum ${MAX_BOUND_PARAMS_BYTES} bytes`);
+  }
+  const { runFlags, runData } = encodeRunPayloadAndTrailer(compiled, values, options);
+  const writer = new Writer();
+  writer.u8(INSTRUCTION_RUN_AS_GRANT);
+  writer.u8(runFlags);
+  writer.u16(boundParams.length);
+  if (boundParams.length > 0) writer.raw(boundParams);
+  writer.raw(runData);
+  return writer.finish();
+}
+
+export function buildRunAsGrantInstruction(input: {
+  compiled: CompiledTemplate;
+  programAddress: Uint8Array;
+  templateAddress: Uint8Array;
+  grantAddress: Uint8Array;
+  vaultAddress: Uint8Array;
+  callerAddress: Uint8Array;
+  /** Set `true` for `GRANT_FLAG_PUBLIC_DELEGATE` grants so `caller` need not sign (unless a runtime account requires it). */
+  publicDelegate?: boolean;
+  /** Optional explicit `caller` writability on prefix slot 3. Defaults to `false`. */
+  callerWritable?: boolean;
+  /** Optional explicit `vault_pda` writability on prefix slot 2 (auto-inferred from runtime accounts if omitted). */
+  vaultWritable?: boolean;
+  /**
+   * Required when the grant has `GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST` set (`accounts[4] = rent_recipient(w)`).
+   * Static across all runs of the grant.
+   */
+  rentRecipientAddress?: Uint8Array;
+  /** Raw bound params matching `grant.bound_params_hash`. Defaults to empty (`0 B`). */
+  boundParams?: Uint8Array;
+  inputs?: Readonly<Record<string, RunInputValue>>;
+  accounts: Readonly<Record<string, AccountBinding>>;
+  batchRows?: readonly Readonly<Record<string, AccountBinding>>[];
+  batchInputs?: readonly Readonly<Record<string, RunInputValue>>[];
+  accountGroups?: Readonly<Record<string, readonly AccountBinding[]>>;
+  postConditions?: readonly PostCondition[];
+}): InstructionDescriptor {
+  assertAddress(input.programAddress, 'program address');
+  assertAddress(input.templateAddress, 'template address');
+  assertAddress(input.grantAddress, 'grant address');
+  assertAddress(input.vaultAddress, 'vault address');
+  assertAddress(input.callerAddress, 'caller address');
+  if (input.rentRecipientAddress !== undefined) {
+    assertAddress(input.rentRecipientAddress, 'rent recipient address');
+  }
+  const prefixCount = input.rentRecipientAddress !== undefined ? 5 : 4;
+  const { runtimeAccounts, groupLengths, batchInputs } = collectRuntimeAccounts({
+    ...input,
+    maxRuntimeAccounts: MAX_RUNTIME_ACCOUNTS - prefixCount,
+  });
+  const vaultWritable =
+    input.vaultWritable ?? runtimeAccounts.some((acc) => equalBytes(acc.address, input.vaultAddress) && acc.writable);
+  const prefix: InstructionAccountDescriptor[] = [
+    { address: input.templateAddress.slice(), signer: false, writable: false },
+    { address: input.grantAddress.slice(), signer: false, writable: true },
+    { address: input.vaultAddress.slice(), signer: false, writable: vaultWritable },
+    {
+      address: input.callerAddress.slice(),
+      signer: !(input.publicDelegate ?? false),
+      writable: input.callerWritable ?? false,
+    },
+  ];
+  if (input.rentRecipientAddress !== undefined) {
+    prefix.push({ address: input.rentRecipientAddress.slice(), signer: false, writable: true });
+  }
+  return {
+    programAddress: input.programAddress.slice(),
+    accounts: [...prefix, ...runtimeAccounts],
+    data: encodeRunAsGrant(input.compiled, input.inputs ?? {}, {
+      boundParams: input.boundParams,
+      rows: batchInputs,
+      groupLengths,
+      postConditions: input.postConditions,
+      runtimeAccountCount: runtimeAccounts.length,
+    }),
+  };
+}
+
+export interface VaultOwnerInvokeDataInput {
+  policyTemplate: Uint8Array;
+  salt: number;
+  vaultBump: number;
+  /** Optional explicit CPI `writable` bitmask (`u64`); setting either mask enables `VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS`. */
+  writableMask?: bigint;
+  /** Optional explicit CPI `signer` bitmask (`u64`); setting either mask enables `VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS`. */
+  signerMask?: bigint;
+  /** Raw instruction data forwarded verbatim to `target_program` (`0..=4096 B`). */
+  cpiData: Uint8Array;
+}
+
+/** Encodes `VaultOwnerInvoke` (`disc = 13`): 1B disc + 36B header + optional 16B masks + `cpi_data`. */
+export function encodeVaultOwnerInvoke(input: VaultOwnerInvokeDataInput): Uint8Array {
+  assertAddress(input.policyTemplate, 'policyTemplate');
+  validateU16(input.salt, 'Vault salt');
+  if (!Number.isInteger(input.vaultBump) || input.vaultBump < 0 || input.vaultBump > 0xff) {
+    throw new RangeError('vaultBump must be a u8');
+  }
+  if (input.cpiData.length > MAX_CPI_DATA_LENGTH) {
+    throw new RangeError(`VaultOwnerInvoke cpiData (${input.cpiData.length} B) exceeds ${MAX_CPI_DATA_LENGTH} bytes`);
+  }
+  const explicitMasks = input.writableMask !== undefined || input.signerMask !== undefined;
+  const flags = explicitMasks ? VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS : 0;
+  const writer = new Writer();
+  writer.u8(INSTRUCTION_VAULT_OWNER_INVOKE);
+  writer.raw(input.policyTemplate);
+  writer.u16(input.salt);
+  writer.u8(input.vaultBump);
+  writer.u8(flags);
+  if (explicitMasks) {
+    const writableMask = input.writableMask ?? 0n;
+    const signerMask = input.signerMask ?? 0n;
+    if (writableMask < 0n || writableMask > U64_MAX_VALUE) throw new RangeError('writableMask must be a u64');
+    if (signerMask < 0n || signerMask > U64_MAX_VALUE) throw new RangeError('signerMask must be a u64');
+    writer.bigint(writableMask, 8);
+    writer.bigint(signerMask, 8);
+  }
+  writer.raw(input.cpiData);
+  return writer.finish();
+}
+
+export function buildVaultOwnerInvokeInstruction(
+  input: VaultOwnerInvokeDataInput & {
+    programAddress: Uint8Array;
+    ownerAddress: Uint8Array;
+    ownerWritable?: boolean;
+    vaultAddress: Uint8Array;
+    vaultWritable?: boolean;
+    targetProgramAddress: Uint8Array;
+    cpiAccounts: readonly InstructionAccountDescriptor[];
+  },
+): InstructionDescriptor {
+  assertAddress(input.programAddress, 'program address');
+  assertAddress(input.ownerAddress, 'owner address');
+  assertAddress(input.vaultAddress, 'vault address');
+  assertAddress(input.targetProgramAddress, 'target program address');
+  if (input.cpiAccounts.length > MAX_RUNTIME_ACCOUNTS - 3) {
+    throw new RangeError(`VaultOwnerInvoke accepts at most ${MAX_RUNTIME_ACCOUNTS - 3} CPI accounts`);
+  }
+  for (const [index, acc] of input.cpiAccounts.entries()) {
+    assertAddress(acc.address, `cpiAccounts[${index}]`);
+  }
+  const vaultWritable =
+    input.vaultWritable ?? input.cpiAccounts.some((acc) => equalBytes(acc.address, input.vaultAddress) && acc.writable);
+  return {
+    programAddress: input.programAddress.slice(),
+    accounts: [
+      { address: input.ownerAddress.slice(), signer: true, writable: input.ownerWritable ?? false },
+      { address: input.vaultAddress.slice(), signer: false, writable: vaultWritable },
+      { address: input.targetProgramAddress.slice(), signer: false, writable: false },
+      ...input.cpiAccounts.map((acc) => ({
+        address: acc.address.slice(),
+        signer: acc.signer,
+        writable: acc.writable,
+      })),
+    ],
+    data: encodeVaultOwnerInvoke(input),
+  };
+}
+
 /** Decodes a 128-byte `TemplateAccountHeader` v3 (80B base header + 48B `CapabilityManifest`) and payload. */
 export function decodeTemplateAccount(data: Uint8Array): DecodedTemplateAccount {
   if (data.length < TEMPLATE_ACCOUNT_HEADER_LENGTH) throw new RangeError('Template account is truncated');
@@ -625,6 +999,11 @@ export function decodeTemplateAccount(data: Uint8Array): DecodedTemplateAccount 
 
   // 48-byte CapabilityManifest at bytes 80..128.
   const capFlags = reader.u32();
+  if ((capFlags & ~CAP_FLAGS_MASK) !== 0) throw new TypeError('Invalid capability manifest flags');
+  const immutable = (flags & TEMPLATE_FLAG_IMMUTABLE) !== 0;
+  if (state === TEMPLATE_STATE_FINALIZED && ((capFlags & capabilityFlag.immutable) !== 0) !== immutable) {
+    throw new TypeError('Template immutable flag does not match CapabilityManifest');
+  }
   const worstCaseVmCu = reader.u32();
   const maxExpandedCpis = reader.u8();
   const maxCpiAccounts = reader.u8();
@@ -720,8 +1099,12 @@ function encodeInput(writer: Writer, definition: InputDefinition, value: RunInpu
 }
 
 function validateTemplateId(templateId: number): void {
-  if (!Number.isInteger(templateId) || templateId < 0 || templateId > 0xffff) {
-    throw new RangeError('Template ID must be an unsigned 16-bit integer');
+  validateU16(templateId, 'Template ID');
+}
+
+function validateU16(value: number, label: string): void {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffff) {
+    throw new RangeError(`${label} must be an unsigned 16-bit integer`);
   }
 }
 

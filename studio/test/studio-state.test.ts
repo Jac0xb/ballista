@@ -1,15 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
-import { CAP_IMMUTABLE } from '../src/bvm2/constants.js';
-import { base64Encode, concatBytes, hexEncode } from '../src/bvm2/crypto.js';
+import { CAP_IMMUTABLE, CAP_VAULT_ELIGIBLE, EMPTY_BOUND_PARAMS_HASH, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE } from '../src/bvm2/constants.js';
+import { base64Encode, concatBytes, hexEncode, sha256, utf8Encode } from '../src/bvm2/crypto.js';
+import { encodeGrantAccount } from '../src/bvm2/wire.js';
 import { decodePastedTemplate } from '../src/decode.js';
 import { compileGraphToBvm2 } from '../src/graph/compiler.js';
-import { autoLayout, graphBounds, layoutHasNoOverlap } from '../src/graph/layout.js';
+import { autoLayout, computeStepNumbers, graphBounds, layoutHasNoOverlap } from '../src/graph/layout.js';
 import { emptyGraph } from '../src/graph/types.js';
 import { StudioEditor } from '../src/state/editor.js';
 import { explainTemplate } from '../src/nl/explain.js';
 import { libraryTemplate, TEMPLATE_LIBRARY } from '../src/templates/library.js';
-import { templateFromQuery, themeFromQuery } from '../src/ui/query.js';
+import { templateFromQuery, themeFromQuery, viewFromQuery } from '../src/ui/query.js';
 
 function buildSimple(editor: StudioEditor) {
   editor.addAccount({ name: 'payer', signer: true, strictReadonly: true });
@@ -202,8 +203,8 @@ describe('Paste & Decode', () => {
   it('decodes hex and base64 BVM2 bytecode', () => {
     const hex = decodePastedTemplate(hexEncode(merkle.bytes!));
     expect(hex).toMatchObject({ ok: true, encoding: 'hex', payloadKind: 'program' });
-    // Bare bytecode: identical manifest except CAP_IMMUTABLE, which only a header can prove.
-    expect(hex.manifest).toEqual({ ...merkle.manifest!, capFlags: (merkle.manifest!.capFlags & ~CAP_IMMUTABLE) >>> 0 });
+    // Bare bytecode: identical manifest except CAP_IMMUTABLE & CAP_VAULT_ELIGIBLE, which require CreateTemplate immutability.
+    expect(hex.manifest).toEqual({ ...merkle.manifest!, capFlags: (merkle.manifest!.capFlags & ~(CAP_IMMUTABLE | CAP_VAULT_ELIGIBLE)) >>> 0 });
     expect(hex.report!.mutability).toBe('unknown');
     expect(hex.disassembly).toContain('VERIFY_MERKLE(sorted)');
     expect(hex.report!.ok).toBe(true);
@@ -291,5 +292,67 @@ describe('deep-link query parameters', () => {
     expect(themeFromQuery('?theme=DARK')).toBe('dark');
     expect(themeFromQuery('?theme=sepia')).toBeUndefined();
     expect(themeFromQuery(new URLSearchParams('template=starter-top-up'))).toBeUndefined();
+  });
+
+  it('?view=flow|stack selects the editor view mode', () => {
+    expect(viewFromQuery('?view=flow')).toBe('flow');
+    expect(viewFromQuery('?view=STACK')).toBe('stack');
+    expect(viewFromQuery('?view=grid')).toBeUndefined();
+  });
+});
+
+describe('Phase 2 editor state, Stack View helpers & GrantAccount decode', () => {
+  it('enforces vaultSigner mutual exclusions with signer, executable, and row accounts', () => {
+    const editor = new StudioEditor(emptyGraph());
+    const id = editor.addAccount({ name: 'vault', signer: true });
+    editor.updateAccount(id, { vaultSigner: true });
+    expect(editor.graph.accounts.find((a) => a.id === id)).toMatchObject({ vaultSigner: true, signer: false, executable: false, kind: 'fixed' });
+    editor.updateAccount(id, { executable: true });
+    expect(editor.graph.accounts.find((a) => a.id === id)).toMatchObject({ vaultSigner: false, executable: true });
+  });
+
+  it('Stack View chain helpers insert, reorder, duplicate-in-chain and compute step numbers', () => {
+    const editor = new StudioEditor(emptyGraph());
+    const s1 = editor.insertNodeInChain('emit', 'entry', 'next')!;
+    const s2 = editor.insertNodeInChain('require', s1, 'next')!;
+    expect(computeStepNumbers(editor.graph).get(s1)).toBe('1');
+    expect(computeStepNumbers(editor.graph).get(s2)).toBe('2');
+    expect(editor.moveNodeInChain(s2, -1)).toBe(true);
+    expect(computeStepNumbers(editor.graph).get(s2)).toBe('1');
+    expect(computeStepNumbers(editor.graph).get(s1)).toBe('2');
+    const dup = editor.duplicateNodeInChain(s2)!;
+    expect(computeStepNumbers(editor.graph).get(dup)).toBe('2');
+    expect(computeStepNumbers(editor.graph).get(s1)).toBe('3');
+  });
+
+  it('decodes Phase 2 GrantAccount hex & base64 in Paste & Decode', () => {
+    const grantBytes = encodeGrantAccount(
+      {
+        owner: new Uint8Array(32).fill(1),
+        policyTemplate: new Uint8Array(32).fill(2),
+        templatePayloadHash: sha256(utf8Encode('policy')),
+        delegate: new Uint8Array(32),
+        boundParamsHash: EMPTY_BOUND_PARAMS_HASH,
+        salt: 0,
+        grantId: 1,
+        bump: 254,
+        vaultBump: 253,
+        flags: GRANT_FLAG_PUBLIC_DELEGATE | GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+        stateLen: 16,
+        runsUsed: 0,
+        maxRuns: 1,
+        expiryTs: 0n,
+        readySlot: 100n,
+      },
+      new Uint8Array(16),
+    );
+    const r = decodePastedTemplate(hexEncode(grantBytes));
+    expect(r.ok).toBe(true);
+    expect(r.payloadKind).toBe('grantAccount');
+    expect(r.grantAccount!.header).toMatchObject({ grantId: 1, maxRuns: 1, stateLen: 16 });
+    expect(r.grantAccount!.issues).toEqual([]);
+    const b64 = decodePastedTemplate(base64Encode(grantBytes));
+    expect(b64.ok).toBe(true);
+    expect(b64.payloadKind).toBe('grantAccount');
   });
 });

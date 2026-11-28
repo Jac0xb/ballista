@@ -4,9 +4,9 @@
 use std::collections::HashSet;
 
 use ballista_common::template::{
-    MAX_ACCOUNT_GROUPS, MAX_BATCH_STRIDE, MAX_CPI_ACCOUNTS, MAX_DISC_LEN, MAX_IF_DEPTH,
-    MAX_INPUTS, MAX_INPUT_VALUES, MAX_LOOPS, MAX_PDA_SEEDS, MAX_RETURN_DATA_LEN, MAX_ROW_INPUTS,
-    MAX_RUNTIME_ACCOUNTS, MAX_SHA256_SEGMENTS,
+    MAX_ACCOUNT_GROUPS, MAX_BATCH_STRIDE, MAX_BOUND_PARAMS_BYTES, MAX_CPI_ACCOUNTS, MAX_DISC_LEN,
+    MAX_GRANT_STATE_LEN, MAX_IF_DEPTH, MAX_INPUTS, MAX_INPUT_VALUES, MAX_LOOPS, MAX_PDA_SEEDS,
+    MAX_RETURN_DATA_LEN, MAX_ROW_INPUTS, MAX_RUNTIME_ACCOUNTS, MAX_SHA256_SEGMENTS,
 };
 
 use super::model::*;
@@ -261,6 +261,79 @@ fn expression(expr: &Expr) -> Result<(), CompileError> {
             check_offset(offset, "accountDataBytes")?;
             check_byte_length(length, "accountDataBytes", false)
         }
+        Node::GrantMeta(_) => Ok(()),
+        Node::ReadBoundParam { offset, ty } => match offset.as_ref() {
+            Offset::Static(off) => {
+                if *off < 0 || (*off as usize) + ty.width() > MAX_BOUND_PARAMS_BYTES {
+                    return fail(format!(
+                        "readBoundParam {} at offset {off} exceeds {MAX_BOUND_PARAMS_BYTES} bytes",
+                        ty.name()
+                    ));
+                }
+                Ok(())
+            }
+            Offset::Dynamic(expr) => expression(expr),
+        },
+        Node::ReadBoundParamBytes { offset, length } => {
+            let static_off = match offset.as_ref() {
+                Offset::Static(off) => {
+                    if *off < 0 || (*off as usize) > MAX_BOUND_PARAMS_BYTES {
+                        return fail(format!("readBoundParamBytes offset {off} out of range"));
+                    }
+                    Some(*off as usize)
+                }
+                Offset::Dynamic(expr) => {
+                    expression(expr)?;
+                    None
+                }
+            };
+            let static_len = match length.as_ref() {
+                Length::Static(len) => {
+                    if *len < 1 || (*len as usize) > MAX_BOUND_PARAMS_BYTES {
+                        return fail(format!(
+                            "readBoundParamBytes length {len} must be 1..={MAX_BOUND_PARAMS_BYTES}"
+                        ));
+                    }
+                    Some(*len as usize)
+                }
+                Length::Dynamic(expr) => {
+                    expression(expr)?;
+                    None
+                }
+            };
+            if let (Some(off), Some(len)) = (static_off, static_len) {
+                if off + len > MAX_BOUND_PARAMS_BYTES {
+                    return fail(format!(
+                        "readBoundParamBytes [{off}..{}] exceeds {MAX_BOUND_PARAMS_BYTES} bytes",
+                        off + len
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Node::ReadGrantState { offset, ty } => {
+            if *offset < 0 || (*offset as usize) + ty.width() > MAX_GRANT_STATE_LEN {
+                return fail(format!(
+                    "readGrantState {} at offset {offset} exceeds {MAX_GRANT_STATE_LEN} bytes",
+                    ty.name()
+                ));
+            }
+            Ok(())
+        }
+        Node::DutchBounty {
+            min,
+            max,
+            duration,
+            ready_slot,
+        } => {
+            expression(min)?;
+            expression(max)?;
+            expression(duration)?;
+            if let Some(ready) = ready_slot {
+                expression(ready)?;
+            }
+            Ok(())
+        }
         Node::Invalid(message) => fail(message.clone()),
     }
 }
@@ -421,11 +494,28 @@ fn validate_steps(
                         invoke.accounts.len()
                     ));
                 }
+                let mut vault_signer_count = 0usize;
                 for acc in &invoke.accounts {
                     account_ref(&acc.account)?;
                     if acc.writable && acc.dynamic_writable {
                         return fail("CPI account cannot set both writable and dynamicWritable");
                     }
+                    if acc.signer && acc.vault_signer {
+                        return fail("CPI account cannot set both signer and vaultSigner");
+                    }
+                    if acc.vault_signer && !invoke.vault_signed {
+                        return fail(
+                            "CPI vaultSigner account requires step.invokeVaultSigned, not step.invoke",
+                        );
+                    }
+                    if acc.vault_signer {
+                        vault_signer_count += 1;
+                    }
+                }
+                if invoke.vault_signed && vault_signer_count == 0 {
+                    return fail(
+                        "invokeVaultSigned requires at least one account with vaultSigner: true",
+                    );
                 }
                 parts(&invoke.data, "an invocation", 0)?;
                 if let Some(when) = &invoke.when {
@@ -437,6 +527,17 @@ fn validate_steps(
                         return fail(format!("Unknown account group: {group}"));
                     }
                 }
+            }
+            StepNode::WriteGrantState {
+                offset, ty, value, ..
+            } => {
+                if *offset < 0 || (*offset as usize) + ty.width() > MAX_GRANT_STATE_LEN {
+                    return fail(format!(
+                        "writeGrantState {} at offset {offset} exceeds {MAX_GRANT_STATE_LEN} bytes",
+                        ty.name()
+                    ));
+                }
+                expression(value)?;
             }
             StepNode::Emit { parts: list, .. } => parts(list, "emit", 1)?,
             StepNode::SetReturnData { parts: list, .. } => parts(list, "setReturnData", 1)?,
@@ -484,10 +585,23 @@ fn validate_steps(
     Ok(())
 }
 
-fn account(name: &str, account: &Account) -> Result<(), CompileError> {
+fn account(name: &str, account: &Account, is_row: bool) -> Result<(), CompileError> {
     identifier(name, "account")?;
     if let Some(misuse) = &account.misuse {
         return fail(format!("account {name}: {misuse}"));
+    }
+    if account.vault_signer {
+        if is_row {
+            return fail(format!(
+                "account {name}: vaultSigner is only allowed on fixed accounts, not batch row accounts"
+            ));
+        }
+        if account.signer {
+            return fail("Account cannot set both signer and vaultSigner");
+        }
+        if account.executable {
+            return fail("Account cannot set both executable and vaultSigner");
+        }
     }
     let mutability_modes = usize::from(account.writable)
         + usize::from(account.dynamic_writable)
@@ -529,7 +643,7 @@ pub(crate) fn template(template: &Template) -> Result<(), CompileError> {
         input_type(name, *ty)?;
     }
     for (name, constraint) in &template.accounts {
-        account(name, constraint)?;
+        account(name, constraint, false)?;
     }
 
     let mut row_inputs = 0;
@@ -559,7 +673,7 @@ pub(crate) fn template(template: &Template) -> Result<(), CompileError> {
         }
         let mut names = HashSet::new();
         for (name, constraint) in &batch.row {
-            account(name, constraint)?;
+            account(name, constraint, true)?;
             if !names.insert(name.as_str()) {
                 return fail(format!("row account {name} is declared twice"));
             }

@@ -23,14 +23,14 @@ function opcodeChip(kind: NodeKind): string {
 }
 
 /** Signature used to decide whether the node DOM must be rebuilt. */
-export function nodeSignature(n: StudioNode, graph: StudioGraph, ctx: SummaryCtx): { sig: string; summary: string } {
+export function nodeSignature(n: StudioNode, graph: StudioGraph, ctx: SummaryCtx, stepNum?: string): { sig: string; summary: string } {
   const summary = nodeSummary(n, graph, ctx);
-  return { sig: JSON.stringify([n.kind, n.label, n.comment ?? '', n.config, summary]), summary };
+  return { sig: JSON.stringify([n.kind, n.label, n.comment ?? '', n.config, summary, stepNum ?? '']), summary };
 }
 
-export function buildNode(el: HTMLElement, n: StudioNode, graph: StudioGraph, summary: string): BuiltNode {
+export function buildNode(el: HTMLElement, n: StudioNode, graph: StudioGraph, summary: string, stepNum?: string): BuiltNode {
   const size = estimateNodeSize(n);
-  el.className = `node cat-${n.category} kind-${n.kind}${VALUE_KINDS.has(n.kind) ? ' is-value' : ' is-stmt'}`;
+  el.className = `node cat-${n.category} kind-${n.kind}${VALUE_KINDS.has(n.kind) ? ' is-value' : ' is-stmt'}${stepNum ? ' is-step' : ''}`;
   el.style.width = `${size.width}px`;
   el.style.minHeight = `${size.height}px`;
   el.dataset.nodeId = n.id;
@@ -53,12 +53,20 @@ export function buildNode(el: HTMLElement, n: StudioNode, graph: StudioGraph, su
   const badges = h('span', { class: 'node-badges' });
   const label = h('span', { class: 'node-label', title: `${n.label}. Double-click to rename.` }, n.label);
   el.append(
-    h('div', { class: 'node-header' }, h('span', { class: 'node-glyph', 'aria-hidden': 'true' }, KIND_GLYPH[n.kind]), label, h('span', { class: 'node-op', title: blockDefinition(n.kind)?.opcode ?? 'Template entry point' }, opcodeChip(n.kind)), badges),
+    h(
+      'div',
+      { class: 'node-header' },
+      stepNum ? h('span', { class: 'step-num mono', title: `Execution step ${stepNum}` }, stepNum) : null,
+      h('span', { class: 'node-glyph', 'aria-hidden': 'true' }, KIND_GLYPH[n.kind]),
+      label,
+      h('span', { class: 'node-op', title: blockDefinition(n.kind)?.opcode ?? 'Template entry point' }, opcodeChip(n.kind)),
+      badges,
+    ),
   );
   const body = h('div', { class: 'node-body' });
   body.append(h('div', { class: ['node-summary', summaryIsUnset(summary) && 'unset'], title: summary }, summary));
   if (n.comment) body.append(h('div', { class: 'node-comment', title: n.comment }, n.comment));
-  if (n.kind === 'invokeCpi') {
+  if (n.kind === 'invokeCpi' || n.kind === 'invokeVaultSigned') {
     const accts = n.config.accounts ?? [];
     const list = h('div', { class: 'node-cpi-accounts' });
     for (const a of accts.slice(0, 6)) {
@@ -66,7 +74,9 @@ export function buildNode(el: HTMLElement, n: StudioNode, graph: StudioGraph, su
         h(
           'div',
           { class: 'cpi-acct' },
-          h('span', { class: ['cpi-flag', a.signer && 'on s'] }, 'S'),
+          a.vaultSigner
+            ? h('span', { class: 'cpi-flag on vs', title: 'PolicyVault PDA signer' }, 'VS')
+            : h('span', { class: ['cpi-flag', a.signer && 'on s'] }, 'S'),
           h('span', { class: ['cpi-flag', (a.writable || a.dynamicWritable) && 'on w'] }, a.dynamicWritable ? 'D' : 'W'),
           h('span', { class: 'cpi-name' }, accountDisplay(graph, a.account)),
         ),

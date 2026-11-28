@@ -15,15 +15,17 @@ use std::{fmt, str::FromStr};
 /// The `BEV2` run event's exact byte length: `BEV2` (4) + version (1) + origin (1) +
 /// iterations (1) + expanded (1) + executed (8) + origin_id (32) = 48 bytes.
 pub const RUN_EVENT_LEN: usize = ballista_common::template::RUN_EVENT_LEN;
-pub const RUN_EVENT_ORIGIN_STORED: u8 = 0;
-pub const RUN_EVENT_ORIGIN_INLINE: u8 = 1;
+pub use ballista_common::template::{
+    GRANT_EMIT_ORIGIN_LEN, RUN_EVENT_ORIGIN_GRANT, RUN_EVENT_ORIGIN_INLINE, RUN_EVENT_ORIGIN_STORED,
+};
 
-/// Whether a Ballista execution ran a stored template account (`Run` / `RunChecked`) or ephemeral
-/// inline bytecode (`RunInline`).
+/// Whether a Ballista execution ran a stored template account (`Run` / `RunChecked`), ephemeral
+/// inline bytecode (`RunInline`), or a PolicyVault grant (`RunAsGrant`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunOrigin {
     Stored,
     Inline,
+    Grant,
 }
 
 /// The 48-byte `BEV2` record a run of a template with `PROGRAM_FLAG_EMIT_EVENT` logs on success.
@@ -31,7 +33,7 @@ pub enum RunOrigin {
 pub struct RunEvent {
     /// Bytecode / event version (`2`).
     pub version: u8,
-    /// Whether the run executed a stored template account or inline bytecode.
+    /// Whether the run executed a stored template account, inline bytecode, or a PolicyVault grant.
     pub origin: RunOrigin,
     /// The batch rows the run was given (`0..=64`). A `repeat` loop's passes are not counted.
     pub iterations: u8,
@@ -40,19 +42,26 @@ pub struct RunEvent {
     /// One bit per invoke reached, in order from bit 0: set when it ran, clear when its `when`
     /// skipped it.
     pub executed: u64,
-    /// Raw 32-byte `origin_id` (`template.address()` when stored, all zeroes when inline).
+    /// Raw 32-byte `origin_id` (`template.address()` when stored, all zeroes when inline,
+    /// `grant_pda.address()` when grant).
     pub origin_id: [u8; 32],
-    /// The stored template account address, or `None` for `RunInline`.
+    /// The stored template account address, set when `origin == RunOrigin::Stored`.
     pub template_address: Option<Pubkey>,
+    /// The `GrantAccount` PDA address, set when `origin == RunOrigin::Grant`.
+    pub grant_address: Option<Pubkey>,
 }
 
 /// A template-attributed 2-slice `OP_EMIT` data log (`[origin, payload]`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EmitEvent<'a> {
-    /// Whether the emit came from a stored template or `RunInline`.
+    /// Whether the emit came from a stored template, `RunInline`, or `RunAsGrant`.
     pub origin: RunOrigin,
-    /// The stored template account address, or `None` for `RunInline`.
+    /// The stored template account address, set when `origin == RunOrigin::Stored` or
+    /// `origin == RunOrigin::Grant`.
     pub template_address: Option<Pubkey>,
+    /// The `GrantAccount` PDA address, set when `origin == RunOrigin::Grant` (64-byte slice 0 =
+    /// `template[32] || grant_pda[32]`).
+    pub grant_address: Option<Pubkey>,
     /// The emitted payload bytes (starting with the template's 4+ byte non-`BEV` literal tag).
     pub data: &'a [u8],
 }
@@ -72,12 +81,14 @@ pub fn decode_run_event(data: &[u8]) -> Option<RunEvent> {
     let origin = match data[5] {
         RUN_EVENT_ORIGIN_STORED => RunOrigin::Stored,
         RUN_EVENT_ORIGIN_INLINE => RunOrigin::Inline,
+        RUN_EVENT_ORIGIN_GRANT => RunOrigin::Grant,
         _ => return None,
     };
     let origin_id: [u8; 32] = data[16..RUN_EVENT_LEN].try_into().ok()?;
-    let template_address = match origin {
-        RunOrigin::Stored => Some(Pubkey::new_from_array(origin_id)),
-        RunOrigin::Inline => None,
+    let (template_address, grant_address) = match origin {
+        RunOrigin::Stored => (Some(Pubkey::new_from_array(origin_id)), None),
+        RunOrigin::Inline => (None, None),
+        RunOrigin::Grant => (None, Some(Pubkey::new_from_array(origin_id))),
     };
     Some(RunEvent {
         version: data[4],
@@ -87,12 +98,15 @@ pub fn decode_run_event(data: &[u8]) -> Option<RunEvent> {
         executed: u64::from_le_bytes(data[8..16].try_into().ok()?),
         origin_id,
         template_address,
+        grant_address,
     })
 }
 
 /// Decodes Ballista's template-attributed 2-slice `OP_EMIT` log line (`[origin, payload]`), where
-/// `origin` is the 32-byte template address for `Run`/`RunChecked` or ASCII `"INLINE"` (6 bytes)
-/// for `RunInline`.
+/// `origin` is:
+/// - 32 bytes (`template.address()`) for `Run` / `RunChecked`
+/// - 6 bytes (ASCII `"INLINE"`) for `RunInline`
+/// - 64 bytes (`template.address()[32] || grant_pda.address()[32]`) for `RunAsGrant`
 pub fn decode_emit_event(fields: &[Vec<u8>]) -> Option<EmitEvent<'_>> {
     let [origin_slice, payload] = fields else {
         return None;
@@ -102,6 +116,17 @@ pub fn decode_emit_event(fields: &[Vec<u8>]) -> Option<EmitEvent<'_>> {
         return Some(EmitEvent {
             origin: RunOrigin::Stored,
             template_address: Some(Pubkey::new_from_array(key)),
+            grant_address: None,
+            data: payload.as_slice(),
+        });
+    }
+    if origin_slice.len() == GRANT_EMIT_ORIGIN_LEN {
+        let tpl_key: [u8; 32] = origin_slice[0..32].try_into().ok()?;
+        let grant_key: [u8; 32] = origin_slice[32..64].try_into().ok()?;
+        return Some(EmitEvent {
+            origin: RunOrigin::Grant,
+            template_address: Some(Pubkey::new_from_array(tpl_key)),
+            grant_address: Some(Pubkey::new_from_array(grant_key)),
             data: payload.as_slice(),
         });
     }
@@ -109,6 +134,7 @@ pub fn decode_emit_event(fields: &[Vec<u8>]) -> Option<EmitEvent<'_>> {
         return Some(EmitEvent {
             origin: RunOrigin::Inline,
             template_address: None,
+            grant_address: None,
             data: payload.as_slice(),
         });
     }
@@ -416,6 +442,14 @@ mod tests {
         event
     }
 
+    fn grant_event_bytes(grant_pda: Pubkey) -> Vec<u8> {
+        let mut event = b"BEV2".to_vec();
+        event.extend_from_slice(&[2, RUN_EVENT_ORIGIN_GRANT, 0, 2]);
+        event.extend_from_slice(&0b11u64.to_le_bytes());
+        event.extend_from_slice(grant_pda.as_ref());
+        event
+    }
+
     #[test]
     fn base64_decodes_as_atob_does() {
         let cases: [(&str, &[u8]); 9] = [
@@ -452,6 +486,7 @@ mod tests {
                 executed: 0b101,
                 origin_id: [7; 32],
                 template_address: Some(template_address),
+                grant_address: None,
             })
         );
 
@@ -466,6 +501,24 @@ mod tests {
                 executed: 1,
                 origin_id: [0; 32],
                 template_address: None,
+                grant_address: None,
+            })
+        );
+
+        let grant_address = Pubkey::new_from_array([0x42; 32]);
+        let grant = grant_event_bytes(grant_address);
+        assert_eq!(grant.len(), 48);
+        assert_eq!(
+            decode_run_event(&grant),
+            Some(RunEvent {
+                version: 2,
+                origin: RunOrigin::Grant,
+                iterations: 0,
+                expanded: 2,
+                executed: 0b11,
+                origin_id: [0x42; 32],
+                template_address: None,
+                grant_address: Some(grant_address),
             })
         );
 
@@ -479,17 +532,28 @@ mod tests {
         bad_version[4] = 1;
         assert_eq!(decode_run_event(&bad_version), None, "version != 2 rejected");
         let mut bad_origin = stored.clone();
-        bad_origin[5] = 2;
-        assert_eq!(decode_run_event(&bad_origin), None, "origin != 0|1 rejected");
+        bad_origin[5] = 3;
+        assert_eq!(
+            decode_run_event(&bad_origin),
+            None,
+            "origin != 0|1|2 rejected"
+        );
         assert_eq!(decode_run_event(b"PAID"), None);
     }
 
     #[test]
     fn each_data_line_belongs_to_the_invocation_around_it_and_decodes_two_slice_emit() {
         let template_address = Pubkey::new_from_array([7; 32]);
+        let grant_address = Pubkey::new_from_array([0x42; 32]);
         let event_raw = stored_event_bytes(template_address);
         let event_b64 = encode_b64(&event_raw);
+        let grant_event_raw = grant_event_bytes(grant_address);
+        let grant_event_b64 = encode_b64(&grant_event_raw);
         let emit_origin_b64 = encode_b64(template_address.as_ref());
+        let mut grant_emit_origin = Vec::with_capacity(GRANT_EMIT_ORIGIN_LEN);
+        grant_emit_origin.extend_from_slice(template_address.as_ref());
+        grant_emit_origin.extend_from_slice(grant_address.as_ref());
+        let grant_emit_origin_b64 = encode_b64(&grant_emit_origin);
         let emit_payload = b"INNR\x07\0\0\0\0\0\0\0";
         let emit_payload_b64 = encode_b64(emit_payload);
         let inline_origin_b64 = encode_b64(&INLINE_EMIT_ORIGIN);
@@ -502,11 +566,13 @@ mod tests {
             format!("Program {JUPITER} success"),
             format!("Program data: {emit_origin_b64} {emit_payload_b64}"),
             format!("Program data: {inline_origin_b64} {emit_payload_b64}"),
+            format!("Program data: {grant_emit_origin_b64} {emit_payload_b64}"),
             "Program log: data: not a data line".to_owned(),
             format!("Program return: {BALLISTA} BwAAAAAAAAA="),
             format!("Program {BALLISTA} consumed 1466 of 1397452 compute units"),
             format!("Program {BALLISTA} success"),
             format!("Program data: {event_b64}"),
+            format!("Program data: {grant_event_b64}"),
             format!("Program {BALLISTA} success"),
         ];
         let lines = program_data(&logs).unwrap();
@@ -520,6 +586,8 @@ mod tests {
                 (key(JUPITER), 3, 2),
                 (key(BALLISTA), 2, 1),
                 (key(BALLISTA), 2, 1),
+                (key(BALLISTA), 2, 1),
+                (key(BALLISTA), 1, 0),
                 (key(BALLISTA), 1, 0),
             ]
         );
@@ -529,6 +597,7 @@ mod tests {
             .map(|line| line.ballista_output(&ballista))
             .collect();
         let run_event = decode_run_event(&event_raw).unwrap();
+        let grant_run_event = decode_run_event(&grant_event_raw).unwrap();
         assert_eq!(
             outputs,
             [
@@ -536,14 +605,23 @@ mod tests {
                 Some(BallistaOutput::Emit(EmitEvent {
                     origin: RunOrigin::Stored,
                     template_address: Some(template_address),
+                    grant_address: None,
                     data: emit_payload,
                 })),
                 Some(BallistaOutput::Emit(EmitEvent {
                     origin: RunOrigin::Inline,
                     template_address: None,
+                    grant_address: None,
+                    data: emit_payload,
+                })),
+                Some(BallistaOutput::Emit(EmitEvent {
+                    origin: RunOrigin::Grant,
+                    template_address: Some(template_address),
+                    grant_address: Some(grant_address),
                     data: emit_payload,
                 })),
                 Some(BallistaOutput::RunEvent(run_event)),
+                Some(BallistaOutput::RunEvent(grant_run_event)),
             ],
             "Jupiter's copy of the event is not Ballista's"
         );
@@ -609,6 +687,10 @@ mod tests {
     fn a_ballista_line_is_a_bev2_event_a_two_slice_emit_or_neither() {
         let ballista = key(BALLISTA);
         let tpl = Pubkey::new_from_array([9u8; 32]);
+        let grant = Pubkey::new_from_array([0x55u8; 32]);
+        let mut grant_origin = Vec::with_capacity(GRANT_EMIT_ORIGIN_LEN);
+        grant_origin.extend_from_slice(tpl.as_ref());
+        grant_origin.extend_from_slice(grant.as_ref());
         let line = |fields: &[&[u8]]| ProgramDataLine {
             program: ballista,
             height: 1,
@@ -620,6 +702,7 @@ mod tests {
             Some(BallistaOutput::Emit(EmitEvent {
                 origin: RunOrigin::Stored,
                 template_address: Some(tpl),
+                grant_address: None,
                 data: b"PAID",
             }))
         );
@@ -628,6 +711,16 @@ mod tests {
             Some(BallistaOutput::Emit(EmitEvent {
                 origin: RunOrigin::Inline,
                 template_address: None,
+                grant_address: None,
+                data: b"PAID",
+            }))
+        );
+        assert_eq!(
+            line(&[grant_origin.as_slice(), b"PAID"]).ballista_output(&ballista),
+            Some(BallistaOutput::Emit(EmitEvent {
+                origin: RunOrigin::Grant,
+                template_address: Some(tpl),
+                grant_address: Some(grant),
                 data: b"PAID",
             }))
         );

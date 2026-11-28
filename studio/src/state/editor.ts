@@ -229,8 +229,9 @@ export class StudioEditor {
     const c = node.config;
     const unset = (key: keyof NodeConfig) => explicit[key] === undefined && (c[key] === undefined || c[key] === '');
     const fixed = g.accounts.filter((a) => a.kind !== 'row');
-    const dataAccount = fixed.find((a) => !a.executable && !a.signer) ?? fixed.find((a) => !a.executable) ?? g.accounts[0];
+    const dataAccount = fixed.find((a) => !a.executable && !a.signer && !a.vaultSigner) ?? fixed.find((a) => !a.executable) ?? g.accounts[0];
     const signerAccount = g.accounts.find((a) => a.signer);
+    const vaultSignerAccount = g.accounts.find((a) => a.vaultSigner);
     const programAccount = g.accounts.find((a) => a.executable && a.address !== INSTRUCTIONS_SYSVAR_ID);
     const sysvar = g.accounts.find((a) => a.address === INSTRUCTIONS_SYSVAR_ID);
     switch (node.kind) {
@@ -242,14 +243,20 @@ export class StudioEditor {
         if (unset('account') && dataAccount) c.account = dataAccount.name;
         break;
       case 'accountMeta':
-        if (unset('account') && (dataAccount ?? signerAccount)) c.account = (dataAccount ?? signerAccount)!.name;
+        if (unset('account') && (dataAccount ?? signerAccount ?? vaultSignerAccount)) c.account = (dataAccount ?? signerAccount ?? vaultSignerAccount)!.name;
         break;
       case 'guardSignerGroup':
         if (unset('group') && g.accountGroups[0]) c.group = g.accountGroups[0].name;
-        if (unset('signer') && signerAccount) c.signer = signerAccount.name;
+        if (unset('signer') && (signerAccount ?? vaultSignerAccount)) c.signer = (signerAccount ?? vaultSignerAccount)!.name;
         break;
       case 'invokeCpi':
         if (unset('program') && programAccount) c.program = programAccount.name;
+        break;
+      case 'invokeVaultSigned':
+        if (unset('program') && programAccount) c.program = programAccount.name;
+        if (explicit.accounts === undefined && (!c.accounts || c.accounts.length === 0) && vaultSignerAccount) {
+          c.accounts = [{ account: vaultSignerAccount.name, signer: false, vaultSigner: true, writable: !!vaultSignerAccount.writable, dynamicWritable: false }];
+        }
         break;
       case 'derivePda':
         if (unset('program') && programAccount) c.program = programAccount.name;
@@ -347,6 +354,134 @@ export class StudioEditor {
     return copy.id;
   }
 
+  /** Duplicates a statement block and splices the duplicate immediately after it in the control chain. */
+  duplicateNodeInChain(id: string): string | undefined {
+    const n = this.node(id);
+    if (!n || n.kind === 'entry') return undefined;
+    const copy: StudioNode = { ...JSON.parse(JSON.stringify(n)), id: uid(n.kind), x: n.x, y: n.y + 40, label: `${n.label} copy` };
+    if (copy.kind === 'let') copy.config.name = uniqueName(copy.config.name ?? 'value', this.graphState.nodes.filter((m) => m.kind === 'let').map((m) => m.config.name ?? ''));
+    this.transact(`Duplicate ${n.label}`, (g) => {
+      g.nodes.push(copy);
+      for (const e of g.edges.filter((x) => x.toNode === id && x.kind === 'data')) g.edges.push({ ...e, id: uid('e'), toNode: copy.id });
+      const hasNext = !!findPort(n, 'next', 'out') && !!findPort(copy, 'next', 'out');
+      if (hasNext) {
+        const oldOut = g.edges.find((e) => e.fromNode === id && e.fromPort === 'next' && e.kind !== 'data');
+        g.edges = g.edges.filter((e) => !(e.fromNode === id && e.fromPort === 'next' && e.kind !== 'data'));
+        g.edges.push({ id: uid('e'), fromNode: id, fromPort: 'next', toNode: copy.id, toPort: CONTROL_IN, kind: 'control' });
+        if (oldOut) g.edges.push({ id: uid('e'), fromNode: copy.id, fromPort: 'next', toNode: oldOut.toNode, toPort: CONTROL_IN, kind: 'control' });
+      }
+      g.nodes = autoLayout(g).nodes;
+    });
+    this.select([copy.id]);
+    return copy.id;
+  }
+
+  /** Creates a block and splices it into the control chain right after `(parentId, parentPort)`. */
+  insertNodeInChain(kind: NodeKind, parentId: string, parentPort: string, config?: NodeConfig, label?: string): string | undefined {
+    const parent = this.node(parentId);
+    if (!parent) return undefined;
+    const outPort = findPort(parent, parentPort, 'out');
+    if (!outPort || outPort.kind !== 'control') return undefined;
+    const id = uid(kind);
+    const def = blockDefinition(kind);
+    const node: StudioNode = {
+      id,
+      kind,
+      label: label ?? defaultNodeLabel(kind),
+      x: parent.x,
+      y: parent.y + 80,
+      config: { ...(def?.defaults() ?? {}), ...(config ?? {}) },
+      category: nodeCategory(kind),
+    };
+    if (kind === 'let') node.config.name = uniqueName(node.config.name ?? 'value', this.graphState.nodes.filter((n) => n.kind === 'let').map((n) => n.config.name ?? ''));
+    this.applySmartDefaults(node, config ?? {});
+    const canChain = !!findPort(node, CONTROL_IN, 'in') && !!findPort(node, 'next', 'out');
+    const edgeKind: EdgeKind = outPort.edgeKind ?? 'control';
+    this.transact(`Insert ${node.label}`, (g) => {
+      g.nodes.push(node);
+      if (canChain) {
+        const existing = g.edges.find((e) => e.fromNode === parentId && e.fromPort === parentPort && e.kind !== 'data');
+        g.edges = g.edges.filter((e) => !(e.fromNode === parentId && e.fromPort === parentPort && e.kind !== 'data'));
+        g.edges.push({ id: uid('e'), fromNode: parentId, fromPort: parentPort, toNode: id, toPort: CONTROL_IN, kind: edgeKind });
+        if (existing) g.edges.push({ id: uid('e'), fromNode: id, fromPort: 'next', toNode: existing.toNode, toPort: CONTROL_IN, kind: 'control' });
+      }
+      g.nodes = autoLayout(g).nodes;
+    });
+    this.select([id]);
+    return id;
+  }
+
+  /** Moves a statement node up (-1) or down (+1) by one position within its linear control chain. */
+  moveNodeInChain(nodeId: string, delta: -1 | 1): boolean {
+    const n = this.node(nodeId);
+    if (!n || n.kind === 'entry') return false;
+    const edges = this.graphState.edges;
+    const inc = edges.find((e) => e.toNode === nodeId && e.kind !== 'data');
+    if (!inc) return false;
+    if (delta === -1) {
+      // Swap with predecessor only when inc is a straight 'next' edge from a non-entry statement.
+      const prev = this.node(inc.fromNode);
+      if (!prev || prev.kind === 'entry' || inc.fromPort !== 'next') return false;
+      const prevInc = edges.find((e) => e.toNode === prev.id && e.kind !== 'data');
+      if (!prevInc) return false;
+      return this.moveNodeToSlot(nodeId, prevInc.fromNode, prevInc.fromPort);
+    }
+    const out = edges.find((e) => e.fromNode === nodeId && e.fromPort === 'next' && e.kind !== 'data');
+    if (!out) return false;
+    return this.moveNodeToSlot(nodeId, out.toNode, 'next');
+  }
+
+  /** Splices `nodeId` out of its current chain and inserts it right after `(targetParentId, targetPort)`. */
+  moveNodeToSlot(nodeId: string, targetParentId: string, targetPort: string): boolean {
+    if (nodeId === targetParentId) return false;
+    const node = this.node(nodeId);
+    const targetParent = this.node(targetParentId);
+    if (!node || !targetParent || node.kind === 'entry') return false;
+    if (!findPort(node, CONTROL_IN, 'in') || !findPort(node, 'next', 'out')) return false;
+    const outPort = findPort(targetParent, targetPort, 'out');
+    if (!outPort || outPort.kind !== 'control') return false;
+    // Prevent moving a branch/loop container inside one of its own child bodies.
+    const isDescendant = (root: string, needle: string): boolean => {
+      const stack: string[] = [];
+      const seen = new Set<string>();
+      for (const e of this.graphState.edges) {
+        if (e.fromNode === root && e.kind !== 'data' && e.fromPort !== 'next') stack.push(e.toNode);
+      }
+      while (stack.length) {
+        const cur = stack.pop()!;
+        if (cur === needle) return true;
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        for (const e of this.graphState.edges) if (e.fromNode === cur && e.kind !== 'data') stack.push(e.toNode);
+      }
+      return false;
+    };
+    if (isDescendant(nodeId, targetParentId)) return false;
+    const currentInc = this.graphState.edges.find((e) => e.toNode === nodeId && e.kind !== 'data');
+    if (currentInc && currentInc.fromNode === targetParentId && currentInc.fromPort === targetPort) return false;
+
+    const targetEdgeKind: EdgeKind = outPort.edgeKind ?? 'control';
+    this.transact(`Move ${node.label}`, (g) => {
+      const oldInc = g.edges.find((e) => e.toNode === nodeId && e.kind !== 'data');
+      const oldOut = g.edges.find((e) => e.fromNode === nodeId && e.fromPort === 'next' && e.kind !== 'data');
+      // 1. Detach nodeId and heal its old gap.
+      g.edges = g.edges.filter((e) => !(e.kind !== 'data' && (e.toNode === nodeId || (e.fromNode === nodeId && e.fromPort === 'next'))));
+      if (oldInc && oldOut) {
+        g.edges.push({ id: uid('e'), fromNode: oldInc.fromNode, fromPort: oldInc.fromPort, toNode: oldOut.toNode, toPort: CONTROL_IN, kind: oldInc.kind });
+      }
+      // 2. Insert nodeId at (targetParentId, targetPort).
+      const prevAtTarget = g.edges.find((e) => e.fromNode === targetParentId && e.fromPort === targetPort && e.kind !== 'data');
+      g.edges = g.edges.filter((e) => !(e.fromNode === targetParentId && e.fromPort === targetPort && e.kind !== 'data'));
+      g.edges.push({ id: uid('e'), fromNode: targetParentId, fromPort: targetPort, toNode: nodeId, toPort: CONTROL_IN, kind: targetEdgeKind });
+      if (prevAtTarget && prevAtTarget.toNode !== nodeId) {
+        g.edges.push({ id: uid('e'), fromNode: nodeId, fromPort: 'next', toNode: prevAtTarget.toNode, toPort: CONTROL_IN, kind: 'control' });
+      }
+      g.nodes = autoLayout(g).nodes;
+    });
+    this.select([nodeId]);
+    return true;
+  }
+
   // --- edges ---
 
   /** Validates and creates an edge (replacing any edge occupying the same single-use port). */
@@ -434,6 +569,7 @@ export class StudioEditor {
       id: uid('acct'),
       kind: 'fixed',
       signer: false,
+      vaultSigner: false,
       writable: false,
       executable: false,
       dynamicWritable: false,
@@ -472,6 +608,15 @@ export class StudioEditor {
         if (patch.strictReadonly) {
           a.writable = false;
           a.dynamicWritable = false;
+        }
+        // Vault signer is mutually exclusive with external signer, executable, and row accounts.
+        if (patch.vaultSigner) {
+          a.signer = false;
+          a.executable = false;
+          a.kind = 'fixed';
+        }
+        if (patch.signer || patch.executable || patch.kind === 'row') {
+          a.vaultSigner = false;
         }
         if (rename) renameAccountRefs(g, rename.from, rename.to);
       },

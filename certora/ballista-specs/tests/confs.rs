@@ -1,24 +1,28 @@
-//! Every rule the specification defines sits in exactly one prover configuration, and every rule a
-//! configuration names is defined. A rule left out of every configuration never runs; a name that
-//! matches no rule makes the prover job fail before it analyzes anything.
+//! Configuration invariants for `certora/ballista-specs/*.conf`:
+//! 1. Every `pub fn rule_*` defined in `src/rules/*.rs` sits in **exact 1** `.conf` file, and
+//!    every rule named in a `.conf` file is defined in `src/rules/*.rs`.
+//! 2. Every `.conf` file enables `"-solanaAssertOnPanic true"`, enforces `"-solanaStackSize 4096"`,
+//!    and pins `"cargo_tools_version": "v1.54"`.
+//! 3. Report-only diagnostic probes sit strictly in confs marked `--report-only` in CI.
 //!
-//! Rules are found in the source: each `pub fn rule_*`, and each rule name a `u128_rules!`
-//! invocation generates. Run: `cargo test -p ballista-specs --features rt --test confs`
+//! Run: `cargo test -p ballista-specs --features rt --test confs`
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-/// Every `rule_*` identifier in `text` that starts at a word boundary.
 fn rule_names(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     let bytes = text.as_bytes();
     let mut index = 0;
     while let Some(found) = text[index..].find("rule_") {
         let start = index + found;
-        let boundary = start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let boundary =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
         let mut end = start;
-        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+        {
             end += 1;
         }
         if boundary {
@@ -29,7 +33,6 @@ fn rule_names(text: &str) -> Vec<String> {
     names
 }
 
-/// The rules the source defines.
 fn defined_rules() -> Vec<String> {
     let mut rules = Vec::new();
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rules");
@@ -42,14 +45,6 @@ fn defined_rules() -> Vec<String> {
                 }
             }
         }
-        // Rules a macro generates: every name inside a `u128_rules!(...)` invocation.
-        let mut rest = text.as_str();
-        while let Some(start) = rest.find("\nu128_rules!(") {
-            let invocation = &rest[start..];
-            let end = invocation.find(");").expect("invocation ends");
-            rules.extend(rule_names(&invocation[..end]));
-            rest = &invocation[end..];
-        }
     }
     rules.sort();
     rules
@@ -59,9 +54,12 @@ fn defined_rules() -> Vec<String> {
 fn every_rule_runs_in_exactly_one_configuration() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut placed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut conf_count = 0usize;
+
     for entry in fs::read_dir(directory).expect("crate directory") {
         let path = entry.expect("entry").path();
         if path.extension().is_some_and(|extension| extension == "conf") {
+            conf_count += 1;
             let text = fs::read_to_string(&path).expect("configuration");
             let rules = &text[text.find("\"rule\"").expect("a rule list")..];
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -70,8 +68,11 @@ fn every_rule_runs_in_exactly_one_configuration() {
             }
         }
     }
+
+    assert_eq!(conf_count, 4, "expected 4 BVM2 conf files");
     let defined = defined_rules();
-    assert!(defined.len() > 100, "found only {} rules", defined.len());
+    assert!(defined.len() >= 50, "expected >= 50 BVM2 + Phase 2 rules, found {}", defined.len());
+
     for rule in &defined {
         match placed.get(rule).map(Vec::as_slice) {
             Some([_]) => {}
@@ -80,21 +81,40 @@ fn every_rule_runs_in_exactly_one_configuration() {
         }
     }
     for rule in placed.keys() {
-        assert!(defined.contains(rule), "a configuration names {rule}, which no source defines");
+        assert!(
+            defined.contains(rule),
+            "a configuration names {rule}, which no source defines"
+        );
     }
 }
 
-/// Rules the prover is known to fail on its own model, not on the program (certora/README.md,
-/// "Prover results at cb2fb2d"). Each must sit only in a conf the workflow runs `--report-only`,
-/// so the gating jobs never wait on a verdict that cannot come.
-const PROVER_ARTIFACTS: [&str; 2] = [
-    // A copied word is never rebuilt from two four-byte stores: violated by design.
-    "rule_stack_word_copy_keeps_both_halves",
-    // Limb adds have no 64-bit wraparound in the model, so the overflow branch is unreachable.
-    "rule_u128_add_reaches_overflow",
-];
+#[test]
+fn every_conf_enables_assert_on_panic_4k_stack_and_v154() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for entry in fs::read_dir(directory).expect("crate directory") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_none_or(|extension| extension != "conf") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = fs::read_to_string(&path).expect("configuration");
+        assert!(
+            text.contains("\"-solanaAssertOnPanic true\""),
+            "{name} must enable -solanaAssertOnPanic true"
+        );
+        assert!(
+            text.contains("\"-solanaStackSize 4096\""),
+            "{name} must enforce -solanaStackSize 4096"
+        );
+        assert!(
+            text.contains("\"cargo_tools_version\": \"v1.54\""),
+            "{name} must pin cargo_tools_version v1.54"
+        );
+    }
+}
 
-/// The confs `.github/workflows/certora.yml` checks with `--report-only`, read from its matrix.
+const REPORT_ONLY_PROBES: [&str; 1] = ["rule_kernel_dutch_bounty_full_symbolic_divisor_divlu"];
+
 fn report_only_confs() -> Vec<String> {
     let workflow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/certora.yml");
     let text = fs::read_to_string(workflow).expect("certora workflow");
@@ -114,9 +134,12 @@ fn report_only_confs() -> Vec<String> {
 }
 
 #[test]
-fn known_prover_artifacts_only_report() {
+fn report_only_probes_never_gate() {
     let report_only = report_only_confs();
-    assert!(report_only.contains(&"run-blocked.conf".to_string()), "report-only confs: {report_only:?}");
+    assert!(
+        report_only.contains(&"run-blocked.conf".to_string()),
+        "report-only confs: {report_only:?}"
+    );
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
     for entry in fs::read_dir(directory).expect("crate directory") {
         let path = entry.expect("entry").path();
@@ -126,10 +149,18 @@ fn known_prover_artifacts_only_report() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let text = fs::read_to_string(&path).expect("configuration");
         let rules = rule_names(&text[text.find("\"rule\"").expect("a rule list")..]);
-        for artifact in PROVER_ARTIFACTS {
-            if rules.iter().any(|rule| rule == artifact) {
-                assert!(report_only.contains(&name), "{artifact} is in {name}, which gates");
+        for probe in REPORT_ONLY_PROBES {
+            if rules.iter().any(|rule| rule == probe) {
+                assert!(report_only.contains(&name), "{probe} is in {name}, which gates");
             }
         }
     }
+}
+
+#[test]
+fn verify_result_size_matches_cvlr_summary() {
+    assert_eq!(
+        core::mem::size_of::<Result<ballista_common::template::CapabilityManifest, ballista_common::template::TemplateError>>(),
+        56
+    );
 }

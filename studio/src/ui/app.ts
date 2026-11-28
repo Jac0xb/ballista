@@ -11,13 +11,15 @@ import { createInspector } from './inspector.js';
 import { createPalette } from './palette.js';
 import { createRightPanel } from './panels/right.js';
 import { closePopover, isPopoverOpen, openPopover } from './popover.js';
-import { currentSearch, themeFromQuery } from './query.js';
+import { currentSearch, themeFromQuery, viewFromQuery, type ViewMode } from './query.js';
 import { createSchemaPanel } from './schema.js';
+import { StackView } from './stack.js';
 import { toast } from './toast.js';
 import { createToolbar, MOD } from './toolbar.js';
 
 const THEME_KEY = 'ballista-studio-theme';
 const LAYOUT_KEY = 'ballista-studio-layout';
+const VIEW_KEY = 'ballista-studio-view';
 
 function fallbackReport(error?: string): NaturalLanguageReport {
   return {
@@ -26,6 +28,9 @@ function fallbackReport(error?: string): NaturalLanguageReport {
     error,
     executiveSummary: '',
     signers: [],
+    vaultSigners: [],
+    vaultEligible: false,
+    usesVaultFeatures: false,
     pinnedPrograms: [],
     unpinnedPrograms: [],
     payloadBytes: 0,
@@ -95,15 +100,27 @@ export function mountApp(root: HTMLElement, editor: StudioEditor): AppContext {
   // `?theme=light|dark` wins over the saved preference for this load (deep links, screenshots).
   let theme: 'dark' | 'light' = themeFromQuery(currentSearch()) ?? (storage.get(THEME_KEY) === 'dark' ? 'dark' : 'light');
   document.documentElement.dataset.theme = theme;
+  let viewMode: ViewMode = viewFromQuery(currentSearch()) ?? (storage.get(VIEW_KEY) === 'stack' ? 'stack' : 'flow');
 
   const canvas = new FlowCanvas(editor);
+  const stackView = new StackView(editor);
   const listeners = new Set<DerivedListener>();
   let derived = computeDerived(editor);
   let right: ReturnType<typeof createRightPanel> | undefined;
 
+  const canvasProxy: AppContext['canvas'] = {
+    fitView: (animate) => canvas.fitView(animate),
+    focusNodes: (ids, options) => (viewMode === 'stack' ? stackView.focusNodes(ids, options) : canvas.focusNodes(ids, options)),
+    zoomBy: (f) => canvas.zoomBy(f),
+    setZoom: (z) => canvas.setZoom(z),
+    getZoom: () => canvas.getZoom(),
+    viewportCenter: () => canvas.viewportCenter(),
+    clientToWorld: (x, y) => canvas.clientToWorld(x, y),
+  };
+
   const ctx: AppContext = {
     editor,
-    canvas,
+    canvas: canvasProxy,
     derived: () => derived,
     onDerived: (fn) => listeners.add(fn),
     refreshDerived: () => {
@@ -114,6 +131,19 @@ export function mountApp(root: HTMLElement, editor: StudioEditor): AppContext {
       if (shell.classList.contains('right-collapsed')) toggleRight();
       right?.setTab(t);
     },
+  };
+
+  const setView = (next: ViewMode) => {
+    if (viewMode === next) return;
+    viewMode = next;
+    storage.set(VIEW_KEY, next);
+    applyView();
+    toolbar.update();
+  };
+  const applyView = () => {
+    canvas.root.classList.toggle('hidden', viewMode !== 'flow');
+    stackView.setVisible(viewMode === 'stack');
+    if (viewMode === 'flow') requestAnimationFrame(() => canvas.fitView(false));
   };
 
   const runDerive = () => {
@@ -134,6 +164,8 @@ export function mountApp(root: HTMLElement, editor: StudioEditor): AppContext {
     toggleLeft: () => toggleLeft(),
     toggleRight: () => toggleRight(),
     showShortcuts: (anchor) => showShortcuts(anchor),
+    getView: () => viewMode,
+    setView,
   });
   const palette = createPalette(ctx);
   const schema = createSchemaPanel(ctx);
@@ -157,7 +189,7 @@ export function mountApp(root: HTMLElement, editor: StudioEditor): AppContext {
 
   const leftResizer = h('div', { class: 'resizer resizer-left', title: 'Drag to resize. Double-click to collapse.', role: 'separator' });
   const rightResizer = h('div', { class: 'resizer resizer-right', title: 'Drag to resize. Double-click to collapse.', role: 'separator' });
-  const center = h('main', { class: 'center' }, canvas.root, inspector.el);
+  const center = h('main', { class: 'center' }, canvas.root, stackView.root, inspector.el);
   const main = h('div', { class: 'main' }, left, leftResizer, center, rightResizer, right.el);
   const shell = h('div', { class: 'app' }, toolbar.el, main);
   root.replaceChildren(shell);
@@ -250,6 +282,7 @@ export function mountApp(root: HTMLElement, editor: StudioEditor): AppContext {
 
   listeners.add((d) => {
     canvas.setDerived(d);
+    stackView.setDerived(d);
     toolbar.setDerived(d);
     right!.update(d);
     renderInspector();
@@ -337,6 +370,7 @@ export function mountApp(root: HTMLElement, editor: StudioEditor): AppContext {
   // ---- initial render
   canvas.refreshTheme();
   canvas.sync();
+  applyView();
   toolbar.update();
   updateSchemaCount();
   right.setTab(((): RightTab => {

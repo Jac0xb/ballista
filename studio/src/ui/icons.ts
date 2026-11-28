@@ -48,6 +48,8 @@ const P: Record<string, string> = {
   bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
   lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   keyboard: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>',
+  flow: '<rect x="3" y="3" width="7" height="5"/><rect x="14" y="10" width="7" height="5"/><rect x="3" y="16" width="7" height="5"/><path d="M6.5 8v8M10 12.5h4"/>',
+  stack: '<rect x="4" y="4" width="16" height="4"/><rect x="4" y="10" width="16" height="4"/><rect x="7" y="16" width="13" height="4"/>',
 };
 
 export type IconName = keyof typeof P | string;
@@ -96,6 +98,12 @@ export const KIND_GLYPH: Record<NodeKind, string> = {
   breakIf: 'BK',
   guardSignerGroup: 'GD',
   invokeCpi: 'CPI',
+  invokeVaultSigned: 'VC',
+  readBoundParam: 'BP',
+  readGrantState: 'GR',
+  writeGrantState: 'GW',
+  grantMeta: 'GM',
+  dutchBounty: 'DB',
   captureReturnData: 'RT',
   emit: 'EM',
   setReturnData: 'SR',

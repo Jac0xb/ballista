@@ -115,6 +115,9 @@ fuzz_target!(|data: &[u8]| {
         RunFlags::NONE,
         input,
         &accounts,
-        RunOrigin::Stored(&template_addr),
+        RunOrigin::Stored {
+            address: &template_addr,
+            writable: scenario.pool[scenario.template].writable,
+        },
     );
 });

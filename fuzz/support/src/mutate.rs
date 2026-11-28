@@ -127,9 +127,9 @@ pub fn account_ref(p: &Program, s: &mut impl Source) -> u8 {
 /// Synthesizes a 1-, 2-, or 3-word `BVM2` instruction.
 fn synth_instruction(p: &Program, s: &mut impl Source) -> Vec<u32> {
     let opcode = if s.chance(1, 32) {
-        s.pick(&[0u8, 38, 39, 0xFF]).unwrap_or(0)
+        s.pick(&[0u8, 43, 44, 0xFF]).unwrap_or(0)
     } else {
-        1 + s.below(37) as u8
+        1 + s.below(42) as u8
     };
     let w64 = |s: &mut _| reg_in_bank(p, 0, s);
     let w128 = |s: &mut _| reg_in_bank(p, 1, s);
@@ -275,13 +275,17 @@ fn synth_instruction(p: &Program, s: &mut impl Source) -> Vec<u32> {
             ]
         }
         op::ACCOUNT_META => {
-            let sub = s.below(8) as u8;
+            let sub = s.below(15) as u8;
             let arg = match sub {
-                6 => 0,
+                6 | 8..=14 => 0,
                 7 => s.below(p.header.account_groups as usize + 1) as u8,
                 _ => account_ref(p, s),
             };
-            let dst = if sub <= 1 { pk(s) } else { w64(s) };
+            let dst = if sub <= 1 || matches!(sub, 8..=10) {
+                pk(s)
+            } else {
+                w64(s)
+            };
             vec![pack_b4(opcode, sub, dst, arg)]
         }
         op::READ_ACCOUNT => {
@@ -354,7 +358,7 @@ fn synth_instruction(p: &Program, s: &mut impl Source) -> Vec<u32> {
             pack_b4(opcode, s.below(11) as u8, w64(s), account_ref(p, s)),
             pack_b4(w64(s), w64(s), 0, 0),
         ],
-        op::INVOKE => {
+        op::INVOKE | op::INVOKE_VAULT_SIGNED => {
             let cpi = s.below(p.cpis.len() + 1) as u8;
             let cond = if s.chance(1, 2) { NONE } else { w64(s) };
             vec![pack_b4(opcode, cpi, cond, 0)]
@@ -374,6 +378,52 @@ fn synth_instruction(p: &Program, s: &mut impl Source) -> Vec<u32> {
             vec![
                 pack_b4(opcode, 0, 1 + s.below(3) as u8, 0),
                 pack_b4(start[0], start[1], 0, 0),
+            ]
+        }
+        op::READ_BOUND_PARAM => {
+            let kind = s.below(11) as u8;
+            let dyn_off = s.chance(1, 3);
+            let dyn_len = kind == 10 && s.chance(1, 3);
+            let sub = kind | if dyn_off { 0x80 } else { 0 } | if dyn_len { 0x40 } else { 0 };
+            let dst = match kind {
+                7 | 8 => w128(s),
+                9 => pk(s),
+                10 => bytes(s),
+                _ => w64(s),
+            };
+            let (o0, o1) = if dyn_off {
+                (w64(s), 0)
+            } else {
+                let [a, b] = (s.below(64) as u16).to_le_bytes();
+                (a, b)
+            };
+            let (l0, l1) = if kind != 10 {
+                (0, 0)
+            } else if dyn_len {
+                (w64(s), 0)
+            } else {
+                let [a, b] = (1 + s.below(32) as u16).to_le_bytes();
+                (a, b)
+            };
+            vec![pack_b4(opcode, sub, dst, 0), pack_b4(o0, o1, l0, l1)]
+        }
+        op::READ_GRANT_STATE | op::WRITE_GRANT_STATE => {
+            let kind = s.below(10) as u8;
+            let reg = match kind {
+                7 | 8 => w128(s),
+                9 => pk(s),
+                _ => w64(s),
+            };
+            let [o0, o1] = (s.below(128) as u16).to_le_bytes();
+            vec![pack_b4(opcode, kind, reg, 0), pack_b4(o0, o1, 0, 0)]
+        }
+        op::DUTCH_BOUNTY => {
+            let explicit = s.chance(1, 2);
+            let flags = u8::from(explicit);
+            let ready = if explicit { w64(s) } else { 0 };
+            vec![
+                pack_b4(opcode, flags, w64(s), w64(s)),
+                pack_b4(w64(s), w64(s), ready, 0),
             ]
         }
         _ => vec![pack_b4(opcode, s.byte(), s.byte(), s.byte())],
@@ -448,7 +498,7 @@ fn account_field(p: &mut Program, s: &mut impl Source) {
     let idx = s.below(p.accounts.len());
     let acct = &mut p.accounts[idx];
     match s.below(9) {
-        0 => acct.flags ^= 1 << s.below(5),
+        0 => acct.flags ^= 1 << s.below(6),
         1 => acct.flags = s.byte(),
         2 => acct.address = if s.chance(1, 2) { NONE } else { s.below(pubkeys + 1) as u8 },
         3 => acct.owner_a = if s.chance(1, 2) { NONE } else { s.below(pubkeys + 1) as u8 },
@@ -516,11 +566,12 @@ fn cpi_account_field(p: &mut Program, s: &mut impl Source) {
     let account = account_ref(p, s);
     let idx = s.below(p.cpi_accounts.len());
     let rec = &mut p.cpi_accounts[idx];
-    match s.below(4) {
+    match s.below(5) {
         0 => rec.account = account,
-        1 => rec.flags ^= 1 << s.below(4),
+        1 => rec.flags ^= 1 << s.below(6),
         2 => rec.flags = s.byte(),
-        _ => rec.flags = 0x0A, // WRITABLE | DYNAMIC_WRITABLE conflict
+        3 => rec.flags = 0x0A, // WRITABLE | DYNAMIC_WRITABLE conflict
+        _ => rec.flags = 0x21, // SIGNER | VAULT_SIGNER conflict
     }
 }
 
@@ -577,7 +628,7 @@ fn add_or_pop_record(p: &mut Program, s: &mut impl Source) {
         2 if p.accounts.len() < MAX_ACCOUNTS => {
             let pubkeys = p.pubkeys.len();
             let acct = Account {
-                flags: [0, 1, 2, 4, 8, 16][s.below(6)],
+                flags: [0, 1, 2, 4, 8, 16, 32][s.below(7)],
                 address: if s.chance(1, 2) { NONE } else { s.below(pubkeys.max(1)) as u8 },
                 owner_a: if s.chance(3, 4) { NONE } else { s.below(pubkeys.max(1)) as u8 },
                 owner_b: NONE,
@@ -638,7 +689,7 @@ fn add_or_pop_record(p: &mut Program, s: &mut impl Source) {
         5 if p.cpi_accounts.len() < MAX_TABLE => {
             let rec = CpiAccount {
                 account: account_ref(p, s),
-                flags: [0, 1, 2, 3, 8, 9][s.below(6)],
+                flags: [0, 1, 2, 3, 8, 9, 32, 34][s.below(8)],
             };
             p.cpi_accounts.push(rec);
         }

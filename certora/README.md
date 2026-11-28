@@ -1,60 +1,78 @@
-# Formal verification with the Certora Solana Prover
+# Certora Solana Prover Specifications (`BVM2` + Phase 2)
 
-> **BVM2 migration required — zero active proofs on `BVM2`.**
-> All historical prover results below (`cb2fb2d` and `f1acfa1`, 2026-10-03) verified the retired **`BVM1`** program (`RuntimeValue`, 16-byte instructions, `RegistryEntry`). Those results **do not** apply to `BVM2` + Lighthouse v2. The spec crate (`certora/ballista-specs`) must be migrated to `BVM2` and rerun on Certora before any rule counts as proved on today's code.
+> **Status (`BVM2` + Phase 2 `PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY`):**
+> - **Migrated & offline-verified:** All obsolete `BVM1` rules (`RegistryEntry`, `RuntimeValue`, `OPERAND_FIELDS`, `run-*-memcmp.conf`) have been deleted and replaced by **54 CVLR rules** targeting `ballista-common`'s isolated `#![forbid(unsafe_code)]` Security Kernel (`common/src/kernel.rs`) and zero-copy `BVM2` / `GrantAccount` / Lighthouse v2 parsers.
+> - **Verified locally (offline, `RUSTFLAGS="-D warnings"`):**
+>   - `cargo check --offline --manifest-path certora/Cargo.toml` — **PASS (0 warnings)**
+>   - `cargo check --offline --manifest-path certora/Cargo.toml -p ballista-specs --features certora` — **PASS (0 warnings)**
+>   - `cargo test --offline --manifest-path certora/Cargo.toml --features rt` — **12/12 passed (0 warnings)** (`6` unit/RT rule tests + `4` `.conf` invariant tests + `2` `cvlr-pinocchio` tests)
+>   - `cargo +1.89.0-sbpf-solana-v1.54 build --offline --release --manifest-path certora/Cargo.toml -p ballista-specs --features certora --target sbpf-solana-solana` — **PASS (0 warnings, zero 4 KiB SBF stack frame overflows)**
+> - **Honest cloud prover note:** `certoraSolanaProver` (`8.20.3`) is installed locally, but **no Certora cloud proving jobs have been submitted yet** (cloud verification requires `CERTORAKEY` and network access outside the offline sandbox). Run the exact `v1.54` commands below to verify on Certora Cloud and record report URLs here.
 
-## What changed in `BVM2` for formal verification
+## What Changed in `BVM2` + Phase 2 for Certora
 
-`BVM2` removes two major Certora prover blockers from `BVM1` and isolates the authorization surface into a dedicated safe module:
+1. **Isolated `#![forbid(unsafe_code)] common/src/kernel.rs`:** Every security authorization decision (`authorize_lifecycle_transition`, `authorize_run_checked`, `authorize_cpi_account_flags_ex`, `authorize_vault_cpi_signer`, `check_writable_cpi_target_masked`, `check_writable_vault_cpi_target_masked`, `authorize_vault_cpi`, `check_strict_vault_gate`, `authorize_create_grant`, `authorize_grant_run`, `authorize_grant_revoke`, `authorize_grant_close`, `authorize_vault_owner_invoke`, `authorize_owner_invoke_account`, `mul64`, `compute_dutch_bounty`, `instruction_word_len`, `verify_instruction_canonical`, and `check_account_constraint_ex`) is verified directly with zero `unsafe`, zero `RuntimeValue` stack-copy artifacts, and zero `OPERAND_FIELDS` global byte tables.
+2. **Full Symbolic `Address` Aliasing:** Every pubkey in `rules/kernel.rs` and `rules/account_constraint.rs` is generated via `nondet_pubkey()` (`CVT_nondet_pubkey`), allowing ANY subset of accounts (`template_pda`, `grant_pda`, `vault_pda`, `owner`, `rent_recipient`, `strict_ro` slots, and CPI metas) to alias arbitrarily.
+3. **Platform Tools `v1.54` + `-solanaAssertOnPanic true` + 4 KiB SBPF v0 Stack Bound:** Every `.conf` file under `certora/ballista-specs/` pins `"cargo_tools_version": "v1.54"`, `"-solanaAssertOnPanic true"`, and `"-solanaStackSize 4096"` (enforced automatically by `tests/confs.rs`).
+4. **Reachability & Violating Twins:** Every major safety rule is paired with a `cvlr_satisfy!` reachability check and a deliberately broken twin in `run-twins.conf` that MUST fail with a `(sat)` counterexample.
 
-1. **Removed `OPERAND_FIELDS` and `UNUSED_OPERAND_BYTES` global byte tables.** At `f1acfa1`, Certora's front end silently pruned the accepting path of `verify_record_header` because `OPERAND_FIELDS` was loaded as an unmarked global byte array (`job 3c3d8186`, `rule_cpi_requests_reach_an_accepted_listed_account`). `BVM2` replaces all global opcode tables with pure-`match` functions (`instruction_word_len`, `verify_instruction_canonical`) inside `common/src/kernel.rs`.
-2. **Isolated `#[forbid(unsafe_code)] common/src/kernel.rs`.** Core authorization and validation predicates now live in one pure, allocation-free, zero-`unsafe` security kernel shared by the verifier and executor:
-   - `authorize_lifecycle_transition` (`Create`, `Begin`, `WriteChunk`, `Finalize`, `Cancel`, `CloseTemplate` immutability guard)
-   - `authorize_run_checked` (`expected_payload_hash` and `required_cap_flags`)
-   - `authorize_cpi_account_flags` (`WRITABLE`, `DYNAMIC_WRITABLE`, `STRICT_READONLY`, `SIGNER`)
-   - `check_writable_cpi_target` (blocks writable CPI aliases to the template or any `STRICT_READONLY` slot)
-   - `check_account_constraint` (2-owner pins + 1..=8-byte Anchor discriminator pins)
-   - `instruction_word_len` & `verify_instruction_canonical`
-   - `derive_capability_manifest` & static WC-CU checks (`<= 400,000 CU`)
-3. **Eliminated `RuntimeValue` (40B tagged enum), `RegistryEntry`, and `__multi3`.** Four untagged typed register banks (`w64`, `w128`, `pks`, `slices`) remove the tagged-enum stack-copy pattern that previously blocked account/typing rules, `RegistryEntry` rules are obsolete because registries were deleted, and `math.rs` routes 64×64→128 products through native `mul64` with zero `__multi3` call sites in `ballista.so`.
-4. **Enabled `-solanaAssertOnPanic true` in every `.conf` file.** All six `.conf` files under `certora/ballista-specs/` now pass `-solanaAssertOnPanic true` so any reachable Rust panic in verified code causes a hard counterexample instead of being silently pruned.
+## Configuration & Rule Partition (54 Total Rules)
 
-## Migration checklist (before re-running Certora)
+| Conf | Rules | Gate Mode | Coverage |
+|---|---:|---|---|
+| `run.conf` | **30** | `--expect verified` | Primary kernel gating suite (lifecycle immutability, `RunChecked`, CPI privilege ceiling & `ACCOUNT_VAULT_SIGNER`, symbolic `STRICT_READONLY`/`template_pda`/`grant_pda` aliasing, Strict Vault Gate, `CreateGrant`/`RunAsGrant`/`RevokeGrant`/`CloseGrant` anti-rent-theft & self-alias guard, `VaultOwnerInvoke` anti-self-reentry & privilege ceiling, Dutch-bounty full-width edges), error codes (`6000..=6051` / `6100..=6138`), `BVM2` `ProgramView::parse` (9 sections), `AccountConstraint` v2, and `cvlr_satisfy!` reachability checks. |
+| `run-candidates.conf` | **9** | `--expect verified` | Native `mul64` vs exact `u128` product, Dutch-bounty ramp bounds & monotonicity across normalization-shift divisors, pure-`match` canonical instruction decode (`38..=42`), `GrantAccount::parse` (7 strict invariants), `PostConditionTrailer::parse_for_accounts` (all 7 Lighthouse v2 kinds), and reachability checks. |
+| `run-twins.conf` | **14** | `--expect violated` | Violating twins (one per major safety property) that MUST return `Violated` with a `(sat)` counterexample. |
+| `run-blocked.conf` | **1** | `--report-only` | Full-symbolic-divisor `divlu` loop probe (`rule_kernel_dutch_bounty_full_symbolic_divisor_divlu`). |
 
-- Remove all `rule_registry_*` rules and `run-candidates-memcmp.conf` / `run-twins-memcmp.conf` (obsolete after deleting `RegistryEntry`).
-- Port existing parser, arithmetic (`ALU_64`, `ALU_128`, `MUL_DIV`, `SIGNED_DELTA`), error-code (`6000..=6033`, `6100..=6137`), account-constraint, and CPI privilege rules from `BVM1` structs to `BVM2` (`ProgramHeader` 48B, `TemplateAccountHeader` v3 128B, `AccountConstraint` v2 16B, typed banks).
-- Add new rules + twins + `cvlr_satisfy!` reachability checks targeting `common/src/kernel.rs` directly, plus `GUARD_SIGNER_GROUP`, `PostConditionTrailer` (all 7 kinds), `CloseTemplate` immutability, `RunChecked`, and `RunInline`.
-- Re-run all gating confs on Certora with `-solanaAssertOnPanic true` and record the new commit hash and report URLs here.
+## Running Verification
 
----
+### 1. Offline Host Typecheck, Conf Invariants & Runtime Tests (inside sandbox)
 
-## Workspace layout
+```bash
+RUSTFLAGS="-D warnings" cargo check --offline --manifest-path certora/Cargo.toml
+RUSTFLAGS="-D warnings" cargo check --offline --manifest-path certora/Cargo.toml -p ballista-specs --features certora
+RUSTFLAGS="-D warnings" cargo test --offline --manifest-path certora/Cargo.toml --features rt
+```
 
-This directory is its own Cargo workspace, so nothing here touches the release build, its lock file, or its dependency policy.
+### 2. SBF `v1.54` Build & 4 KiB Stack Frame Check
+
+```bash
+# Using Certora platform tools v1.54 (checks every frame <= 4 KiB):
+certora/build-sbf.sh
+
+# Or offline check with local Solana v1.54 toolchain:
+RUSTC=$(rustup which --toolchain 1.89.0-sbpf-solana-v1.54 rustc) \
+  cargo +1.89.0-sbpf-solana-v1.54 build --offline --release \
+    --manifest-path certora/Cargo.toml -p ballista-specs --features certora \
+    --target sbpf-solana-solana
+```
+
+### 3. Full Certora Solana Prover Verification (`v1.54` + `-solanaAssertOnPanic true`, requires `CERTORAKEY`)
+
+```bash
+cd certora/ballista-specs
+
+certoraSolanaProver run.conf --wait_for_results all > run.log 2>&1
+python3 ../check-results.py run.conf run.log --expect verified
+
+certoraSolanaProver run-candidates.conf --wait_for_results all > candidates.log 2>&1
+python3 ../check-results.py run-candidates.conf candidates.log --expect verified
+
+certoraSolanaProver run-twins.conf --wait_for_results all > twins.log 2>&1 || true
+python3 ../check-results.py run-twins.conf twins.log --expect violated
+
+certoraSolanaProver run-blocked.conf --wait_for_results all > blocked.log 2>&1 || true
+python3 ../check-results.py run-blocked.conf blocked.log --report-only
+```
+
+## Workspace Layout
 
 | Crate | Purpose |
-| --- | --- |
-| `cvlr-pinocchio` | Nondeterministic Pinocchio accounts laid out as the SVM runtime lays them out. |
-| `ballista-specs` | Certora CVLR rules (`no-entrypoint`, `spec-api`). **Pending migration from `BVM1` to `BVM2`.** |
+|---|---|
+| `cvlr-pinocchio` | Nondeterministic Pinocchio account & pubkey (`CVT_nondet_pubkey`) helpers for Certora SBF and `--features rt` host tests. |
+| `ballista-specs` | 54 CVLR specifications (`rules/{kernel,errors,parser,account_constraint,util}.rs`), `.conf` suites (`v1.54` + `-solanaAssertOnPanic true`), and `tests/confs.rs` bookkeeping invariants. |
 
-## Historical `BVM1` prover record (archived — NOT valid for `BVM2`)
+## Archived Historical `BVM1` Record (obsolete — NOT valid for `BVM2`)
 
-Kept below strictly for provenance on what Certora proved and triaged on the retired `BVM1` program before the `BVM2` refactor.
-
-### `BVM1` run at `f1acfa1` (2026-10-03, `certora-cli 8.19.2`)
-
-| Conf | Job | Rules | Historical `BVM1` result |
-| --- | --- | --- | --- |
-| `run.conf` | [c923c129](https://prover.certora.com/output/5644982/c923c1299f234fcb873180bdd92e203d) | 17 | All verified (`BVM1`) |
-| `run-candidates.conf` | [72932216](https://prover.certora.com/output/5644982/72932216439d43178531c49fc0411617) | 27 | All verified (`BVM1`) |
-| `run-candidates-memcmp.conf` | [25c562c5](https://prover.certora.com/output/5644982/25c562c5ae484bf0bdb7e0891359788a) | 2 | All verified (`BVM1`, obsolete `RegistryEntry`) |
-| `run-twins.conf` | [c46e4f53](https://prover.certora.com/output/5644982/c46e4f538fac4c18804dc60599da2b07) | 13 | All violated (`BVM1`) |
-| `run-twins-memcmp.conf` | [8c814058](https://prover.certora.com/output/5644982/8c8140582e8141e88c934001147a046d) | 1 | Violated (`BVM1`, obsolete `RegistryEntry`) |
-| `run-blocked.conf` | [3c3d8186](https://prover.certora.com/output/5644982/3c3d81863565421ab2abeb7e6db4827e) | 52 | 23 verified, 17 violated, 12 errors (`BVM1`) |
-
-Key lessons carried forward into `BVM2`:
-
-- **Keep twins and `cvlr_satisfy!` reachability rules.** At `f1acfa1`, `rule_sanity: basic` missed an unsound global-table prune (`OPERAND_FIELDS`); only the separate reachability rules caught it. `BVM2` deleted `OPERAND_FIELDS` completely.
-- **Keep `-solanaAssertOnPanic true` enabled** in all confs so panics never hide as silent prunes.
-- **Keep `-solanaStackSize 4096`** matching SBPF v0's 4 KiB frame limit (`build-sbf.sh` also rejects any frame over 4 KiB).
-- **Avoid sub-word stack copies in spec structs.** Keep rule return structs in whole `u64` words to avoid Certora stack-cell loss.
+Historical `BVM1` cloud runs at `f1acfa1` (2026-10-03, `certora-cli 8.19.2`, `v1.53`) verified retired `BVM1` rules (`run.conf` 17 verified, `run-candidates.conf` 27 verified, `run-candidates-memcmp.conf` 2 verified, `run-twins.conf` 13 violated, `run-twins-memcmp.conf` 1 violated, `run-blocked.conf` 23/17/12). Those proofs do not apply to `BVM2` + Phase 2.

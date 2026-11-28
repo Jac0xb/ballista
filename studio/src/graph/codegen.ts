@@ -6,7 +6,7 @@
  * to the exact payload hash and required capability flags.
  */
 
-import { BALLISTA_PROGRAM_ID, CAP_SAFETY_MASK, INLINE_COMFORT_BYTES } from '../bvm2/constants.js';
+import { BALLISTA_PROGRAM_ID, CAP_SAFETY_MASK, CAP_VAULT_FEATURE_MASK, INLINE_COMFORT_BYTES } from '../bvm2/constants.js';
 import type { CompileResult } from './compiler.js';
 import { compileGraphToBvm2 } from './compiler.js';
 import type { DataPartConfig, StudioAccount, StudioGraph, StudioNode } from './types.js';
@@ -102,7 +102,14 @@ class Gen {
         return c.valueType ?? 'u64';
       case 'readAccount':
       case 'readBytes':
+      case 'readBoundParam':
         return c.readType === 'bytes' ? 'bytes' : scalar(c.readType);
+      case 'readGrantState':
+        return scalar(c.readType === 'bytes' ? 'u64' : c.readType);
+      case 'grantMeta':
+        return c.grantField === 'owner' || c.grantField === 'delegate' || c.grantField === 'caller' ? 'pubkey' : c.grantField === 'expiryTs' ? 'i64' : 'u64';
+      case 'dutchBounty':
+        return 'u64';
       case 'accountMeta':
         return c.field === 'key' || c.field === 'owner' ? 'pubkey' : c.field === 'isEmpty' || c.field === 'isWritable' ? 'bool' : 'u64';
       case 'sliceBytes':
@@ -249,6 +256,29 @@ class Gen {
           }
         }
       }
+      case 'readBoundParam': {
+        const off = this.src(id, 'offset') ? this.in(id, 'offset') : `${c.offset ?? 0}`;
+        if (c.readType === 'bytes') return `expression.readBoundParamBytes(${off}, ${this.src(id, 'length') ? this.in(id, 'length') : `${c.length ?? 32}`})`;
+        return `expression.readBoundParam(${off}, ${str(c.readType ?? 'u64')})`;
+      }
+      case 'readGrantState':
+        return `expression.readGrantState(${c.offset ?? 0}, ${str(c.readType === 'bytes' ? 'u64' : (c.readType ?? 'u64'))})`;
+      case 'grantMeta': {
+        const fnMap = {
+          owner: 'grantOwner',
+          delegate: 'grantDelegate',
+          caller: 'grantCaller',
+          readySlot: 'grantReadySlot',
+          expiryTs: 'grantExpiryTs',
+          runsUsed: 'grantRunsUsed',
+          maxRuns: 'grantMaxRuns',
+        } as const;
+        return `expression.${fnMap[c.grantField ?? 'caller']}()`;
+      }
+      case 'dutchBounty': {
+        const rs = this.src(id, 'readySlot') ? `, ${this.in(id, 'readySlot')}` : '';
+        return `expression.dutchBounty(${this.in(id, 'min')}, ${this.in(id, 'max')}, ${this.in(id, 'duration')}${rs})`;
+      }
       case 'let':
       case 'captureReturnData':
         return `expression.variable(${str(this.nameFor(n))})`;
@@ -367,9 +397,18 @@ class Gen {
         ].filter(Boolean);
         return `${indent}step.guardSignerGroup({\n${fields.map((f) => `${inner}${f},`).join('\n')}\n${indent}})`;
       }
-      case 'invokeCpi': {
+      case 'writeGrantState':
+        return `${indent}step.writeGrantState(${c.offset ?? 0}, ${str(c.readType === 'bytes' ? 'u64' : (c.readType ?? 'u64'))}, ${this.in(id, 'value')}${L})`;
+      case 'invokeCpi':
+      case 'invokeVaultSigned': {
+        const isVault = n.kind === 'invokeVaultSigned';
         const accounts = (c.accounts ?? []).map((a) => {
-          const flags = [a.signer ? 'signer: true' : '', a.writable ? 'writable: true' : '', a.dynamicWritable ? 'dynamicWritable: true' : ''].filter(Boolean);
+          const flags = [
+            a.signer ? 'signer: true' : '',
+            a.vaultSigner ? 'vaultSigner: true' : '',
+            a.writable ? 'writable: true' : '',
+            a.dynamicWritable ? 'dynamicWritable: true' : '',
+          ].filter(Boolean);
           return `${inner}  { account: ${this.acct(a.account)}${flags.length ? `, ${flags.join(', ')}` : ''} },`;
         });
         const fields = [
@@ -380,7 +419,7 @@ class Gen {
           this.src(id, 'when') ? `${inner}when: ${this.in(id, 'when')},` : '',
           label ? `${inner}label: ${label},` : '',
         ].filter(Boolean);
-        return `${indent}step.invoke({${c.instruction ? ` // ${c.instruction}` : ''}\n${fields.join('\n')}\n${indent}})`;
+        return `${indent}step.${isVault ? 'invokeVaultSigned' : 'invoke'}({${c.instruction ? ` // ${c.instruction}` : ''}\n${fields.join('\n')}\n${indent}})`;
       }
       case 'emit':
         return `${indent}step.emit([${this.parts(n).join(', ')}]${L})`;
@@ -394,6 +433,7 @@ class Gen {
   accountSpec(a: StudioAccount): string {
     const f: string[] = [];
     if (a.signer) f.push('signer: true');
+    if (a.vaultSigner) f.push('vaultSigner: true');
     if (a.writable) f.push('writable: true');
     if (a.dynamicWritable) f.push('dynamicWritable: true');
     if (a.strictReadonly) f.push('strictReadonly: true');
@@ -432,7 +472,12 @@ export function generateBallistaSdkCode(graph: StudioGraph, compile?: CompileRes
   const meta = graph.meta;
   const ident = camelIdent(meta.name, 'template');
   const bytes = result.bytes?.length ?? 0;
-  const inline = result.ok && bytes <= INLINE_COMFORT_BYTES;
+  const isVault =
+    graph.accounts.some((a) => a.vaultSigner) ||
+    graph.nodes.some((n) => n.kind === 'invokeVaultSigned' || n.kind === 'readBoundParam' || n.kind === 'readGrantState' || n.kind === 'writeGrantState' || n.kind === 'grantMeta' || n.kind === 'dutchBounty') ||
+    (((result.manifest?.capFlags ?? 0) & CAP_VAULT_FEATURE_MASK) !== 0);
+  const usesBoundParams = graph.nodes.some((n) => n.kind === 'readBoundParam');
+  const inline = !isVault && result.ok && bytes <= INLINE_COMFORT_BYTES;
   const requiredCaps = result.manifest ? (result.manifest.capFlags & CAP_SAFETY_MASK) >>> 0 : 0;
   const capsHex = `0x${requiredCaps.toString(16).padStart(8, '0')}`;
 
@@ -454,21 +499,25 @@ export function generateBallistaSdkCode(graph: StudioGraph, compile?: CompileRes
     }
   });
 
-  const accountBindings = fixed.map((a) => `    ${key(a.name)}: { address: ${a.address ? `addressBytes(${str(a.address)})` : `ADDRESSES.${a.name}`} },`);
-  const unpinnedFixed = fixed.filter((a) => !a.address);
+  const accountBindings = fixed.map((a) => {
+    const addr = a.address ? `addressBytes(${str(a.address)})` : a.vaultSigner && isVault ? 'VAULT_ADDRESS' : `ADDRESSES.${a.name}`;
+    return `    ${key(a.name)}: { address: ${addr} },`;
+  });
+  const unpinnedFixed = fixed.filter((a) => !a.address && !(a.vaultSigner && isVault));
   const inputValues = fixedInputs.map((i) => `    ${key(i.name)}: ${i.type === 'bytes' ? 'new Uint8Array(0)' : i.type === 'pubkey' ? 'new Uint8Array(32)' : i.type === 'bool' ? 'false' : '0n'}, // TODO`);
 
   const imports = [
     'account',
     'addressBytes',
     'BALLISTA_PROGRAM_ADDRESS',
-    inline ? 'buildRunInlineInstruction' : 'buildRunCheckedInstruction',
+    isVault ? 'buildRunAsGrantInstruction' : inline ? 'buildRunInlineInstruction' : 'buildRunCheckedInstruction',
     'compileTemplate',
     'data',
     'defineTemplate',
     'expression',
     ...(graph.postConditions.length ? ['postConditions'] : []),
     'step',
+    ...(isVault ? ['TEMPLATE_FLAG_IMMUTABLE'] : []),
   ];
 
   const out: string[] = [];
@@ -491,7 +540,7 @@ export function generateBallistaSdkCode(graph: StudioGraph, compile?: CompileRes
   out.push(`  steps: [\n${steps.join(',\n')}${steps.length ? ',' : ''}\n  ],`);
   out.push('});');
   out.push('');
-  out.push(`export const compiled = compileTemplate(${ident});`);
+  out.push(isVault ? `export const compiled = compileTemplate(${ident}, { templateFlags: TEMPLATE_FLAG_IMMUTABLE });` : `export const compiled = compileTemplate(${ident});`);
   out.push('');
   if (result.ok) {
     out.push(`/** SHA-256 of the exact bytecode reviewed in Ballista Studio (${bytes} B). */`);
@@ -510,19 +559,45 @@ export function generateBallistaSdkCode(graph: StudioGraph, compile?: CompileRes
     out.push(`declare const ADDRESSES: {\n${unpinnedFixed.map((a) => `  ${key(a.name)}: Uint8Array;`).join('\n')}\n};`);
     out.push('');
   }
-  if (!inline) out.push('/** Template PDA: getTemplateAddress(creator, templateId) after CreateTemplate. */\ndeclare const TEMPLATE_ADDRESS: Uint8Array;\n');
-  const runFields = [
-    '  compiled,',
-    '  programAddress: addressBytes(BALLISTA_PROGRAM_ADDRESS),',
-    ...(inline ? [] : ['  templateAddress: TEMPLATE_ADDRESS,', '  expectedPayloadHash: EXPECTED_PAYLOAD_HASH,', `  requiredCapFlags: ${result.ok ? 'REQUIRED_CAP_FLAGS' : '0'},`]),
-    inputValues.length ? `  inputs: {\n${inputValues.join('\n')}\n  },` : '',
-    `  accounts: {\n${accountBindings.join('\n')}\n  },`,
-    rows.length ? '  batchRows: [], // one { accountName: { address } } object per row' : '',
-    graph.accountGroups.length ? `  accountGroups: { ${graph.accountGroups.map((g) => `${key(g.name)}: []`).join(', ')} },` : '',
-    pcLines.length ? '  postConditions: trailer,' : '',
-  ].filter(Boolean);
-  out.push(inline ? '/** Compact enough to ship inline — zero rent, no CreateTemplate. */' : '/** Pin the reviewed bytecode and its guarantees: the run fails if either differs. */');
-  out.push(`export const runInstruction = ${inline ? 'buildRunInlineInstruction' : 'buildRunCheckedInstruction'}({\n${runFields.join('\n')}\n});`);
+  if (isVault) {
+    out.push('/** Immutable policy template, Grant PDA, PolicyVault PDA, and delegate/keeper caller. */');
+    out.push('declare const TEMPLATE_ADDRESS: Uint8Array;');
+    out.push('declare const GRANT_ADDRESS: Uint8Array;');
+    out.push('declare const VAULT_ADDRESS: Uint8Array;');
+    out.push('declare const CALLER_ADDRESS: Uint8Array;');
+    if (usesBoundParams) out.push('declare const BOUND_PARAMS: Uint8Array;');
+    out.push('');
+    const runFields = [
+      '  compiled,',
+      '  programAddress: addressBytes(BALLISTA_PROGRAM_ADDRESS),',
+      '  templateAddress: TEMPLATE_ADDRESS,',
+      '  grantAddress: GRANT_ADDRESS,',
+      '  vaultAddress: VAULT_ADDRESS,',
+      '  callerAddress: CALLER_ADDRESS,',
+      usesBoundParams ? '  boundParams: BOUND_PARAMS,' : '',
+      inputValues.length ? `  inputs: {\n${inputValues.join('\n')}\n  },` : '',
+      `  accounts: {\n${accountBindings.join('\n')}\n  },`,
+      rows.length ? '  batchRows: [], // one { accountName: { address } } object per row' : '',
+      graph.accountGroups.length ? `  accountGroups: { ${graph.accountGroups.map((g) => `${key(g.name)}: []`).join(', ')} },` : '',
+      pcLines.length ? '  postConditions: trailer,' : '',
+    ].filter(Boolean);
+    out.push('/** Executes this PolicyVault policy through an authorized Grant (`RunAsGrant`). */');
+    out.push(`export const runInstruction = buildRunAsGrantInstruction({\n${runFields.join('\n')}\n});`);
+  } else {
+    if (!inline) out.push('/** Template PDA: getTemplateAddress(creator, templateId) after CreateTemplate. */\ndeclare const TEMPLATE_ADDRESS: Uint8Array;\n');
+    const runFields = [
+      '  compiled,',
+      '  programAddress: addressBytes(BALLISTA_PROGRAM_ADDRESS),',
+      ...(inline ? [] : ['  templateAddress: TEMPLATE_ADDRESS,', '  expectedPayloadHash: EXPECTED_PAYLOAD_HASH,', `  requiredCapFlags: ${result.ok ? 'REQUIRED_CAP_FLAGS' : '0'},`]),
+      inputValues.length ? `  inputs: {\n${inputValues.join('\n')}\n  },` : '',
+      `  accounts: {\n${accountBindings.join('\n')}\n  },`,
+      rows.length ? '  batchRows: [], // one { accountName: { address } } object per row' : '',
+      graph.accountGroups.length ? `  accountGroups: { ${graph.accountGroups.map((g) => `${key(g.name)}: []`).join(', ')} },` : '',
+      pcLines.length ? '  postConditions: trailer,' : '',
+    ].filter(Boolean);
+    out.push(inline ? '/** Compact enough to ship inline — zero rent, no CreateTemplate. */' : '/** Pin the reviewed bytecode and its guarantees: the run fails if either differs. */');
+    out.push(`export const runInstruction = ${inline ? 'buildRunInlineInstruction' : 'buildRunCheckedInstruction'}({\n${runFields.join('\n')}\n});`);
+  }
   void BALLISTA_PROGRAM_ID;
   return `${out.join('\n')}\n`;
 }

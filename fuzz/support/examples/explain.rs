@@ -5,7 +5,9 @@
 
 use std::{env, fs};
 
-use ballista_common::template::{disassemble, ProgramView, BALLISTA_PROGRAM_ADDRESS};
+use ballista_common::template::{
+    disassemble, ProgramView, TemplateError, BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE,
+};
 use ballista_fuzz_support::{
     ceiling, checker,
     model::{unpack_b4, word_len, Program},
@@ -85,14 +87,25 @@ fn main() {
             );
             let parsed = ProgramView::parse(&bytes);
             let verified = parsed.and_then(|v| v.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None));
-            println!("verify:  {verified:?}");
-            if let (Ok(view), Ok(manifest)) = (parsed, verified) {
+            println!("verify(0):  {verified:?}");
+            let (effective_flags, effective_manifest) = match verified {
+                Ok(m) => (0, Ok(m)),
+                Err(TemplateError::VaultPolicyNotEligible(_)) => {
+                    let imm = parsed.and_then(|v| {
+                        v.verify(&BALLISTA_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE, None)
+                    });
+                    println!("verify(IMM): {imm:?}");
+                    (TEMPLATE_FLAG_IMMUTABLE, imm)
+                }
+                Err(e) => (0, Err(e)),
+            };
+            if let (Ok(view), Ok(manifest)) = (parsed, effective_manifest) {
                 println!("disassembly:\n{}", disassemble(&view, Some(&manifest)));
             }
             println!("ceiling: {:?}", ceiling::check(&program));
             println!(
                 "checker: {:?}",
-                checker::check(&program, bytes.len(), &BALLISTA_PROGRAM_ADDRESS, 0)
+                checker::check(&program, bytes.len(), &BALLISTA_PROGRAM_ADDRESS, effective_flags)
             );
         }
         Err(error) => println!("does not decode: {error:?}"),

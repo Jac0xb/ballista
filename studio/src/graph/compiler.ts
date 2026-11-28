@@ -18,6 +18,7 @@ import {
   ACCOUNT_EXECUTABLE,
   ACCOUNT_SIGNER,
   ACCOUNT_STRICT_READONLY,
+  ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABLE,
   ALU_FLAG_IMM_RHS,
   BANK_BYTES,
@@ -42,6 +43,7 @@ import {
   DATA_REG_BYTES,
   type DataEncodingName,
   dataSegmentRegSpec,
+  DUTCH_FLAG_EXPLICIT_READY_SLOT,
   EQ_FIXED_FLAG_BYTES,
   EQ_FIXED_FLAG_NE,
   GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
@@ -53,9 +55,11 @@ import {
   ITERATION_ACCOUNT_BIT,
   MAX_ACCOUNT_GROUPS,
   MAX_BATCH_STRIDE,
+  MAX_BOUND_PARAMS_BYTES,
   MAX_CPI_ACCOUNTS,
   MAX_CPI_DATA_LEN,
   MAX_DISC_LEN,
+  MAX_GRANT_STATE_LEN,
   MAX_IF_DEPTH,
   MAX_INPUT_BYTES,
   MAX_LOOPS,
@@ -66,6 +70,13 @@ import {
   MAX_ROW_INPUTS,
   MAX_SHA256_SEGMENTS,
   MERKLE_FLAG_POSITIONAL,
+  META_GRANT_CALLER,
+  META_GRANT_DELEGATE,
+  META_GRANT_EXPIRY_TS,
+  META_GRANT_MAX_RUNS,
+  META_GRANT_OWNER,
+  META_GRANT_READY_SLOT,
+  META_GRANT_RUNS_USED,
   MIN_EMIT_TAG_LEN,
   MUL_DIV_FLAG_IS_U128,
   MUL_DIV_FLAG_ROUND_UP,
@@ -82,6 +93,7 @@ import {
   OP_CONST,
   OP_CREATE_PDA,
   OP_DERIVE_PDA,
+  OP_DUTCH_BOUNTY,
   OP_ELSE,
   OP_EMIT,
   OP_ENDIF,
@@ -90,6 +102,7 @@ import {
   OP_GUARD_SIGNER_GROUP,
   OP_IF,
   OP_INVOKE,
+  OP_INVOKE_VAULT_SIGNED,
   OP_IX_META,
   OP_IX_READ,
   OP_LOAD_INPUT,
@@ -97,7 +110,9 @@ import {
   OP_MUL_DIV,
   OP_POW10,
   OP_READ_ACCOUNT,
+  OP_READ_BOUND_PARAM,
   OP_READ_BYTES,
+  OP_READ_GRANT_STATE,
   OP_REPEAT,
   OP_REQUIRE,
   OP_REVALIDATE_ACCOUNT,
@@ -107,6 +122,7 @@ import {
   OP_SIGNED_DELTA,
   OP_SLICE_BYTES,
   OP_VERIFY_MERKLE,
+  OP_WRITE_GRANT_STATE,
   POW10_FLAG_U128,
   POW10_FLAG_U64,
   PROGRAM_FLAG_EMIT_EVENT,
@@ -423,6 +439,11 @@ class GraphCompiler {
     names.add(a.name);
     const modes = [a.writable, a.dynamicWritable, a.strictReadonly].filter(Boolean).length;
     if (modes > 1) this.error(`Account “${a.name}”: at most one of writable / dynamicWritable / strictReadonly`, undefined, a.name);
+    if (a.vaultSigner) {
+      if (isRow) this.error(`Account “${a.name}”: vaultSigner is valid on fixed accounts only`, undefined, a.name);
+      if (a.signer) this.error(`Account “${a.name}”: vaultSigner and signer are mutually exclusive`, undefined, a.name);
+      if (a.executable) this.error(`Account “${a.name}”: vaultSigner and executable are mutually exclusive`, undefined, a.name);
+    }
     for (const [label, v] of [['address', a.address], ['ownerA', a.ownerA], ['ownerB', a.ownerB]] as const) {
       if (v) {
         try {
@@ -614,8 +635,26 @@ class GraphCompiler {
       case 'const':
         return (c.valueType ?? 'u64') as RegType;
       case 'readAccount':
+      case 'readBoundParam':
         if (c.readType === 'bytes') return 'bytes';
         return readScalarSpec(READ_KIND_CODES[c.readType ?? 'u64'])![0];
+      case 'readGrantState': {
+        if (c.readType === 'bytes') throw new CompileError(`${this.label(n.id)}: Read Grant State decodes scalars / pubkeys only`, n.id);
+        return readScalarSpec(READ_KIND_CODES[c.readType ?? 'u64'])![0];
+      }
+      case 'grantMeta':
+        switch (c.grantField ?? 'owner') {
+          case 'owner':
+          case 'delegate':
+          case 'caller':
+            return 'pubkey';
+          case 'expiryTs':
+            return 'i64';
+          default:
+            return 'u64';
+        }
+      case 'dutchBounty':
+        return 'u64';
       case 'accountMeta':
         switch (c.field ?? 'lamports') {
           case 'key':
@@ -996,6 +1035,45 @@ class GraphCompiler {
       }
       case 'ixIntrospect':
         return this.emitIntrospect(n, out);
+      case 'readBoundParam':
+        return this.emitReadBoundParam(n, out);
+      case 'readGrantState': {
+        const kind = READ_KIND_CODES[(c.readType ?? 'u64') as keyof typeof READ_KIND_CODES];
+        const spec = readScalarSpec(kind);
+        if (!spec) throw new CompileError(`${this.label(id)}: Read Grant State supports scalars / pubkeys only`, id);
+        const off = c.offset ?? 0;
+        if (off < 0 || off + spec[1] > MAX_GRANT_STATE_LEN) throw new CompileError(`${this.label(id)}: offset ${off} + ${spec[1]} exceeds 128 B grant state`, id);
+        const v = out();
+        this.emit(id, [], [v], (R) => [packB4(OP_READ_GRANT_STATE, kind, R(v), 0), packU16Pair(off, 0)], 2);
+        return v;
+      }
+      case 'grantMeta': {
+        const subs: Record<string, number> = {
+          owner: META_GRANT_OWNER,
+          delegate: META_GRANT_DELEGATE,
+          caller: META_GRANT_CALLER,
+          readySlot: META_GRANT_READY_SLOT,
+          expiryTs: META_GRANT_EXPIRY_TS,
+          runsUsed: META_GRANT_RUNS_USED,
+          maxRuns: META_GRANT_MAX_RUNS,
+        };
+        const sub = subs[c.grantField ?? 'owner'] ?? META_GRANT_OWNER;
+        const v = out();
+        this.emit(id, [], [v], (R) => [packB4(OP_ACCOUNT_META, sub, R(v), 0)], 1);
+        return v;
+      }
+      case 'dutchBounty': {
+        const min = this.valueOf(id, 'min', 'u64', 'min bounty');
+        const max = this.valueOf(id, 'max', 'u64', 'max bounty');
+        const dur = this.valueOf(id, 'duration', 'u64', 'duration slots');
+        const explicit = !!c.explicitReadySlot || !!this.dataSource(id, 'readySlot');
+        const ready = explicit ? this.valueOf(id, 'readySlot', 'u64', 'ready slot') : undefined;
+        const v = out();
+        const flags = explicit ? DUTCH_FLAG_EXPLICIT_READY_SLOT : 0;
+        const reads = ready ? [min, max, dur, ready] : [min, max, dur];
+        this.emit(id, reads, [v], (R) => [packB4(OP_DUTCH_BOUNTY, flags, R(v), R(min)), packB4(R(max), R(dur), ready ? R(ready) : 0, 0)], 2);
+        return v;
+      }
       default:
         throw new CompileError(`${this.label(id)} is not a value block`, id);
     }
@@ -1030,6 +1108,35 @@ class GraphCompiler {
     const reads = [...(dynOff ? [dynOff] : []), ...(dynLen ? [dynLen] : [])];
     this.emit(id, reads, [v], (R) => [
       packB4(OP_READ_ACCOUNT, flags, R(v), acct.ref),
+      packB4(dynOff ? R(dynOff) : off & 0xff, dynOff ? 0 : (off >>> 8) & 0xff, dynLen ? R(dynLen) : len & 0xff, dynLen ? 0 : (len >>> 8) & 0xff),
+    ], 2);
+    return v;
+  }
+
+  emitReadBoundParam(n: StudioNode, out: (len?: number) => VReg): VReg {
+    const c = n.config;
+    const id = n.id;
+    const isBytes = c.readType === 'bytes';
+    const kind = READ_KIND_CODES[(c.readType ?? 'u64') as keyof typeof READ_KIND_CODES];
+    const dynOff = this.dataSource(id, 'offset') ? this.valueOf(id, 'offset', 'u64') : undefined;
+    const dynLen = isBytes && this.dataSource(id, 'length') ? this.valueOf(id, 'length', 'u64') : undefined;
+    const off = c.offset ?? 0;
+    let len = 0;
+    if (isBytes) {
+      if (!dynLen) {
+        len = c.length ?? 0;
+        if (len < 1 || len > MAX_BOUND_PARAMS_BYTES) throw new CompileError(`${this.label(id)}: bound param bytes length must be 1..=1024`, id);
+      }
+      if (!dynOff && !dynLen && off + len > MAX_BOUND_PARAMS_BYTES) throw new CompileError(`${this.label(id)}: offset ${off} + ${len} exceeds 1024 B bound params`, id);
+    } else {
+      const width = readScalarSpec(kind)![1];
+      if (!dynOff && (off < 0 || off + width > MAX_BOUND_PARAMS_BYTES)) throw new CompileError(`${this.label(id)}: offset ${off} + ${width} exceeds 1024 B bound params`, id);
+    }
+    const v = out(isBytes ? (dynLen ? MAX_BOUND_PARAMS_BYTES : len) : 0);
+    const flags = kind | (dynOff ? READ_FLAG_DYN_OFFSET : 0) | (dynLen ? READ_FLAG_DYN_LEN : 0);
+    const reads = [...(dynOff ? [dynOff] : []), ...(dynLen ? [dynLen] : [])];
+    this.emit(id, reads, [v], (R) => [
+      packB4(OP_READ_BOUND_PARAM, flags, R(v), 0),
       packB4(dynOff ? R(dynOff) : off & 0xff, dynOff ? 0 : (off >>> 8) & 0xff, dynLen ? R(dynLen) : len & 0xff, dynLen ? 0 : (len >>> 8) & 0xff),
     ], 2);
     return v;
@@ -1441,7 +1548,7 @@ class GraphCompiler {
         const g = this.groups.get(c.group ?? '');
         if (g === undefined) throw new CompileError(`${this.label(id)}: choose an account group to guard`, id);
         const signer = this.account(c.signer, id, 'signer account');
-        if (!signer.decl.signer) this.warn(`${this.label(id)}: guarded account “${signer.name}” is not declared as a signer`, id);
+        if (!signer.decl.signer && !signer.decl.vaultSigner) this.warn(`${this.label(id)}: guarded account “${signer.name}” is not declared as a signer or vault signer`, id);
         let mask = 0n;
         for (const name of c.allowed ?? []) {
           const a = this.account(name, id, 'allowed account');
@@ -1454,7 +1561,19 @@ class GraphCompiler {
         return;
       }
       case 'invokeCpi':
-        return this.compileInvoke(n);
+        return this.compileInvoke(n, false);
+      case 'invokeVaultSigned':
+        return this.compileInvoke(n, true);
+      case 'writeGrantState': {
+        const kind = READ_KIND_CODES[(c.readType ?? 'u64') as keyof typeof READ_KIND_CODES];
+        const spec = readScalarSpec(kind);
+        if (!spec) throw new CompileError(`${this.label(id)}: Write Grant State supports scalars / pubkeys only`, id);
+        const off = c.offset ?? 0;
+        if (off < 0 || off + spec[1] > MAX_GRANT_STATE_LEN) throw new CompileError(`${this.label(id)}: offset ${off} + ${spec[1]} exceeds 128 B grant state`, id);
+        const val = this.valueOf(id, 'value', spec[0], 'value');
+        this.emit(id, [val], [], (R) => [packB4(OP_WRITE_GRANT_STATE, kind, R(val), 0), packU16Pair(off, 0)], 2);
+        return;
+      }
       case 'emit': {
         const parts = c.parts ?? [];
         const first = parts[0];
@@ -1565,20 +1684,28 @@ class GraphCompiler {
     this.out.push({ t: 'loop', nodeId: id, foreach: isForEach, count, maxPasses, body });
   }
 
-  compileInvoke(n: StudioNode): void {
+  compileInvoke(n: StudioNode, isVault = false): void {
     const id = n.id;
     const c = n.config;
     const prog = this.account(c.program, id, 'program account');
     if (!prog.decl.executable) throw new CompileError(`${this.label(id)}: program account “${prog.name}” must be marked executable`, id);
     if (this.loop?.kind === 'count' && prog.isRow) throw new CompileError(`${this.label(id)}: row accounts are not allowed inside Repeat`, id);
     const records: CpiAccountRecord[] = [];
+    let hasVaultSigner = false;
     for (const entry of c.accounts ?? []) {
       const a = this.account(entry.account, id, 'CPI account');
       if (this.loop?.kind === 'count' && a.isRow) throw new CompileError(`${this.label(id)}: row accounts are not allowed inside Repeat`, id);
       let flags = 0;
+      if (entry.signer && entry.vaultSigner) throw new CompileError(`${this.label(id)}: “${a.name}” cannot be both signer and vaultSigner`, id);
       if (entry.signer) {
         if (!a.decl.signer) throw new CompileError(`${this.label(id)}: “${a.name}” is passed as signer but not declared as a signer`, id);
         flags |= ACCOUNT_SIGNER;
+      }
+      if (entry.vaultSigner) {
+        if (!isVault) throw new CompileError(`${this.label(id)}: vaultSigner is only allowed in Invoke Vault Signed`, id);
+        if (!a.decl.vaultSigner) throw new CompileError(`${this.label(id)}: “${a.name}” is passed as vaultSigner but not declared with vaultSigner`, id);
+        flags |= ACCOUNT_VAULT_SIGNER;
+        hasVaultSigner = true;
       }
       if (entry.writable && entry.dynamicWritable) throw new CompileError(`${this.label(id)}: “${a.name}” cannot be both writable and dynamic-writable`, id);
       if (entry.writable) {
@@ -1591,6 +1718,7 @@ class GraphCompiler {
       }
       records.push({ account: a.ref, flags });
     }
+    if (isVault && !hasVaultSigner) throw new CompileError(`${this.label(id)}: Invoke Vault Signed requires at least one vaultSigner account`, id);
     let group = NO_INDEX;
     if (c.group) {
       const g = this.groups.get(c.group);
@@ -1614,9 +1742,10 @@ class GraphCompiler {
       segmentStart: run.len > 0 ? run.start : 0,
       maxDataLen: run.maxBytes,
     });
-    this.cpiInfo.push({ index: cpiIdx, nodeId: id, program: prog.name, instruction: c.instruction, label: n.label || 'Invoke CPI' });
+    this.cpiInfo.push({ index: cpiIdx, nodeId: id, program: prog.name, instruction: c.instruction, label: n.label || (isVault ? 'Invoke Vault Signed' : 'Invoke CPI') });
     const reads = [...run.regs, ...(when ? [when] : [])];
-    this.emit(id, reads, [], (R) => [packB4(OP_INVOKE, cpiIdx, when ? R(when) : NO_INDEX, 0)], 1);
+    const op = isVault ? OP_INVOKE_VAULT_SIGNED : OP_INVOKE;
+    this.emit(id, reads, [], (R) => [packB4(op, cpiIdx, when ? R(when) : NO_INDEX, 0)], 1);
   }
 
   // --- final assembly ---
@@ -1828,6 +1957,7 @@ class GraphCompiler {
     for (const a of [...this.fixedAccounts, ...this.rowAccounts]) {
       let flags = 0;
       if (a.signer) flags |= ACCOUNT_SIGNER;
+      if (a.vaultSigner) flags |= ACCOUNT_VAULT_SIGNER;
       if (a.writable) flags |= ACCOUNT_WRITABLE;
       if (a.executable) flags |= ACCOUNT_EXECUTABLE;
       if (a.dynamicWritable) flags |= ACCOUNT_DYNAMIC_WRITABLE;

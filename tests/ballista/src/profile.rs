@@ -9,14 +9,16 @@
 use std::collections::HashMap;
 
 use ballista_common::instruction::{
-    encode_create_template, encode_post_conditions, encode_run, encode_run_inline, PostCondition,
+    encode_close_grant, encode_create_grant, encode_create_template, encode_post_conditions,
+    encode_run, encode_run_as_grant, encode_run_inline, encode_vault_owner_invoke, PostCondition,
     RunFlags,
 };
 use ballista_common::template::{
     ProgramBuilder, Segment, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY,
-    ACCOUNT_WRITABLE, ALU128_CAST_U64_TO_U128, ALU64_ADD_U64, ALU64_BOOL_AND, BANK_W64,
-    CLOCK_SLOT, CLOCK_UNIX_TIMESTAMP, CMP_LT, DATA_REG_PUBKEY, DATA_REG_U64, INPUT_BYTES,
-    INPUT_PUBKEY, INPUT_U64, READ_U64,
+    ACCOUNT_VAULT_SIGNER, ACCOUNT_WRITABLE, ALU128_CAST_U64_TO_U128, ALU64_ADD_U64, ALU64_BOOL_AND,
+    BANK_W64, CLOCK_SLOT, CLOCK_UNIX_TIMESTAMP, CMP_LT, DATA_REG_PUBKEY, DATA_REG_U64,
+    EMPTY_BOUND_PARAMS_HASH, GRANT_SEED, INPUT_BYTES, INPUT_PUBKEY, INPUT_U64, READ_U64,
+    TEMPLATE_FLAG_IMMUTABLE, VAULT_SEED,
 };
 use mollusk_svm::{program::loader_keys::LOADER_V3, Mollusk, MolluskContext};
 use solana_account::Account;
@@ -74,6 +76,7 @@ impl Harness {
             store.insert(*key, account);
         }
         let mut mollusk = Mollusk::default();
+        mollusk.sysvars.clock.slot = 1_050;
         mollusk.sysvars.clock.unix_timestamp = 1_800_000_000;
         mollusk.add_program_with_loader_and_elf(&ID, &LOADER_V3, BALLISTA_ELF);
         Self {
@@ -133,6 +136,138 @@ impl Harness {
             "inline run failed: {result:#?}"
         );
         result.compute_units_consumed
+    }
+
+    /// Uploads an immutable template, creates a grant, funds the vault PDA, and measures `RunAsGrant`.
+    fn measure_grant(
+        &mut self,
+        payload: Vec<u8>,
+        state_len: u8,
+        bound_params: &[u8],
+        ready_slot: u64,
+        build_runtime: impl FnOnce(Pubkey, &[Pubkey]) -> Vec<AccountMeta>,
+        inputs: Vec<u8>,
+    ) -> (u64, u64, u64) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (template, _) = Pubkey::find_program_address(
+            &[TEMPLATE_SEED, self.signer.as_ref(), &id.to_le_bytes()],
+            &ID,
+        );
+        let hash = solana_sha256_hasher::hash(&payload).to_bytes();
+        let created = self.context.process_instruction(&Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new(self.signer, true),
+                AccountMeta::new(template, false),
+                AccountMeta::new_readonly(system_program::id(), false),
+            ],
+            data: encode_create_template(id, TEMPLATE_FLAG_IMMUTABLE, &hash, &payload),
+        });
+        assert!(
+            created.program_result.is_ok(),
+            "immutable create failed: {created:#?}"
+        );
+
+        let (vault_pda, _) = Pubkey::find_program_address(
+            &[VAULT_SEED, self.signer.as_ref(), template.as_ref(), &0u16.to_le_bytes()],
+            &ID,
+        );
+        let (grant_pda, _) = Pubkey::find_program_address(
+            &[GRANT_SEED, vault_pda.as_ref(), &0u16.to_le_bytes()],
+            &ID,
+        );
+        self.context.account_store.borrow_mut().insert(
+            vault_pda,
+            Account::new(1_000_000_000, 0, &system_program::id()),
+        );
+        let bp_hash = if bound_params.is_empty() {
+            EMPTY_BOUND_PARAMS_HASH
+        } else {
+            solana_sha256_hasher::hash(bound_params).to_bytes()
+        };
+        let cg = self.context.process_instruction(&Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new(self.signer, true),
+                AccountMeta::new(self.signer, true),
+                AccountMeta::new_readonly(template, false),
+                AccountMeta::new(grant_pda, false),
+                AccountMeta::new_readonly(system_program::id(), false),
+            ],
+            data: encode_create_grant(
+                0,
+                0,
+                0,
+                state_len,
+                0,
+                0,
+                ready_slot,
+                &self.signer.to_bytes(),
+                &bp_hash,
+                &[],
+            ),
+        });
+        assert!(cg.program_result.is_ok(), "create grant failed: {cg:#?}");
+        let create_grant_cu = cg.compute_units_consumed;
+
+        let mut metas = vec![
+            AccountMeta::new_readonly(template, false),
+            AccountMeta::new(grant_pda, false),
+            AccountMeta::new(vault_pda, false),
+            AccountMeta::new_readonly(self.signer, true),
+        ];
+        metas.extend(build_runtime(vault_pda, &self.plain));
+        let run = self.context.process_instruction(&Instruction {
+            program_id: ID,
+            accounts: metas,
+            data: encode_run_as_grant(RunFlags::NONE, bound_params, &inputs),
+        });
+        assert!(run.program_result.is_ok(), "run as grant failed: {run:#?}");
+        let run_grant_cu = run.compute_units_consumed;
+
+        let close = self.context.process_instruction(&Instruction {
+            program_id: ID,
+            accounts: vec![
+                AccountMeta::new_readonly(self.signer, true),
+                AccountMeta::new(grant_pda, false),
+                AccountMeta::new(self.signer, false),
+            ],
+            data: encode_close_grant(),
+        });
+        assert!(close.program_result.is_ok(), "close grant failed: {close:#?}");
+        (create_grant_cu, run_grant_cu, close.compute_units_consumed)
+    }
+
+    fn marginal_grant(
+        &mut self,
+        low: usize,
+        high: usize,
+        state_len: u8,
+        bound_params: &[u8],
+        ready_slot: u64,
+        mut build_payload: impl FnMut(usize) -> Vec<u8>,
+        mut build_runtime: impl FnMut(Pubkey, &[Pubkey]) -> Vec<AccountMeta>,
+    ) -> f64 {
+        let small_payload = build_payload(low);
+        let (_, small_units, _) = self.measure_grant(
+            small_payload,
+            state_len,
+            bound_params,
+            ready_slot,
+            &mut build_runtime,
+            Vec::new(),
+        );
+        let large_payload = build_payload(high);
+        let (_, large_units, _) = self.measure_grant(
+            large_payload,
+            state_len,
+            bound_params,
+            ready_slot,
+            &mut build_runtime,
+            Vec::new(),
+        );
+        (large_units as f64 - small_units as f64) / (high - low) as f64
     }
 
     /// The per-unit cost of whatever `build` repeats, with the fixed cost of a run cancelled out.
@@ -1011,6 +1146,221 @@ fn profile_compute_units() {
         "Declared register, per iteration",
         (many - few) / 36.0,
         "zero-snapshot carry_limit_* partitioning (0 CU/iter)",
+    );
+
+    // ---- Phase 2: PolicyVault, Grant & Dutch bounty -----------------------
+    let (create_grant_cu, run_grant_empty_cu, close_grant_cu) = harness.measure_grant(
+        empty_template(),
+        16,
+        &[],
+        0,
+        |_, _| Vec::new(),
+        Vec::new(),
+    );
+    record(
+        "Run",
+        "CreateGrant (16B state)",
+        create_grant_cu as f64,
+        "derives vault & grant PDAs, creates 216B grant account",
+    );
+    record(
+        "Run",
+        "RunAsGrant, empty vault template",
+        run_grant_empty_cu as f64,
+        "validates grant + vault PDAs, runs one assertion",
+    );
+    record(
+        "Run",
+        "CloseGrant (owner)",
+        close_grant_cu as f64,
+        "zeroes 216B grant account and refunds rent",
+    );
+
+    let voi_tpl = Pubkey::new_unique();
+    let (voi_vault, voi_bump) = Pubkey::find_program_address(
+        &[
+            VAULT_SEED,
+            harness.signer.as_ref(),
+            voi_tpl.as_ref(),
+            &0u16.to_le_bytes(),
+        ],
+        &ID,
+    );
+    harness.context.account_store.borrow_mut().insert(
+        voi_vault,
+        Account::new(1_000_000_000, 0, &system_program::id()),
+    );
+    let mut voi_data = vec![2u8, 0, 0, 0];
+    voi_data.extend_from_slice(&1_000u64.to_le_bytes());
+    let voi_res = harness.context.process_instruction(&Instruction {
+        program_id: ID,
+        accounts: vec![
+            AccountMeta::new_readonly(harness.signer, true),
+            AccountMeta::new(voi_vault, false),
+            AccountMeta::new_readonly(system_program::id(), false),
+            AccountMeta::new(voi_vault, false),
+            AccountMeta::new(harness.plain[0], false),
+        ],
+        data: encode_vault_owner_invoke(&voi_tpl.to_bytes(), 0, voi_bump, None, &voi_data),
+    });
+    assert!(
+        voi_res.program_result.is_ok(),
+        "vault owner invoke failed: {voi_res:#?}"
+    );
+    record(
+        "Run",
+        "VaultOwnerInvoke (System transfer)",
+        voi_res.compute_units_consumed as f64,
+        "owner escape hatch signing CPI with PolicyVault PDA",
+    );
+
+    let per_read_bp = harness.marginal_grant(
+        2,
+        22,
+        0,
+        &42u64.to_le_bytes(),
+        0,
+        |n| {
+            let mut b = ProgramBuilder::new();
+            for _ in 0..n {
+                b.read_bound_param_scalar(READ_U64, 0);
+            }
+            let ok = b.const_bool(true);
+            b.require(ok);
+            b.build().expect("builds")
+        },
+        |_, _| Vec::new(),
+    );
+    record(
+        "Instructions",
+        "Read bound param (u64)",
+        per_read_bp,
+        "u64 at a fixed offset in bound_params",
+    );
+
+    let per_read_gs = harness.marginal_grant(
+        2,
+        22,
+        16,
+        &[],
+        0,
+        |n| {
+            let mut b = ProgramBuilder::new();
+            for _ in 0..n {
+                b.read_grant_state(READ_U64, 0);
+            }
+            let ok = b.const_bool(true);
+            b.require(ok);
+            b.build().expect("builds")
+        },
+        |_, _| Vec::new(),
+    );
+    record(
+        "Instructions",
+        "Read grant state (u64)",
+        per_read_gs,
+        "u64 from inline grant.state buffer",
+    );
+
+    let per_write_gs = harness.marginal_grant(
+        2,
+        22,
+        16,
+        &[],
+        0,
+        |n| {
+            let mut b = ProgramBuilder::new();
+            let v = b.const_u64(7);
+            for _ in 0..n {
+                b.write_grant_state(READ_U64, 0, v);
+            }
+            let ok = b.const_bool(true);
+            b.require(ok);
+            b.build().expect("builds")
+        },
+        |_, _| Vec::new(),
+    );
+    record(
+        "Instructions",
+        "Write grant state (u64)",
+        per_write_gs,
+        "u64 into inline grant.state buffer",
+    );
+
+    let per_dutch = harness.marginal_grant(
+        1,
+        11,
+        0,
+        &[],
+        1_000,
+        |n| {
+            let mut b = ProgramBuilder::new();
+            let min = b.const_u64(10_000);
+            let max = b.const_u64(50_000);
+            let dur = b.const_u64(100);
+            for _ in 0..n {
+                b.dutch_bounty(min, max, dur, None);
+            }
+            let ok = b.const_bool(true);
+            b.require(ok);
+            b.build().expect("builds")
+        },
+        |_, _| Vec::new(),
+    );
+    record(
+        "Instructions",
+        "Dutch bounty (linear ramp)",
+        per_dutch,
+        "OP_DUTCH_BOUNTY midpoint mul64+divlu + clock read",
+    );
+
+    let per_vault_cpi = harness.marginal_grant(
+        1,
+        11,
+        0,
+        &[],
+        0,
+        |n| {
+            let mut b = ProgramBuilder::new();
+            let system = b.account(
+                ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+                Some(system_program::id().to_bytes()),
+                None,
+                0,
+            );
+            let from = b.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+            let to = b.account(ACCOUNT_WRITABLE, None, None, 0);
+            let amount = b.const_u64(1);
+            let disc = b.blob(&[2, 0, 0, 0]);
+            for _ in 0..n {
+                let cpi = b.cpi(
+                    system,
+                    &[
+                        (from, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE),
+                        (to, ACCOUNT_WRITABLE),
+                    ],
+                    &[
+                        Segment::Literal(disc),
+                        Segment::Register(DATA_REG_U64, amount),
+                    ],
+                );
+                b.invoke_vault_signed(cpi, None);
+            }
+            b.build().expect("builds")
+        },
+        |vault, plain| {
+            vec![
+                AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new(vault, false),
+                AccountMeta::new(plain[0], false),
+            ]
+        },
+    );
+    record(
+        "Invocations",
+        "Vault-signed invocation",
+        per_vault_cpi,
+        "System transfer signed by PolicyVault PDA",
     );
 
     let mut out = serde_json::Map::new();

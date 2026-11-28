@@ -373,4 +373,78 @@ mod tests {
             Err(RunError::Vm(BallistaError::SignerGroupViolation))
         );
     }
+
+    #[test]
+    fn guards_non_tx_signer_vault_pda_slot_against_sol_and_token_drain() {
+        let vault_key = [0x77; 32];
+        let mut vault_pda = TestAccount::new(vault_key, [0; 32], false, true, 10_000, &[]);
+        let mut allowed_ata = TestAccount::new(
+            [0x88; 32],
+            TOKEN_PROGRAM_ADDRESS,
+            false,
+            true,
+            0,
+            &make_token_account(vault_key, None, None),
+        );
+        let mut rogue_ata = TestAccount::new(
+            [0x89; 32],
+            TOKEN_PROGRAM_ADDRESS,
+            false,
+            true,
+            0,
+            &make_token_account(vault_key, None, None),
+        );
+        let mut vault_dup = TestAccount::new(vault_key, [0; 32], false, true, 10_000, &[]);
+
+        // Allowed ATA in group passes when bit 1 is whitelisted.
+        let ok_accts = [vault_pda.view(), allowed_ata.view(), allowed_ata.view()];
+        assert_eq!(
+            guard_signer_group(&GuardContext {
+                accounts: &ok_accts,
+                group_start: 2,
+                group_len: 1,
+                signer: &ok_accts[0],
+                flags: 0,
+                allowed_mask: 1 << 1,
+                fixed_count: 2,
+                batch_stride: 0,
+                row_base: None,
+            }),
+            Ok(())
+        );
+
+        // Rogue vault-owned writable ATA rejected even though vault_pda.is_signer() == false!
+        let bad_ata = [vault_pda.view(), allowed_ata.view(), rogue_ata.view()];
+        assert_eq!(
+            guard_signer_group(&GuardContext {
+                accounts: &bad_ata,
+                group_start: 2,
+                group_len: 1,
+                signer: &bad_ata[0],
+                flags: 0,
+                allowed_mask: 1 << 1,
+                fixed_count: 2,
+                batch_stride: 0,
+                row_base: None,
+            }),
+            Err(RunError::Vm(BallistaError::SignerGroupViolation))
+        );
+
+        // Writable vault_pda alias in group rejected (SOL debit protection).
+        let bad_sol = [vault_pda.view(), allowed_ata.view(), vault_dup.view()];
+        assert_eq!(
+            guard_signer_group(&GuardContext {
+                accounts: &bad_sol,
+                group_start: 2,
+                group_len: 1,
+                signer: &bad_sol[0],
+                flags: 0,
+                allowed_mask: 1 << 1,
+                fixed_count: 2,
+                batch_stride: 0,
+                row_base: None,
+            }),
+            Err(RunError::Vm(BallistaError::SignerGroupViolation))
+        );
+    }
 }

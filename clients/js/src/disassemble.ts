@@ -4,6 +4,7 @@ import {
   ACCOUNT_EXECUTABLE,
   ACCOUNT_SIGNER,
   ACCOUNT_STRICT_READONLY,
+  ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABLE,
   ALU_FLAG_IMM_RHS,
   BANK_BYTES,
@@ -13,6 +14,7 @@ import {
   CMP_FLAG_BOOL,
   CMP_FLAG_IMM_RHS,
   CMP_FLAG_SIGNED,
+  DUTCH_FLAG_EXPLICIT_READY_SLOT,
   EQ_FIXED_FLAG_BYTES,
   EQ_FIXED_FLAG_NE,
   GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
@@ -31,6 +33,7 @@ import {
   accountMetaSub,
   alu128Sub,
   alu64Sub,
+  capabilityFlag,
   clockSub,
   cmpCondition,
   computeCapabilityManifest,
@@ -281,7 +284,50 @@ const ACCT_META_NAMES: Readonly<Record<number, string>> = {
   [accountMetaSub.isWritable]: 'IS_WRITABLE',
   [accountMetaSub.loopIndex]: 'LOOP_INDEX',
   [accountMetaSub.groupLen]: 'GROUP_LEN',
+  [accountMetaSub.grantOwner]: 'GRANT_OWNER',
+  [accountMetaSub.grantDelegate]: 'GRANT_DELEGATE',
+  [accountMetaSub.grantCaller]: 'GRANT_CALLER',
+  [accountMetaSub.grantReadySlot]: 'GRANT_READY_SLOT',
+  [accountMetaSub.grantExpiryTs]: 'GRANT_EXPIRY_TS',
+  [accountMetaSub.grantRunsUsed]: 'GRANT_RUNS_USED',
+  [accountMetaSub.grantMaxRuns]: 'GRANT_MAX_RUNS',
 };
+
+const CAPABILITY_FLAG_NAMES: readonly (readonly [number, string])[] = [
+  [capabilityFlag.allProgramsPinned, 'CAP_ALL_PROGRAMS_PINNED'],
+  [capabilityFlag.allReadsPinned, 'CAP_ALL_READS_PINNED'],
+  [capabilityFlag.allReadsDiscriminated, 'CAP_ALL_READS_DISCRIMINATED'],
+  [capabilityFlag.noSelfReentry, 'CAP_NO_SELF_REENTRY'],
+  [capabilityFlag.noClockBranch, 'CAP_NO_CLOCK_BRANCH'],
+  [capabilityFlag.noClock, 'CAP_NO_CLOCK'],
+  [capabilityFlag.noUnscannedGroups, 'CAP_NO_UNSCANNED_GROUPS'],
+  [capabilityFlag.noSignerDelegation, 'CAP_NO_SIGNER_DELEGATION'],
+  [capabilityFlag.noDynamicWritable, 'CAP_NO_DYNAMIC_WRITABLE'],
+  [capabilityFlag.strictReadonlyComplete, 'CAP_STRICT_READONLY_COMPLETE'],
+  [capabilityFlag.zeroCpi, 'CAP_ZERO_CPI'],
+  [capabilityFlag.immutable, 'CAP_IMMUTABLE'],
+  [capabilityFlag.vaultEligible, 'CAP_VAULT_ELIGIBLE'],
+  [capabilityFlag.forwardsUnscannedGroup, 'CAP_FORWARDS_UNSCANNED_GROUP'],
+  [capabilityFlag.delegatesSignerToCpi, 'CAP_DELEGATES_SIGNER_TO_CPI'],
+  [capabilityFlag.usesIntrospection, 'CAP_USES_INTROSPECTION'],
+  [capabilityFlag.usesClock, 'CAP_USES_CLOCK'],
+  [capabilityFlag.usesEmit, 'CAP_USES_EMIT'],
+  [capabilityFlag.usesReturnData, 'CAP_USES_RETURN_DATA'],
+  [capabilityFlag.hasBatch, 'CAP_HAS_BATCH'],
+  [capabilityFlag.hasGroups, 'CAP_HAS_GROUPS'],
+  [capabilityFlag.usesVaultSigning, 'CAP_USES_VAULT_SIGNING'],
+  [capabilityFlag.usesGrantState, 'CAP_USES_GRANT_STATE'],
+  [capabilityFlag.usesDutchBounty, 'CAP_USES_DUTCH_BOUNTY'],
+];
+
+/** Returns human-readable `CAP_*` names for every active bit in a `CapabilityManifest.capFlags` word. */
+export function formatCapabilityFlags(capFlags: number): string[] {
+  const names: string[] = [];
+  for (const [bit, name] of CAPABILITY_FLAG_NAMES) {
+    if ((capFlags & bit) !== 0) names.push(name);
+  }
+  return names;
+}
 
 const CLOCK_NAMES: Readonly<Record<number, string>> = {
   [clockSub.slot]: 'SLOT',
@@ -302,6 +348,7 @@ const IX_META_NAMES: Readonly<Record<number, string>> = {
 function formatAccountFlags(flags: number): string {
   const parts: string[] = [];
   if ((flags & ACCOUNT_SIGNER) !== 0) parts.push('S');
+  if ((flags & ACCOUNT_VAULT_SIGNER) !== 0) parts.push('VS');
   if ((flags & ACCOUNT_WRITABLE) !== 0) parts.push('W');
   if ((flags & ACCOUNT_DYNAMIC_WRITABLE) !== 0) parts.push('DW');
   if ((flags & ACCOUNT_STRICT_READONLY) !== 0) parts.push('SRO');
@@ -469,6 +516,15 @@ function formatInstruction(parsed: ParsedProgram, inst: ParsedProgram['instructi
       return `BREAK_IF w${f1}`;
     case opcode.accountMeta: {
       const name = ACCT_META_NAMES[f1] ?? `META_${f1}`;
+      if (f1 >= accountMetaSub.grantOwner && f1 <= accountMetaSub.grantMaxRuns) {
+        const dst =
+          f1 === accountMetaSub.grantOwner ||
+          f1 === accountMetaSub.grantDelegate ||
+          f1 === accountMetaSub.grantCaller
+            ? `k${f2}`
+            : `w${f2}`;
+        return `${name} ${dst}`;
+      }
       const dst = f1 === accountMetaSub.key || f1 === accountMetaSub.owner ? `k${f2}` : `w${f2}`;
       if (f1 === accountMetaSub.loopIndex) return `LOOP_INDEX ${dst}`;
       if (f1 === accountMetaSub.groupLen) return `GROUP_LEN ${dst}, g${f3}`;
@@ -568,6 +624,40 @@ function formatInstruction(parsed: ParsedProgram, inst: ParsedProgram['instructi
     case opcode.setReturnData: {
       const start = w1 & 0xffff;
       return `SET_RETURN_DATA segs[${start}..${start + f2}]`;
+    }
+    case opcode.invokeVaultSigned:
+      return f2 === NO_INDEX ? `INVOKE_VAULT_SIGNED cpi${f1}` : `INVOKE_VAULT_SIGNED cpi${f1}, when=w${f2}`;
+    case opcode.readBoundParam: {
+      const kind = f1 & 0x0f;
+      const dynOff = (f1 & READ_FLAG_DYN_OFFSET) !== 0;
+      const dynLen = (f1 & READ_FLAG_DYN_LEN) !== 0;
+      const [offLo, offHi, lenLo, lenHi] = unpackB4(w1);
+      const offStr = dynOff ? `w${offLo}` : `${offLo | (offHi << 8)}`;
+      const kindName = READ_KIND_NAMES[kind] ?? `kind${kind}`;
+      if (kind === readKindCode.bytes) {
+        const lenStr = dynLen ? `w${lenLo}` : `${lenLo | (lenHi << 8)}`;
+        return `READ_BOUND_PARAM_BYTES b${f2}, off=${offStr}, len=${lenStr}`;
+      }
+      return `READ_BOUND_PARAM_${kindName.toUpperCase()} ${readDstReg(kind, f2)}, off=${offStr}`;
+    }
+    case opcode.readGrantState: {
+      const kind = f1 & 0x0f;
+      const [offLo, offHi] = unpackB4(w1);
+      const off = offLo | (offHi << 8);
+      const kindName = READ_KIND_NAMES[kind] ?? `kind${kind}`;
+      return `READ_GRANT_STATE_${kindName.toUpperCase()} ${readDstReg(kind, f2)}, off=${off}`;
+    }
+    case opcode.writeGrantState: {
+      const kind = f1 & 0x0f;
+      const [offLo, offHi] = unpackB4(w1);
+      const off = offLo | (offHi << 8);
+      const kindName = READ_KIND_NAMES[kind] ?? `kind${kind}`;
+      return `WRITE_GRANT_STATE_${kindName.toUpperCase()} off=${off}, ${readDstReg(kind, f2)}`;
+    }
+    case opcode.dutchBounty: {
+      const [maxReg, durReg, readyReg] = unpackB4(w1);
+      const readyStr = (f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) !== 0 ? `w${readyReg}` : 'grant';
+      return `DUTCH_BOUNTY w${f2}, min=w${f3}, max=w${maxReg}, dur=w${durReg}, ready=${readyStr}`;
     }
     default:
       return `UNKNOWN_${op}`;

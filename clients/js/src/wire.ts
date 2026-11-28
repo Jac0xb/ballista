@@ -10,6 +10,28 @@ export const TEMPLATE_ACCOUNT_VERSION = 3;
 export const TEMPLATE_ACCOUNT_HEADER_LENGTH = 128;
 export const CAPABILITY_MANIFEST_LENGTH = 48;
 
+export const VAULT_SEED = new TextEncoder().encode('vault');
+export const GRANT_SEED = new TextEncoder().encode('grant');
+export const GRANT_ACCOUNT_DISCRIMINATOR = 2;
+export const GRANT_ACCOUNT_VERSION = 1;
+export const GRANT_ACCOUNT_HEADER_LENGTH = 200;
+export const MAX_GRANT_STATE_LENGTH = 128;
+export const MAX_BOUND_PARAMS_BYTES = 1_024;
+/** `SHA-256("")`, canonical `bound_params_hash` for empty (0 B) bound params. */
+export const EMPTY_BOUND_PARAMS_HASH = Uint8Array.of(
+  0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+  0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+);
+export const GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST = 1 << 0;
+export const GRANT_FLAG_PUBLIC_DELEGATE = 1 << 1;
+export const GRANT_FLAG_REVOKED = 1 << 2;
+export const GRANT_CREATE_FLAGS_MASK = GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST | GRANT_FLAG_PUBLIC_DELEGATE;
+export const GRANT_FLAGS_MASK = GRANT_CREATE_FLAGS_MASK | GRANT_FLAG_REVOKED;
+export const VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS = 1 << 0;
+export const VAULT_OWNER_INVOKE_FLAGS_MASK = VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS;
+export const GRANT_EMIT_ORIGIN_LENGTH = 64;
+export const DUTCH_FLAG_EXPLICIT_READY_SLOT = 1 << 0;
+
 export const MAX_TEMPLATE_PAYLOAD_LENGTH = 10_240;
 export const MAX_INLINE_PAYLOAD_LENGTH = 4_096;
 export const MAX_RUNTIME_ACCOUNTS = 64;
@@ -61,7 +83,10 @@ export const ACCOUNT_WRITABLE = 1 << 1;
 export const ACCOUNT_EXECUTABLE = 1 << 2;
 export const ACCOUNT_DYNAMIC_WRITABLE = 1 << 3;
 export const ACCOUNT_STRICT_READONLY = 1 << 4;
-export const ACCOUNT_FLAGS_MASK = 0x1f;
+export const ACCOUNT_VAULT_SIGNER = 1 << 5;
+export const ACCOUNT_FLAGS_MASK = 0x3f;
+export const CPI_ACCOUNT_FLAGS_MASK =
+  ACCOUNT_SIGNER | ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE | ACCOUNT_VAULT_SIGNER;
 
 export const BANK_W64 = 0;
 export const BANK_W128 = 1;
@@ -69,7 +94,7 @@ export const BANK_PK = 2;
 export const BANK_BYTES = 3;
 export type RegisterBank = typeof BANK_W64 | typeof BANK_W128 | typeof BANK_PK | typeof BANK_BYTES;
 
-/** Positive safety guarantee bits (`0..=11`) and informational effect bits (`16..=23`). */
+/** Positive safety guarantee bits (`0..=12`) and informational effect bits (`16..=26`). */
 export const capabilityFlag = {
   allProgramsPinned: 1 << 0,
   allReadsPinned: 1 << 1,
@@ -83,6 +108,7 @@ export const capabilityFlag = {
   strictReadonlyComplete: 1 << 9,
   zeroCpi: 1 << 10,
   immutable: 1 << 11,
+  vaultEligible: 1 << 12,
   forwardsUnscannedGroup: 1 << 16,
   delegatesSignerToCpi: 1 << 17,
   usesIntrospection: 1 << 18,
@@ -91,7 +117,50 @@ export const capabilityFlag = {
   usesReturnData: 1 << 21,
   hasBatch: 1 << 22,
   hasGroups: 1 << 23,
+  usesVaultSigning: 1 << 24,
+  usesGrantState: 1 << 25,
+  usesDutchBounty: 1 << 26,
 } as const;
+
+export const CAP_SAFETY_MASK = 0x0000_1fff;
+export const CAP_EFFECT_MASK = 0x07ff_0000;
+export const CAP_FLAGS_MASK = CAP_SAFETY_MASK | CAP_EFFECT_MASK;
+export const CAP_VAULT_ELIGIBLE_REQUIREMENTS =
+  capabilityFlag.immutable |
+  capabilityFlag.allProgramsPinned |
+  capabilityFlag.allReadsPinned |
+  capabilityFlag.noSelfReentry |
+  capabilityFlag.noClockBranch |
+  capabilityFlag.noUnscannedGroups;
+export const CAP_VAULT_FEATURE_MASK =
+  capabilityFlag.usesVaultSigning | capabilityFlag.usesGrantState | capabilityFlag.usesDutchBounty;
+
+/** True iff `capFlags` has `CAP_VAULT_ELIGIBLE` and all 6 required safety/immutability bits set. */
+export function isVaultEligible(capFlags: number): boolean {
+  return (
+    (capFlags & capabilityFlag.vaultEligible) !== 0 &&
+    (capFlags & CAP_VAULT_ELIGIBLE_REQUIREMENTS) === CAP_VAULT_ELIGIBLE_REQUIREMENTS
+  );
+}
+
+/** Bitmask of `CAP_VAULT_ELIGIBLE_REQUIREMENTS` bits missing from `capFlags` (`0` if all present). */
+export function missingVaultEligibilityCaps(capFlags: number): number {
+  return (CAP_VAULT_ELIGIBLE_REQUIREMENTS & ~capFlags) & 0xffff;
+}
+
+/**
+ * Mirrors `kernel::check_strict_vault_gate`: templates using vault signing, grant state, or
+ * Dutch bounty must satisfy all 6 `CAP_VAULT_ELIGIBLE_REQUIREMENTS` bits.
+ */
+export function checkStrictVaultGate(capFlags: number): { ok: true } | { ok: false; missingMask: number } {
+  if ((capFlags & CAP_VAULT_FEATURE_MASK) !== 0) {
+    const missingMask = missingVaultEligibilityCaps(capFlags);
+    if (missingMask !== 0) {
+      return { ok: false, missingMask };
+    }
+  }
+  return { ok: true };
+}
 
 export const inputTypeCode = {
   bool: 1,
@@ -121,7 +190,7 @@ export const dataSegmentKind = {
   bytes: 11,
 } as const;
 
-/** All 37 orthogonal `BVM2` opcodes (`1..=37`). */
+/** All 42 orthogonal `BVM2` opcodes (`1..=42`). */
 export const opcode = {
   loadInput: 1,
   const: 2,
@@ -160,6 +229,11 @@ export const opcode = {
   guardSignerGroup: 35,
   emit: 36,
   setReturnData: 37,
+  invokeVaultSigned: 38,
+  readBoundParam: 39,
+  readGrantState: 40,
+  writeGrantState: 41,
+  dutchBounty: 42,
 } as const;
 
 export const constKind = {
@@ -274,6 +348,13 @@ export const accountMetaSub = {
   isWritable: 5,
   loopIndex: 6,
   groupLen: 7,
+  grantOwner: 8,
+  grantDelegate: 9,
+  grantCaller: 10,
+  grantReadySlot: 11,
+  grantExpiryTs: 12,
+  grantRunsUsed: 13,
+  grantMaxRuns: 14,
 } as const;
 
 export const readKindCode = {
@@ -365,6 +446,7 @@ export function instructionWordLen(w0: number): number | undefined {
     case opcode.captureReturnData:
     case opcode.clock:
     case opcode.invoke:
+    case opcode.invokeVaultSigned:
       return 1;
     case opcode.const:
       if (f1 <= constKind.pubkey) return 1;
@@ -389,6 +471,10 @@ export function instructionWordLen(w0: number): number | undefined {
     case opcode.ixRead:
     case opcode.emit:
     case opcode.setReturnData:
+    case opcode.readBoundParam:
+    case opcode.readGrantState:
+    case opcode.writeGrantState:
+    case opcode.dutchBounty:
       return 2;
     case opcode.guardSignerGroup:
       return 3;
@@ -766,6 +852,9 @@ export function computeCapabilityManifest(
   let usesIntrospection = false;
   let usesEmit = (header.flags & PROGRAM_FLAG_EMIT_EVENT) !== 0;
   let usesReturnData = false;
+  let usesVaultSigning = accounts.some((acc) => (acc.flags & ACCOUNT_VAULT_SIGNER) !== 0);
+  let usesGrantState = false;
+  let usesDutchBounty = false;
 
   // Check CPI programs & callee_set_hash.
   const calleeKeys: Uint8Array[] = [];
@@ -838,6 +927,7 @@ export function computeCapabilityManifest(
     taintPk: boolean[];
     taintBytes: boolean[];
     guardedPairs: Set<string>;
+    grantStateClockTainted: boolean;
   }
 
   const cloneState = (s: FlowState): FlowState => ({
@@ -847,6 +937,7 @@ export function computeCapabilityManifest(
     taintPk: [...s.taintPk],
     taintBytes: [...s.taintBytes],
     guardedPairs: new Set(s.guardedPairs),
+    grantStateClockTainted: s.grantStateClockTainted,
   });
 
   const joinState = (a: FlowState, b: FlowState): FlowState => ({
@@ -856,6 +947,7 @@ export function computeCapabilityManifest(
     taintPk: a.taintPk.map((v, i) => v || (b.taintPk[i] ?? false)),
     taintBytes: a.taintBytes.map((v, i) => v || (b.taintBytes[i] ?? false)),
     guardedPairs: new Set([...a.guardedPairs].filter((pair) => b.guardedPairs.has(pair))),
+    grantStateClockTainted: a.grantStateClockTainted || b.grantStateClockTainted,
   });
 
   const getTaint = (state: FlowState, bank: number, reg: number): boolean => {
@@ -965,7 +1057,7 @@ export function computeCapabilityManifest(
           bodyInit.taintBytes[r] = false;
           bodyInit.bytesMaxLens[r] = 0;
         }
-        // Two-pass fixed point for taint propagation inside carried registers.
+        // Two-pass fixed point for taint propagation inside carried registers and grant state.
         const pass1 = analyzeRange(idx + 1, bodyEndIdx, cloneState(bodyInit));
         const pass2State = cloneState(bodyInit);
         for (let r = 0; r < header.carryLimitW64; r += 1) pass2State.taintW64[r] = pass2State.taintW64[r]! || pass1.state.taintW64[r]!;
@@ -974,6 +1066,7 @@ export function computeCapabilityManifest(
         for (let r = 0; r < header.carryLimitBytes; r += 1) {
           pass2State.taintBytes[r] = pass2State.taintBytes[r]! || pass1.state.taintBytes[r]!;
         }
+        pass2State.grantStateClockTainted = pass2State.grantStateClockTainted || pass1.state.grantStateClockTainted;
         const pass2 = analyzeRange(idx + 1, bodyEndIdx, pass2State);
 
         cu += 60 + maxPasses * (30 + Math.max(pass1.cu, pass2.cu));
@@ -983,6 +1076,7 @@ export function computeCapabilityManifest(
         for (let r = 0; r < header.carryLimitW128; r += 1) cur.taintW128[r] = cur.taintW128[r]! || pass2.state.taintW128[r]!;
         for (let r = 0; r < header.carryLimitPk; r += 1) cur.taintPk[r] = cur.taintPk[r]! || pass2.state.taintPk[r]!;
         for (let r = 0; r < header.carryLimitBytes; r += 1) cur.taintBytes[r] = cur.taintBytes[r]! || pass2.state.taintBytes[r]!;
+        cur.grantStateClockTainted = cur.grantStateClockTainted || pass2.state.grantStateClockTainted;
         idx = bodyEndIdx;
         continue;
       }
@@ -1119,8 +1213,20 @@ export function computeCapabilityManifest(
           cu += 30;
           break;
         case opcode.accountMeta: {
-          if (f1 === accountMetaSub.key || f1 === accountMetaSub.owner) cur.taintPk[f2] = false;
-          else cur.taintW64[f2] = false;
+          if (f1 >= accountMetaSub.grantOwner && f1 <= accountMetaSub.grantMaxRuns) {
+            usesGrantState = true;
+          }
+          if (
+            f1 === accountMetaSub.key ||
+            f1 === accountMetaSub.owner ||
+            f1 === accountMetaSub.grantOwner ||
+            f1 === accountMetaSub.grantDelegate ||
+            f1 === accountMetaSub.grantCaller
+          ) {
+            cur.taintPk[f2] = false;
+          } else {
+            cur.taintW64[f2] = false;
+          }
           cu += 80;
           break;
         }
@@ -1251,13 +1357,16 @@ export function computeCapabilityManifest(
           cu += 150;
           break;
         }
-        case opcode.invoke: {
+        case opcode.invoke:
+        case opcode.invokeVaultSigned: {
+          const isVaultSigned = op === opcode.invokeVaultSigned;
+          if (isVaultSigned) usesVaultSigning = true;
           if (f2 !== NO_INDEX && cur.taintW64[f2]) noClockBranch = false;
           const cpi = cpis[f1]!;
           if (cpi.accountGroup !== NO_INDEX) {
             for (let a = cpi.accountStart; a < cpi.accountStart + cpi.accountLen; a += 1) {
               const rec = cpiAccounts[a]!;
-              if ((rec.flags & ACCOUNT_SIGNER) !== 0) {
+              if ((rec.flags & (ACCOUNT_SIGNER | ACCOUNT_VAULT_SIGNER)) !== 0) {
                 if (!cur.guardedPairs.has(`${cpi.accountGroup}:${rec.account}`)) {
                   noUnscannedGroups = false;
                 }
@@ -1265,7 +1374,58 @@ export function computeCapabilityManifest(
             }
           }
           expandedCpis += 1;
-          cu += 1_500;
+          cu += isVaultSigned ? 1_800 : 1_500;
+          break;
+        }
+        case opcode.readBoundParam: {
+          usesGrantState = true;
+          const kind = f1 & 0x0f;
+          const dynOff = (f1 & READ_FLAG_DYN_OFFSET) !== 0;
+          const dynLen = (f1 & READ_FLAG_DYN_LEN) !== 0;
+          const [offLo, , lenLo, lenHi] = unpackB4(w1);
+          const t = Boolean((dynOff && cur.taintW64[offLo]) || (dynLen && cur.taintW64[lenLo]));
+          if (kind === readKindCode.bytes) {
+            cur.bytesMaxLens[f2] = dynLen ? MAX_BOUND_PARAMS_BYTES : lenLo | (lenHi << 8);
+            cur.taintBytes[f2] = t;
+          } else if (kind === readKindCode.u128 || kind === readKindCode.i128) {
+            cur.taintW128[f2] = t;
+          } else if (kind === readKindCode.pubkey) {
+            cur.taintPk[f2] = t;
+          } else {
+            cur.taintW64[f2] = t;
+          }
+          cu += 60;
+          break;
+        }
+        case opcode.readGrantState: {
+          usesGrantState = true;
+          const kind = f1 & 0x0f;
+          const t = cur.grantStateClockTainted;
+          if (kind === readKindCode.u128 || kind === readKindCode.i128) cur.taintW128[f2] = t;
+          else if (kind === readKindCode.pubkey) cur.taintPk[f2] = t;
+          else cur.taintW64[f2] = t;
+          cu += 60;
+          break;
+        }
+        case opcode.writeGrantState: {
+          usesGrantState = true;
+          const kind = f1 & 0x0f;
+          const srcBank =
+            kind === readKindCode.u128 || kind === readKindCode.i128
+              ? BANK_W128
+              : kind === readKindCode.pubkey
+                ? BANK_PK
+                : BANK_W64;
+          if (getTaint(cur, srcBank, f2)) cur.grantStateClockTainted = true;
+          cu += 70;
+          break;
+        }
+        case opcode.dutchBounty: {
+          usesClock = true;
+          usesDutchBounty = true;
+          if ((f1 & DUTCH_FLAG_EXPLICIT_READY_SLOT) === 0) usesGrantState = true;
+          cur.taintW64[f2] = true;
+          cu += 260;
           break;
         }
         case opcode.guardSignerGroup: {
@@ -1304,6 +1464,7 @@ export function computeCapabilityManifest(
     taintPk: new Array<boolean>(header.regsPk).fill(false),
     taintBytes: new Array<boolean>(header.regsBytes).fill(false),
     guardedPairs: new Set<string>(),
+    grantStateClockTainted: false,
   };
 
   const baseCu = 600 + 40 * (header.fixedAccountCount + header.batchStride * header.batchMaxIterations);
@@ -1323,6 +1484,9 @@ export function computeCapabilityManifest(
   if (strictReadonlyComplete) capFlags |= capabilityFlag.strictReadonlyComplete;
   if (zeroCpi) capFlags |= capabilityFlag.zeroCpi;
   if ((templateFlags & TEMPLATE_FLAG_IMMUTABLE) !== 0) capFlags |= capabilityFlag.immutable;
+  if ((capFlags & CAP_VAULT_ELIGIBLE_REQUIREMENTS) === CAP_VAULT_ELIGIBLE_REQUIREMENTS) {
+    capFlags |= capabilityFlag.vaultEligible;
+  }
 
   if (!noUnscannedGroups) capFlags |= capabilityFlag.forwardsUnscannedGroup;
   if (!noSignerDelegation) capFlags |= capabilityFlag.delegatesSignerToCpi;
@@ -1332,6 +1496,9 @@ export function computeCapabilityManifest(
   if (usesReturnData) capFlags |= capabilityFlag.usesReturnData;
   if (header.batchStride > 0) capFlags |= capabilityFlag.hasBatch;
   if (header.accountGroupCount > 0) capFlags |= capabilityFlag.hasGroups;
+  if (usesVaultSigning) capFlags |= capabilityFlag.usesVaultSigning;
+  if (usesGrantState) capFlags |= capabilityFlag.usesGrantState;
+  if (usesDutchBounty) capFlags |= capabilityFlag.usesDutchBounty;
 
   return {
     capFlags: capFlags >>> 0,

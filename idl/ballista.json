@@ -4,7 +4,7 @@
     "name": "ballista",
     "version": "2.0.0",
     "spec": "0.1.0",
-    "description": "Bounded non-custodial BVM2 orchestration VM and Lighthouse v2 post-condition runtime for SVM transaction templates",
+    "description": "Bounded BVM2 orchestration VM, Lighthouse v2 post-condition runtime, and PolicyVault/Grant capability primitive for SVM transaction templates",
     "repository": "https://github.com/Jac0xb/ballista",
     "deployments": {
       "devnet": "BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR"
@@ -315,12 +315,240 @@
           "type": "bytes"
         }
       ]
+    },
+    {
+      "name": "create_grant",
+      "docs": [
+        "Creates a PolicyVault capability GrantAccount PDA (200 + state_len bytes) bound to a finalized CAP_VAULT_ELIGIBLE template.",
+        "Allows owner != payer (e.g. Squads Vault PDA as owner with a relayer as payer).",
+        "initial_state is raw trailing bytes: empty (0 bytes) for zero-initialization, or exact state_len bytes."
+      ],
+      "discriminator": [9],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "template"
+        },
+        {
+          "name": "grant_pda",
+          "writable": true,
+          "docs": [
+            "GrantAccount PDA derived from [b\"grant\", vault_pda, grant_id_le], where vault_pda is derived from [b\"vault\", owner, template, salt_le]."
+          ]
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "salt",
+          "type": "u16"
+        },
+        {
+          "name": "grant_id",
+          "type": "u16"
+        },
+        {
+          "name": "flags",
+          "docs": ["Bit 0 = AUTO_CLOSE_ON_EXHAUST, bit 1 = PUBLIC_DELEGATE; bits 2..7 must be 0."],
+          "type": "u8"
+        },
+        {
+          "name": "state_len",
+          "docs": ["Inline policy state byte length (0..=128)."],
+          "type": "u8"
+        },
+        {
+          "name": "max_runs",
+          "docs": ["Maximum executions allowed (0 = unlimited; must be > 0 if AUTO_CLOSE_ON_EXHAUST)."],
+          "type": "u32"
+        },
+        {
+          "name": "expiry_ts",
+          "docs": ["Unix timestamp expiry (0 = no expiry; negative values forbidden)."],
+          "type": "i64"
+        },
+        {
+          "name": "ready_slot",
+          "docs": ["Earliest slot at which RunAsGrant may execute (0 = immediately ready)."],
+          "type": "u64"
+        },
+        {
+          "name": "delegate",
+          "docs": ["Authorized delegate pubkey, or [0; 32] iff PUBLIC_DELEGATE is set."],
+          "type": "pubkey"
+        },
+        {
+          "name": "bound_params_hash",
+          "docs": ["SHA-256 of bound_params (EMPTY_BOUND_PARAMS_HASH for empty bound params)."],
+          "type": {
+            "array": ["u8", 32]
+          }
+        },
+        {
+          "name": "initial_state",
+          "docs": ["Raw trailing bytes: 0 bytes for zero-init, or exact state_len bytes."],
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "revoke_grant",
+      "docs": [
+        "Idempotently marks a GrantAccount permanently revoked (GRANT_FLAG_REVOKED), blocking future RunAsGrant calls."
+      ],
+      "discriminator": [10],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true
+        },
+        {
+          "name": "grant_pda",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "close_grant",
+      "docs": [
+        "Closes a GrantAccount, zeroing all data and refunding rent.",
+        "Owner may close anytime to any writable non-grant rent_recipient; any signer may permissionlessly sweep expired grants (expiry_ts > 0 && now > expiry_ts) strictly to rent_recipient == grant.owner."
+      ],
+      "discriminator": [11],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "grant_pda",
+          "writable": true
+        },
+        {
+          "name": "rent_recipient",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "run_as_grant",
+      "docs": [
+        "Executes a CAP_VAULT_ELIGIBLE template under a GrantAccount with PolicyVault signing (OP_INVOKE_VAULT_SIGNED), bound_params, inline grant.state, and optional Lighthouse post-condition trailer.",
+        "Remaining accounts after caller (and rent_recipient when AUTO_CLOSE_ON_EXHAUST is set) are passed as runtime accounts."
+      ],
+      "discriminator": [12],
+      "accounts": [
+        {
+          "name": "template"
+        },
+        {
+          "name": "grant_pda",
+          "writable": true
+        },
+        {
+          "name": "vault_pda"
+        },
+        {
+          "name": "caller",
+          "docs": ["Must sign and match grant.delegate unless PUBLIC_DELEGATE is set."]
+        },
+        {
+          "name": "rent_recipient",
+          "writable": true,
+          "optional": true,
+          "docs": ["Required iff AUTO_CLOSE_ON_EXHAUST is set; must equal grant.owner."]
+        }
+      ],
+      "args": [
+        {
+          "name": "run_flags",
+          "docs": ["Bit 0 = RUN_FLAG_HAS_TRAILER; bits 1..7 reserved (must be 0)."],
+          "type": "u8"
+        },
+        {
+          "name": "bound_params_len",
+          "docs": ["Byte length of bound_params (0..=1024)."],
+          "type": "u16"
+        },
+        {
+          "name": "bound_params",
+          "docs": ["Raw bound_params of exact length bound_params_len (no Borsh prefix)."],
+          "type": "bytes"
+        },
+        {
+          "name": "run_data",
+          "docs": ["Raw trailing run_inputs followed by optional PostConditionTrailer (0..=1536 bytes)."],
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "vault_owner_invoke",
+      "docs": [
+        "Unconditional single-owner escape hatch: invokes any non-Ballista target_program with PolicyVault PDA signing.",
+        "Remaining accounts after target_program are forwarded as CPI accounts (up to 61 accounts).",
+        "When flags bit 0 (VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS) is set, a 16-byte (writable_mask: u64, signer_mask: u64) pair immediately precedes raw cpi_data."
+      ],
+      "discriminator": [13],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true
+        },
+        {
+          "name": "vault_pda"
+        },
+        {
+          "name": "target_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "policy_template",
+          "type": "pubkey"
+        },
+        {
+          "name": "salt",
+          "type": "u16"
+        },
+        {
+          "name": "vault_bump",
+          "type": "u8"
+        },
+        {
+          "name": "flags",
+          "docs": ["0 = passthrough mode; bit 0 = VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS."],
+          "type": "u8"
+        },
+        {
+          "name": "cpi_data",
+          "docs": ["Optional 16-byte (writable_mask, signer_mask) iff flags & 1 != 0, followed by raw cpi_data (0..=4096 bytes)."],
+          "type": "bytes"
+        }
+      ]
     }
   ],
   "accounts": [
     {
       "name": "TemplateAccount",
       "discriminator": [1, 3]
+    },
+    {
+      "name": "GrantAccount",
+      "discriminator": [2, 1]
     }
   ],
   "types": [
@@ -432,6 +660,87 @@
                 "name": "CapabilityManifest"
               }
             }
+          }
+        ]
+      }
+    },
+    {
+      "name": "GrantAccount",
+      "docs": [
+        "Fixed 200-byte v1 GrantAccountHeader (2-byte [discriminator=2, version=1] prefix + 198 bytes below). Inline mutable policy state ([u8; state_len], 0..=128 bytes) follows immediately at offset 200."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "vault_bump",
+            "type": "u8"
+          },
+          {
+            "name": "flags",
+            "type": "u8"
+          },
+          {
+            "name": "state_len",
+            "type": "u8"
+          },
+          {
+            "name": "salt",
+            "type": "u16"
+          },
+          {
+            "name": "grant_id",
+            "type": "u16"
+          },
+          {
+            "name": "reserved0",
+            "type": {
+              "array": ["u8", 6]
+            }
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "policy_template",
+            "type": "pubkey"
+          },
+          {
+            "name": "template_payload_hash",
+            "type": {
+              "array": ["u8", 32]
+            }
+          },
+          {
+            "name": "delegate",
+            "type": "pubkey"
+          },
+          {
+            "name": "bound_params_hash",
+            "type": {
+              "array": ["u8", 32]
+            }
+          },
+          {
+            "name": "max_runs",
+            "type": "u32"
+          },
+          {
+            "name": "runs_used",
+            "type": "u32"
+          },
+          {
+            "name": "expiry_ts",
+            "type": "i64"
+          },
+          {
+            "name": "ready_slot",
+            "type": "u64"
           }
         ]
       }
@@ -586,7 +895,7 @@
     {
       "code": 6029,
       "name": "StrictReadonlyViolation",
-      "msg": "writable CPI target aliases template or strict-readonly account"
+      "msg": "writable CPI target aliases template, grant, or strict-readonly account"
     },
     {
       "code": 6030,
@@ -607,6 +916,96 @@
       "code": 6033,
       "name": "AccountNotWritable",
       "msg": "required account is not writable"
+    },
+    {
+      "code": 6034,
+      "name": "InvalidGrantAccount",
+      "msg": "invalid grant account"
+    },
+    {
+      "code": 6035,
+      "name": "InvalidGrantOwner",
+      "msg": "invalid grant owner"
+    },
+    {
+      "code": 6036,
+      "name": "InvalidGrantDelegate",
+      "msg": "invalid grant delegate"
+    },
+    {
+      "code": 6037,
+      "name": "GrantRevoked",
+      "msg": "grant has been revoked"
+    },
+    {
+      "code": 6038,
+      "name": "GrantExpired",
+      "msg": "grant has expired"
+    },
+    {
+      "code": 6039,
+      "name": "GrantNotReady",
+      "msg": "grant is not yet ready"
+    },
+    {
+      "code": 6040,
+      "name": "GrantExhausted",
+      "msg": "grant has reached max runs"
+    },
+    {
+      "code": 6041,
+      "name": "GrantNotExpired",
+      "msg": "grant has not expired yet"
+    },
+    {
+      "code": 6042,
+      "name": "InvalidRentRecipient",
+      "msg": "invalid rent recipient"
+    },
+    {
+      "code": 6043,
+      "name": "BoundParamsHashMismatch",
+      "msg": "bound params hash mismatch"
+    },
+    {
+      "code": 6044,
+      "name": "TemplateNotVaultEligible",
+      "msg": "template is not vault eligible"
+    },
+    {
+      "code": 6045,
+      "name": "GrantRequired",
+      "msg": "vault or grant feature requires RunAsGrant"
+    },
+    {
+      "code": 6046,
+      "name": "InvalidVaultAccount",
+      "msg": "invalid policy vault account"
+    },
+    {
+      "code": 6047,
+      "name": "SelfReentryForbidden",
+      "msg": "vault owner invoke cannot target ballista"
+    },
+    {
+      "code": 6048,
+      "name": "BoundParamsOutOfRange",
+      "msg": "bound params read out of range"
+    },
+    {
+      "code": 6049,
+      "name": "GrantStateOutOfBounds",
+      "msg": "grant state access out of bounds"
+    },
+    {
+      "code": 6050,
+      "name": "InvalidDutchBounty",
+      "msg": "invalid dutch bounty bounds"
+    },
+    {
+      "code": 6051,
+      "name": "GrantTemplateMismatch",
+      "msg": "grant policy template mismatch"
     },
     {
       "code": 6100,
@@ -797,6 +1196,11 @@
       "code": 6137,
       "name": "InvalidAccountGroup",
       "msg": "verifier: invalid account group index or GUARD_SIGNER_GROUP mask"
+    },
+    {
+      "code": 6138,
+      "name": "VaultPolicyNotEligible",
+      "msg": "verifier: template uses vault/grant/dutch-bounty features without satisfying CAP_VAULT_ELIGIBLE_REQUIREMENTS"
     }
   ]
 }

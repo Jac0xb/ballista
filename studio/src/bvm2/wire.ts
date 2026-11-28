@@ -880,7 +880,7 @@ export function detectTemplatePayload(bytes: Uint8Array): DetectedPayload {
   return { kind: 'program', program: bytes, headerIssues: [] };
 }
 
-// --- Phase 2: GrantAccountHeader v1 (200 B) + inline state (0..=128 B) ----------------------------
+// --- GrantAccountHeader v1 (200 B) + inline state (0..=128 B) ------------------------------------
 
 export interface GrantAccountHeader {
   discriminator: number;
@@ -971,7 +971,7 @@ export function parseGrantAccountHeader(bytes: Uint8Array): GrantAccountHeader {
   };
 }
 
-/** Validates all 7 strict `GrantAccount::parse` invariants (Phase 2 spec §2.2). */
+/** Validates all 7 strict `GrantAccount::parse` invariants. */
 export function validateGrantAccount(h: GrantAccountHeader, totalBytes: number): string[] {
   const issues: string[] = [];
   if (h.discriminator !== GRANT_ACCOUNT_DISCRIMINATOR) issues.push(`InvalidDiscriminator(${h.discriminator})`);

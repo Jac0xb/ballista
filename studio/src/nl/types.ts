@@ -101,7 +101,7 @@ export interface NaturalLanguageReport {
   vaultSigners: string[];
   /** True when `CAP_VAULT_ELIGIBLE` is satisfied (all 6 Strict Vault Gate requirements). */
   vaultEligible: boolean;
-  /** True when the template uses Phase 2 vault signing, grant state/params, or Dutch bounty. */
+  /** True when the template uses vault signing, grant state/params, or Dutch bounty. */
   usesVaultFeatures: boolean;
   pinnedPrograms: { name: string; address: string }[];
   unpinnedPrograms: string[];

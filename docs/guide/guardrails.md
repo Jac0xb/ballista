@@ -49,14 +49,7 @@ Whenever a CPI forwards a caller-supplied [account group](/guide/accounts-and-cp
 
 Place `step.guardSignerGroup` before the CPI:
 
-```ts
-step.guardSignerGroup({
-  group: 'routeAccounts',
-  signer: account.fixed('trader'),
-  allowed: [account.fixed('sourceAta'), account.fixed('destinationAta')],
-  requireSortedUnique: false, // optional: require strictly ascending unique addresses
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#guard-signer-group
 
 For every writable member of `group` not in `allowed`, Ballista rejects the run with `SignerGroupViolation` (`6030`) if:
 
@@ -132,12 +125,7 @@ Require distinct sender and recipient slots, snapshot `sender`'s balance before 
 
 Unsigned subtraction (`before - after`) reverts if an account gained balance instead of losing it. When a CPI might either credit or debit an account, use `expression.signedDelta(after, before, 'i64' | 'i128')` (`OP_SIGNED_DELTA`), which computes exact signed `after - before` without underflow:
 
-```ts
-step.snapshot('before', expression.accountData(account.fixed('vault'), 64, 'u64'));
-// ... CPI that may credit or debit vault ...
-step.let('delta', expression.signedDelta(expression.accountData(account.fixed('vault'), 64, 'u64'), expression.snapshot('before'), 'i128'));
-step.require(expression.greaterThanOrEqual(expression.variable('delta'), expression.i128(-50_000n)), 'boundedNetLoss');
-```
+<<< @/../clients/js/examples/docs/guides.ts#signed-delta
 
 See [Exact token debit](/examples/token-accounts#exact-token-debit) for the SPL Token equivalent at byte offset 64.
 
@@ -183,18 +171,7 @@ Ballista derives PDAs via `sol_sha256` and `sol_curve_validate_point` instead of
 
 Passing a `bump` (`0..=255`) switches from `OP_DERIVE_PDA` (canonical search `255 -> 1`, 5,000 static WC-CU) to `OP_CREATE_PDA` (single derivation, ~300 CU, 600 static WC-CU):
 
-```ts
-assertPda({
-  account: account.fixed('position'),
-  program: account.fixed('protocolProgram'),
-  seeds: [
-    expression.bytes(new TextEncoder().encode('position')),
-    expression.accountField(account.fixed('owner'), 'key'),
-    expression.input('positionId'),
-  ],
-  bump: expression.input('positionBump'), // computed off chain, 0..=255
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#assert-pda-bump
 
 A caller-supplied bump proves the address derives from `(seeds, bump)`, not that `bump` is canonical. Supplying a bump is safe for ATAs (the Associated Token Program only initializes canonical ATAs) or when every seed is constant and you hard-code the canonical bump. Otherwise omit `bump` so `OP_DERIVE_PDA` proves canonicity.
 
@@ -226,18 +203,7 @@ Pass `leafParts` (TypeScript) or `merkle_allowlist_parts` (Rust) to commit `(act
 
 ::: code-group
 
-```ts [TypeScript]
-merkleAllowlist({
-  leafParts: [
-    data.literal(new TextEncoder().encode('BVM2CAP1')),
-    data.encode('pubkey', expression.accountKey('actor')),
-    data.encode('u64', expression.input('callerCap')),
-  ],
-  root: ALLOWLIST_ROOT,
-  proof: expression.input('allowlistProof'),
-  label: 'callerInAllowlist',
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#merkle-leaf-parts [TypeScript]
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#allowlist [Rust]
 
@@ -254,13 +220,7 @@ Both SDKs ship matching tree builders (`buildMerkleTree` in TypeScript, `build_m
 | `'sorted'` (default) | 32 bytes (`sibling`) | 32 levels | `sha256(min(h, sib) \|\| max(h, sib))` |
 | `'positional'` | 33 bytes (`[side, sibling]`) | 31 levels | `side=0`: `sha256(sib \|\| h)`; `side=1`: `sha256(h \|\| sib)` |
 
-```ts
-import { buildMerkleTree, hashMerkleLeaf, addressBytes } from '@jac0xb/ballista';
-
-const leaves = allowedAddresses.map((addr) => hashMerkleLeaf(addressBytes(addr)));
-const tree = buildMerkleTree(leaves, 'sorted');
-// Pin `tree.root` in your template; pass `tree.proofFor(callerIndex)` as the `proof` input.
-```
+<<< @/../clients/js/examples/docs/guides.ts#build-merkle-tree
 
 ::: warning Pin the root as a template constant
 `merkleAllowlist` rejects any `root` derived from a caller input, account read, or variable. A caller-chosen root would let anyone submit a 0-level proof (`leaf == root`) and bypass the check.

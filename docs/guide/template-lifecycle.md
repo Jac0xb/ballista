@@ -87,53 +87,7 @@ Key behaviors:
 
 ::: code-group
 
-```ts [TypeScript]
-import {
-  DEFAULT_GRANT_FEE_LAMPORTS,
-  DEFAULT_TEMPLATE_FEE_LAMPORTS,
-} from '@jac0xb/ballista';
-import {
-  buildKitCreateGrantInstruction,
-  buildKitCreateTemplateInstruction,
-  buildKitInitFeeConfigInstruction,
-  buildKitUpdateFeeConfigInstruction,
-} from '@jac0xb/ballista/kit';
-
-// 1. Initialize the singleton FeeConfig PDA (signed by the program upgrade authority).
-const initIx = await buildKitInitFeeConfigInstruction({
-  upgradeAuthority,
-  authority: feeAuthority,
-  treasury,
-  templateFeeLamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
-  grantFeeLamports: DEFAULT_GRANT_FEE_LAMPORTS,
-});
-
-// 2. Update fees or rotate treasury/authority later (signed by current FeeConfig.authority).
-const updateIx = await buildKitUpdateFeeConfigInstruction({
-  authority: feeAuthority,
-  newTreasury: treasury,
-  templateFeeLamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
-  grantFeeLamports: DEFAULT_GRANT_FEE_LAMPORTS,
-});
-
-// 3. Pass `feeTreasury` on template and grant creations whenever the active fee is > 0.
-const createTplIx = await buildKitCreateTemplateInstruction({
-  compiled,
-  creator,
-  templateId: 7,
-  immutable: true,
-  feeTreasury: treasury,
-});
-
-const createGrantIx = await buildKitCreateGrantInstruction({
-  owner,
-  templateAddress,
-  salt: 0,
-  grantId: 0,
-  delegate,
-  feeTreasury: treasury,
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#fee-config [TypeScript]
 
 <<< @/../clients/rust/examples/docs_guides.rs#fee-config [Rust]
 
@@ -154,21 +108,7 @@ const createGrantIx = await buildKitCreateGrantInstruction({
 
 ::: code-group
 
-```ts [TypeScript]
-import { postConditions } from '@jac0xb/ballista';
-import { SYSTEM_PROGRAM_ADDRESS, buildKitRunInlineInstruction } from '@jac0xb/ballista/kit';
-
-const ix = buildKitRunInlineInstruction({
-  compiled,
-  accounts: {
-    systemProgram: { address: SYSTEM_PROGRAM_ADDRESS },
-    vault: { address: vault.address, signer: vault },
-    destination: { address: destination },
-  },
-  inputs: { reserve: 2_000_000n },
-  postConditions: [postConditions.solMaxDebit('vault', 500_000_000n)],
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#post-condition-trailer [TypeScript]
 
 <<< @/../clients/rust/examples/docs_guides.rs#post-condition-trailer [Rust]
 
@@ -206,22 +146,7 @@ A rogue CPI can leave a token balance untouched (passing `PC_TOKEN_MAX_DEBIT`) w
 
 ### Bounding an untrusted swap in 23 bytes
 
-```ts
-import { postConditions } from '@jac0xb/ballista';
-import { buildKitRunCheckedInstruction } from '@jac0xb/ballista/kit';
-
-const ix = buildKitRunCheckedInstruction({
-  compiled,
-  templateAddress,
-  accounts,
-  inputs,
-  postConditions: [
-    postConditions.tokenMaxDebit('sourceAta', 1_000_000_000n), // spend at most 1 wSOL
-    postConditions.tokenMinDelta('destinationAta', 150_000_000n), // receive at least 150 USDC (even if ATA starts uncreated)
-    postConditions.tokenAuthorityUnchanged('sourceAta'), // block SPL::Approve / SetAuthority hijacks
-  ],
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#swap-post-conditions
 
 ### Error reporting
 

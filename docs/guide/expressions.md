@@ -21,19 +21,7 @@ All arithmetic and casts are checked. Overflow, underflow, out-of-range casts, a
 
 Declare up to 32 inputs (fixed plus row). Narrow wire types (`u8`, `u16`, `u32`, `i32`) save transaction bytes and widen automatically into `u64` or `i64` registers on load:
 
-```ts
-const template = defineTemplate({
-  inputs: {
-    amount: { type: 'u64' },
-    deadline: { type: 'i64' },
-    slippageBps: { type: 'u16' }, // 2 wire bytes -> widens to u64
-    exponent: { type: 'i32' },    // 4 wire bytes -> sign-extends to i64
-    enabled: { type: 'bool' },
-    routeData: { type: 'bytes', maxLength: 512 },
-  },
-  // ...
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#named-input-types
 
 Inputs encode contiguously in declaration order (little-endian, zero padding; `bytes` carries a `u16` length prefix):
 
@@ -97,22 +85,7 @@ Integer division rounds the partner's share down. The treasury receives `distrib
 - **Inspecting `bytes` values:** Read any scalar from a `bytes` register at a static or dynamic `u64` offset with `expression.readBytes(buf, offset, type)`, take a zero-copy sub-slice with `expression.sliceBytes(buf, offset, length)`, or measure length with `expression.bytesLength(buf)`. Out-of-bounds access fails with `BytesOutOfRange` (`6027`).
 - **Hashing & Merkle proofs:** `expression.sha256(parts)` hashes encoded segments into a 32-byte `pubkey` digest; `expression.verifyMerkle(leaf, root, proof, mode?)` verifies a sorted or positional Merkle proof (`bool`).
 
-```ts
-// Exact signed balance delta (`after - before`) without unsigned underflow:
-const netChange = expression.signedDelta(balanceAfter, balanceBefore, 'i128');
-
-// Decimal-scaled quote rounded up:
-const decimals = expression.accountData(account.fixed('mint'), 44, 'u8');
-const cost = expression.cast(
-  'u64',
-  expression.multiplyDivide(
-    expression.cast('u128', expression.input('amount')),
-    expression.cast('u128', expression.input('price')),
-    expression.powerOfTen(decimals),
-    'up',
-  ),
-);
-```
+<<< @/../clients/js/examples/docs/guides.ts#expressions-math
 
 There are no strings, floats, maps, or dynamic structs. Read fixed-layout fields at known offsets or slice raw `bytes`.
 
@@ -124,30 +97,7 @@ For example, [Swap checked against an oracle](/examples/protocols/jupiter-oracle
 
 ::: code-group
 
-```ts [TypeScript]
-step.if(
-  expression.greaterThanOrEqual(expression.variable('scale'), expression.i64(0)),
-  [
-    step.assign(
-      'scaled',
-      expression.multiply(
-        expression.variable('scaled'),
-        expression.powerOfTen(expression.cast('u64', expression.variable('scale'))),
-      ),
-    ),
-  ],
-  [
-    step.assign(
-      'scaled',
-      expression.divide(
-        expression.variable('scaled'),
-        expression.powerOfTen(expression.cast('u64', expression.neg(expression.variable('scale')))),
-      ),
-    ),
-  ],
-  'scaleByDecimals',
-);
-```
+<<< @/../clients/js/examples/docs/guides.ts#expressions-if-else [TypeScript]
 
 ```rust [Rust]
 step::if_else(

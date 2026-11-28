@@ -308,7 +308,7 @@ function squadsGuardedSwap(): StudioGraph {
   return b.build();
 }
 
-// --- Policy Vault 1. AI Agent Payment Vault (Phase 2) ----------------------------------------------------
+// --- Policy Vault 1. AI Agent Payment Vault -------------------------------------------------------------
 
 function vaultAiPaymentAgent(): StudioGraph {
   const b = new GraphBuilder({

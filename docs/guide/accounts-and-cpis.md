@@ -110,27 +110,7 @@ A `TemplateModule` declares its own accounts, inputs, account groups, steps, and
 
 ::: code-group
 
-```ts [TypeScript]
-import {
-  defineTemplate,
-  expression,
-  jupiterRouteAdapter,
-  pythPriceAdapter,
-  step,
-} from '@jac0xb/ballista';
-
-const pyth = pythPriceAdapter({ maxAgeSeconds: 60 });
-const jup = jupiterRouteAdapter({ maxPlatformFeeBps: 0n });
-
-const oracleSwap = defineTemplate({
-  accounts: {},
-  steps: [
-    step.inline(pyth, { prefix: 'oracle', bindExports: { price: 'oraclePrice' } }),
-    step.inline(jup, { prefix: 'swap' }),
-    step.require(expression.greaterThan(expression.variable('oraclePrice'), expression.i64(0))),
-  ],
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#inline-module [TypeScript]
 
 <<< @/../clients/rust/examples/docs_guides.rs#inline-module [Rust]
 

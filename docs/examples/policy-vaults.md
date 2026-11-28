@@ -34,67 +34,7 @@ A user wallet or hardware wallet (`owner`) funds a zero-rent `PolicyVault` PDA a
 
 ::: code-group
 
-```ts [TypeScript]
-import {
-  SYSTEM_PROGRAM_ADDRESS_BYTES,
-  TEMPLATE_FLAG_IMMUTABLE,
-  account,
-  compileTemplate,
-  defineTemplate,
-  expression,
-  grantDailyLimit,
-  step,
-  vaultSystemTransfer,
-} from '@jac0xb/ballista';
-
-const amount = expression.input('amount');
-const vault = account.fixed('vault');
-const recipient = account.fixed('recipient');
-
-export const aiAgentPaymentVault = defineTemplate({
-  emitEvent: true,
-  inputs: { amount: { type: 'u64' } },
-  accounts: {
-    systemProgram: { executable: true, address: SYSTEM_PROGRAM_ADDRESS_BYTES },
-    vault: { vaultSigner: true, writable: true },
-    recipient: { writable: true },
-  },
-  steps: [
-    step.require(expression.greaterThan(amount, expression.u64(0)), 'amountIsPositive'),
-    step.require(expression.lessThanOrEqual(amount, expression.readBoundParam(0, 'u64')), 'withinPerTxCap'),
-    step.require(
-      expression.equal(expression.accountKey('recipient'), expression.readBoundParam(24, 'pubkey')),
-      'recipientMatchesBound',
-    ),
-    ...grantDailyLimit({
-      spendAmount: amount,
-      dailyLimit: expression.readBoundParam(8, 'u64'),
-      windowSeconds: expression.readBoundParam(16, 'i64'),
-      stateOffset: 0,
-      name: 'daily',
-    }),
-    step.let('vaultBefore', expression.accountField(vault, 'lamports'), 'snapshotVaultBefore'),
-    vaultSystemTransfer({
-      systemProgram: account.fixed('systemProgram'),
-      from: vault,
-      to: recipient,
-      lamports: amount,
-      label: 'payFromVault',
-    }),
-    step.require(
-      expression.equal(
-        expression.subtract(expression.variable('vaultBefore'), expression.accountField(vault, 'lamports')),
-        amount,
-      ),
-      'exactVaultDebit',
-    ),
-  ],
-});
-
-export const compiled = compileTemplate(aiAgentPaymentVault, {
-  templateFlags: TEMPLATE_FLAG_IMMUTABLE,
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#policy-vault-daily-limit [TypeScript]
 
 <<< @/../clients/rust/examples/docs_guides.rs#policy-vault-daily-limit [Rust]
 
@@ -129,50 +69,7 @@ A Squads v4 multisig cannot execute a swap inside Monday's proposal because Jupi
 
 ### Key template steps
 
-```ts
-// 1. Bind destination ATA, vault source ownership, and mints.
-step.require(expression.equal(expression.accountKey('daoDestAta'), expression.readBoundParam(56, 'pubkey')), 'daoDestMatchesBound');
-step.require(
-  expression.equal(expression.accountData(account.fixed('sourceAta'), TOKEN_ACCOUNT_OWNER_OFFSET, 'pubkey'), expression.accountKey('vault')),
-  'sourceOwnedByVault',
-);
-
-// 2. Verify Pyth PriceUpdateV2 (`Full`, bound feedId, fresh, positive price).
-step.require(expression.equal(expression.accountData(account.fixed('priceUpdate'), PYTH.feedId, 'pubkey'), expression.readBoundParam(24, 'pubkey')), 'priceIsBoundFeed');
-step.require(
-  expression.lessThanOrEqual(
-    expression.subtract(expression.clockUnixTimestamp(), expression.accountData(account.fixed('priceUpdate'), PYTH.publishTime, 'i64')),
-    expression.readBoundParam(16, 'i64'),
-  ),
-  'oracleIsFresh',
-);
-
-// 3. Inspect Jupiter routeArgs: zero platform fee and exact bound inAmount.
-step.require(expression.equal(expression.readBytes(routeArgs, expression.subtract(routeLen, expression.u64(1)), 'u8'), expression.u64(0)), 'zeroPlatformFee');
-step.require(expression.equal(expression.readBytes(routeArgs, expression.subtract(routeLen, expression.u64(JUPITER_ROUTE_TAIL_LENGTH)), 'u64'), expression.variable('inAmount')), 'routeInAmountMatchesBound');
-
-// 4. Strict vault group scan (no allowSignerWritable) preserves CAP_NO_UNSCANNED_GROUPS.
-step.guardSignerGroup({
-  group: 'routeAccounts',
-  signer: account.fixed('vault'),
-  allowed: [account.fixed('sourceAta'), account.fixed('daoDestAta')],
-  label: 'guardRouteAccounts',
-});
-
-// 5. Vault-signed Jupiter v6 swap + post-swap oracle floor check.
-step.invokeVaultSigned({
-  program: account.fixed('jupiter'),
-  accounts: [
-    { account: account.fixed('tokenProgram'), signer: false, writable: false },
-    { account: account.fixed('vault'), vaultSigner: true, writable: false },
-    { account: account.fixed('sourceAta'), signer: false, writable: true },
-    { account: account.fixed('daoDestAta'), signer: false, writable: true },
-  ],
-  accountGroup: 'routeAccounts',
-  data: [data.literal(JUPITER_ROUTE), data.encode('bytes', routeArgs)],
-  label: 'swapFromVault',
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#deferred-squads-swap-steps
 
 On Wednesday after `readySlot`, any keeper fetches a fresh Jupiter route and calls `RunAsGrant` (optionally with a Lighthouse post-condition trailer). After verifying exact `inAmount` sold and decimal-scaled Pyth minimum output, `AUTO_CLOSE_ON_EXHAUST` closes `grant_pda` and refunds 100% of its rent straight back to the Squads Vault PDA. If the window expires unfilled, anyone can sweep the rent back to the Squads Vault via `CloseGrant`.
 
@@ -197,63 +94,7 @@ An owner creates a single-use `PUBLIC_DELEGATE | AUTO_CLOSE_ON_EXHAUST` grant co
 
 ### Key template steps
 
-```ts
-// 1. Bind solver to the active RunAsGrant caller and check Pyth stop-loss trigger.
-step.require(expression.equal(expression.accountKey('solver'), expression.grantCaller()), 'solverIsGrantCaller');
-step.require(expression.lessThanOrEqual(expression.variable('oraclePrice'), expression.readBoundParam(32, 'i64')), 'stopLossTriggered');
-
-// 2. Atomic DvP: solver delivers minOutputAmount; vault releases sellAmount.
-tokenTransfer({
-  tokenProgram: account.fixed('tokenProgram'),
-  source: account.fixed('solverSourceAta'),
-  destination: account.fixed('vaultDestAta'),
-  authority: solver,
-  amount: expression.variable('minOut'),
-  label: 'solverDeliversOutput',
-});
-vaultTokenTransfer({
-  tokenProgram: account.fixed('tokenProgram'),
-  source: account.fixed('vaultSourceAta'),
-  destination: account.fixed('solverDestAta'),
-  authority: vault,
-  amount: expression.variable('sellAmount'),
-  label: 'vaultReleasesSoldTokens',
-});
-
-// 3. Verify both post-settlement token deltas before paying any solver bounty.
-step.require(
-  expression.greaterThanOrEqual(
-    expression.subtract(balanceOf('vaultDestAta'), expression.snapshot('vaultDestBefore')),
-    expression.variable('minOut'),
-  ),
-  'vaultReceivedMinOutput',
-);
-step.require(
-  expression.equal(
-    expression.subtract(expression.snapshot('vaultSourceBefore'), balanceOf('vaultSourceAta')),
-    expression.variable('sellAmount'),
-  ),
-  'vaultSoldExactAmount',
-);
-
-// 4. Compute deterministic linear Dutch-auction bounty from grant.ready_slot and pay solver.
-step.let(
-  'bounty',
-  expression.dutchBounty(
-    expression.readBoundParam(56, 'u64'),
-    expression.readBoundParam(64, 'u64'),
-    expression.readBoundParam(72, 'u64'),
-  ),
-  'computeDutchBounty',
-);
-vaultSystemTransfer({
-  systemProgram: account.fixed('systemProgram'),
-  from: vault,
-  to: solver,
-  lamports: expression.variable('bounty'),
-  label: 'paySolverBounty',
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#pyth-stop-loss-steps
 
 Solvers compete on timing: waiting raises the bounty linearly toward `maxBountyLamports`, while executing early secures the fill before another solver takes it. Once filled, `AUTO_CLOSE_ON_EXHAUST` zeroes the grant account and returns its rent to `owner`.
 

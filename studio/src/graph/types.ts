@@ -160,7 +160,7 @@ export interface NodeConfig {
   instruction?: string;
   // captureReturnData
   expectedProgram?: string;
-  // Phase 2 grantMeta / dutchBounty
+  // Grant metadata / dutchBounty
   grantField?: GrantMetaField;
   explicitReadySlot?: boolean;
   // forEach / repeat loop carry hint (informational; carry is derived automatically)
@@ -194,7 +194,7 @@ export interface StudioAccount {
   /** `fixed` accounts appear once; `row` accounts repeat once per batch iteration. */
   kind: 'fixed' | 'row';
   signer: boolean;
-  /** Phase 2: fixed account must equal the active PolicyVault PDA (signed via `OP_INVOKE_VAULT_SIGNED`). */
+  /** Fixed account must equal the active PolicyVault PDA (signed via `OP_INVOKE_VAULT_SIGNED`). */
   vaultSigner?: boolean;
   writable: boolean;
   executable: boolean;

@@ -71,26 +71,7 @@ If any bit in `24..=26` is set, `ProgramView::verify` rejects finalization with 
 
 ::: code-group
 
-```ts [TypeScript]
-import { capabilityFlag } from '@jac0xb/ballista';
-import { buildKitRunCheckedInstruction } from '@jac0xb/ballista/kit';
-
-const SAFE_POLICY =
-  capabilityFlag.allProgramsPinned |
-  capabilityFlag.noSelfReentry |
-  capabilityFlag.noClockBranch |
-  capabilityFlag.noUnscannedGroups |
-  capabilityFlag.immutable;
-
-const ix = buildKitRunCheckedInstruction({
-  compiled,
-  templateAddress,
-  expectedPayloadHash: compiled.hash,
-  requiredCapFlags: SAFE_POLICY,
-  accounts,
-  inputs,
-});
-```
+<<< @/../clients/js/examples/docs/guides.ts#run-checked [TypeScript]
 
 <<< @/../clients/rust/examples/docs_guides.rs#run-checked [Rust]
 

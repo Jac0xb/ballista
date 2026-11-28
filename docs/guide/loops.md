@@ -83,15 +83,7 @@ Pay creditors from a treasury in priority order, capping each payment by what re
 
 ::: code-group
 
-```ts [TypeScript]
-step.forEach(
-  [
-    step.breakIf(expression.equal(expression.variable('remaining'), expression.u64(0))),
-    // ... pay creditor and update carried `remaining`
-  ],
-  { carry: ['remaining'] },
-);
-```
+<<< @/../clients/js/examples/docs/guides.ts#loop-break-if [TypeScript]
 
 ```rust [Rust]
 step::for_each()

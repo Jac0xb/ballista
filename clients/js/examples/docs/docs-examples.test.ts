@@ -14,11 +14,63 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { getAddressDecoder, type Address, type Instruction } from '@solana/kit';
+import {
+  AccountRole,
+  generateKeyPairSigner,
+  getAddressDecoder,
+  type Address,
+  type Instruction,
+} from '@solana/kit';
 import { describe, expect, test } from 'vitest';
 
-import { INSTRUCTION_RUN, compileTemplate, type Template } from '@jac0xb/ballista';
-import { BALLISTA_ADDRESS } from '@jac0xb/ballista/kit';
+import {
+  DEFAULT_GRANT_FEE_LAMPORTS,
+  DEFAULT_TEMPLATE_FEE_LAMPORTS,
+  INSTRUCTION_CREATE_GRANT,
+  INSTRUCTION_CREATE_TEMPLATE,
+  INSTRUCTION_INIT_FEE_CONFIG,
+  INSTRUCTION_RUN,
+  INSTRUCTION_RUN_CHECKED,
+  INSTRUCTION_RUN_INLINE,
+  INSTRUCTION_UPDATE_FEE_CONFIG,
+  RUN_FLAG_HAS_TRAILER,
+  TEMPLATE_FLAG_IMMUTABLE,
+  capabilityFlag,
+  compileTemplate,
+  decodePostConditionTrailer,
+  defineTemplate,
+  expression,
+  isVaultEligible,
+  step,
+  type Template,
+} from '@jac0xb/ballista';
+import {
+  BALLISTA_ADDRESS,
+  SYSTEM_PROGRAM_ADDRESS,
+  findFeeConfigAddress,
+  findProgramDataAddress,
+  getTemplateAddress,
+} from '@jac0xb/ballista/kit';
+import {
+  assertPdaBumpTemplate,
+  buildMerkleTreeExample,
+  deferredSquadsSwapKeySteps,
+  expressionsIfElseTemplate,
+  expressionsMathTemplate,
+  feeConfigExample,
+  guardSignerGroupTemplate,
+  inlineModuleExample,
+  loopBreakIfTemplate,
+  mentalModelTemplate,
+  merkleLeafPartsTemplate,
+  namedInputTypesTemplate,
+  policyVaultDailyLimit,
+  postConditionTrailerExample,
+  pythStopLossKeySteps,
+  runCheckedExample,
+  signedDeltaTemplate,
+  swapPostConditionsExample,
+} from './guides.js';
 import { assertCreateThenTransfer, runAssertCreateThenTransfer } from './assert-create-then-transfer.js';
 import { assertRecipientAta, runAssertRecipientAta } from './assert-recipient-ata.js';
 import { basisPointRevenueSplit, runBasisPointRevenueSplit } from './basis-point-revenue-split.js';
@@ -616,5 +668,189 @@ describe('docs examples', () => {
   test('the budget example explains its labelled failure', () => {
     // RequirementFailed (6018) at word pc 8, the budget check after the loop.
     expect(explainBudgetFailure((8 << 16) | 6018)).toBe('RequirementFailed at steps[2] (withinBudget)');
+  });
+});
+
+describe('guide snippets (guides.ts)', () => {
+  test('policy-vault-daily-limit matches fixtures/ai-agent-payment-vault.hex byte-for-byte', () => {
+    const compiled = policyVaultDailyLimit();
+    const expectedHex = readFileSync(
+      fileURLToPath(new URL('../../../../fixtures/ai-agent-payment-vault.hex', import.meta.url)),
+      'utf8',
+    ).trim();
+    expect(hex(compiled.bytes)).toBe(expectedHex);
+    expect(isVaultEligible(compiled.manifest.capFlags)).toBe(true);
+  });
+
+  test('deferred-squads-swap-steps and pyth-stop-loss-steps compile as vault-eligible templates', () => {
+    const deferred = deferredSquadsSwapKeySteps();
+    expect(isVaultEligible(deferred.manifest.capFlags)).toBe(true);
+    expect(deferred.manifest.maxExpandedCpis).toBe(1);
+
+    const stopLoss = pythStopLossKeySteps();
+    expect(isVaultEligible(stopLoss.manifest.capFlags)).toBe(true);
+    expect(stopLoss.manifest.maxExpandedCpis).toBe(3);
+  });
+
+  test('fee-config builds exact InitFeeConfig, UpdateFeeConfig, CreateTemplate, and CreateGrant instructions', async () => {
+    const upgradeAuthority = key(30);
+    const feeAuthority = key(31);
+    const treasury = key(32);
+    const creator = key(33);
+    const owner = key(34);
+    const delegate = key(35);
+    const compiled = compileTemplate(sweepAboveAReserve, { templateFlags: TEMPLATE_FLAG_IMMUTABLE });
+    const [[feeConfigAddress], [programDataAddress], [templateAddress]] = await Promise.all([
+      findFeeConfigAddress(),
+      findProgramDataAddress(),
+      getTemplateAddress(creator, 7),
+    ]);
+
+    const { initIx, updateIx, createTplIx, createGrantIx } = await feeConfigExample({
+      upgradeAuthority,
+      feeAuthority,
+      treasury,
+      creator,
+      compiled,
+      owner,
+      templateAddress,
+      delegate,
+    });
+
+    expect(initIx.data?.[0]).toBe(INSTRUCTION_INIT_FEE_CONFIG);
+    expect(initIx.accounts).toEqual([
+      { address: upgradeAuthority, role: AccountRole.WRITABLE_SIGNER },
+      { address: upgradeAuthority, role: AccountRole.WRITABLE_SIGNER },
+      { address: programDataAddress, role: AccountRole.READONLY },
+      { address: feeConfigAddress, role: AccountRole.WRITABLE },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
+    ]);
+    const initView = new DataView(initIx.data!.buffer, initIx.data!.byteOffset, initIx.data!.byteLength);
+    expect(initView.getBigUint64(66, true)).toBe(DEFAULT_TEMPLATE_FEE_LAMPORTS);
+    expect(initView.getBigUint64(74, true)).toBe(DEFAULT_GRANT_FEE_LAMPORTS);
+
+    expect(updateIx.data?.[0]).toBe(INSTRUCTION_UPDATE_FEE_CONFIG);
+    expect(updateIx.accounts).toEqual([
+      { address: feeAuthority, role: AccountRole.READONLY_SIGNER },
+      { address: feeConfigAddress, role: AccountRole.WRITABLE },
+    ]);
+
+    expect(createTplIx.data?.[0]).toBe(INSTRUCTION_CREATE_TEMPLATE);
+    expect(createTplIx.accounts).toEqual([
+      { address: creator, role: AccountRole.WRITABLE_SIGNER },
+      { address: templateAddress, role: AccountRole.WRITABLE },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
+      { address: feeConfigAddress, role: AccountRole.READONLY },
+      { address: treasury, role: AccountRole.WRITABLE },
+    ]);
+
+    expect(createGrantIx.data?.[0]).toBe(INSTRUCTION_CREATE_GRANT);
+    expect(createGrantIx.accounts).toHaveLength(7);
+    expect(createGrantIx.accounts?.[5]).toEqual({ address: feeConfigAddress, role: AccountRole.READONLY });
+    expect(createGrantIx.accounts?.[6]).toEqual({ address: treasury, role: AccountRole.WRITABLE });
+  });
+
+  test('run-checked and post-condition-trailer build exact wire instructions', async () => {
+    const compiled = compileTemplate(sweepAboveAReserve, { templateFlags: TEMPLATE_FLAG_IMMUTABLE });
+    const vault = await generateKeyPairSigner();
+    const destination = key(40);
+
+    const checkedIx = runCheckedExample({
+      compiled,
+      templateAddress: TEMPLATE,
+      vault,
+      destination,
+    });
+    const checkedData = checkedIx.data!;
+    expect(checkedData[0]).toBe(INSTRUCTION_RUN_CHECKED);
+    expect(checkedData[1]).toBe(0);
+    expect(hex(checkedData.subarray(2, 34))).toBe(hex(compiled.hash));
+    const expectedPolicy =
+      capabilityFlag.allProgramsPinned |
+      capabilityFlag.noSelfReentry |
+      capabilityFlag.noClockBranch |
+      capabilityFlag.noUnscannedGroups |
+      capabilityFlag.immutable;
+    const checkedView = new DataView(checkedData.buffer, checkedData.byteOffset, checkedData.byteLength);
+    expect(checkedView.getUint32(34, true)).toBe(expectedPolicy);
+    expect(checkedView.getBigUint64(38, true)).toBe(2_000_000n);
+    expect(checkedIx.accounts).toHaveLength(4);
+
+    const inlineIx = postConditionTrailerExample({
+      compiled,
+      vault,
+      destination,
+    });
+    const inlineData = inlineIx.data!;
+    expect(inlineIx.accounts).toHaveLength(3);
+    expect(inlineData[0]).toBe(INSTRUCTION_RUN_INLINE);
+    expect(inlineData[1]).toBe(RUN_FLAG_HAS_TRAILER);
+    const inlineView = new DataView(inlineData.buffer, inlineData.byteOffset, inlineData.byteLength);
+    const programLen = inlineView.getUint16(2, true);
+    expect(programLen).toBe(compiled.bytes.length);
+    const inputsOffset = 4 + programLen;
+    expect(inlineView.getBigUint64(inputsOffset, true)).toBe(2_000_000n);
+    const trailer = decodePostConditionTrailer(inlineData.subarray(inputsOffset + 8));
+    expect(trailer).toEqual([{ kind: 'solMaxDebit', account: 1, maxDebit: 500_000_000n }]);
+  });
+
+  test('swap-post-conditions encodes the exact 23-byte 3-rule Lighthouse trailer', () => {
+    const swapStub = compileTemplate(
+      defineTemplate({
+        accounts: {
+          sourceAta: { writable: true },
+          destinationAta: { writable: true },
+        },
+        steps: [step.require(expression.bool(true))],
+      }),
+    );
+    const ix = swapPostConditionsExample({
+      compiled: swapStub,
+      templateAddress: TEMPLATE,
+      accounts: {
+        sourceAta: { address: key(50) },
+        destinationAta: { address: key(51) },
+      },
+      inputs: {},
+    });
+    const data = ix.data!;
+    expect(data[0]).toBe(INSTRUCTION_RUN_CHECKED);
+    expect(data[1]).toBe(RUN_FLAG_HAS_TRAILER);
+    // RunChecked header = 1 (disc) + 1 (flags) + 32 (hash) + 4 (cap_flags) = 38 bytes; no inputs.
+    const trailerBytes = data.subarray(38);
+    expect(trailerBytes.length).toBe(23);
+    expect(decodePostConditionTrailer(trailerBytes)).toEqual([
+      { kind: 'tokenMaxDebit', account: 0, maxDebit: 1_000_000_000n },
+      { kind: 'tokenMinDelta', account: 1, minDelta: 150_000_000n },
+      { kind: 'tokenAuthorityUnchanged', account: 0 },
+    ]);
+  });
+
+  test('inline-module compiles with both Pyth and Jupiter pinned callees', () => {
+    const compiled = inlineModuleExample();
+    expect(compiled.manifest.maxExpandedCpis).toBe(1);
+    expect(compiled.manifest.capFlags & capabilityFlag.allProgramsPinned).not.toBe(0);
+    expect(compiled.manifest.capFlags & capabilityFlag.noSelfReentry).not.toBe(0);
+  });
+
+  test('all remaining guide template and Merkle helper snippets compile and run cleanly', () => {
+    for (const compiled of [
+      mentalModelTemplate(),
+      namedInputTypesTemplate(),
+      expressionsMathTemplate(),
+      expressionsIfElseTemplate(),
+      loopBreakIfTemplate(),
+      guardSignerGroupTemplate(),
+      signedDeltaTemplate(),
+      assertPdaBumpTemplate(),
+      merkleLeafPartsTemplate(),
+    ]) {
+      expect(compiled.bytes.length).toBeGreaterThan(0);
+      expect(compiled.manifest.worstCaseVmCu).toBeGreaterThan(0);
+    }
+
+    const tree = buildMerkleTreeExample([key(60), key(61), key(62)]);
+    expect(tree.root.length).toBe(32);
+    expect(tree.proofFor(0).length).toBe(64);
   });
 });

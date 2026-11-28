@@ -4,7 +4,7 @@
     "name": "ballista",
     "version": "2.0.0",
     "spec": "0.1.0",
-    "description": "Bounded BVM2 orchestration VM, Lighthouse v2 post-condition runtime, and PolicyVault/Grant capability primitive for SVM transaction templates",
+    "description": "Bounded BVM2 orchestration VM, Lighthouse v2 post-condition runtime, PolicyVault/Grant capabilities, and SOL-only FeeConfig creation fees for SVM transaction templates",
     "repository": "https://github.com/Jac0xb/ballista",
     "deployments": {
       "devnet": "BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR"
@@ -52,6 +52,28 @@
         {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "fee_config",
+          "docs": [
+            "Singleton FeeConfig PDA derived from [b\"fee_config\"]. Always required (read-only); charges 0 fee if uninitialized."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        },
+        {
+          "name": "treasury",
+          "writable": true,
+          "optional": true,
+          "docs": [
+            "FeeConfig.treasury recipient. Required and writable iff template_fee_lamports > 0."
+          ]
         }
       ],
       "args": [
@@ -169,7 +191,7 @@
     {
       "name": "finalize_template",
       "docs": [
-        "Verifies the complete uploaded BVM2 payload hash and bytecode, stamps the 48-byte CapabilityManifest, and transitions state to FINALIZED."
+        "Verifies the complete uploaded BVM2 payload hash and bytecode, collects template_fee_lamports (if configured > 0), stamps the 48-byte CapabilityManifest, and transitions state to FINALIZED."
       ],
       "discriminator": [3],
       "accounts": [
@@ -181,6 +203,32 @@
         {
           "name": "template",
           "writable": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "fee_config",
+          "docs": [
+            "Singleton FeeConfig PDA derived from [b\"fee_config\"]. Always required (read-only); charges 0 fee if uninitialized."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        },
+        {
+          "name": "treasury",
+          "writable": true,
+          "optional": true,
+          "docs": [
+            "FeeConfig.treasury recipient. Required and writable iff template_fee_lamports > 0."
+          ]
         }
       ],
       "args": []
@@ -347,6 +395,28 @@
         {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "fee_config",
+          "docs": [
+            "Singleton FeeConfig PDA derived from [b\"fee_config\"]. Always required (read-only); charges 0 fee if uninitialized."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        },
+        {
+          "name": "treasury",
+          "writable": true,
+          "optional": true,
+          "docs": [
+            "FeeConfig.treasury recipient. Required and writable iff grant_fee_lamports > 0."
+          ]
         }
       ],
       "args": [
@@ -539,6 +609,118 @@
           "type": "bytes"
         }
       ]
+    },
+    {
+      "name": "init_fee_config",
+      "docs": [
+        "Initializes the singleton, non-closable 88-byte FeeConfig PDA ([b\"fee_config\"]).",
+        "Authorized strictly by the program's BPF Loader Upgradeable v3 ProgramData upgrade_authority.",
+        "Enforces hard protocol caps (template_fee_lamports <= 100_000_000, grant_fee_lamports <= 20_000_000) and handles pre-funded PDA lamports."
+      ],
+      "discriminator": [14],
+      "accounts": [
+        {
+          "name": "upgrade_authority",
+          "signer": true
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "program_data",
+          "docs": ["Canonical BPF Loader Upgradeable v3 ProgramData PDA for this program."]
+        },
+        {
+          "name": "fee_config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "flags",
+          "docs": ["Bit 0 = FEE_UPDATE_FLAG_FREEZE_AUTHORITY (required iff authority == [0; 32]); bits 1..7 must be 0."],
+          "type": "u8"
+        },
+        {
+          "name": "authority",
+          "type": "pubkey"
+        },
+        {
+          "name": "treasury",
+          "type": "pubkey"
+        },
+        {
+          "name": "template_fee_lamports",
+          "type": "u64"
+        },
+        {
+          "name": "grant_fee_lamports",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "update_fee_config",
+      "docs": [
+        "Updates FeeConfig authority, treasury, and creation fees within hard protocol caps.",
+        "Rejected permanently with FeeConfigFrozen (6055) once authority is frozen to [0; 32] via FEE_UPDATE_FLAG_FREEZE_AUTHORITY."
+      ],
+      "discriminator": [15],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "fee_config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "flags",
+          "docs": ["Bit 0 = FEE_UPDATE_FLAG_FREEZE_AUTHORITY (required iff new_authority == [0; 32]); bits 1..7 must be 0."],
+          "type": "u8"
+        },
+        {
+          "name": "new_authority",
+          "type": "pubkey"
+        },
+        {
+          "name": "new_treasury",
+          "type": "pubkey"
+        },
+        {
+          "name": "template_fee_lamports",
+          "type": "u64"
+        },
+        {
+          "name": "grant_fee_lamports",
+          "type": "u64"
+        }
+      ]
     }
   ],
   "accounts": [
@@ -549,6 +731,10 @@
     {
       "name": "GrantAccount",
       "discriminator": [2, 1]
+    },
+    {
+      "name": "FeeConfig",
+      "discriminator": [3, 1]
     }
   ],
   "types": [
@@ -740,6 +926,47 @@
           },
           {
             "name": "ready_slot",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "FeeConfig",
+      "docs": [
+        "Fixed 88-byte v1 singleton FeeConfig PDA (2-byte [discriminator=3, version=1] prefix + 86 bytes below). Permanently non-closable once initialized."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "flags",
+            "type": "u8"
+          },
+          {
+            "name": "reserved0",
+            "type": {
+              "array": ["u8", 4]
+            }
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "treasury",
+            "type": "pubkey"
+          },
+          {
+            "name": "template_fee_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "grant_fee_lamports",
             "type": "u64"
           }
         ]
@@ -1006,6 +1233,36 @@
       "code": 6051,
       "name": "GrantTemplateMismatch",
       "msg": "grant policy template mismatch"
+    },
+    {
+      "code": 6052,
+      "name": "InvalidFeeConfig",
+      "msg": "invalid fee config account"
+    },
+    {
+      "code": 6053,
+      "name": "FeeConfigAlreadyInitialized",
+      "msg": "fee config is already initialized"
+    },
+    {
+      "code": 6054,
+      "name": "InvalidFeeAuthority",
+      "msg": "invalid fee authority"
+    },
+    {
+      "code": 6055,
+      "name": "FeeConfigFrozen",
+      "msg": "fee config authority is permanently frozen"
+    },
+    {
+      "code": 6056,
+      "name": "FeeExceedsCap",
+      "msg": "fee exceeds hard-coded protocol cap"
+    },
+    {
+      "code": 6057,
+      "name": "InvalidFeeTreasury",
+      "msg": "invalid fee treasury account"
     },
     {
       "code": 6100,

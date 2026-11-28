@@ -1,44 +1,36 @@
 # TODO
 
+## Pre-mainnet readiness & audit
+
+- [ ] Complete an independent security audit of `BVM2` + Lighthouse v2 (`common/src/kernel.rs`, `common/src/template/verify.rs`, `programs/ballista/src/**`, `clients/js`, `clients/rust`) before any mainnet deployment.
+- [ ] Migrate `certora/ballista-specs` and `kani/proofs` from `BVM1` (`RuntimeValue` / `RegistryEntry` / `OPERAND_FIELDS`) to `BVM2` typed register banks, `common/src/kernel.rs`, `PostConditionTrailer`, and `GUARD_SIGNER_GROUP`, then rerun all Certora confs with `-solanaAssertOnPanic true`.
+- [ ] Deploy immutable mainnet release (`--final` / upgrade authority revoked) under a fresh release program ID once audit findings are resolved.
+
 ## After publishing the packages
 
-Once the program is deployed and `@jac0xb/ballista` (npm) and `ballista-sdk` (crates.io) are
-published, replace every build-from-the-repository instruction with the published packages.
+Once the release program is deployed and `@jac0xb/ballista` (npm) and `ballista-sdk` (crates.io) are published, replace every build-from-the-repository instruction with the published packages.
 
 - [ ] `docs/guide/getting-started.md`, Install:
-  - Drop "Neither the program nor the SDKs are published yet, so you build them from the
-    repository" and the clone / `cargo build-sbf` steps.
-  - Start the local validator with the deployed program (`--clone-upgradeable-program` or
-    `--bpf-program` from a released `.so`) instead of a local build.
-  - TypeScript: `npm install @jac0xb/ballista @solana/kit@8` instead of `pnpm build:sdk`,
-    `npm pack` and the `.tgz` install.
+  - Drop "Neither the program nor the SDKs are published yet, so you build them from the repository" and the clone / `cargo build-sbf` steps.
+  - Start the local validator with the deployed program (`--bpf-program` from a released `.so`) instead of a local build.
+  - TypeScript: `npm install @jac0xb/ballista @solana/kit@8` instead of `pnpm build:sdk`, `npm pack`, and the `.tgz` install.
   - Rust: `cargo add ballista-sdk` instead of `--git https://github.com/Jac0xb/ballista`.
   - "Run the shipped examples" still needs the clone; say so there.
-- [ ] `clients/rust/examples/getting-started/Cargo.toml`: switch `ballista-sdk` from
-  `path = "../.."` to the published version, so the crate's dependencies match the install line
-  exactly.
-- [ ] `docs/reference/rust.md`: drop "The crate is not on crates.io yet", use a versioned
-  `ballista-sdk = "x.y"` dependency and `cargo add ballista-sdk`.
+- [ ] `clients/rust/examples/getting-started/Cargo.toml`: switch `ballista-sdk` from `path = "../.."` to the published version.
+- [ ] `docs/reference/rust.md`: drop "The crate is not on crates.io yet", use a versioned `ballista-sdk = "x.y"` dependency and `cargo add ballista-sdk`.
 - [ ] `clients/rust/README.md`: same change as `rust.md`.
 - [ ] `clients/js/README.md` and the root `README.md`: add the `npm install` line.
 - [ ] Search again before closing this out:
   `grep -rniE 'not published|not on crates|npm pack|\.tgz|--git https://github.com/Jac0xb/ballista' docs clients README.md`
 
-## SDK
+## Phase 2 future ideas (post-audit)
 
-- [ ] Ship the SPL Token account layout in both SDKs instead of redefining it per example.
-  `TOKEN_ACCOUNT_AMOUNT_OFFSET = 64` and `TOKEN_ACCOUNT_LENGTH = 165` (plus the mint at 0 and the
-  owner at 32) are copied into about 25 examples under `clients/js/examples/` and live in
-  `clients/js/examples/protocols/shared.ts`.
-  - Solana's packages only cover part of it: `getTokenSize()` in `@solana-program/token` and
-    `Account::LEN` in Rust's SPL Token crates give the 165, but neither exports the field offsets.
-  - So export the constants from `@jac0xb/ballista` and `ballista-sdk`. Better still, add an
-    expression helper such as `token.amount(account)` that reads the balance and implies the
-    owner pin and minimum length, so templates never spell out offsets.
-  - Then update the examples and the docs pages that include them.
+- [ ] **Squads v4 `ApprovalTicket` escrows / policy vaults:** build an optional, separately audited companion program that pairs Squads v4 spending policies with `RunChecked` + `CapabilityManifest` (`CAP_ALL_PROGRAMS_PINNED | CAP_NO_SELF_REENTRY | CAP_NO_CLOCK_BRANCH | CAP_NO_UNSCANNED_GROUPS | CAP_IMMUTABLE`), keeping the core Ballista execution engine strictly non-custodial.
+- [ ] **First-class token-account expression sugar:** add convenience helpers (e.g., `token.amount(account)`, `token.owner(account)`, `token.mint(account)`) on top of `BVM2`'s 2-owner `[TOKEN, TOKEN_2022]` constraints so templates don't repeat offsets `0`, `32`, and `64`.
+- [ ] **Inline code styling polish:** review inline code highlight contrast (`docs/.vitepress/theme/style.css`) for math formulas in `docs/guide/expressions.md`.
 
-## From the docs site
+## Resolved in `BVM2`
 
-- [ ] Everything in inline code styling should be orange (docs/guide/expressions.md § Prices and decimals): "expression.multiplyDivide(a, b, divisor, rounding) computes a × b ÷ divisor. The product a × b is an intermediate value, used only on the way to the result, and it is held at twice the inputs' width …" <!-- review:65774845-fdd1-4dd8-ab76-4b2aba33b3d7 -->
-- [ ] Probably should condense this section (docs/guide/expressions.md § Inputs and expressions): "Inputs and expressions" <!-- review:bc76e593-094b-4267-b5ca-d45bfdc99947 -->
-- [ ] Lets reconvene if this is a bad design (docs/guide/registries.md § Remember state between runs): "The first run to open an entry creates it, and the payer the template names pays its rent, never returned: 1,097,280 lamports for 16 bytes of fields. Only runs of its template can change an entry, an…" <!-- review:ab0d0ae8-c8e9-40d6-b6ac-23d9bb07fa5d -->
+- [x] **Eliminate permanent rent traps (`docs/guide/registries.md` review):** Removed `RegistryEntry`, `OPEN/READ/WRITE_REGISTRY`, and `rateLimit` completely. Replaced allowlists and per-user caps with zero-rent stateless Merkle proofs (`OP_SHA256` + `OP_VERIFY_MERKLE` + `merkleAllowlist`), made stored templates closable by default (`CloseTemplate` refunds 100% of rent) with opt-in `IMMUTABLE`, and added zero-rent ephemeral `RunInline`.
+- [x] **Reusable protocol account layouts & pinning (`SDK` review):** Added `AccountConstraint` v2 with 2-owner pins (`[TOKEN, TOKEN_2022]`) and 1..=8-byte Anchor account discriminator pins, plus compile-time `TemplateModule` adapters (`pythPriceAdapter`, `orcaPositionAdapter`, `jupiterRouteAdapter`) in both SDKs with zero extra CPI frames.
+- [x] **Condense `docs/guide/expressions.md`:** Tightened and updated for `BVM2` narrow inputs (`u8`/`u16`/`u32`/`i32`), `i128`, `signedDelta`, `neg`/`abs`, `readBytes`/`sliceBytes`, and `sha256`/`verifyMerkle`.

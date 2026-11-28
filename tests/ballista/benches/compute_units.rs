@@ -55,7 +55,7 @@ fn trace_input(case: &Case) -> String {
 
 fn main() {
     let cases = cases();
-    let mut mollusk = mollusk();
+    let mollusk = mollusk();
 
     // Fail loudly with the case name rather than a bare code from inside the bencher.
     for (name, case) in &cases {

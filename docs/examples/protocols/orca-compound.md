@@ -2,44 +2,26 @@
 
 <p class="protocol-line">Orca</p>
 
-**Status:** Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Orca's
-Whirlpools program and a SOL/USDC pool copied from mainnet; not yet run on devnet or mainnet.
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **724 bytes** (down from 826 B in `BVM1`—uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Orca's Whirlpools program and a SOL/USDC pool copied from mainnet.
 
-**Cost:** Ballista's own work took 8,972 of the tested transaction's 43,784
-[compute units](/reference/glossary#compute-units); Whirlpools took the rest. Ballista charges no
-fee; see [what it costs](/guide/why-ballista#cost).
+**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 8,972 of 43,784 [compute units](/reference/glossary#compute-units); Whirlpools took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
-Collects the fees an Orca Whirlpools position has earned and adds them back to the position as
-liquidity.
+Collects accrued fees from an Orca Whirlpools position and reinvests them as liquidity in one atomic transaction.
 
-What a position has earned is known only when the transaction runs, since trades keep paying it
-fees after you sign. Whoever holds a position's NFT, a token with a supply of one, owns the
-position. The template:
+Accrued fees keep changing with trades until the transaction lands. Because whoever holds the position NFT owns the position, the template pins `position` with Orca's owner, `minDataLength: 216`, and the 8-byte Anchor `Position` discriminator, and pins `positionTokenAccount`, `tokenOwnerAccountA`, and `tokenOwnerAccountB` to `[SPL Token, Token-2022]`—with zero `unsafeUnpinned` overrides needed in `BVM2`:
 
-1. requires the fee accounts, `tokenOwnerAccountA` and `tokenOwnerAccountB`, to belong to the NFT's
-   holder, not merely to the signer (`feesGoToThePositionHolder`). Whirlpools checks only their
-   mints, so a run built by someone else could otherwise send the fees anywhere;
-2. calls `update_fees_and_rewards` if the position has liquidity. Without it, `fee_owed_a` and
-   `fee_owed_b` hold only what the last update recorded, usually 0. Whirlpools refuses the update
-   for a position without liquidity;
-3. reads `fee_owed_a` and `fee_owed_b`;
-4. calls `collect_fees` if either fee is above `dustFloor`, paying both fees to the fee accounts;
-5. calls `increase_liquidity_by_token_amounts_v2` if both fees are above `dustFloor` and the
-   position has liquidity. With the fees as its limits, Whirlpools adds the most liquidity they buy
-   at the price when the transaction runs. One fee is used whole, and the rest of the other stays in
-   the holder's account.
+1. verifies `tokenOwnerAccountA` and `tokenOwnerAccountB` both belong to the position NFT holder (`feesGoToThePositionHolder`), preventing a run builder or delegate from redirecting fees;
+2. calls `update_fees_and_rewards` only when `position.liquidity > 0` (Whirlpools rejects updating an empty position);
+3. reads fresh `fee_owed_a` and `fee_owed_b`;
+4. calls `collect_fees` if either fee exceeds `dustFloor`;
+5. calls `increase_liquidity_by_token_amounts_v2` if `position.liquidity > 0` and both fees exceed `dustFloor`, using the accrued fees as token limits so Whirlpools reinvests the maximum possible liquidity at the live pool price.
 
-While the pool's price is inside the position's range, the prices it provides liquidity for, new
-liquidity takes both tokens. So fees in one token are collected but not reinvested, and a position
-emptied of liquidity is collected, not refilled.
+While the pool price is inside the position's tick range, adding liquidity requires both tokens—so one-sided fees are collected without reinvesting, and emptied positions are collected without refilling.
 
-::: warning Don't use a floor of 0
-A fee above the floor can still be too small to buy any liquidity. The deposit then fails with
-Whirlpools' `LiquidityZero` (6012), and the whole run reverts, collect included. A few base units (a
-token's smallest unit) cover SOL/USDC, but a pool whose token A is worth less per unit needs more:
-a few thousand is safer. One floor applies to both fees, each counted in its own token's base units.
+::: warning Don't use a `dustFloor` of 0
+A tiny fee above 0 can still buy zero liquidity, causing Whirlpools to revert with `LiquidityZero` (6012) and roll back the collection too. Use a practical floor (such as a few thousand base units) appropriate for both pool tokens.
 :::
 
 ## Template
@@ -56,67 +38,24 @@ a few thousand is safer. One floor applies to both fees, each counted in its own
 
 :::
 
-The offsets come from Orca's `Position` account and the SPL Token account; see
-[reading offsets](/examples/protocols/#reading-offsets-from-an-account). The Rust template takes
-its program addresses, offsets, discriminators and `token_account()` from the
-[shared helpers](/examples/protocols/#rust-helpers).
+Account offsets come from Orca's `Position` layout and SPL Token / Token-2022; see [reading offsets](/examples/protocols/#reading-offsets-from-an-account). The Rust template uses `token_account()` and shared constants from the [shared helpers](/examples/protocols/#rust-helpers).
 
 ## Run it
 
-The Run tabs pass the template's 15 accounts in the order it declares them: `whirlpoolProgram`,
-`tokenProgram`, `memoProgram`, `positionAuthority`, `whirlpool`, `position`,
-`positionTokenAccount`, `tokenMintA`, `tokenMintB`, `tokenOwnerAccountA`, `tokenOwnerAccountB`,
-`tokenVaultA`, `tokenVaultB`, `tickArrayLower` and `tickArrayUpper`. There is no account group.
+The Run tabs pass 15 declared accounts (`whirlpoolProgram`, `tokenProgram`, `memoProgram`, `positionAuthority`, `whirlpool`, `position`, `positionTokenAccount`, `tokenMintA`, `tokenMintB`, `tokenOwnerAccountA`, `tokenOwnerAccountB`, `tokenVaultA`, `tokenVaultB`, `tickArrayLower`, `tickArrayUpper`) and 3 inputs (`dustFloor`, `minSqrtPrice`, `maxSqrtPrice`). There is no account group.
 
-- `memoProgram` is SPL Memo, which Whirlpools' v2 instructions take.
-- `tickArrayLower` and `tickArrayUpper` hold the position's lower and upper ticks, the prices its
-  range starts and ends at. Whirlpools stores a pool's ticks 88 to an account, in tick arrays.
-- Both pool mints must be SPL Token mints, as SOL and USDC are.
-
-The inputs are `dustFloor` (a `u64`), then `minSqrtPrice` and `maxSqrtPrice` (`u128`s), the lowest
-and highest pool price the deposit accepts. Whirlpools stores a price as its square root, the sqrt
-price, in Q64.64 fixed point: a `u128` whose low 64 bits are the fraction. Orca's
-`get_sqrt_price_slippage_bounds` computes both bounds from the pool's current sqrt price and a
-tolerance in basis points (hundredths of a percent). If the price is outside them when the run
-lands, the deposit fails with `PriceSlippageOutOfBounds` (6069), and the whole run reverts.
-
-`positionAuthority` signs for the position. It can be the holder, or a delegate: an account, such as
-a keeper bot, that the holder approved on `positionTokenAccount` with the token program's `approve`.
-A delegate that reinvests also needs approval on both fee accounts, since the deposit spends from
-them under its signature.
+- `memoProgram` is SPL Memo (required by Whirlpools v2 instructions).
+- `minSqrtPrice` and `maxSqrtPrice` are Q64.64 `u128` slippage bounds (computed with Orca's `get_sqrt_price_slippage_bounds`); prices outside those bounds revert with `PriceSlippageOutOfBounds` (6069).
+- `positionAuthority` can be the NFT holder or an SPL delegate approved on `positionTokenAccount` and both fee accounts.
 
 ::: warning Approving a keeper hands it the position
-Neither approval is limited to this template. Outside it, the delegate can call Whirlpools'
-`collect_fees` itself and send the fees to accounts of its own, or move the NFT, and with it the
-position. It can also spend from the fee accounts up to the amount approved there. Approve only a
-keeper you would trust with the position itself, and approve a bounded amount on the fee accounts.
+SPL Token delegation is not scoped to this template. Outside Ballista, a delegate can call Whirlpools directly or transfer the position NFT. Only delegate to a keeper you trust, and cap approvals on fee accounts.
 :::
 
 ## What has been tested
 
-- **In LiteSVM.** `tests/protocols/tests/orca_compound_fees.rs` earns fees with real swaps through
-  the pool, then runs the template:
-  - Fees in both tokens are updated, collected and reinvested. The liquidity added is exactly what
-    Orca's own math says the fees buy, and one fee is used whole. The run took 43,784 compute units
-    and 706 bytes.
-  - Fees in one token are collected whole, not reinvested. With no fees, only the update runs. A
-    position without liquidity gets no Whirlpools call, and an emptied one is collected, not
-    refilled.
-  - Fees at or below `dustFloor` stay owed. At a floor equal to the smaller fee, both fees are
-    collected and neither is reinvested.
-  - A price move inside the bounds still lands.
-- **Failures.** A price outside the bounds fails with `PriceSlippageOutOfBounds`, and the update and
-  collect revert with it. At a `dustFloor` of 0, a position over the full price range owed a fee of
-  1 lamport (a billionth of a SOL), too little to buy liquidity, fails the same way with
-  `LiquidityZero`; at a floor of 1 it lands and collects both fees. A stranger's account in both fee
-  slots, or in token B's alone, fails at `feesGoToThePositionHolder`.
-- **A delegate.** A keeper approved on the NFT and both fee accounts signs the run, and the holder's
-  fees are collected and reinvested.
-- **Whirlpools alone.** Without Ballista, fees owed rise only on an update, the update fails
-  without liquidity, and in-range liquidity needs both tokens
-  (`tests/protocols/tests/orca_setup.rs`).
-- Every Whirlpools call passes the same accounts, in the same order and with the same signer and
-  writable flags, as Orca's own Rust client (`tests/protocols/tests/orca_cpis.rs`).
-- An opt-in test checks the Orca offsets against devnet accounts.
+- **Byte size & verification.** Compiles to **724 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts` (zero unpinned reads).
+- **In LiteSVM.** `tests/protocols/tests/orca_compound_fees.rs` exercises two-sided compounding, one-sided collection, empty-liquidity skips, `dustFloor` boundaries, delegate execution, out-of-bounds slippage rollback (`PriceSlippageOutOfBounds`), `LiquidityZero`, and stranger fee-account rejection (`feesGoToThePositionHolder`).
+- Account order and flags match Orca's Rust client (`tests/protocols/tests/orca_cpis.rs`), and an opt-in devnet test checks Orca offsets against live accounts.
 
 [All protocol templates](/examples/protocols/) · [What has been tested](/examples/protocols/#what-has-been-tested)

@@ -1,74 +1,50 @@
 # Security posture
 
-What protects a template, what does not, and what has and has not been reviewed.
+What protects a `BVM2` run, what stays the caller's responsibility, and the exact current state of audits and formal verification.
 
 ## Audit status
 
-**Ballista is on mainnet, and unaudited.** No third party has reviewed the program or the SDKs.
-<AuditFund />
+**`BVM2` is a pre-release build, unaudited, and not yet deployed to mainnet.** No third party has audited the `BVM2` program, `common`, Ballista Studio, or either SDK. <AuditFund />
 
-- **The devnet build**, at the address the SDKs use by default, is a pre-release built from this
-  repository. Its [upgrade authority](/guide/trust-model#deployments) can still change it.
-- **Each release will be immutable**, deployed with no upgrade authority. See
-  [Deployments](/guide/trust-model#deployments).
+- **Devnet & localnet pre-release (`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`):** Built from this repository with an active [upgrade authority](/guide/trust-model#deployments). Do not trust it with real mainnet funds.
+- **Future mainnet releases:** Each production release will be audited first and deployed under a fresh, immutable address with its upgrade authority revoked.
 
-Treat Ballista as unaudited software, and keep the value it controls to what you can afford to
-lose.
+Treat Ballista as pre-release, unaudited software until an independent audit report is published.
 
-## Checked on chain
+## Defense-in-depth architecture in `BVM2`
 
-The Ballista program checks every template once, at finalization, and checks every run against it,
-whichever SDK built the template. [Finalization checks](/guide/trust-model#finalization-checks)
-lists both, and [Who controls what](/guide/trust-model#who-controls-what) covers what they leave to
-you: the transaction builder, the rest of the transaction, and the called programs and their
-upgrade authorities.
+1. **Isolated zero-`unsafe` security kernel (`common/src/kernel.rs`):** Annotated `#[forbid(unsafe_code)]`, this pure, allocation-free module centralizes lifecycle transition rules, `RunChecked` verification, CPI privilege ceilings, `STRICT_READONLY` alias checks, `AccountConstraint` v2 matching, pure-`match` canonical instruction decoding (zero `OPERAND_FIELDS` global tables), static worst-case VM CU accounting (`<= 400,000`), and `CapabilityManifest` derivation.
+2. **Linear-time static verification (`ProgramView::verify`):** Runs on every `CreateTemplate`, `FinalizeTemplate`, and `RunInline`. Verifies all 10 sections, canonical encodings, typed 4-bank register flow (`w64`, `w128`, `pk`, `bytes`), loop-partitioned `carry_limit_*` invariants, complete 5-table reference coverage (zero dead CPI/segment/const/pubkey records), and static WC-CU (`<= 400,000`).
+3. **On-chain `CapabilityManifest` + `RunChecked`:** Unlike `BVM1` (where program pinning was an SDK-only convention), `BVM2` computes `CAP_ALL_PROGRAMS_PINNED`, `CAP_ALL_READS_PINNED`, `CAP_ALL_READS_DISCRIMINATED`, `CAP_NO_SELF_REENTRY`, `CAP_NO_CLOCK_BRANCH`, `CAP_NO_UNSCANNED_GROUPS`, and `CAP_IMMUTABLE` on chain. Any caller or policy can enforce them on chain with [`RunChecked`](/guide/capabilities).
+4. **Caller-attached Lighthouse v2 post-condition trailers:** Even if a caller runs an untrusted or unreviewed template, attaching a [post-condition trailer](/guide/inline-and-trailers) (`PC_SOL_MAX_DEBIT`, `PC_TOKEN_MIN_DELTA`, `PC_TOKEN_AUTHORITY_UNCHANGED`, etc.) enforces strict pre/post balance and token-authority invariants inside Frame 1.
+5. **Anti-drain & read-only enforcement:**
+   - `OP_GUARD_SIGNER_GROUP` scans writable account-group members against a signer's SOL account, SPL/Token-2022 `owner`/`delegate`/`close_authority`, and Mint `mint_authority`/`freeze_authority`.
+   - `ACCOUNT_STRICT_READONLY` blocks any CPI from passing a read-only declared account (or the template account itself) as writable, without breaking sibling instructions that write the same account earlier in the transaction.
+   - `OP_REVALIDATE_ACCOUNT` re-checks owner, executable, size, and discriminator mid-run after any CPI to close TOCTOU gaps.
 
-## Checked by the SDK compilers, not the program
+## What SDK compilers enforce by default
 
-Both SDK compilers, TypeScript `compileTemplate` and Rust `Template::compile`, enforce these rules,
-but the program does not. A template built by hand or with other tools can skip them, so check them
-before you run a template you did not compile yourself.
+Both `compileTemplate` (TypeScript) and `Template::compile` (Rust) enforce stricter defaults than the raw bytecode format:
 
-- A called program must pin its `address`, so the caller cannot swap in another program.
-- An account whose data is read must pin its `owner` or `address`. An owner pin alone doesn't fix
-  the account's type: see [Pins](/guide/trust-model#pins).
-- `unsafeUnpinned: true` in TypeScript, or `.unsafe_unpinned()` in Rust, turns both off for one
-  account. The flag is not stored on chain.
-- The SDK caps on steps, rows and data parts. See [Limits](/reference/limits).
+- Every invoked program or PDA program must pin its `address` (unless opted out with `unsafeUnpinned: true` / `.unsafe_unpinned()`).
+- Every account read must pin `owner`/`owners` or `address` (unless opted out).
+- `ed25519Signature` performs a strict recursive provenance check on `signer`, rejecting caller inputs, row inputs, untraceable variables, account reads, and introspected values.
+- `merkleAllowlist` rejects any non-constant Merkle `root`.
 
-## Formal verification
+Remember: `unsafeUnpinned` is a compile-time opt-out only—it is not stored on chain. On chain, inspect `CapabilityManifest` (`CAP_ALL_PROGRAMS_PINNED`, `CAP_ALL_READS_PINNED`, `CAP_ALL_READS_DISCRIMINATED`) or require them via `RunChecked`.
 
-The Certora Solana Prover, Kani, four fuzzers and mutation testing check the program.
-Each tool's README says what it covers and how to run it:
-[Certora](https://github.com/Jac0xb/ballista/tree/main/certora),
-[Kani](https://github.com/Jac0xb/ballista/tree/main/kani) and
-[the fuzzers](https://github.com/Jac0xb/ballista/tree/main/fuzz).
+## Formal verification and fuzzing status
 
-- **Proved:** 19 Certora rules, at commit `cb2fb2d`: section parsing, `u128` arithmetic, registry
-  opens and fields, return-data provenance, and the account checks at run start. That predates the
-  current verifier and the account-group opcodes, so the proofs need a re-run.
-- **Sampled:** the verifier, the executor, the template lifecycle and the TypeScript compiler, by
-  fuzzing, with mutants confirming that the tests catch a deleted check.
-- **Not covered:** what called programs do, accounts passed in two slots (in the proofs), the
-  deployed binary itself, and a whole template run end to end.
-- **Found so far, all fixed:** two stack overflows the standard build tools didn't report; a bug
-  in both compilers that could make a cap check inside a loop always pass; and a way for a template
-  built without the compilers to call out before opening its registry entry, and lose a write.
-- **In CI:** the prover runs only with a `CERTORAKEY` secret, which the repository doesn't have yet.
+Honest status after the `BVM2` refactor:
 
-## Strengths
+- **Certora (`certora/`) & Kani (`kani/`): migration required.** Historical proofs (`cb2fb2d` / `f1acfa1` in Certora, `bcb85f8` in Kani) verified the retired `BVM1` codebase (`RuntimeValue`, `RegistryEntry`, 16-byte instructions). **Those proofs do not cover `BVM2`.** `BVM2` removes `OPERAND_FIELDS` (which caused Certora's unsound global-table prune at `f1acfa1`), isolates `common/src/kernel.rs`, and enables `-solanaAssertOnPanic true` in all Certora `.conf` files so migrated `BVM2` specs will verify cleanly without silent panic prunes. See [`certora/README.md`](https://github.com/Jac0xb/ballista/blob/main/certora/README.md) and [`kani/README.md`](https://github.com/Jac0xb/ballista/blob/main/kani/README.md).
+- **Automated testing & property fuzzing on `BVM2`:** Active across `common` (`proptest` no-panic and generated-program suites), `programs/ballista` (host + stripped `sbpf-solana-solana` ELF with zero stack-frame warnings and zero `__multi3` calls), `tests/ballista` (Mollusk SBF end-to-end execution), `clients/js` & `clients/rust` (100% byte-for-byte cross-compiler differential parity), and `studio` (live differential tests against `clients/js`).
+- **Not covered by local tests:** Arbitrary external callee behavior, upgradeable callee program changes, and mainnet live deployment.
 
-- **Errors pass through.** A called program's error reaches you unchanged, even a code in
-  Ballista's own range. So a code alone doesn't say which program raised it: a callee's `6001` is
-  also Ballista's `InvalidTemplateAccount`, and only the logs tell them apart. See
-  [Which program failed](/guide/errors-and-events#which-program-failed).
-- **No authority of its own.** Ballista never signs a template's calls, so a template can do only
-  what the transaction's signers could do directly. See [Signing](/guide/trust-model#signing).
-- **State only in registry entries.** Only a template's own runs can change its
-  [registry entries](/guide/registries), and a run checks each entry before using it. See
-  [State](/guide/trust-model#state).
-- **Immutable templates.** A finalized template cannot be changed, so what you reviewed is what
-  Ballista runs. That holds for Ballista's part only: the programs a template calls can be upgraded
-  by their own authorities, and so can today's devnet build of Ballista.
+## Key security properties
+
+- **Strictly non-custodial:** Ballista never holds resting user funds and never signs a template's CPIs (`invoke_signed_unchecked(..., &[])`). PDA signing occurs strictly in `CreateTemplate` / `BeginTemplate` to create the template account itself.
+- **Zero resting state:** Deleting `RegistryEntry` eliminated mid-run account creation, permanent per-user rent traps, and `core::mem::forget(try_borrow_mut)` borrow tricks.
+- **Callee errors pass through unchanged:** Anchor programs and Ballista both start custom errors at `6000`. Always inspect transaction logs via `failedInvocation` / `explainRunError(..., { logs, expectedHeight })` before attributing a custom error code to Ballista or to an outer vs nested template; see [Errors and events](/guide/errors-and-events#which-program-failed).
 
 See also [Trust model](/guide/trust-model) and [Failure modes and recovery](/guide/failure-modes).

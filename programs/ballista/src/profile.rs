@@ -34,6 +34,7 @@ pub const TAG_EXECUTED: u8 = 7;
 pub const MAX_MARKS: usize = 16;
 
 #[cfg(feature = "cu-profile")]
+#[cfg_attr(not(target_os = "solana"), allow(dead_code, unused_variables))]
 mod enabled {
     use super::*;
 

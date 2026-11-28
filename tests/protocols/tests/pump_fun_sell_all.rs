@@ -336,3 +336,28 @@ fn a_delegated_strangers_balance_fails_at_sells_the_sellers_own_tokens() {
     assert_eq!(pump::token_balance(&setup.svm, &strangers), 0);
     assert!(setup.lamports() > before);
 }
+
+/// BVM2 pins the 8-byte Anchor `BondingCurve` discriminator on `bondingCurve`. Passing `GLOBAL`
+/// (same owner `PUMP` and >= 49 bytes) fails `AccountConstraintFailed` at `bondingCurve`'s slot
+/// before step 0 runs.
+#[test]
+fn a_wrong_bonding_curve_discriminator_fails_account_constraint() {
+    let examples = examples();
+    let example = &examples[EXAMPLE];
+    let mut setup = setup(example);
+    let mut coin = setup.coin(HJXC);
+    coin.bonding_curve = GLOBAL;
+    let account = setup.seller.token_account(&HJXC);
+
+    let failure = setup.sell_from(example, &coin, account, 0).unwrap_err();
+    let curve_slot = example
+        .fixed_accounts
+        .iter()
+        .position(|name| name == "bondingCurve")
+        .unwrap();
+    assert_eq!(
+        tx::ballista_error(&failure),
+        Some(("AccountConstraintFailed", u16::try_from(curve_slot).unwrap())),
+        "{failure:?}"
+    );
+}

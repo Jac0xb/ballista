@@ -1,22 +1,16 @@
 # Getting started
 
-In this walkthrough you upload a template to a local Solana validator and run it, in TypeScript or
-Rust. The template sweeps a vault: it sends everything above a minimum balance, the reserve, to
-another account. The caller picks the reserve; the template reads the balance while the transaction
-runs and works out the amount.
+In this walkthrough you upload a `BVM2` template to a local Solana validator and run it in TypeScript or Rust. The template sweeps a vault: it reads the vault's live balance, checks that it sits above `reserve`, and transfers the surplus to a destination account.
 
-::: warning Not audited
-Ballista is on mainnet, but no third party has audited it. Use it at your own risk.
-[Details](/guide/security#audit-status)
+::: warning Pre-release & unaudited
+`BVM2` is a pre-release devnet and localnet build, **not yet deployed to mainnet**. No third party has audited the program or SDKs. [Details](/guide/security#audit-status)
 :::
 
-Each step adds to the same file. Pick a language on any code block and the rest follow.
+Each step appends to the same file. Pick TypeScript or Rust on any tab and the rest follow.
 
 ## Install {#install-the-workspace}
 
-Neither the program nor the SDKs are published yet, so you build them from the repository. Clone
-it, build the program, and start a local validator with the program loaded. This needs the
-[Solana CLI](https://solana.com/docs/intro/installation):
+Neither the program nor the SDKs are published yet, so build them from this repository. You need the [Solana CLI](https://solana.com/docs/intro/installation), Rust, and (for TypeScript) Node.js 22+ and pnpm.
 
 ```bash
 git clone https://github.com/Jac0xb/ballista.git
@@ -25,7 +19,7 @@ solana-test-validator --reset \
   --bpf-program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR ballista/target/deploy/ballista.so
 ```
 
-Leave it running. In another terminal, in the same directory, set up your project:
+Leave the validator running. In a second terminal, set up your project:
 
 ::: code-group
 
@@ -59,10 +53,7 @@ When the file is complete, run it with `npx tsx sweep.mts` or `cargo run`.
 
 :::
 
-`fundedSigner` creates a wallet and asks the validator's faucet for 1 SOL, which works only on a
-local validator or devnet. `send` signs and sends a transaction: version 0 in TypeScript, legacy in
-Rust. In TypeScript, `emptyMessage` is that transaction before its instructions; step 3 uses it to
-size the upload.
+`fundedSigner` creates a wallet and requests 1 SOL from the local faucet. `send` signs and sends one transaction (version 0 in TypeScript, legacy in Rust). In TypeScript, `emptyMessage` builds the base message that step 3 uses to size the upload.
 
 ## 2. Define the template
 
@@ -74,16 +65,9 @@ size the upload.
 
 :::
 
-The template takes one input, `reserve`, and three accounts. Each account entry says what the
-caller's account must be: `signer` means it must sign the transaction, `writable` that the
-transaction must let it change, `executable` that it must be a program, and `address` fixes it to
-one exact address. The steps read the vault's balance in [lamports](/reference/glossary#lamports),
-stop the run unless it is above the reserve, and transfer the difference. The label
-`aboveReserve` names the check in error messages.
+This template takes one input (`reserve`) and three accounts (`systemProgram`, `vault`, `destination`). Each account entry declares its constraints (`signer`, `writable`, `executable`, `address`). The steps read the vault's [lamports](/reference/glossary#lamports), require the balance to exceed `reserve` (labeled `aboveReserve`), and transfer the difference.
 
-Compiling is deterministic. The Rust tab compiles to the same bytes, with the same checks: every
-program the template calls must have a fixed address, and every account whose data it reads a
-fixed owner or address. A template built in either language can be uploaded and run from either.
+Compilation is deterministic: the TypeScript and Rust definitions compile to the exact same **188-byte `BVM2` payload**. Both compilers enforce program address pins and account read pins by default.
 
 ## 3. Upload
 
@@ -95,20 +79,11 @@ fixed owner or address. A template built in either language can be uploaded and 
 
 :::
 
-The upload stores the template in its own account, checks it, and finalizes it: locks it for good,
-so it can never change. The account's address is a [PDA](/reference/glossary#pda) of the Ballista
-program, derived from the creator's address and the template ID. `7` is the template ID, which the
-creator picks: any number from 0 to 65,535 that the creator has not used yet.
+Uploading creates a template PDA derived from `["template", creator, template_id_le]`, verifies the `BVM2` bytecode, stamps its 48-byte [`CapabilityManifest`](/guide/capabilities), and finalizes it. Here `7` is the template ID (`0..=65,535`).
 
-A transaction holds at most 1,232 bytes, so a large template is uploaded in pieces, one transaction
-each ([Limits](/reference/limits#transaction-ceilings)):
-
-- In TypeScript, the plan fits every instruction to the transaction `send` builds: one
-  `CreateTemplate` when the template fits, and otherwise a `BeginTemplate`, `WriteTemplateChunk`s
-  and a `FinalizeTemplate`.
-- In Rust, `create_template_instruction` puts the whole template in one transaction, which fits a
-  template of up to 960 bytes. [Template lifecycle](/guide/template-lifecycle#upload) uploads larger
-  ones in pieces.
+- By default, templates are **closable**: the creator can call `CloseTemplate` later to reclaim 100% of rent. Pass `immutable: true` (TypeScript) or `true` as the third argument to `create_template_instruction` (Rust) when third parties or multisigs require permanent lock-in.
+- A legacy transaction holds up to 1,232 bytes, fitting a one-shot `CreateTemplate` payload of up to **959 bytes** (957 bytes in v0). All 12 flagship protocol templates fit in one transaction; larger payloads upload in chunks via [Template lifecycle](/guide/template-lifecycle#upload).
+- For a 188-byte template like this sweep, you can also skip upload altogether and run it with zero rent via [`RunInline`](/guide/inline-and-trailers).
 
 ## 4. Run
 
@@ -120,12 +95,11 @@ each ([Limits](/reference/limits#transaction-ceilings)):
 
 :::
 
-The vault and the creator are different wallets: anyone can run a finalized template, and the
-creator does not sign runs. The run instruction lists the template account first (both SDKs add
-it), then the template's accounts in the order it declares them, and carries the inputs in
-declaration order. Both SDKs take them by name, put them in that order, and check them against
-`compiled`. The vault signs because the template declares it as a signer.
-The run leaves the vault with exactly the 2,000,000-lamport reserve.
+Anyone can run a finalized template; the creator does not sign runs. The run instruction puts the read-only template account first, followed by the declared runtime accounts in order and the encoded inputs. Both SDKs bind accounts and inputs by name and validate them against `compiled`. The run leaves `vault` with exactly `2,000,000` lamports.
+
+::: tip Production runs: prefer `RunChecked`
+When calling a stored template in production—especially a closable template or one published by someone else—use [`buildKitRunCheckedInstruction` / `compiled.run_checked(...)`](/guide/capabilities) to pin `expectedPayloadHash` and `requiredCapFlags` on chain before step 0 runs.
+:::
 
 ## 5. Read a failure
 
@@ -137,21 +111,16 @@ The run leaves the vault with exactly the 2,000,000-lamport reserve.
 
 :::
 
-This run asks for a reserve larger than the vault's balance, so the `require` step stops it and
-nothing moves. The transaction fails with custom error 202623, which is `0x0003177F`. Its low 16
-bits, 6015, are the error kind `RequirementFailed`, and its high 16 bits, 3, are the context, which
-says where the failure happened. For `RequirementFailed` the context is the program counter: the
-index of the failing bytecode instruction. For other kinds it can be an account index or an input
-index instead; [Error codes](/reference/errors#context) lists which.
+This run requests a reserve larger than the vault's balance, so `step.require` aborts and reverts everything. Ballista returns a custom `u32` error packed as `kind | (context << 16)`:
 
-`explainRunError` in TypeScript and `compiled.explain_error` in Rust use the compiled template's
-source map to name the step, `steps[1]`, and its label.
+- The low 16 bits (`6018`, `0x1782`) identify `RequirementFailed`.
+- The high 16 bits (`3`) carry the failing word program counter (`pc = 3`), giving `202626` (`0x00031782`).
+
+`explainRunError` (TypeScript) and `compiled.explain_error` (Rust) resolve `pc` through `compiled.sourceMap` back to `RequirementFailed at steps[1] (aboveReserve)`. [Error codes](/reference/errors#context) lists every error kind and context meaning.
 
 ## 6. Call your own program
 
-The sweep calls the System program. To call your own program, give the template the program's
-address as 32 bytes and build the instruction data it expects. For an Anchor program, that is the
-instruction's 8-byte [discriminator](/reference/glossary#discriminator), then its arguments.
+To call a custom program, pass its 32-byte address and build its instruction data. For an Anchor program, start with the 8-byte instruction discriminator followed by Borsh arguments.
 
 ::: code-group
 
@@ -161,27 +130,25 @@ instruction's 8-byte [discriminator](/reference/glossary#discriminator), then it
 
 :::
 
-`addressBytes` turns a Kit address or a base58 string into the 32 bytes a template takes; Kit's
-`getAddressEncoder().encode()` returns a read-only array, which the template's types reject.
-`anchorDiscriminator('deposit')` is the first 8 bytes of `sha256("global:deposit")`. In Rust,
-`account::program` takes a `Pubkey`, and `ballista_sdk::anchor_discriminator` gives the same 8
-bytes. Fixing the program's
-address, as here, stops a caller from passing a different program;
-[Accounts and CPIs](/guide/accounts-and-cpis#generic-cpi) covers the rest of a call.
+`addressBytes` converts a base58 address into 32 raw bytes. `anchorDiscriminator('deposit')` (and `ballista_sdk::anchor_discriminator("deposit")`) computes the first 8 bytes of `sha256("global:deposit")`. For Anchor **account** type pinning in `AccountConstraint` v2, use `anchorAccountDiscriminator('MyAccount')` / `anchor_account_discriminator("MyAccount")`. See [Accounts and CPIs](/guide/accounts-and-cpis#generic-cpi).
 
 ## Run the shipped examples
 
-Steps 1 to 5 ship as runnable programs in both languages. With the validator from
-[Install](#install-the-workspace) running, run either from the repository you cloned. The
-TypeScript one needs `pnpm install && pnpm build:sdk` at its root first.
+With the local validator from [Install](#install-the-workspace) running, execute steps 1–5 directly from the cloned repository (run `pnpm install && pnpm build:sdk` first for TypeScript):
 
 ```bash
 pnpm --dir clients/js exec tsx examples/start/getting-started.ts
 cargo run --manifest-path clients/rust/examples/getting-started/Cargo.toml
 ```
 
+Or explore `BVM2` visually with zero validator setup in [Ballista Studio](/guide/studio):
+
+```bash
+node studio/build.mjs && open studio/dist/index.html
+```
+
 ## Next
 
-- See [what templates can do](/guide/runtime-values) that a transaction cannot.
-- Learn the [template lifecycle](/guide/template-lifecycle).
-- Add [snapshots and assertions](/guide/assertions).
+- See [what templates can do](/guide/runtime-values) that plain transactions cannot.
+- Learn [Capability manifests & `RunChecked`](/guide/capabilities) and [`RunInline` & Lighthouse trailers](/guide/inline-and-trailers).
+- Understand the [template lifecycle](/guide/template-lifecycle) (including closable vs immutable templates).

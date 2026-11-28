@@ -1,20 +1,73 @@
-# Conditional calls
+# Conditional calls and `if`/`else` branches
 
-If one instruction fails, the whole transaction fails, and checking the state before sending
-doesn't help: it can change before the transaction runs. A template can give one call a `when`
-condition, checked while it runs. If it is false, the call is skipped and the run carries on.
+Plain Solana transactions fail atomically if any instruction errors, and preflight state can change before landing. `BVM2` gives templates two ways to branch on live chain state:
 
-The four examples below claim, liquidate, top up and initialize only when they should. `when` works
-on `step.invoke`, which makes a [CPI](/reference/glossary#cpi), and on helpers such as
-`systemTransfer`. Calls to other protocols use marked stand-ins; replace them with the protocol's
-own.
+- **`when` on `step.invoke`:** skip a single CPI cleanly without failing the transaction.
+- **`step.if(condition, thenSteps, elseSteps?)`:** structured multi-step `if`/`else` branching (up to depth 4) where non-taken branches never execute—so division, casts, `powerOfTen`, or CPIs inside the skipped branch cannot fail or spend compute.
 
-## Claim only when there is something
+## Structured `if` / `else` branching
 
-Call a protocol's claim instruction only when its rewards account shows a pending amount above
-zero. `PENDING_OFFSET` is the byte offset of that amount in the rewards account. A keeper (a bot
-that sends routine transactions for a protocol) can send this on a schedule without checking
-first.
+Use `step.if` whenever an entire block of steps—or an expression that would overflow on the opposite case—should run only when a condition holds. For example, [Swap checked against an oracle](/examples/protocols/jupiter-oracle-swap) branches on the sign of `scale` so only one `powerOfTen` executes:
+
+::: code-group
+
+```ts [TypeScript]
+step.if(
+  expression.greaterThanOrEqual(expression.variable('scale'), expression.i64(0)),
+  [
+    step.assign(
+      'scaled',
+      expression.multiply(
+        expression.variable('scaled'),
+        expression.powerOfTen(expression.cast('u64', expression.variable('scale'))),
+      ),
+    ),
+  ],
+  [
+    step.assign(
+      'scaled',
+      expression.divide(
+        expression.variable('scaled'),
+        expression.powerOfTen(expression.cast('u64', expression.neg(expression.variable('scale')))),
+      ),
+    ),
+  ],
+  'scaleByDecimals',
+);
+```
+
+```rust [Rust]
+step::if_else(
+    var("scale").gte(i64(0)),
+    [step::assign(
+        "scaled",
+        var("scaled") * power_of_ten(var("scale").cast_u64()),
+    )],
+    [step::assign(
+        "scaled",
+        var("scaled") / power_of_ten(neg(var("scale")).cast_u64()),
+    )],
+)
+.label("scaleByDecimals")
+```
+
+:::
+
+**Rules for `step.if`:**
+- Nest up to **4 levels deep** (`MAX_IF_DEPTH = 4`), including inside `forEach` or `repeat` loops.
+- Both `then` and optional `else` bodies must contain at least one step.
+- Static worst-case CPIs and worst-case VM CU take `max(then, else)` rather than summing both branches.
+- Variables bound inside a branch stay scoped to that branch; use `step.assign` to update an outer variable (keeping the exact same type).
+- `step.setReturnData` may run on at most one path, outside loops, with no later `invoke`.
+- **Signing transparency:** If a branch condition depends on `OP_CLOCK`, the template clears `CAP_NO_CLOCK_BRANCH` in its [`CapabilityManifest`](/guide/capabilities) so wallets can spot time-dependent execution paths.
+
+## Conditional CPIs (`when`)
+
+When you only need to guard one call, `when` is more compact than a full `step.if` block. It works on `step.invoke` and on helpers like `systemTransfer` and `ensureAssociatedTokenAccount`. The four examples below use marked stand-ins for external protocols.
+
+### Claim only when there is something
+
+Call a protocol's claim instruction only when its rewards account shows a pending amount above zero.
 
 ::: code-group
 
@@ -28,13 +81,11 @@ first.
 
 :::
 
-Most protocols treat a claim of nothing as an error, and an error reverts the whole transaction.
-With `when`, an empty epoch is a no-op instead of a failure.
+With `when`, an empty epoch is a clean no-op instead of reverting the whole transaction.
 
-## Liquidate only when unhealthy
+### Liquidate only when unhealthy
 
-Liquidate a lending position only when its health value is below a threshold the caller passes.
-The template reads the health value from the position account at `HEALTH_OFFSET`.
+Liquidate a lending position only when its live health sits below `threshold`.
 
 ::: code-group
 
@@ -48,16 +99,11 @@ The template reads the health value from the position account at `HEALTH_OFFSET`
 
 :::
 
-Keepers that watch lending positions often send the same liquidation for the same position. Only
-the first can succeed. The others execute after the position has already changed. With a plain
-liquidation instruction, each of those transactions fails. With `when`, they succeed and skip the
-call, so any other work in them still takes effect.
+If another keeper liquidated the position first, the call skips cleanly so any other work in the transaction still lands.
 
-## Top up to a target
+### Top up to a target
 
-Bring a bot's balance up to `target` [lamports](/reference/glossary#lamports) from a funder. The
-template reads the bot's balance while it runs and sends the difference. When the bot already has
-`target` or more, the transfer is skipped.
+Bring a bot's balance up to `target` [lamports](/reference/glossary#lamports) from a funder, skipping the transfer if the bot already holds enough.
 
 ::: code-group
 
@@ -71,15 +117,11 @@ template reads the bot's balance while it runs and sends the difference. When th
 
 :::
 
-A plain transfer fixes its amount when the transaction is built, from a balance read off chain. By
-the time it lands the balance may have changed, so the bot ends up above or below the target.
+Note why the amount uses `min`: arguments to `step.invoke` evaluate before `when` is checked. Use `step.if` when you want the argument computation itself skipped on the false path.
 
-The amount uses `min` because a call's data is worked out even when `when` skips the call.
-`target - botBalance` alone would go below zero and fail the run.
+### Initialize only if missing
 
-## Initialize only if missing
-
-Create an account only if it does not exist yet.
+Create an account only when it holds no data yet (`isEmpty`).
 
 ::: code-group
 
@@ -93,23 +135,12 @@ Create an account only if it does not exist yet.
 
 :::
 
-`isEmpty` is true when the account holds no data, as it does before it is created. A few programs
-offer an idempotent `Create`, one that succeeds even when the account already exists. For the
-others, the caller must know whether the account exists, and still be right when the transaction
-executes.
+## Choosing between `select`, `when`, and `step.if`
 
-## Only calls take `when`
+| Construct | Evaluates skipped side? | Best for |
+| --- | --- | --- |
+| `expression.select(cond, a, b)` | **Yes** (eager) | Choosing between two safe, already-valid values |
+| `step.invoke({ ..., when })` | Evaluates CPI args, skips CPI | Guarding one optional call (e.g., `ensureAssociatedTokenAccount`) |
+| `step.if(cond, then, else?)` | **No** (lazy) | Skipping multi-step blocks, `emit`, `captureReturnData`, or math/casts that would fail on the other path |
 
-`when` belongs to `step.invoke` and the helpers that build one. Every other step runs whenever the
-run reaches it:
-
-- **A registry write** has no condition. To change a field only sometimes, write
-  `expression.select(condition, newValue, currentValue)`, which writes the current value back
-  otherwise, as the [allowlist](/guide/registries#an-allowlist) does.
-- **An `emit`** has no condition. Every `emit` the run reaches is logged.
-- **A return-data read** must come straight after a call without `when`. After a guarded call, the
-  compiler refuses it, and so does the verifier.
-- **A value** that depends on a condition is a `select`, not a skipped step.
-
-The full rules are under [Registries](/reference/language#registries) and
-[Output](/reference/language#output).
+After a conditional call, capture its return data inside the same `step.if` branch (`step.captureReturnData`), not after an unguarded `when` where the CPI might have been skipped.

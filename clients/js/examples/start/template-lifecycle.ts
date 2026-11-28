@@ -11,7 +11,8 @@ import { buildKitTemplateUploadPlan } from '@jac0xb/ballista/kit';
 import { signedQuoteSettlement } from '../protocols/signed-quote-settlement.js';
 import { emptyMessage, fundedSigner, rpc, send } from './connect.js';
 
-// The signed quote is over 1 KB, too large for one transaction, so it uploads in pieces.
+// Under BVM2, every protocol template fits in a single transaction. Passing a smaller chunk cap
+// here demonstrates the chunked Begin -> WriteChunk -> Finalize upload and resume lifecycle.
 const compiled = compileTemplate(signedQuoteSettlement);
 const creator = await fundedSigner();
 
@@ -22,10 +23,11 @@ const plan = await buildKitTemplateUploadPlan({
   templateId: 42,
   // Size each instruction to fit the transactions `send` builds.
   transactionMessage: await emptyMessage(creator),
+  maxInstructionDataBytes: 400,
 });
 for (const { kind, offset, instruction } of plan.instructions) {
   await send(creator, [instruction]);
-  console.log(kind, offset ?? ''); // begin, write 0, write 1021, finalize
+  console.log(kind, offset ?? '');
 }
 // #endregion upload
 
@@ -35,6 +37,7 @@ const interrupted = await buildKitTemplateUploadPlan({
   creator: creator.address,
   templateId: 43,
   transactionMessage: await emptyMessage(creator),
+  maxInstructionDataBytes: 400,
 });
 for (const { instruction } of interrupted.instructions.slice(0, 2)) {
   await send(creator, [instruction]);

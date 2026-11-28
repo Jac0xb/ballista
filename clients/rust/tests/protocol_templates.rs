@@ -74,7 +74,8 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> String {
     compare!(
         accounts,
         inputs,
-        instructions,
+        consts_u64,
+        code,
         cpis,
         cpi_accounts,
         data_segments,
@@ -115,7 +116,14 @@ fn rust_templates_match_the_typescript_fixture_byte_for_byte() {
             failures.push(format!("{name}: {}", first_difference(expected, &actual)));
             continue;
         }
-        ProgramView::parse(&actual).unwrap().verify().unwrap();
+        ProgramView::parse(&actual)
+            .unwrap()
+            .verify(
+                &ballista_sdk::ID.to_bytes(),
+                0,
+                Some(&|data| solana_sha256_hasher::hashv(data).to_bytes()),
+            )
+            .unwrap();
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
@@ -179,7 +187,8 @@ fn rust_runs_match_the_accounts_and_inputs_each_template_declares() {
             assert!(before.is_empty(), "{name}: the run needs nothing before it");
         }
         let groups = header.account_group_count();
-        let group_lengths: Vec<usize> = instruction.data[1..1 + groups]
+        assert_eq!(instruction.data[1], 0, "{name}: run flags");
+        let group_lengths: Vec<usize> = instruction.data[2..2 + groups]
             .iter()
             .map(|&len| len as usize)
             .collect();
@@ -218,19 +227,21 @@ fn rust_runs_match_the_accounts_and_inputs_each_template_declares() {
 
         // Walk the input values the template declares, then each row's, and check they fill the
         // data exactly.
-        let mut cursor = 1 + groups;
-        let fixed_inputs = header.input_count();
+        let mut cursor = 2 + groups;
+        let fixed_inputs = header.fixed_input_count();
         let row_inputs = &program.inputs[fixed_inputs..fixed_inputs + header.row_input_count()];
         let inputs = program.inputs[..fixed_inputs]
             .iter()
             .chain((0..rows).flat_map(|_| row_inputs.iter()));
         for input in inputs {
-            cursor += match input.value_type {
-                VALUE_BOOL => 1,
-                VALUE_U64 | VALUE_I64 => 8,
-                VALUE_U128 => 16,
-                VALUE_PUBKEY => 32,
-                VALUE_BYTES => {
+            cursor += match input.input_type {
+                INPUT_BOOL | INPUT_U8 => 1,
+                INPUT_U16 => 2,
+                INPUT_U32 | INPUT_I32 => 4,
+                INPUT_U64 | INPUT_I64 => 8,
+                INPUT_U128 => 16,
+                INPUT_PUBKEY => 32,
+                INPUT_BYTES => {
                     let len = u16::from_le_bytes([
                         instruction.data[cursor],
                         instruction.data[cursor + 1],

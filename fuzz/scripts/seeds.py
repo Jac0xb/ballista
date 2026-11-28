@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Regenerates the seed corpora in fuzz/seeds from the repository's real templates.
+"""Regenerates the BVM2 seed corpora in fuzz/seeds from the repository's real templates.
 
 Run from anywhere: python3 fuzz/scripts/seeds.py
 
-Templates come from every payload in:
+Templates come from every BVM2 payload in:
   fixtures/*.hex and clients/rust/tests/fixtures/*.hex
   fixtures/protocol-examples.json, fixtures/protocol-scenarios.json, fixtures/benchmarks.json
   clients/rust/tests/fixtures/docs-examples.json
-A JSON fixture's templates are the hex strings that start with the payload magic, "BVM1".
+A JSON fixture's templates are the hex strings that start with the BVM2 payload magic, "BVM2".
 
 Each target gets what its input format needs:
-  parse         each payload; each as a finalized template account; each as CreateTemplate data
+  parse         each payload; each as a finalized v3 template account (128B header); each as CreateTemplate data
   verify        each payload
   differential  each payload
   structured    each payload as a base program (mode byte 2, then a little-endian u16 length),
-                and a few streams for the two generators (mode bytes 0 and 1)
+                and choice streams for the two generators (mode bytes 0 and 1)
 """
 
 import hashlib
@@ -27,12 +27,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SEEDS = ROOT / "fuzz" / "seeds"
-MAGIC_HEX = "42564d31"  # "BVM1"
+MAGIC_HEX = "42564d32"  # "BVM2"
 HEX = re.compile(r"^[0-9a-f]+$")
 
 
 def hex_files():
     for directory in (ROOT / "fixtures", ROOT / "clients" / "rust" / "tests" / "fixtures"):
+        if not directory.exists():
+            continue
         for path in sorted(directory.glob("*.hex")):
             text = path.read_text().strip()
             if text.startswith(MAGIC_HEX):
@@ -40,6 +42,9 @@ def hex_files():
 
 
 def json_payloads(path):
+    if not path.exists():
+        return
+
     def walk(node, trail):
         if isinstance(node, dict):
             for key, value in node.items():
@@ -72,16 +77,18 @@ def templates():
 
 
 def template_account(payload):
-    """A finalized template account, laid out as docs/reference/wire-format.md describes."""
-    header = bytes([1, 2, 1, 254]) + bytes([7] * 32) + struct.pack("<H", 1) + bytes(2)
+    """A finalized v3 template account (128-byte TemplateAccountHeader + payload)."""
+    # disc=1, ver=3, state=1(finalized), bump=254, flags=0(closable), reserved0=0, template_id=1
+    header = bytes([1, 3, 1, 254, 0, 0]) + struct.pack("<H", 1) + bytes([7] * 32)
     header += struct.pack("<II", len(payload), len(payload)) + hashlib.sha256(payload).digest()
-    assert len(header) == 80
+    header += bytes(48)  # valid zeroed CapabilityManifest for closable template
+    assert len(header) == 128
     return header + payload
 
 
 def create_template(payload):
-    """CreateTemplate instruction data: discriminator 0, template id, payload hash, payload."""
-    return bytes([0]) + struct.pack("<H", 1) + hashlib.sha256(payload).digest() + payload
+    """CreateTemplate v2 instruction data: disc(0) | template_id(u16) | flags(u8) | hash(32) | payload."""
+    return bytes([0]) + struct.pack("<H", 1) + bytes([0]) + hashlib.sha256(payload).digest() + payload
 
 
 def main():
@@ -97,7 +104,6 @@ def main():
         (SEEDS / "verify" / name).write_bytes(payload)
         (SEEDS / "differential" / name).write_bytes(payload)
         (SEEDS / "structured" / name).write_bytes(bytes([2]) + struct.pack("<H", len(payload)) + payload)
-    # Choice streams for the two generators. Fixed seeds keep the corpus reproducible.
     rng = random.Random(0xBA11)
     for mode in (0, 1):
         for index in range(16):
@@ -107,7 +113,7 @@ def main():
         files = list((SEEDS / target).iterdir())
         size = sum(path.stat().st_size for path in files)
         print(f"{target:13} {len(files):4} seeds {size / 1024:8.1f} KiB")
-    print(f"{len(found)} distinct templates")
+    print(f"{len(found)} distinct BVM2 templates")
 
 
 if __name__ == "__main__":

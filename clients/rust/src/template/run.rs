@@ -1,23 +1,28 @@
-//! Building a run from a compiled template, by name: the TypeScript SDK's `buildRunInstruction`
-//! and `encodeRunInputs`.
+//! Building `Run`, `RunChecked`, and `RunInline` instructions from a compiled `BVM2` template by
+//! name, with narrow wire input encoding, `dynamic_writable` overrides, caller-attached
+//! Lighthouse v2 post-condition trailers, and rich `BVM2` error explanation (`explain_run_error`).
 
 use core::fmt;
 
+use ballista_common::template::{
+    DecodedError, ErrorSource, MAX_INLINE_PAYLOAD_LEN, MAX_INPUT_BYTES, MAX_RUNTIME_ACCOUNTS,
+};
 use solana_program::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
 };
 
-use super::compile::CompiledTemplate;
+use crate::logs::failed_invocation;
+use crate::trailer::{
+    encode_post_condition_specs, PostConditionBuilder, PostConditionSpec, TrailerError,
+};
+
+use super::compile::{CompiledTemplate, SourceMapEntry};
 use super::model::{Account, Type};
 
-/// The most bytes a run's encoded inputs may take.
-const MAX_INPUT_BYTES: usize = 1_024;
-/// The most runtime accounts a run may pass, template account excluded.
-const MAX_RUNTIME_ACCOUNTS: usize = 120;
-
 /// Why a run could not be built: a missing or unknown name, a value of the wrong type, a row
-/// count outside the template's range, or an account that does not match its pinned address.
+/// count outside the template's range, an account that does not match its pinned address, or an
+/// invalid post-condition trailer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunError {
     message: String,
@@ -43,8 +48,15 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+impl From<TrailerError> for RunError {
+    fn from(err: TrailerError) -> Self {
+        RunError::new(err.to_string())
+    }
+}
+
 /// A run input's value: an integer, a `bool`, or bytes (a `pubkey` is its 32 bytes). Checked
-/// against the declared type when the run is built.
+/// against the declared type (including `u8`, `u16`, `u32`, `i32`, `u64`, `i64`, `u128`) when
+/// the run is built.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RunValue {
     Integer(Integer),
@@ -131,10 +143,17 @@ impl<const N: usize> From<&[u8; N]> for RunValue {
     }
 }
 
+#[derive(Clone, Debug)]
+struct AccountBinding {
+    name: String,
+    address: Pubkey,
+    writable: Option<bool>,
+}
+
 /// One batch row: its accounts and its row inputs, by name.
 #[derive(Clone, Debug, Default)]
 pub struct Row {
-    accounts: Vec<(String, Pubkey)>,
+    accounts: Vec<AccountBinding>,
     inputs: Vec<(String, RunValue)>,
 }
 
@@ -145,7 +164,27 @@ impl Row {
 
     /// Binds the row's account `name` to `address`.
     pub fn account(mut self, name: impl Into<String>, address: Pubkey) -> Self {
-        self.accounts.push((name.into(), address));
+        self.accounts.push(AccountBinding {
+            name: name.into(),
+            address,
+            writable: None,
+        });
+        self
+    }
+
+    /// Binds a `dynamic_writable` row account `name` to `address` with runtime writability
+    /// `writable`.
+    pub fn account_writable(
+        mut self,
+        name: impl Into<String>,
+        address: Pubkey,
+        writable: bool,
+    ) -> Self {
+        self.accounts.push(AccountBinding {
+            name: name.into(),
+            address,
+            writable: Some(writable),
+        });
         self
     }
 
@@ -156,46 +195,24 @@ impl Row {
     }
 }
 
-/// A run of a compiled template, built by name. Start one with [`CompiledTemplate::run`].
-///
-/// ```
-/// use ballista_sdk::template::prelude::*;
-///
-/// let compiled = Template::new()
-///     .input("reserve", Type::U64)
-///     .account("systemProgram", account::program(SYSTEM_PROGRAM_ID))
-///     .account("vault", account::signer().writable())
-///     .account("destination", account::writable())
-///     .step(step::require(lamports("vault").gt(input("reserve"))))
-///     .compile()?;
-///
-/// let (template, vault, destination) =
-///     (Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique());
-/// let instruction = compiled
-///     .run(template)
-///     .input("reserve", 2_000_000u64)
-///     .account("systemProgram", SYSTEM_PROGRAM_ID)
-///     .account("vault", vault) // signs and is writable, as declared
-///     .account("destination", destination)
-///     .instruction()?;
-/// assert!(instruction.accounts[2].is_signer);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
+/// A run of a compiled `BVM2` template, built by name. Start one with [`CompiledTemplate::run`]
+/// or [`CompiledTemplate::run_inline`].
 #[derive(Clone, Debug)]
 pub struct Run<'a> {
     compiled: &'a CompiledTemplate,
     template: Pubkey,
     program_id: Pubkey,
     inputs: Vec<(String, RunValue)>,
-    accounts: Vec<(String, Pubkey)>,
+    accounts: Vec<AccountBinding>,
     rows: Vec<Row>,
     groups: Vec<(String, Vec<AccountMeta>)>,
+    post_conditions: Vec<PostConditionSpec>,
 }
 
 impl CompiledTemplate {
-    /// Starts a run of this template, uploaded at `template`. Name every input and every fixed
-    /// account, add one [`Row`] per batch row and the members of each account group, then build
-    /// it with [`Run::instruction`]. The signer and writable flags come from the declarations.
+    /// Starts a run of this template uploaded at `template`. Call `.instruction()` for `Run`,
+    /// `.checked_instruction(required_cap_flags)` for `RunChecked`, or `.inline_instruction()`
+    /// for `RunInline`.
     pub fn run(&self, template: Pubkey) -> Run<'_> {
         Run {
             compiled: self,
@@ -205,65 +222,26 @@ impl CompiledTemplate {
             accounts: Vec::new(),
             rows: Vec::new(),
             groups: Vec::new(),
+            post_conditions: Vec::new(),
         }
     }
 
-    /// Explains a failed run's custom error code against this template, as the TypeScript SDK's
-    /// `explainRunError(code, compiled).message`: `RequirementFailed at steps[1] (aboveReserve)`
-    /// names the step, and its label, that failed. `None` for a code that is not Ballista's, such
-    /// as one a called program returned.
-    pub fn explain_error(&self, code: u32) -> Option<String> {
-        let error = crate::decode_ballista_error(code)?;
-        let context = usize::from(error.context);
-        if error.source == crate::ErrorSource::Verifier {
-            return Some(format!(
-                "{} (verifier context {})",
-                error.name, error.context
-            ));
-        }
-        Some(match error.name {
-            "InvalidRunInputs" => match self.input_order.get(context) {
-                Some(input) => format!("{}: input {input} could not be decoded", error.name),
-                None => format!("{}: unexpected trailing input bytes", error.name),
-            },
-            "InvalidAccountRange" => format!(
-                "{}: {} runtime accounts or iterations were supplied",
-                error.name, error.context
-            ),
-            "AccountConstraintFailed" => {
-                let fixed = &self.fixed_account_order;
-                let stride = self.batch_account_order.len();
-                let account = if context < fixed.len() {
-                    fixed[context].clone()
-                } else if stride == 0 {
-                    format!("account[{context}]")
-                } else {
-                    let offset = context - fixed.len();
-                    format!(
-                        "{} in row {}",
-                        self.batch_account_order[offset % stride],
-                        offset / stride
-                    )
-                };
-                format!(
-                    "{}: account {account} does not satisfy its constraint",
-                    error.name
-                )
-            }
-            _ => match self.source(context) {
-                Some(step) => match &step.label {
-                    Some(label) => format!("{} at {} ({label})", error.name, step.path),
-                    None => format!("{} at {}", error.name, step.path),
-                },
-                None => format!("{} at instruction {}", error.name, error.context),
-            },
-        })
+    /// Starts an ephemeral `RunInline` builder (no on-chain template PDA required). Finish with
+    /// [`Run::inline_instruction`].
+    pub fn run_inline(&self) -> Run<'_> {
+        self.run(Pubkey::default())
     }
 
-    /// Starts a run only to encode its inputs with [`Run::encode_inputs`], as for a nested run
-    /// whose inputs travel as another template's bytes input.
+    /// Starts a run only to encode its inputs with [`Run::encode_inputs`].
     pub fn run_inputs(&self) -> Run<'_> {
         self.run(Pubkey::default())
+    }
+
+    /// Explains a failed run's custom error code against this template without log filtering.
+    /// For full attribution (including nested-run height checks via `logs`), use
+    /// [`explain_run_error`].
+    pub fn explain_error(&self, code: u32) -> Option<String> {
+        explain_run_error(code, self, ExplainRunErrorOptions::<&str>::default()).map(|e| e.message)
     }
 }
 
@@ -282,7 +260,27 @@ impl<'a> Run<'a> {
 
     /// Binds fixed account `name` to `address`.
     pub fn account(mut self, name: impl Into<String>, address: Pubkey) -> Self {
-        self.accounts.push((name.into(), address));
+        self.accounts.push(AccountBinding {
+            name: name.into(),
+            address,
+            writable: None,
+        });
+        self
+    }
+
+    /// Binds a `dynamic_writable` fixed account `name` to `address` with runtime writability
+    /// `writable`.
+    pub fn account_writable(
+        mut self,
+        name: impl Into<String>,
+        address: Pubkey,
+        writable: bool,
+    ) -> Self {
+        self.accounts.push(AccountBinding {
+            name: name.into(),
+            address,
+            writable: Some(writable),
+        });
         self
     }
 
@@ -310,8 +308,29 @@ impl<'a> Run<'a> {
         self
     }
 
-    /// The run's input bytes, without the instruction tag: group lengths, then the fixed inputs
-    /// in declaration order, then each row's inputs. The TypeScript SDK's `encodeRunInputs`.
+    /// Appends a single caller-attached Lighthouse v2 post-condition.
+    pub fn post_condition(mut self, condition: PostConditionSpec) -> Self {
+        self.post_conditions.push(condition);
+        self
+    }
+
+    /// Appends caller-attached Lighthouse v2 post-conditions in order.
+    pub fn post_conditions(
+        mut self,
+        conditions: impl IntoIterator<Item = PostConditionSpec>,
+    ) -> Self {
+        self.post_conditions.extend(conditions);
+        self
+    }
+
+    /// Appends all post-conditions from a [`PostConditionBuilder`].
+    pub fn trailer(mut self, builder: PostConditionBuilder) -> Self {
+        self.post_conditions.extend(builder.as_slice().iter().cloned());
+        self
+    }
+
+    /// The run's input bytes, without the instruction tag or trailer: group lengths, then fixed
+    /// inputs in declaration order, then each row's inputs.
     pub fn encode_inputs(&self) -> Result<Vec<u8>, RunError> {
         let compiled = self.compiled;
         let mut bytes = Vec::new();
@@ -354,27 +373,30 @@ impl<'a> Run<'a> {
             }
         }
         if bytes.len() > MAX_INPUT_BYTES {
-            return Err(RunError::new("Encoded run inputs exceed 1024 bytes"));
+            return Err(RunError::new(format!(
+                "Encoded run inputs exceed {MAX_INPUT_BYTES} bytes"
+            )));
         }
         Ok(bytes)
     }
 
-    /// The `Run` instruction: the template account, then the fixed accounts in declaration order,
-    /// each row's accounts, and each group's members, with the encoded inputs.
-    pub fn instruction(&self) -> Result<Instruction, RunError> {
+    fn collect_runtime_accounts(&self, max_runtime_accounts: usize) -> Result<Vec<AccountMeta>, RunError> {
         let compiled = self.compiled;
         let definition = &compiled.template;
         let mut metas = Vec::new();
 
-        for (name, _) in &self.accounts {
-            if !compiled.fixed_account_order.contains(name) {
-                return Err(RunError::new(format!("Unknown account binding: {name}")));
+        for binding in &self.accounts {
+            if !compiled.fixed_account_order.contains(&binding.name) {
+                return Err(RunError::new(format!(
+                    "Unknown account binding: {}",
+                    binding.name
+                )));
             }
         }
         for (name, declared) in &definition.accounts {
-            let address = bound(&self.accounts, name)
+            let binding = find_binding(&self.accounts, name)
                 .ok_or_else(|| RunError::new(format!("Missing account binding: {name}")))?;
-            metas.push(meta(address, declared, name)?);
+            metas.push(binding_to_meta(binding, declared, name)?);
         }
 
         let (max_rows, min_rows, row_accounts) = match &definition.batch {
@@ -400,18 +422,19 @@ impl<'a> Run<'a> {
         }
         for (index, row) in self.rows.iter().enumerate() {
             for (name, declared) in row_accounts {
-                let address = bound(&row.accounts, name).ok_or_else(|| {
+                let binding = find_binding(&row.accounts, name).ok_or_else(|| {
                     RunError::new(format!("Missing batch account {name} in row {index}"))
                 })?;
-                metas.push(meta(address, declared, name)?);
+                metas.push(binding_to_meta(binding, declared, name)?);
             }
-            if let Some((name, _)) = row
+            if let Some(binding) = row
                 .accounts
                 .iter()
-                .find(|(name, _)| !compiled.batch_account_order.contains(name))
+                .find(|b| !compiled.batch_account_order.contains(&b.name))
             {
                 return Err(RunError::new(format!(
-                    "Unknown batch account {name} in row {index}"
+                    "Unknown batch account {} in row {index}",
+                    binding.name
                 )));
             }
         }
@@ -428,41 +451,138 @@ impl<'a> Run<'a> {
                 }
             }
         }
-        if metas.len() > MAX_RUNTIME_ACCOUNTS {
-            return Err(RunError::new(
-                "Run uses more than 120 runtime account slots",
-            ));
+        if metas.len() > max_runtime_accounts {
+            return Err(RunError::new(format!(
+                "Run uses more than {max_runtime_accounts} runtime account slots"
+            )));
         }
+        Ok(metas)
+    }
 
+    fn encode_trailer(&self, runtime_account_count: usize) -> Result<Option<Vec<u8>>, RunError> {
+        if self.post_conditions.is_empty() {
+            return Ok(None);
+        }
+        let trailer = encode_post_condition_specs(
+            &self.post_conditions,
+            &self.compiled.fixed_account_order,
+            Some(runtime_account_count),
+        )?;
+        Ok(Some(trailer))
+    }
+
+    /// Builds a `Run` (`IX_RUN = 6`) instruction (with trailer if post-conditions were attached).
+    pub fn instruction(&self) -> Result<Instruction, RunError> {
+        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS - 1)?;
         let inputs = self.encode_inputs()?;
-        Ok(crate::run_instruction_for_program(
-            self.template,
-            metas,
-            &inputs,
-            &self.program_id,
-        ))
+        match self.encode_trailer(metas.len())? {
+            Some(trailer) => Ok(crate::run_instruction_with_trailer_for_program(
+                self.template,
+                metas,
+                &inputs,
+                &trailer,
+                &self.program_id,
+            )),
+            None => Ok(crate::run_instruction_for_program(
+                self.template,
+                metas,
+                &inputs,
+                &self.program_id,
+            )),
+        }
+    }
+
+    /// Builds a `RunChecked` (`IX_RUN_CHECKED = 7`) instruction pinning `compiled.hash` and
+    /// `required_cap_flags` (with trailer if post-conditions were attached).
+    pub fn checked_instruction(&self, required_cap_flags: u32) -> Result<Instruction, RunError> {
+        self.checked_instruction_with_hash(self.compiled.hash, required_cap_flags)
+    }
+
+    /// Builds a `RunChecked` instruction with an explicit `expected_payload_hash` and
+    /// `required_cap_flags`.
+    pub fn checked_instruction_with_hash(
+        &self,
+        expected_payload_hash: [u8; 32],
+        required_cap_flags: u32,
+    ) -> Result<Instruction, RunError> {
+        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS - 1)?;
+        let inputs = self.encode_inputs()?;
+        match self.encode_trailer(metas.len())? {
+            Some(trailer) => Ok(crate::run_checked_instruction_with_trailer_for_program(
+                self.template,
+                metas,
+                expected_payload_hash,
+                required_cap_flags,
+                &inputs,
+                &trailer,
+                &self.program_id,
+            )),
+            None => Ok(crate::run_checked_instruction_for_program(
+                self.template,
+                metas,
+                expected_payload_hash,
+                required_cap_flags,
+                &inputs,
+                &self.program_id,
+            )),
+        }
+    }
+
+    /// Builds a `RunInline` (`IX_RUN_INLINE = 8`) instruction embedding `compiled.bytes` directly
+    /// with 0 template account slots (up to 64 runtime accounts).
+    pub fn inline_instruction(&self) -> Result<Instruction, RunError> {
+        let payload = &self.compiled.bytes;
+        if payload.is_empty() || payload.len() > MAX_INLINE_PAYLOAD_LEN {
+            return Err(RunError::new(format!(
+                "Inline program is {} bytes; must be 1 to {MAX_INLINE_PAYLOAD_LEN}",
+                payload.len()
+            )));
+        }
+        let metas = self.collect_runtime_accounts(MAX_RUNTIME_ACCOUNTS)?;
+        let inputs = self.encode_inputs()?;
+        match self.encode_trailer(metas.len())? {
+            Some(trailer) => Ok(crate::run_inline_instruction_with_trailer_for_program(
+                metas,
+                payload,
+                &inputs,
+                &trailer,
+                &self.program_id,
+            )),
+            None => Ok(crate::run_inline_instruction_for_program(
+                metas,
+                payload,
+                &inputs,
+                &self.program_id,
+            )),
+        }
     }
 }
 
-fn bound(bindings: &[(String, Pubkey)], name: &str) -> Option<Pubkey> {
-    bindings
-        .iter()
-        .find(|(other, _)| other == name)
-        .map(|(_, address)| *address)
+fn find_binding<'a>(bindings: &'a [AccountBinding], name: &str) -> Option<&'a AccountBinding> {
+    bindings.iter().find(|b| b.name == name)
 }
 
-fn meta(address: Pubkey, declared: &Account, name: &str) -> Result<AccountMeta, RunError> {
+fn binding_to_meta(
+    binding: &AccountBinding,
+    declared: &Account,
+    name: &str,
+) -> Result<AccountMeta, RunError> {
     if let Some(pinned) = declared.address {
-        if address.to_bytes() != pinned {
+        if binding.address.to_bytes() != pinned {
             return Err(RunError::new(format!(
                 "Account {name} does not match its fixed address"
             )));
         }
     }
+    let is_writable = if declared.dynamic_writable {
+        binding.writable.unwrap_or(false)
+    } else {
+        declared.writable
+    };
     Ok(AccountMeta {
-        pubkey: address,
+        pubkey: binding.address,
         is_signer: declared.signer,
-        is_writable: declared.writable,
+        is_writable,
     })
 }
 
@@ -487,15 +607,28 @@ fn encode_values(
     Ok(())
 }
 
+fn integer_to_i128(integer: Integer) -> Option<i128> {
+    if integer.negative {
+        if integer.magnitude == (i128::MAX as u128) + 1 {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(integer.magnitude).ok().map(|v| -v)
+        }
+    } else {
+        i128::try_from(integer.magnitude).ok()
+    }
+}
+
 fn encode(bytes: &mut Vec<u8>, ty: Type, value: &RunValue, name: &str) -> Result<(), RunError> {
-    let mismatch = || RunError::new(format!("Expected {} input for {name}", type_name(ty)));
+    let mismatch = || RunError::new(format!("Expected {} input for {name}", ty.name()));
+    let out_of_range = || RunError::new(format!("Input {name} is outside {} range", ty.name()));
     match (ty, value) {
         (Type::Bool, RunValue::Bool(value)) => bytes.push(u8::from(*value)),
         (Type::Pubkey, RunValue::Bytes(value)) if value.len() == 32 => {
             bytes.extend_from_slice(value)
         }
         (Type::Bytes(max), RunValue::Bytes(value)) => {
-            if value.len() > max as usize {
+            if value.len() > usize::from(max) {
                 return Err(RunError::new(format!(
                     "Expected at most {max} input bytes for {name}"
                 )));
@@ -503,44 +636,368 @@ fn encode(bytes: &mut Vec<u8>, ty: Type, value: &RunValue, name: &str) -> Result
             bytes.extend_from_slice(&(value.len() as u16).to_le_bytes());
             bytes.extend_from_slice(value);
         }
-        (Type::U64 | Type::I64 | Type::U128, RunValue::Integer(integer)) => {
-            let out_of_range =
-                || RunError::new(format!("Input {name} is outside {} range", type_name(ty)));
-            match ty {
-                Type::U64 if !integer.negative => bytes.extend_from_slice(
-                    &u64::try_from(integer.magnitude)
-                        .map_err(|_| out_of_range())?
-                        .to_le_bytes(),
-                ),
-                Type::U128 if !integer.negative => {
-                    bytes.extend_from_slice(&integer.magnitude.to_le_bytes())
-                }
-                Type::I64 => {
-                    let value = if integer.negative {
-                        i128::try_from(integer.magnitude)
-                            .map(|magnitude| -magnitude)
-                            .map_err(|_| out_of_range())?
-                    } else {
-                        i128::try_from(integer.magnitude).map_err(|_| out_of_range())?
-                    };
-                    let value = i64::try_from(value).map_err(|_| out_of_range())?;
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                _ => return Err(out_of_range()),
+        (
+            Type::U8 | Type::U16 | Type::U32 | Type::I32 | Type::U64 | Type::I64 | Type::U128,
+            RunValue::Integer(integer),
+        ) => match ty {
+            Type::U8 if !integer.negative => {
+                bytes.push(u8::try_from(integer.magnitude).map_err(|_| out_of_range())?)
             }
-        }
+            Type::U16 if !integer.negative => bytes.extend_from_slice(
+                &u16::try_from(integer.magnitude)
+                    .map_err(|_| out_of_range())?
+                    .to_le_bytes(),
+            ),
+            Type::U32 if !integer.negative => bytes.extend_from_slice(
+                &u32::try_from(integer.magnitude)
+                    .map_err(|_| out_of_range())?
+                    .to_le_bytes(),
+            ),
+            Type::I32 => {
+                let v = integer_to_i128(*integer).ok_or_else(out_of_range)?;
+                let v = i32::try_from(v).map_err(|_| out_of_range())?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Type::U64 if !integer.negative => bytes.extend_from_slice(
+                &u64::try_from(integer.magnitude)
+                    .map_err(|_| out_of_range())?
+                    .to_le_bytes(),
+            ),
+            Type::I64 => {
+                let v = integer_to_i128(*integer).ok_or_else(out_of_range)?;
+                let v = i64::try_from(v).map_err(|_| out_of_range())?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Type::U128 if !integer.negative => {
+                bytes.extend_from_slice(&integer.magnitude.to_le_bytes())
+            }
+            _ => return Err(out_of_range()),
+        },
         _ => return Err(mismatch()),
     }
     Ok(())
 }
 
-fn type_name(ty: Type) -> &'static str {
-    match ty {
-        Type::Bool => "bool",
-        Type::U64 => "u64",
-        Type::I64 => "i64",
-        Type::U128 => "u128",
-        Type::Pubkey => "pubkey",
-        Type::Bytes(_) => "bytes",
+// ------------------------------------------------------------------------------- error explainer
+
+/// Runtime account attribution for `AccountConstraintFailed` errors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountErrorInfo {
+    pub index: usize,
+    pub name: String,
+    pub row: Option<usize>,
+}
+
+/// Structured explanation of a failed Ballista `BVM2` run custom error code, mirroring
+/// `clients/js/src/errors.ts:RunErrorExplanation`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunErrorExplanation {
+    pub error: DecodedError,
+    /// The authoring step that emitted the failing instruction, when `context` is a word PC.
+    pub step: Option<SourceMapEntry>,
+    /// The runtime account that failed validation, when `context` is an account index.
+    pub account: Option<AccountErrorInfo>,
+    /// The fixed or row input name that failed to decode.
+    pub input: Option<String>,
+    /// Batch row index when a row input failed to decode.
+    pub row: Option<usize>,
+    /// Post-condition index (`0..16`), when a caller-attached post-condition failed or was invalid.
+    pub post_condition: Option<usize>,
+    /// Set when the failure originated in a deeper nested Ballista invocation (`height >
+    /// expected_height`), preventing misattribution to the outer template's source map.
+    pub nested_height: Option<usize>,
+    pub message: String,
+}
+
+/// Options controlling log attribution in [`explain_run_error`].
+#[derive(Clone, Debug)]
+pub struct ExplainRunErrorOptions<'a, S: AsRef<str> = String> {
+    /// Transaction logs. When present, `code` is explained only if `program_id` is the failing
+    /// program, and deeper nested calls (`height > expected_height`) are flagged instead of
+    /// misattributed.
+    pub logs: Option<&'a [S]>,
+    /// Expected Ballista deployment program ID (defaults to [`crate::ID`]).
+    pub program_id: Pubkey,
+    /// Expected invocation stack height for this template (default `1`).
+    pub expected_height: usize,
+}
+
+impl<'a, S: AsRef<str>> Default for ExplainRunErrorOptions<'a, S> {
+    fn default() -> Self {
+        Self {
+            logs: None,
+            program_id: crate::ID,
+            expected_height: 1,
+        }
+    }
+}
+
+fn is_non_pc_runtime_error(name: &str) -> bool {
+    matches!(
+        name,
+        "InvalidInstructionData"
+            | "InvalidTemplateAccount"
+            | "TemplateNotUploading"
+            | "TemplateNotFinalized"
+            | "TemplateImmutable"
+            | "InvalidCreator"
+            | "InvalidChunkOffset"
+            | "HashMismatch"
+            | "CapabilityMismatch"
+            | "AccountNotWritable"
+    )
+}
+
+/// Maps a failed run's custom error code back to `compiled`: the authoring step for VM word-PC
+/// failures, the account for `AccountConstraintFailed`, the fixed or row input for
+/// `InvalidRunInputs`, the CPI account total for `CpiAccountLimitExceeded`, or the post-condition
+/// index for trailer failures (`InvalidPostCondition` / `PostConditionFailed`).
+///
+/// Mirrors `clients/js/src/errors.ts:explainRunError`, including nested-run height filtering.
+pub fn explain_run_error<S: AsRef<str>>(
+    code: u32,
+    compiled: &CompiledTemplate,
+    options: ExplainRunErrorOptions<'_, S>,
+) -> Option<RunErrorExplanation> {
+    let mut failed = None;
+    if let Some(logs) = options.logs {
+        let inv = failed_invocation(logs)?;
+        if inv.program != options.program_id {
+            return None;
+        }
+        failed = Some(inv);
+    }
+
+    let error = crate::decode_ballista_error(code)?;
+    let context = usize::from(error.context);
+
+    if let Some(inv) = failed {
+        if inv.height > options.expected_height {
+            return Some(RunErrorExplanation {
+                error,
+                step: None,
+                account: None,
+                input: None,
+                row: None,
+                post_condition: None,
+                nested_height: Some(inv.height),
+                message: format!(
+                    "{} in nested Ballista invocation at height {} (context {})",
+                    error.name, inv.height, error.context
+                ),
+            });
+        }
+    }
+
+    if error.source == ErrorSource::Verifier {
+        return Some(RunErrorExplanation {
+            error,
+            step: None,
+            account: None,
+            input: None,
+            row: None,
+            post_condition: None,
+            nested_height: None,
+            message: format!("{} (verifier context {})", error.name, error.context),
+        });
+    }
+
+    match error.name {
+        "InvalidRunInputs" => {
+            if error.context == 0xffff {
+                return Some(RunErrorExplanation {
+                    error,
+                    step: None,
+                    account: None,
+                    input: None,
+                    row: None,
+                    post_condition: None,
+                    nested_height: None,
+                    message: format!(
+                        "{}: malformed group prefix, trailing input bytes, or input overflow",
+                        error.name
+                    ),
+                });
+            }
+            if let Some(input) = compiled.input_order.get(context) {
+                return Some(RunErrorExplanation {
+                    error,
+                    step: None,
+                    account: None,
+                    input: Some(input.clone()),
+                    row: None,
+                    post_condition: None,
+                    nested_height: None,
+                    message: format!("{}: input {input} could not be decoded", error.name),
+                });
+            }
+            let row_count = compiled.row_input_order.len();
+            if row_count > 0 {
+                let offset = context - compiled.input_order.len();
+                let row = offset / row_count;
+                let input = compiled.row_input_order[offset % row_count].clone();
+                return Some(RunErrorExplanation {
+                    error,
+                    step: None,
+                    account: None,
+                    input: Some(input.clone()),
+                    row: Some(row),
+                    post_condition: None,
+                    nested_height: None,
+                    message: format!(
+                        "{}: row input {input} in row {row} could not be decoded",
+                        error.name
+                    ),
+                });
+            }
+            Some(RunErrorExplanation {
+                error,
+                step: None,
+                account: None,
+                input: None,
+                row: None,
+                post_condition: None,
+                nested_height: None,
+                message: format!("{}: unexpected trailing input bytes", error.name),
+            })
+        }
+        "InvalidAccountRange" => Some(RunErrorExplanation {
+            error,
+            step: None,
+            account: None,
+            input: None,
+            row: None,
+            post_condition: None,
+            nested_height: None,
+            message: format!(
+                "{}: {} runtime accounts or iterations were supplied",
+                error.name, error.context
+            ),
+        }),
+        "AccountConstraintFailed" => {
+            let account = runtime_account_info(compiled, context);
+            let where_str = match account.row {
+                None => account.name.clone(),
+                Some(row) => format!("{} in row {row}", account.name),
+            };
+            Some(RunErrorExplanation {
+                error,
+                step: None,
+                account: Some(account),
+                input: None,
+                row: None,
+                post_condition: None,
+                nested_height: None,
+                message: format!(
+                    "{}: account {where_str} does not satisfy its constraint",
+                    error.name
+                ),
+            })
+        }
+        "CpiAccountLimitExceeded" => Some(RunErrorExplanation {
+            error,
+            step: None,
+            account: None,
+            input: None,
+            row: None,
+            post_condition: None,
+            nested_height: None,
+            message: format!(
+                "{}: CPI attempted to pass {} accounts (maximum is 64)",
+                error.name, error.context
+            ),
+        }),
+        "InvalidPostCondition" => {
+            if error.context == 0xffff {
+                Some(RunErrorExplanation {
+                    error,
+                    step: None,
+                    account: None,
+                    input: None,
+                    row: None,
+                    post_condition: None,
+                    nested_height: None,
+                    message: format!("{}: malformed post-condition trailer", error.name),
+                })
+            } else {
+                Some(RunErrorExplanation {
+                    error,
+                    step: None,
+                    account: None,
+                    input: None,
+                    row: None,
+                    post_condition: Some(context),
+                    nested_height: None,
+                    message: format!("{}: post-condition #{context} is invalid", error.name),
+                })
+            }
+        }
+        "PostConditionFailed" => Some(RunErrorExplanation {
+            error,
+            step: None,
+            account: None,
+            input: None,
+            row: None,
+            post_condition: Some(context),
+            nested_height: None,
+            message: format!("{}: post-condition #{context} failed", error.name),
+        }),
+        _ => {
+            if is_non_pc_runtime_error(error.name) {
+                return Some(RunErrorExplanation {
+                    error,
+                    step: None,
+                    account: None,
+                    input: None,
+                    row: None,
+                    post_condition: None,
+                    nested_height: None,
+                    message: error.name.to_string(),
+                });
+            }
+            let step = compiled.source(context).cloned();
+            let message = match &step {
+                Some(s) => match &s.label {
+                    Some(label) => format!("{} at {} ({label})", error.name, s.path),
+                    None => format!("{} at {}", error.name, s.path),
+                },
+                None => format!("{} at instruction {}", error.name, error.context),
+            };
+            Some(RunErrorExplanation {
+                error,
+                step,
+                account: None,
+                input: None,
+                row: None,
+                post_condition: None,
+                nested_height: None,
+                message,
+            })
+        }
+    }
+}
+
+fn runtime_account_info(compiled: &CompiledTemplate, index: usize) -> AccountErrorInfo {
+    let fixed = &compiled.fixed_account_order;
+    if index < fixed.len() {
+        return AccountErrorInfo {
+            index,
+            name: fixed[index].clone(),
+            row: None,
+        };
+    }
+    let stride = compiled.batch_account_order.len();
+    if stride == 0 {
+        return AccountErrorInfo {
+            index,
+            name: format!("account[{index}]"),
+            row: None,
+        };
+    }
+    let offset = index - fixed.len();
+    AccountErrorInfo {
+        index,
+        name: compiled.batch_account_order[offset % stride].clone(),
+        row: Some(offset / stride),
     }
 }

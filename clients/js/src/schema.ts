@@ -1,13 +1,29 @@
 import * as z from 'zod';
 
+import {
+  MAX_ACCOUNT_GROUPS,
+  MAX_BATCH_STRIDE,
+  MAX_DISC_LEN,
+  MAX_IF_DEPTH,
+  MAX_INPUTS,
+  MAX_INPUT_VALUES,
+  MAX_LOOPS,
+  MAX_PDA_SEEDS,
+  MAX_RETURN_DATA_LENGTH,
+  MAX_ROW_INPUTS,
+  MAX_RUNTIME_ACCOUNTS,
+} from './wire.js';
+
 const identifier = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const u16 = z.number().int().min(0).max(0xffff);
 const u32 = z.number().int().min(0).max(0xffff_ffff);
 const bytes32 = z.instanceof(Uint8Array).refine((value) => value.length === 32, {
   error: 'Expected 32 bytes',
 });
 const label = z.string().min(1).max(64).optional();
 /** A byte read's length: 1 to 1,024, the limit on every `bytes` value. */
-const byteReadLength = z.number().int().min(1).max(1_024);
+const byteReadLength = z.number().int().min(1).max(MAX_RETURN_DATA_LENGTH);
+const sliceLength = z.number().int().min(0).max(MAX_RETURN_DATA_LENGTH);
 const bigintLike = z
   .union([z.bigint(), z.number().int().safe()])
   .transform((value) => BigInt(value));
@@ -16,14 +32,14 @@ const rangedBigint = (minimum: bigint, maximum: bigint) =>
     error: `Expected an integer from ${minimum} to ${maximum}`,
   });
 
-export const ValueTypeSchema = z.enum(['bool', 'u64', 'i64', 'u128', 'pubkey', 'bytes']);
+export const ValueTypeSchema = z.enum(['bool', 'u64', 'i64', 'u128', 'i128', 'pubkey', 'bytes']);
 export type ValueType = z.infer<typeof ValueTypeSchema>;
 
-/** Widths a template can read from account data, return data, or instruction data. */
-export const ReadTypeSchema = z.enum(['bool', 'u8', 'u16', 'u32', 'i32', 'u64', 'i64', 'u128', 'pubkey']);
+/** Scalar widths a template can read from account data, bytes slices, or instruction data. */
+export const ReadTypeSchema = z.enum(['bool', 'u8', 'u16', 'u32', 'i32', 'u64', 'i64', 'u128', 'i128', 'pubkey']);
 export type ReadType = z.infer<typeof ReadTypeSchema>;
 
-/** Bytes each read type occupies. Frozen, because the SDK's bounds checks depend on these widths. */
+/** Bytes each scalar read type occupies. Frozen, because bounds checks depend on these widths. */
 export const readWidth: Readonly<Record<ReadType, number>> = Object.freeze({
   bool: 1,
   u8: 1,
@@ -33,61 +49,35 @@ export const readWidth: Readonly<Record<ReadType, number>> = Object.freeze({
   u64: 8,
   i64: 8,
   u128: 16,
+  i128: 16,
   pubkey: 32,
 });
 
-/** The types a registry field can hold: the five whose width holds every value of the type. */
-export const RegistryFieldTypeSchema = z.enum(['bool', 'u64', 'i64', 'u128', 'pubkey']);
-export type RegistryFieldType = z.infer<typeof RegistryFieldTypeSchema>;
-
-/**
- * The most field bytes one registry holds, after its header. Mirrors `MAX_REGISTRY_SIZE` in
- * `common/src/template/wire.rs`; `opcodes.test.ts` checks the two agree.
- */
-export const MAX_REGISTRY_SIZE = 512;
-/**
- * Registries a template can declare: an entry's registry index is below this. Mirrors
- * `MAX_REGISTRIES` in `common/src/template/wire.rs`; `opcodes.test.ts` checks the two agree.
- */
-export const MAX_REGISTRIES = 8;
-
-/** The bytes a registry's fields take, packed in declaration order with no padding. */
-export function registrySize(fields: Record<string, RegistryFieldType>): number {
-  return Object.values(fields).reduce((size, type) => size + readWidth[type], 0);
-}
-
-/** A registry's fields, in declaration order: 1 to `MAX_REGISTRY_SIZE` bytes. */
-const RegistryLayoutSchema = z
-  .record(identifier, RegistryFieldTypeSchema)
-  .refine((fields) => registrySize(fields) >= 1 && registrySize(fields) <= MAX_REGISTRY_SIZE, {
-    error: `A registry holds 1 to ${MAX_REGISTRY_SIZE} bytes of fields`,
-  });
-
 export const InputSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('bool') }).strict(),
+  z.object({ type: z.literal('u8') }).strict(),
+  z.object({ type: z.literal('u16') }).strict(),
+  z.object({ type: z.literal('u32') }).strict(),
+  z.object({ type: z.literal('i32') }).strict(),
   z.object({ type: z.literal('u64') }).strict(),
   z.object({ type: z.literal('i64') }).strict(),
   z.object({ type: z.literal('u128') }).strict(),
   z.object({ type: z.literal('pubkey') }).strict(),
-  z.object({ type: z.literal('bytes'), maxLength: z.number().int().min(1).max(1024) }).strict(),
+  z.object({ type: z.literal('bytes'), maxLength: z.number().int().min(1).max(MAX_RETURN_DATA_LENGTH) }).strict(),
 ]);
 export type InputDefinition = z.infer<typeof InputSchema>;
 
 export const LiteralSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('bool'), value: z.boolean() }).strict(),
   z.object({ type: z.literal('u64'), value: rangedBigint(0n, (1n << 64n) - 1n) }).strict(),
-  z
-    .object({
-      type: z.literal('i64'),
-      value: rangedBigint(-(1n << 63n), (1n << 63n) - 1n),
-    })
-    .strict(),
+  z.object({ type: z.literal('i64'), value: rangedBigint(-(1n << 63n), (1n << 63n) - 1n) }).strict(),
   z.object({ type: z.literal('u128'), value: rangedBigint(0n, (1n << 128n) - 1n) }).strict(),
+  z.object({ type: z.literal('i128'), value: rangedBigint(-(1n << 127n), (1n << 127n) - 1n) }).strict(),
   z.object({ type: z.literal('pubkey'), value: bytes32 }).strict(),
   z
     .object({
       type: z.literal('bytes'),
-      value: z.instanceof(Uint8Array).refine((value) => value.length <= 1024),
+      value: z.instanceof(Uint8Array).refine((value) => value.length <= MAX_RETURN_DATA_LENGTH),
     })
     .strict(),
 ]);
@@ -102,61 +92,69 @@ export const AccountReferenceSchema: z.ZodType<AccountReference> = z.discriminat
   z.object({ kind: z.literal('iterationAccount'), name: identifier }).strict(),
 ]);
 
+const DiscriminatorPinSchema = z.union([
+  z
+    .instanceof(Uint8Array)
+    .refine((value) => value.length >= 1 && value.length <= MAX_DISC_LEN, {
+      error: `Discriminator must be 1 to ${MAX_DISC_LEN} bytes`,
+    })
+    .transform((bytes) => ({ offset: 0, bytes })),
+  z
+    .object({
+      offset: u16.default(0),
+      bytes: z
+        .instanceof(Uint8Array)
+        .refine((value) => value.length >= 1 && value.length <= MAX_DISC_LEN, {
+          error: `Discriminator must be 1 to ${MAX_DISC_LEN} bytes`,
+        }),
+    })
+    .strict(),
+]);
+
 export const AccountConstraintSchema = z
   .object({
     signer: z.boolean().default(false),
     writable: z.boolean().default(false),
+    dynamicWritable: z.boolean().default(false),
+    strictReadonly: z.boolean().default(false),
     executable: z.boolean().default(false),
     address: bytes32.optional(),
     owner: bytes32.optional(),
+    owners: z
+      .array(bytes32)
+      .min(1)
+      .max(2)
+      .refine((owners) => owners.length < 2 || owners[0]!.some((byte, index) => byte !== owners[1]![index]), {
+        error: 'Owner list must contain distinct program addresses',
+      })
+      .optional(),
     minDataLength: u32.default(0),
+    discriminator: DiscriminatorPinSchema.optional(),
     /**
      * Opts this account out of the compiler's pin requirements. Programs that are invoked or used
-     * to derive PDAs normally need `address`; accounts whose data is read need `owner` or
+     * to derive PDAs normally need `address`; accounts whose data is read need `owner`/`owners` or
      * `address`. With this flag the template trusts whatever the caller supplies for the account.
      */
     unsafeUnpinned: z.boolean().default(false),
-    /**
-     * Makes this account a registry entry; build it with `account.registry`. Every run opens the
-     * entry of registry `name` for `key` before its first step, creating it if it does not exist
-     * with `payer`'s lamports. `key` is a `pubkey` expression evaluated before the first step, or
-     * absent for the one template-wide entry.
-     */
-    registry: z
-      .object({
-        name: identifier,
-        key: z.lazy(() => ExpressionSchema).optional(),
-        payer: identifier,
-      })
-      .strict()
-      .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((constraint, ctx) => {
+    const mutabilityModes = [constraint.writable, constraint.dynamicWritable, constraint.strictReadonly].filter(Boolean).length;
+    if (mutabilityModes > 1) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'At most one of writable, dynamicWritable, or strictReadonly may be set',
+      });
+    }
+    if (constraint.owner !== undefined && constraint.owners !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Specify either owner or owners, not both',
+      });
+    }
+  });
 export type AccountConstraint = z.infer<typeof AccountConstraintSchema>;
 export type AccountConstraintInput = z.input<typeof AccountConstraintSchema>;
-
-/**
- * What `groupAny` and `groupCount` test each member of an account group against. A member matches
- * when all of these hold:
- *
- * - its owner is one of `programs`, one or two program addresses (Token and Token-2022, say);
- * - its data holds at least `minDataLength` bytes, by default just enough for every `match`;
- * - for each `match` entry, its data at `offset` holds `equals`, encoded as invocation data
- *   encodes a value of its type: a `pubkey` as 32 bytes, a `u64` or `i64` as 8 little-endian
- *   bytes, a `u128` as 16, a `bool` as one byte;
- * - its address is none of `exceptKeys`.
- */
-export interface GroupFilter {
-  programs: Uint8Array[];
-  minDataLength?: number;
-  match: { offset: number; equals: Expression }[];
-  exceptKeys?: Expression[];
-}
-
-/** Match entries a group filter holds at most. Mirrors `MAX_GROUP_MATCHES` in `wire.rs`. */
-export const MAX_GROUP_MATCHES = 4;
-/** Except keys a group filter holds at most. Mirrors `MAX_GROUP_EXCEPTS` in `wire.rs`. */
-export const MAX_GROUP_EXCEPTS = 4;
 
 export type Expression =
   | { kind: 'input'; name: string }
@@ -167,24 +165,41 @@ export type Expression =
   | {
       kind: 'accountField';
       account: AccountReference;
-      field: 'key' | 'owner' | 'lamports' | 'dataLength' | 'isEmpty';
+      field: 'key' | 'owner' | 'lamports' | 'dataLength' | 'isEmpty' | 'isWritable';
     }
   | {
       kind: 'accountData';
       account: AccountReference;
-      /** A fixed byte offset, or a `u64` expression evaluated at run time. */
+      /** A fixed byte offset (u16), or a `u64` expression evaluated at run time. */
       offset: number | Expression;
       type: ReadType;
     }
   | {
-      /** A typed read of the return data set by the invoke immediately before this step. */
+      /** Reads a scalar from a `bytes` register at a static u16 or dynamic `u64` offset. */
+      kind: 'readBytes';
+      value: Expression;
+      offset: number | Expression;
+      type: ReadType;
+    }
+  | {
+      /** Zero-copy sub-slice of a `bytes` register with static or dynamic offset and length. */
+      kind: 'sliceBytes';
+      value: Expression;
+      offset: number | Expression;
+      length: number | Expression;
+    }
+  | {
+      /** Shorthand that captures the last invoked program's return data and reads a scalar. */
       kind: 'returnData';
       offset: number;
       type: ReadType;
     }
-  | { kind: 'clock'; field: 'slot' | 'unixTimestamp' }
+  | { kind: 'clock'; field: 'slot' | 'unixTimestamp' | 'epoch' }
   | { kind: 'loopIndex' }
+  | { kind: 'accountGroupLength'; group: string }
   | { kind: 'pda'; program: AccountReference; seeds: Expression[]; bump?: Expression }
+  | { kind: 'sha256'; parts: DataPart[] }
+  | { kind: 'verifyMerkle'; leaf: Expression; root: Expression; proof: Expression; mode?: 'sorted' | 'positional' }
   | {
       kind: 'binary';
       op:
@@ -219,23 +234,22 @@ export type Expression =
       divisor: Expression;
       rounding: 'down' | 'up';
     }
-  | { kind: 'powerOfTen'; exponent: Expression }
+  | { kind: 'powerOfTen'; exponent: Expression; type?: 'u128' | 'u64' }
+  | { kind: 'signedDelta'; after: Expression; before: Expression; target?: 'i64' | 'i128' }
+  | { kind: 'neg'; value: Expression }
+  | { kind: 'abs'; value: Expression }
   | { kind: 'not'; value: Expression }
   | { kind: 'select'; condition: Expression; ifTrue: Expression; ifFalse: Expression }
-  | { kind: 'cast'; to: 'u64' | 'i64' | 'u128'; value: Expression }
-  /** How many instructions the transaction holds, from the Instructions sysvar `sysvar` names. */
+  | { kind: 'cast'; to: 'u64' | 'i64' | 'u128' | 'i128'; value: Expression }
   | { kind: 'instructionCount'; sysvar: AccountReference }
-  /** The index of the instruction running this template. */
   | { kind: 'currentInstructionIndex'; sysvar: AccountReference }
   | {
-      /** A field of the transaction's instruction at `index`. */
       kind: 'instruction';
       sysvar: AccountReference;
       index: Expression;
       field: 'program' | 'accountCount' | 'dataLength';
     }
   | {
-      /** Account `position` of instruction `index`: its key, or its flags (bit 0 signer, bit 1 writable). */
       kind: 'instructionAccount';
       sysvar: AccountReference;
       index: Expression;
@@ -243,7 +257,6 @@ export type Expression =
       field: 'key' | 'flags';
     }
   | {
-      /** A typed read from instruction `index`'s data at a `u64` offset. */
       kind: 'instructionData';
       sysvar: AccountReference;
       index: Expression;
@@ -251,51 +264,40 @@ export type Expression =
       type: ReadType;
     }
   | {
-      /** Exactly `length` bytes of instruction `index`'s data from a `u64` offset. */
       kind: 'instructionDataBytes';
       sysvar: AccountReference;
       index: Expression;
       offset: Expression;
-      length: number;
+      length: number | Expression;
     }
   | {
-      /** Exactly `length` bytes of a read-only account's data from a `u64` offset. */
       kind: 'accountDataBytes';
       account: AccountReference;
-      offset: Expression;
-      length: number;
+      offset: number | Expression;
+      length: number | Expression;
     }
-  | { kind: 'bytesLength'; value: Expression }
-  /**
-   * A field of the registry entry in fixed account `account`, which must be declared with
-   * `account.registry`. Typed as the field.
-   */
-  | { kind: 'registry'; account: string; field: string }
-  /** How many members the caller supplied in account group `group`, a `u64`. */
-  | { kind: 'groupLength'; group: string }
-  /** Whether any member of account group `group` matches `filter`, a `bool`. */
-  | { kind: 'groupAny'; group: string; filter: GroupFilter }
-  /** How many members of account group `group` match `filter`, a `u64`. */
-  | { kind: 'groupCount'; group: string; filter: GroupFilter };
+  | { kind: 'bytesLength'; value: Expression };
 
-const groupFilterSchema = (): z.ZodType<GroupFilter> =>
-  z
-    .object({
-      programs: z
-        .array(bytes32)
-        .min(1)
-        .max(2)
-        .refine((programs) => programs.length < 2 || programs[0]!.some((byte, index) => byte !== programs[1]![index]), {
-          error: 'A group filter names two different programs',
-        }),
-      minDataLength: u32.optional(),
-      match: z
-        .array(z.object({ offset: z.number().int().min(0).max(0xffff), equals: ExpressionSchema }).strict())
-        .min(1)
-        .max(MAX_GROUP_MATCHES),
-      exceptKeys: z.array(ExpressionSchema).max(MAX_GROUP_EXCEPTS).optional(),
-    })
-    .strict();
+export type DataPart =
+  | { kind: 'literal'; bytes: Uint8Array }
+  | {
+      kind: 'encoded';
+      encoding: 'u8' | 'u16' | 'u32' | 'i32' | 'u64' | 'i64' | 'u128' | 'i128' | 'pubkey' | 'bool' | 'bytes';
+      value: Expression;
+    };
+
+export const DataPartSchema: z.ZodType<DataPart> = z.lazy(() =>
+  z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('literal'), bytes: z.instanceof(Uint8Array) }).strict(),
+    z
+      .object({
+        kind: z.literal('encoded'),
+        encoding: z.enum(['u8', 'u16', 'u32', 'i32', 'u64', 'i64', 'u128', 'i128', 'pubkey', 'bool', 'bytes']),
+        value: ExpressionSchema,
+      })
+      .strict(),
+  ]),
+);
 
 export const ExpressionSchema: z.ZodType<Expression> = z.lazy(() =>
   z.discriminatedUnion('kind', [
@@ -307,32 +309,64 @@ export const ExpressionSchema: z.ZodType<Expression> = z.lazy(() =>
       .object({
         kind: z.literal('accountField'),
         account: AccountReferenceSchema,
-        field: z.enum(['key', 'owner', 'lamports', 'dataLength', 'isEmpty']),
+        field: z.enum(['key', 'owner', 'lamports', 'dataLength', 'isEmpty', 'isWritable']),
       })
       .strict(),
     z
       .object({
         kind: z.literal('accountData'),
         account: AccountReferenceSchema,
-        offset: z.union([u32, ExpressionSchema]),
+        offset: z.union([u16, ExpressionSchema]),
         type: ReadTypeSchema,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('readBytes'),
+        value: ExpressionSchema,
+        offset: z.union([u16, ExpressionSchema]),
+        type: ReadTypeSchema,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('sliceBytes'),
+        value: ExpressionSchema,
+        offset: z.union([u16, ExpressionSchema]),
+        length: z.union([sliceLength, ExpressionSchema]),
       })
       .strict(),
     z
       .object({
         kind: z.literal('returnData'),
-        offset: u32,
+        offset: u16,
         type: ReadTypeSchema,
       })
       .strict(),
-    z.object({ kind: z.literal('clock'), field: z.enum(['slot', 'unixTimestamp']) }).strict(),
+    z.object({ kind: z.literal('clock'), field: z.enum(['slot', 'unixTimestamp', 'epoch']) }).strict(),
     z.object({ kind: z.literal('loopIndex') }).strict(),
+    z.object({ kind: z.literal('accountGroupLength'), group: identifier }).strict(),
     z
       .object({
         kind: z.literal('pda'),
         program: AccountReferenceSchema,
-        seeds: z.array(ExpressionSchema).min(1).max(15),
+        seeds: z.array(ExpressionSchema).min(1).max(MAX_PDA_SEEDS),
         bump: ExpressionSchema.optional(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('sha256'),
+        parts: z.array(DataPartSchema).min(1).max(32),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('verifyMerkle'),
+        leaf: ExpressionSchema,
+        root: ExpressionSchema,
+        proof: ExpressionSchema,
+        mode: z.enum(['sorted', 'positional']).default('sorted'),
       })
       .strict(),
     z
@@ -373,7 +407,23 @@ export const ExpressionSchema: z.ZodType<Expression> = z.lazy(() =>
         rounding: z.enum(['down', 'up']),
       })
       .strict(),
-    z.object({ kind: z.literal('powerOfTen'), exponent: ExpressionSchema }).strict(),
+    z
+      .object({
+        kind: z.literal('powerOfTen'),
+        exponent: ExpressionSchema,
+        type: z.enum(['u128', 'u64']).default('u128'),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('signedDelta'),
+        after: ExpressionSchema,
+        before: ExpressionSchema,
+        target: z.enum(['i64', 'i128']).optional(),
+      })
+      .strict(),
+    z.object({ kind: z.literal('neg'), value: ExpressionSchema }).strict(),
+    z.object({ kind: z.literal('abs'), value: ExpressionSchema }).strict(),
     z.object({ kind: z.literal('not'), value: ExpressionSchema }).strict(),
     z
       .object({
@@ -386,7 +436,7 @@ export const ExpressionSchema: z.ZodType<Expression> = z.lazy(() =>
     z
       .object({
         kind: z.literal('cast'),
-        to: z.enum(['u64', 'i64', 'u128']),
+        to: z.enum(['u64', 'i64', 'u128', 'i128']),
         value: ExpressionSchema,
       })
       .strict(),
@@ -424,66 +474,110 @@ export const ExpressionSchema: z.ZodType<Expression> = z.lazy(() =>
         sysvar: AccountReferenceSchema,
         index: ExpressionSchema,
         offset: ExpressionSchema,
-        length: byteReadLength,
+        length: z.union([byteReadLength, ExpressionSchema]),
       })
       .strict(),
     z
       .object({
         kind: z.literal('accountDataBytes'),
         account: AccountReferenceSchema,
-        offset: ExpressionSchema,
-        length: byteReadLength,
+        offset: z.union([u16, ExpressionSchema]),
+        length: z.union([byteReadLength, ExpressionSchema]),
       })
       .strict(),
     z.object({ kind: z.literal('bytesLength'), value: ExpressionSchema }).strict(),
-    z.object({ kind: z.literal('registry'), account: identifier, field: identifier }).strict(),
-    z.object({ kind: z.literal('groupLength'), group: identifier }).strict(),
-    z.object({ kind: z.literal('groupAny'), group: identifier, filter: groupFilterSchema() }).strict(),
-    z.object({ kind: z.literal('groupCount'), group: identifier, filter: groupFilterSchema() }).strict(),
   ]),
 );
 
-export type DataPart =
-  | { kind: 'literal'; bytes: Uint8Array }
-  | {
-      kind: 'encoded';
-      encoding: 'u8' | 'u16' | 'u32' | 'u64' | 'i64' | 'u128' | 'pubkey' | 'bool' | 'bytes';
-      value: Expression;
-    };
-
-export const DataPartSchema: z.ZodType<DataPart> = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('literal'), bytes: z.instanceof(Uint8Array) }).strict(),
-  z
-    .object({
-      kind: z.literal('encoded'),
-      encoding: z.enum(['u8', 'u16', 'u32', 'u64', 'i64', 'u128', 'pubkey', 'bool', 'bytes']),
-      value: ExpressionSchema,
-    })
-    .strict(),
-]);
+export interface InvokeAccountInput {
+  account: AccountReference;
+  signer?: boolean;
+  writable?: boolean;
+  dynamicWritable?: boolean;
+}
 
 export const InvokeAccountSchema = z
   .object({
     account: AccountReferenceSchema,
     signer: z.boolean().default(false),
     writable: z.boolean().default(false),
+    dynamicWritable: z.boolean().default(false),
   })
-  .strict();
+  .strict()
+  .refine((entry) => !(entry.writable && entry.dynamicWritable), {
+    error: 'CPI account cannot set both writable and dynamicWritable',
+  });
+
+/** Reusable compile-time template fragment (inlined with zero extra SVM CPI frames). */
+export interface TemplateModule {
+  readonly inputs: Record<string, InputDefinition>;
+  readonly accounts: Record<string, AccountConstraint>;
+  readonly accountGroups: readonly string[];
+  readonly steps: readonly Step[];
+  readonly exports: readonly string[];
+}
+
+export interface InlineModuleOptions {
+  /** Prefix added to unbound module accounts, inputs, groups, internal variables, and labels. */
+  prefix?: string;
+  /** Maps module account names to host account names (fixed or iteration). */
+  bindAccounts?: Readonly<Record<string, string | AccountReference>>;
+  /** Maps module input names to host input names or arbitrary host expressions. */
+  bindInputs?: Readonly<Record<string, string | Expression>>;
+  /** Maps module account-group names to host account-group names. */
+  bindGroups?: Readonly<Record<string, string>>;
+  /** Maps module exported variable names to host variable names. */
+  bindExports?: Readonly<Record<string, string>>;
+  /** Whether to prefix step labels with `${prefix}:` when `prefix` is provided. Default `true`. */
+  prefixLabels?: boolean;
+}
 
 export type Step =
   | { kind: 'require'; condition: Expression; label?: string }
   | { kind: 'let'; name: string; value: Expression; label?: string }
   | {
-      /** Reassigns a variable listed in the enclosing loop's `carry`. */
+      /** Reassigns a carried variable inside a loop or an outer variable inside an `if`/`else`. */
       kind: 'assign';
       name: string;
       value: Expression;
       label?: string;
     }
   | {
+      kind: 'if';
+      condition: Expression;
+      then: Step[];
+      else?: Step[];
+      label?: string;
+    }
+  | {
+      kind: 'breakIf';
+      condition: Expression;
+      label?: string;
+    }
+  | {
+      kind: 'revalidateAccount';
+      account: AccountReference;
+      label?: string;
+    }
+  | {
+      kind: 'captureReturnData';
+      name: string;
+      expectedProgram?: AccountReference;
+      label?: string;
+    }
+  | {
+      kind: 'guardSignerGroup';
+      group: string;
+      signer: AccountReference;
+      allowed?: AccountReference[];
+      requireSortedUnique?: boolean;
+      allowSignerWritable?: boolean;
+      label?: string;
+    }
+  | {
       kind: 'invoke';
       program: AccountReference;
-      accounts: z.infer<typeof InvokeAccountSchema>[];
+      accounts: InvokeAccountInput[];
       data: DataPart[];
       when?: Expression;
       /** A declared account group whose members follow `accounts` in the CPI. */
@@ -493,33 +587,13 @@ export type Step =
       label?: string;
     }
   | {
-      /**
-       * Logs the encoded parts as one `Program data:` field. The first part must be a literal tag
-       * of at least `MIN_EMIT_TAG_LENGTH` (4) bytes that does not start with `RUN_EVENT_TAG_FAMILY`
-       * ("BEV"), so the log cannot pass for Ballista's run event.
-       */
       kind: 'emit';
       parts: DataPart[];
       label?: string;
     }
   | {
-      /**
-       * Sets the encoded parts as the run's return data. Once per template, outside every loop, and
-       * after the last invoke, because invoking a program clears return data.
-       */
       kind: 'setReturnData';
       parts: DataPart[];
-      label?: string;
-    }
-  | {
-      /**
-       * Writes `value` into a field of the registry entry in fixed account `account`. The write
-       * lands at once; a run that fails later rolls it back with the transaction.
-       */
-      kind: 'setRegistry';
-      account: string;
-      field: string;
-      value: Expression;
       label?: string;
     }
   | {
@@ -530,25 +604,70 @@ export type Step =
       label?: string;
     }
   | {
-      /**
-       * Runs `steps` `count` times. `count` is a u64 evaluated once, before the first pass; a run
-       * whose count is above `max` fails with `LoopCountExceeded`.
-       */
       kind: 'repeat';
       count: Expression;
-      /** The most passes the loop may make, 1 to 255. The worst-case CPI count assumes all of them. */
+      /** The most passes the loop may make, 1 to 255. */
       max: number;
       steps: Step[];
       /** Variables defined before the loop whose values flow across passes and out of it. */
       carry?: string[];
       label?: string;
+    }
+  | {
+      /** Compile-time inlining of a `TemplateModule` (expanded before bytecode emission). */
+      kind: 'inline';
+      module: TemplateModule;
+      options?: InlineModuleOptions;
+      label?: string;
     };
+
+const InlineModuleStepSchema = z
+  .object({
+    kind: z.literal('inline'),
+    module: z.custom<TemplateModule>(
+      (val) => typeof val === 'object' && val !== null && Array.isArray((val as TemplateModule).steps),
+      { error: 'Expected a TemplateModule created by defineModule()' },
+    ),
+    options: z.custom<InlineModuleOptions>((val) => val === undefined || (typeof val === 'object' && val !== null)).optional(),
+    label,
+  })
+  .strict();
 
 export const StepSchema: z.ZodType<Step> = z.lazy(() =>
   z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('require'), condition: ExpressionSchema, label }).strict(),
     z.object({ kind: z.literal('let'), name: identifier, value: ExpressionSchema, label }).strict(),
     z.object({ kind: z.literal('assign'), name: identifier, value: ExpressionSchema, label }).strict(),
+    z
+      .object({
+        kind: z.literal('if'),
+        condition: ExpressionSchema,
+        then: z.array(StepSchema).min(1).max(256),
+        else: z.array(StepSchema).min(1).max(256).optional(),
+        label,
+      })
+      .strict(),
+    z.object({ kind: z.literal('breakIf'), condition: ExpressionSchema, label }).strict(),
+    z.object({ kind: z.literal('revalidateAccount'), account: AccountReferenceSchema, label }).strict(),
+    z
+      .object({
+        kind: z.literal('captureReturnData'),
+        name: identifier,
+        expectedProgram: AccountReferenceSchema.optional(),
+        label,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('guardSignerGroup'),
+        group: identifier,
+        signer: AccountReferenceSchema,
+        allowed: z.array(AccountReferenceSchema).max(MAX_RUNTIME_ACCOUNTS).optional(),
+        requireSortedUnique: z.boolean().optional(),
+        allowSignerWritable: z.boolean().optional(),
+        label,
+      })
+      .strict(),
     z
       .object({
         kind: z.literal('invoke'),
@@ -564,12 +683,9 @@ export const StepSchema: z.ZodType<Step> = z.lazy(() =>
     z.object({ kind: z.literal('emit'), parts: z.array(DataPartSchema).min(1).max(64), label }).strict(),
     z.object({ kind: z.literal('setReturnData'), parts: z.array(DataPartSchema).min(1).max(64), label }).strict(),
     z
-      .object({ kind: z.literal('setRegistry'), account: identifier, field: identifier, value: ExpressionSchema, label })
-      .strict(),
-    z
       .object({
         kind: z.literal('forEach'),
-        steps: z.array(StepSchema).min(1).max(64),
+        steps: z.array(StepSchema).min(1).max(256),
         carry: z.array(identifier).max(64).optional(),
         label,
       })
@@ -579,11 +695,12 @@ export const StepSchema: z.ZodType<Step> = z.lazy(() =>
         kind: z.literal('repeat'),
         count: ExpressionSchema,
         max: z.number().int().min(1).max(255),
-        steps: z.array(StepSchema).min(1).max(64),
+        steps: z.array(StepSchema).min(1).max(256),
         carry: z.array(identifier).max(64).optional(),
         label,
       })
       .strict(),
+    InlineModuleStepSchema,
   ]),
 );
 
@@ -592,28 +709,21 @@ const namedAccounts = z.record(identifier, AccountConstraintSchema);
 
 export const TemplateSchema = z
   .object({
-    version: z.literal(1).default(1),
+    version: z.union([z.literal(1), z.literal(2)]).default(2),
     inputs: namedInputs.default({}),
-    /**
-     * State that outlives a run, one entry per registry and key; the registry index is the
-     * declaration order. `account.registry` names the entry a run opens.
-     */
-    registries: z
-      .record(identifier, RegistryLayoutSchema)
-      .default({})
-      .refine((registries) => Object.keys(registries).length <= MAX_REGISTRIES, {
-        error: `A template declares at most ${MAX_REGISTRIES} registries`,
-      }),
     accounts: namedAccounts,
     batch: z
       .object({
-        maxIterations: z.number().int().min(1).max(60),
+        maxIterations: z.number().int().min(1).max(MAX_RUNTIME_ACCOUNTS),
         /** Runs with fewer rows than this fail instead of succeeding vacuously. */
-        minIterations: z.number().int().min(0).max(60).default(0),
-        row: namedAccounts.refine((row) => Object.keys(row).length >= 1 && Object.keys(row).length <= 8),
+        minIterations: z.number().int().min(0).max(MAX_RUNTIME_ACCOUNTS).default(0),
+        row: namedAccounts.refine(
+          (row) => Object.keys(row).length >= 1 && Object.keys(row).length <= MAX_BATCH_STRIDE,
+          { error: `A batch row holds 1 to ${MAX_BATCH_STRIDE} accounts` },
+        ),
         /** Inputs carried once per iteration, after the fixed inputs in the run data. */
-        rowInputs: namedInputs.default({}).refine((inputs) => Object.keys(inputs).length <= 8, {
-          error: 'A batch row carries at most 8 inputs',
+        rowInputs: namedInputs.default({}).refine((inputs) => Object.keys(inputs).length <= MAX_ROW_INPUTS, {
+          error: `A batch row carries at most ${MAX_ROW_INPUTS} inputs`,
         }),
       })
       .strict()
@@ -622,89 +732,123 @@ export const TemplateSchema = z
         path: ['minIterations'],
       })
       .optional(),
-    /** Emit a `BEV1` data log after every successful run. */
+    /** Emit a `BEV2` data log after every successful run. */
     emitEvent: z.boolean().default(false),
-    /**
-     * Caller-sized groups of accounts, supplied at run time after the batch rows. A CPI names one
-     * to forward its members after the CPI's declared accounts. Members carry no constraints and
-     * never sign; a template can count them and test them against a filter (`groupLength`,
-     * `groupAny`, `groupCount`), but not read them otherwise.
-     */
     accountGroups: z
       .array(identifier)
-      .max(8)
+      .max(MAX_ACCOUNT_GROUPS)
       .default([])
       .refine((groups) => new Set(groups).size === groups.length, { error: 'Account group names must be unique' }),
-    steps: z.array(StepSchema).min(1).max(128),
+    steps: z.array(StepSchema).min(1).max(512),
   })
   .strict()
   .superRefine((template, context) => {
+    const hasInline = hasInlineSteps(template.steps);
     const rowInputCount = Object.keys(template.batch?.rowInputs ?? {}).length;
-    if (Object.keys(template.inputs).length + rowInputCount > 32) {
-      context.addIssue({ code: 'custom', message: 'Templates support at most 32 inputs including row inputs', path: ['inputs'] });
-    }
-    if (Object.keys(template.inputs).length + rowInputCount * (template.batch?.maxIterations ?? 0) > 256) {
+    if (Object.keys(template.inputs).length + rowInputCount > MAX_INPUTS) {
       context.addIssue({
         code: 'custom',
-        message: 'Fixed inputs plus row inputs times the maximum iterations exceed 256 values',
+        message: `Templates support at most ${MAX_INPUTS} inputs including row inputs`,
+        path: ['inputs'],
+      });
+    }
+    if (Object.keys(template.inputs).length + rowInputCount * (template.batch?.maxIterations ?? 0) > MAX_INPUT_VALUES) {
+      context.addIssue({
+        code: 'custom',
+        message: `Fixed inputs plus row inputs times the maximum iterations exceed ${MAX_INPUT_VALUES} values`,
         path: ['batch', 'rowInputs'],
       });
     }
-    const groupNames = new Set(template.accountGroups);
-    const checkGroups = (steps: Step[], path: string) => {
-      for (const [index, item] of steps.entries()) {
-        if (item.kind === 'invoke' && item.accountGroup !== undefined && !groupNames.has(item.accountGroup)) {
-          context.addIssue({ code: 'custom', message: `Unknown account group: ${item.accountGroup}`, path: [path, index, 'accountGroup'] });
-        }
-        if (item.kind === 'forEach' || item.kind === 'repeat') checkGroups(item.steps, `${path}.${index}.steps`);
-      }
-    };
-    checkGroups(template.steps, 'steps');
+
     const stride = template.batch ? Object.keys(template.batch.row).length : 0;
-    if (Object.keys(template.accounts).length + stride * (template.batch?.maxIterations ?? 0) > 120) {
+    if (Object.keys(template.accounts).length + stride * (template.batch?.maxIterations ?? 0) > MAX_RUNTIME_ACCOUNTS) {
       context.addIssue({
         code: 'custom',
-        message: 'Fixed accounts plus the maximum batch range exceeds 120 runtime accounts',
+        message: `Fixed accounts plus the maximum batch range exceeds ${MAX_RUNTIME_ACCOUNTS} runtime accounts`,
         path: ['accounts'],
       });
     }
-    for (const [name, constraint] of Object.entries(template.batch?.row ?? {})) {
-      if (constraint.registry !== undefined) {
-        context.addIssue({
-          code: 'custom',
-          message: `${name}: registry accounts are fixed accounts`,
-          path: ['batch', 'row', name],
-        });
+
+    const groupNames = new Set(template.accountGroups);
+    let totalLoops = 0;
+    let hasForEach = false;
+
+    const walk = (steps: readonly Step[], loopDepth: number, ifDepth: number, path: string) => {
+      for (const [index, item] of steps.entries()) {
+        if (item.kind === 'inline') continue;
+        if (item.kind === 'invoke' && item.accountGroup !== undefined && !hasInline && !groupNames.has(item.accountGroup)) {
+          context.addIssue({
+            code: 'custom',
+            message: `Unknown account group: ${item.accountGroup}`,
+            path: [path, index, 'accountGroup'],
+          });
+        }
+        if (item.kind === 'guardSignerGroup' && !hasInline && !groupNames.has(item.group)) {
+          context.addIssue({
+            code: 'custom',
+            message: `Unknown account group: ${item.group}`,
+            path: [path, index, 'group'],
+          });
+        }
+        if (item.kind === 'breakIf' && loopDepth === 0) {
+          context.addIssue({
+            code: 'custom',
+            message: 'breakIf is only valid inside a loop',
+            path: [path, index],
+          });
+        }
+        if (item.kind === 'assign' && loopDepth === 0 && ifDepth === 0) {
+          context.addIssue({
+            code: 'custom',
+            message: 'assign is only valid inside a loop or if/else block',
+            path: [path, index],
+          });
+        }
+        if (item.kind === 'if') {
+          if (ifDepth + 1 > MAX_IF_DEPTH) {
+            context.addIssue({
+              code: 'custom',
+              message: `Structured if nesting exceeds maximum depth of ${MAX_IF_DEPTH}`,
+              path: [path, index],
+            });
+          }
+          walk(item.then, loopDepth, ifDepth + 1, `${path}.${index}.then`);
+          if (item.else) walk(item.else, loopDepth, ifDepth + 1, `${path}.${index}.else`);
+        }
+        if (item.kind === 'forEach' || item.kind === 'repeat') {
+          if (loopDepth > 0) {
+            context.addIssue({ code: 'custom', message: 'Nested iteration is not supported', path: [path, index] });
+          }
+          totalLoops += 1;
+          if (item.kind === 'forEach') hasForEach = true;
+          if (new Set(item.carry ?? []).size !== (item.carry ?? []).length) {
+            context.addIssue({ code: 'custom', message: 'Carried variables must be unique', path: [path, index] });
+          }
+          walk(item.steps, loopDepth + 1, ifDepth, `${path}.${index}.steps`);
+        }
       }
-    }
-    const loops = template.steps.filter(isLoop);
-    // Every forEach iterates the batch rows, so a batch needs at least one and a forEach needs a batch.
-    if ((template.batch === undefined) !== loops.every((loop) => loop.kind !== 'forEach')) {
+    };
+    walk(template.steps, 0, 0, 'steps');
+
+    if (!hasInline && (template.batch === undefined) !== !hasForEach) {
       context.addIssue({
         code: 'custom',
-        message: 'A batch schema requires at least one top-level forEach step, and forEach requires a batch schema',
+        message: 'A batch schema requires at least one forEach step, and forEach requires a batch schema',
         path: ['steps'],
       });
     }
-    if (loops.length > 8) {
-      context.addIssue({ code: 'custom', message: 'A template holds at most 8 top-level loops', path: ['steps'] });
-    }
-    for (const loop of loops) {
-      if (loop.steps.some(isLoop)) {
-        context.addIssue({ code: 'custom', message: 'Nested iteration is not supported', path: ['steps'] });
-      }
-      if (new Set(loop.carry ?? []).size !== (loop.carry ?? []).length) {
-        context.addIssue({ code: 'custom', message: 'Carried variables must be unique', path: ['steps'] });
-      }
-    }
-    if (template.steps.some((step) => step.kind === 'assign')) {
-      context.addIssue({ code: 'custom', message: 'assign is only valid inside a loop', path: ['steps'] });
+    if (totalLoops > MAX_LOOPS) {
+      context.addIssue({ code: 'custom', message: `A template holds at most ${MAX_LOOPS} loops`, path: ['steps'] });
     }
   });
 
-/** The two loop steps: `forEach` over the batch rows, and `repeat` over a count. */
-function isLoop(step: Step): step is Extract<Step, { kind: 'forEach' | 'repeat' }> {
-  return step.kind === 'forEach' || step.kind === 'repeat';
+function hasInlineSteps(steps: readonly Step[]): boolean {
+  for (const item of steps) {
+    if (item.kind === 'inline') return true;
+    if (item.kind === 'if' && (hasInlineSteps(item.then) || (item.else && hasInlineSteps(item.else)))) return true;
+    if ((item.kind === 'forEach' || item.kind === 'repeat') && hasInlineSteps(item.steps)) return true;
+  }
+  return false;
 }
 
 export type Template = z.infer<typeof TemplateSchema>;
@@ -718,23 +862,13 @@ export const account = {
   fixed: (name: string): AccountReference => AccountReferenceSchema.parse({ kind: 'account', name }),
   iteration: (name: string): AccountReference =>
     AccountReferenceSchema.parse({ kind: 'iterationAccount', name }),
-  /**
-   * An account holding the entry of `registry` for `options.key`, a `pubkey` (the template-wide
-   * zero key when absent). `options.payer`, a fixed account declared signer and writable, pays
-   * the entry's rent the first time. A declaration for `accounts`, not a reference.
-   */
-  registry: (registry: string, options: { key?: Expression; payer: string }): AccountConstraintInput => ({
-    writable: true,
-    registry: { name: registry, ...(options.key ? { key: options.key } : {}), payer: options.payer },
-  }),
-  /** The System program, pinned: a template with registry accounts declares it. */
+  /** The System program, pinned. */
   systemProgram: (): AccountConstraintInput => ({ executable: true, address: new Uint8Array(32) }),
 };
 
 const literal = (value: Literal): Expression => ({ kind: 'literal', value: LiteralSchema.parse(value) });
 const binary = (op: Extract<Expression, { kind: 'binary' }>['op']) =>
   (left: Expression, right: Expression): Expression => ({ kind: 'binary', op, left, right });
-/** An index, position or offset: a number becomes a `u64` constant. */
 const u64Operand = (value: number | Expression): Expression =>
   typeof value === 'number' ? literal({ type: 'u64', value: BigInt(value) }) : value;
 const instructionField = (field: Extract<Expression, { kind: 'instruction' }>['field']) =>
@@ -744,7 +878,6 @@ const instructionField = (field: Extract<Expression, { kind: 'instruction' }>['f
     index: u64Operand(index),
     field,
   });
-/** Whether a flag bit of account `position` of instruction `index` is set. */
 const instructionAccountFlag = (bit: bigint) =>
   (sysvar: AccountReference, index: number | Expression, position: number | Expression): Expression => ({
     kind: 'binary',
@@ -773,6 +906,7 @@ export const expression = {
   u64: (value: bigint | number): Expression => literal({ type: 'u64', value: BigInt(value) }),
   i64: (value: bigint | number): Expression => literal({ type: 'i64', value: BigInt(value) }),
   u128: (value: bigint | number): Expression => literal({ type: 'u128', value: BigInt(value) }),
+  i128: (value: bigint | number): Expression => literal({ type: 'i128', value: BigInt(value) }),
   pubkey: (value: Uint8Array): Expression => literal({ type: 'pubkey', value: new Uint8Array(value) }),
   bytes: (value: Uint8Array): Expression => literal({ type: 'bytes', value: new Uint8Array(value) }),
   accountField: (
@@ -784,12 +918,33 @@ export const expression = {
     offset: number | Expression,
     type: ReadType,
   ): Expression => ({ kind: 'accountData', account: accountReference, offset, type }),
+  readBytes: (value: Expression, offset: number | Expression, type: ReadType): Expression => ({
+    kind: 'readBytes',
+    value,
+    offset,
+    type,
+  }),
+  sliceBytes: (value: Expression, offset: number | Expression, length: number | Expression): Expression => ({
+    kind: 'sliceBytes',
+    value,
+    offset,
+    length,
+  }),
   returnData: (type: ReadType, offset = 0): Expression => ({ kind: 'returnData', offset, type }),
   clockSlot: (): Expression => ({ kind: 'clock', field: 'slot' }),
   clockUnixTimestamp: (): Expression => ({ kind: 'clock', field: 'unixTimestamp' }),
+  clockEpoch: (): Expression => ({ kind: 'clock', field: 'epoch' }),
   loopIndex: (): Expression => ({ kind: 'loopIndex' }),
+  accountGroupLength: (group: string): Expression => ({ kind: 'accountGroupLength', group }),
   pda: (program: AccountReference, seeds: Expression[], bump?: Expression): Expression =>
     bump === undefined ? { kind: 'pda', program, seeds } : { kind: 'pda', program, seeds, bump },
+  sha256: (parts: DataPart[]): Expression => ({ kind: 'sha256', parts }),
+  verifyMerkle: (
+    leaf: Expression,
+    root: Expression,
+    proof: Expression,
+    mode: 'sorted' | 'positional' = 'sorted',
+  ): Expression => ({ kind: 'verifyMerkle', leaf, root, proof, mode }),
   add: binary('add'),
   subtract: binary('subtract'),
   multiply: binary('multiply'),
@@ -808,7 +963,19 @@ export const expression = {
     divisor: Expression,
     rounding: 'down' | 'up' = 'down',
   ): Expression => ({ kind: 'multiplyDivide', left, right, divisor, rounding }),
-  powerOfTen: (exponent: Expression): Expression => ({ kind: 'powerOfTen', exponent }),
+  powerOfTen: (exponent: Expression, type: 'u128' | 'u64' = 'u128'): Expression => ({
+    kind: 'powerOfTen',
+    exponent,
+    type,
+  }),
+  signedDelta: (after: Expression, before: Expression, target?: 'i64' | 'i128'): Expression => ({
+    kind: 'signedDelta',
+    after,
+    before,
+    ...(target ? { target } : {}),
+  }),
+  neg: (value: Expression): Expression => ({ kind: 'neg', value }),
+  abs: (value: Expression): Expression => ({ kind: 'abs', value }),
   equal: binary('equal'),
   notEqual: binary('notEqual'),
   lessThan: binary('lessThan'),
@@ -824,7 +991,7 @@ export const expression = {
     ifTrue,
     ifFalse,
   }),
-  cast: (to: 'u64' | 'i64' | 'u128', value: Expression): Expression => ({ kind: 'cast', to, value }),
+  cast: (to: 'u64' | 'i64' | 'u128' | 'i128', value: Expression): Expression => ({ kind: 'cast', to, value }),
   instructionCount: (sysvar: AccountReference): Expression => ({ kind: 'instructionCount', sysvar }),
   currentInstructionIndex: (sysvar: AccountReference): Expression => ({ kind: 'currentInstructionIndex', sysvar }),
   instructionProgram: instructionField('program'),
@@ -841,7 +1008,6 @@ export const expression = {
     position: u64Operand(position),
     field: 'key',
   }),
-  /** Bit 0 is set when the account signs the instruction, bit 1 when it is writable. */
   instructionAccountFlags: (
     sysvar: AccountReference,
     index: number | Expression,
@@ -865,7 +1031,7 @@ export const expression = {
     sysvar: AccountReference,
     index: number | Expression,
     offset: number | Expression,
-    length: number,
+    length: number | Expression,
   ): Expression => ({
     kind: 'instructionDataBytes',
     sysvar,
@@ -873,23 +1039,19 @@ export const expression = {
     offset: u64Operand(offset),
     length,
   }),
-  accountDataBytes: (accountReference: AccountReference, offset: number | Expression, length: number): Expression => ({
+  accountDataBytes: (
+    accountReference: AccountReference,
+    offset: number | Expression,
+    length: number | Expression,
+  ): Expression => ({
     kind: 'accountDataBytes',
     account: accountReference,
-    offset: u64Operand(offset),
+    offset,
     length,
   }),
   bytesLength: (value: Expression): Expression => ({ kind: 'bytesLength', value }),
-  /** A field of the registry entry in fixed account `account`, typed as the field. */
-  registry: (accountName: string, field: string): Expression => ({ kind: 'registry', account: accountName, field }),
   /** Shorthand for `accountField(account.fixed(name), 'key')`. */
   accountKey: (name: string): Expression => ({ kind: 'accountField', account: { kind: 'account', name }, field: 'key' }),
-  /** How many members the caller supplied in account group `group`, a `u64`. */
-  groupLength: (group: string): Expression => ({ kind: 'groupLength', group }),
-  /** Whether any member of account group `group` matches `filter`, a `bool`. See `GroupFilter`. */
-  groupAny: (group: string, filter: GroupFilter): Expression => ({ kind: 'groupAny', group, filter }),
-  /** How many members of account group `group` match `filter`, a `u64`. See `GroupFilter`. */
-  groupCount: (group: string, filter: GroupFilter): Expression => ({ kind: 'groupCount', group, filter }),
 };
 
 export const data = {
@@ -925,24 +1087,62 @@ export const step = {
     value,
     ...(label ? { label } : {}),
   }),
+  if: (
+    condition: Expression,
+    thenSteps: Step[],
+    elseOrOptions?: Step[] | { else?: Step[]; label?: string },
+    label?: string,
+  ): Step => {
+    const elseSteps = Array.isArray(elseOrOptions) ? elseOrOptions : elseOrOptions?.else;
+    const resolvedLabel = Array.isArray(elseOrOptions) ? label : (elseOrOptions?.label ?? label);
+    return {
+      kind: 'if',
+      condition,
+      then: thenSteps,
+      ...(elseSteps && elseSteps.length > 0 ? { else: elseSteps } : {}),
+      ...(resolvedLabel ? { label: resolvedLabel } : {}),
+    };
+  },
+  breakIf: (condition: Expression, label?: string): Step => ({
+    kind: 'breakIf',
+    condition,
+    ...(label ? { label } : {}),
+  }),
+  revalidateAccount: (accountReference: AccountReference, label?: string): Step => ({
+    kind: 'revalidateAccount',
+    account: accountReference,
+    ...(label ? { label } : {}),
+  }),
+  captureReturnData: (
+    name: string,
+    options: { expectedProgram?: AccountReference; label?: string } = {},
+  ): Step => ({
+    kind: 'captureReturnData',
+    name,
+    ...(options.expectedProgram ? { expectedProgram: options.expectedProgram } : {}),
+    ...(options.label ? { label: options.label } : {}),
+  }),
+  guardSignerGroup: (input: {
+    group: string;
+    signer: AccountReference;
+    allowed?: AccountReference[];
+    requireSortedUnique?: boolean;
+    allowSignerWritable?: boolean;
+    label?: string;
+  }): Step => ({
+    kind: 'guardSignerGroup',
+    group: input.group,
+    signer: input.signer,
+    ...(input.allowed && input.allowed.length > 0 ? { allowed: input.allowed } : {}),
+    ...(input.requireSortedUnique ? { requireSortedUnique: true } : {}),
+    ...(input.allowSignerWritable ? { allowSignerWritable: true } : {}),
+    ...(input.label ? { label: input.label } : {}),
+  }),
   invoke: (input: Omit<Extract<Step, { kind: 'invoke' }>, 'kind'>): Step => ({ kind: 'invoke', ...input }),
-  /**
-   * Logs the parts, encoded as invocation data is, as one `Program data:` field. The first part
-   * must be a literal tag of at least 4 bytes that does not start with "BEV", the run event's.
-   */
   emit: (parts: DataPart[], label?: string): Step => ({ kind: 'emit', parts, ...(label ? { label } : {}) }),
-  /** Sets the parts, encoded as invocation data is, as the run's return data. */
   setReturnData: (parts: DataPart[], label?: string): Step => ({
     kind: 'setReturnData',
     parts,
-    ...(label ? { label } : {}),
-  }),
-  /** Writes `value` into a field of the registry entry in fixed account `account`. */
-  setRegistry: (accountName: string, field: string, value: Expression, label?: string): Step => ({
-    kind: 'setRegistry',
-    account: accountName,
-    field,
-    value,
     ...(label ? { label } : {}),
   }),
   forEach: (steps: Step[], options: { carry?: string[]; label?: string } = {}): Step => ({
@@ -951,7 +1151,6 @@ export const step = {
     ...(options.carry ? { carry: options.carry } : {}),
     ...(options.label ? { label: options.label } : {}),
   }),
-  /** Runs `steps` `count` times, at most `options.max`; `count` is a u64 read once, before the first pass. */
   repeat: (count: Expression, steps: Step[], options: { max: number; carry?: string[]; label?: string }): Step => ({
     kind: 'repeat',
     count,
@@ -959,5 +1158,11 @@ export const step = {
     steps,
     ...(options.carry ? { carry: options.carry } : {}),
     ...(options.label ? { label: options.label } : {}),
+  }),
+  inline: (module: TemplateModule, options?: InlineModuleOptions, label?: string): Step => ({
+    kind: 'inline',
+    module,
+    ...(options ? { options } : {}),
+    ...(label ? { label } : {}),
   }),
 };

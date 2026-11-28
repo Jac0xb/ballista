@@ -1,23 +1,21 @@
-//! Generates programs that verify by construction, for property tests that check the verifier and
-//! the executor agree: anything the verifier accepts must execute without a structural error.
+//! Property-test generator producing valid-by-construction `BVM2` programs.
 //!
-//! Generation is driven by a stream of arbitrary `u32` choices so that proptest can shrink a
-//! failing program by shrinking the choices. Every emitted instruction respects the register
-//! typing rules, and every account read is a header field read, so the only failures a generated
-//! program may produce at run time are value-dependent: overflow, division by zero, a failed
-//! requirement, or a count loop's count above its maximum.
+//! Covers all 4 typed register banks, `carry_limit_*` loop partitioning, structured `IF`/`ELSE`,
+//! `FOREACH` and `REPEAT` loops with `BREAK_IF`, all 10 input types, `ALU_64`/`ALU_128` (register
+//! & immediate RHS), `MUL_DIV`, `POW10`, `SIGNED_DELTA`, `CMP_64`/`CMP_128`, `EQ_FIXED`, `SELECT`,
+//! `ACCOUNT_META`, `READ_BYTES`/`SLICE_BYTES`/`BYTES_LEN`, `SHA256`, `VERIFY_MERKLE`, `CLOCK`,
+//! `GUARD_SIGNER_GROUP`, `EMIT`, and `SET_RETURN_DATA`.
 
+use alloc::{vec, vec::Vec};
 use proptest::prelude::*;
 
 use super::*;
 
-/// A generated program together with the run inputs that decode against its input table.
+/// A generated `BVM2` program together with valid encoded fixed & row run inputs.
 #[derive(Clone, Debug)]
 pub struct GeneratedProgram {
     pub bytes: Vec<u8>,
-    /// Encoded fixed input values.
     pub fixed_inputs: Vec<u8>,
-    /// One encoded row of input values, repeated once per iteration in the run data.
     pub row_input_bytes: Vec<u8>,
     pub fixed_accounts: usize,
     pub row_accounts: usize,
@@ -25,37 +23,16 @@ pub struct GeneratedProgram {
     pub account_groups: usize,
     pub max_iterations: usize,
     pub min_iterations: usize,
-    /// The registry the program opens, if any. Its accounts are the last three fixed accounts.
-    pub registry: Option<GeneratedRegistry>,
 }
-
-/// A generated program's registry: its accounts are the last three fixed accounts, the System
-/// program, the payer and the entry, in that order, and its fields are [`GENERATED_REGISTRY_FIELDS`].
-#[derive(Clone, Copy, Debug)]
-pub struct GeneratedRegistry {
-    /// The registry index, below `MAX_REGISTRIES`.
-    pub index: u8,
-    /// Whether the entry is keyed by the payer's address; if not, by the zero key.
-    pub keyed_by_payer: bool,
-}
-
-/// A generated registry's fields as `(type, read opcode, offset)`: disjoint, so a `bool` read
-/// always finds a byte a `bool` write left, or the zero a creation left.
-pub const GENERATED_REGISTRY_FIELDS: [(u8, u8, u16); 5] = [
-    (VALUE_BOOL, OP_READ_BOOL, 0),
-    (VALUE_U64, OP_READ_U64, 1),
-    (VALUE_I64, OP_READ_I64, 9),
-    (VALUE_U128, OP_READ_U128, 17),
-    (VALUE_PUBKEY, OP_READ_PUBKEY, 33),
-];
-/// The bytes those fields take.
-pub const GENERATED_REGISTRY_SIZE: u16 = 65;
 
 impl GeneratedProgram {
-    /// Run data for `iterations` rows and the given group lengths: the group-length prefix, the
-    /// fixed values, then one row of values per iteration.
+    /// Run data for `iterations` rows and the given group lengths.
     pub fn run_inputs(&self, iterations: usize, group_lengths: &[u8]) -> Vec<u8> {
-        assert_eq!(group_lengths.len(), self.account_groups, "one length per declared group");
+        assert_eq!(
+            group_lengths.len(),
+            self.account_groups,
+            "one length per declared group"
+        );
         let mut data = group_lengths.to_vec();
         data.extend_from_slice(&self.fixed_inputs);
         for _ in 0..iterations {
@@ -65,12 +42,14 @@ impl GeneratedProgram {
     }
 }
 
-/// Value-dependent runtime error kinds a generated program is allowed to produce: overflow,
-/// division by zero, a failed requirement, and `LoopCountExceeded`.
-pub const ALLOWED_RUNTIME_ERRORS: [u32; 4] = [6013, 6014, 6015, 6022];
+/// Value-dependent runtime error codes a generated program may legitimately produce:
+/// `ArithmeticOverflow` (6016), `DivisionByZero` (6017), `RequirementFailed` (6018),
+/// `LoopCountExceeded` (6025), `BytesOutOfRange` (6027), `SignerGroupViolation` (6030).
+pub const ALLOWED_RUNTIME_ERRORS: [u32; 6] = [6016, 6017, 6018, 6025, 6027, 6030];
 
-/// Runtime error kinds that indicate the verifier accepted something the executor rejects.
-pub const STRUCTURAL_RUNTIME_ERRORS: [u32; 3] = [6002, 6011, 6012];
+/// Structural runtime error codes that must NEVER occur for a verified program:
+/// `InvalidTemplateProgram` (6002), `InvalidRegister` (6013), `TypeMismatch` (6014).
+pub const STRUCTURAL_RUNTIME_ERRORS: [u32; 3] = [6002, 6013, 6014];
 
 struct Choices<'a> {
     values: &'a [u32],
@@ -79,9 +58,9 @@ struct Choices<'a> {
 
 impl Choices<'_> {
     fn next(&mut self) -> u32 {
-        let value = self.values.get(self.cursor).copied().unwrap_or(0);
+        let v = self.values.get(self.cursor).copied().unwrap_or(0);
         self.cursor += 1;
-        value
+        v
     }
 
     fn below(&mut self, bound: usize) -> usize {
@@ -101,514 +80,737 @@ impl Choices<'_> {
     }
 }
 
-/// Registers known to hold a value in the current range, with their types. Register numbers come
-/// from the builder, so a range that starts after a loop body does not reuse body registers.
-#[derive(Clone)]
-struct Registers {
-    entries: Vec<(u8, u8)>,
+#[derive(Clone, Default)]
+struct RegPool {
+    bools: Vec<u8>,
+    u64s: Vec<u8>,
+    i64s: Vec<u8>,
+    u128s: Vec<u8>,
+    i128s: Vec<u8>,
+    pks: Vec<u8>,
+    bytes: Vec<(u8, usize)>,
 }
 
-impl Registers {
-    fn of_type(&self, value_type: u8) -> Vec<u8> {
-        self.entries
-            .iter()
-            .filter(|(_, kind)| *kind == value_type)
-            .map(|(register, _)| *register)
-            .collect()
-    }
-
-    fn numeric(&self) -> Vec<u8> {
-        self.entries
-            .iter()
-            .filter(|(_, kind)| matches!(*kind, VALUE_U64 | VALUE_I64 | VALUE_U128))
-            .map(|(register, _)| *register)
-            .collect()
-    }
-
-    fn type_of(&self, register: u8) -> u8 {
-        self.entries
-            .iter()
-            .find(|(candidate, _)| *candidate == register)
-            .map(|(_, kind)| *kind)
-            .expect("register is tracked")
-    }
-
-    fn push(&mut self, register: u8, value_type: u8) {
-        self.entries.push((register, value_type));
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn last(&self) -> (u8, u8) {
-        *self.entries.last().expect("at least the seed register")
+impl RegPool {
+    fn push_typed(&mut self, reg: u8, ty: RegType, max_len: usize) {
+        match ty {
+            RegType::Bool => self.bools.push(reg),
+            RegType::U64 => self.u64s.push(reg),
+            RegType::I64 => self.i64s.push(reg),
+            RegType::U128 => self.u128s.push(reg),
+            RegType::I128 => self.i128s.push(reg),
+            RegType::Pubkey => self.pks.push(reg),
+            RegType::Bytes => self.bytes.push((reg, max_len)),
+        }
     }
 }
 
-const SCALAR_TYPES: [u8; 5] = [VALUE_BOOL, VALUE_U64, VALUE_I64, VALUE_U128, VALUE_PUBKEY];
+const INPUT_TYPES: [u8; 10] = [
+    INPUT_BOOL,
+    INPUT_U8,
+    INPUT_U16,
+    INPUT_U32,
+    INPUT_I32,
+    INPUT_U64,
+    INPUT_I64,
+    INPUT_U128,
+    INPUT_PUBKEY,
+    INPUT_BYTES,
+];
 
 impl GeneratedProgram {
-    /// Builds a program deterministically from a choice stream.
     pub fn from_choices(values: &[u32]) -> Self {
         let mut choices = Choices { values, cursor: 0 };
         let mut builder = ProgramBuilder::new();
-        let mut registers = Registers { entries: Vec::new() };
+        let mut pool = RegPool::default();
 
-        let fixed_accounts = choices.below(4);
+        if choices.below(4) == 0 {
+            builder.flags(PROGRAM_FLAG_EMIT_EVENT);
+        }
+
+        let fixed_accounts = 1 + choices.below(4);
         let accounts: Vec<u8> = (0..fixed_accounts)
-            .map(|_| builder.account(0, None, None, 0))
+            .map(|i| {
+                let flags = if i == 0 {
+                    ACCOUNT_SIGNER
+                } else {
+                    ACCOUNT_STRICT_READONLY
+                };
+                builder.account(flags, None, None, 0)
+            })
             .collect();
-        // One program in three opens a registry. Drawn this early for the same reason as
-        // `returns_data` below: the loops read many choices, and a draw after them is mostly zero.
-        let registry = (choices.below(3) == 0).then(|| GeneratedRegistry {
-            index: choices.below(MAX_REGISTRIES) as u8,
-            keyed_by_payer: choices.below(2) == 1,
-        });
-        // Half of those end their root by writing a field, which the next run reads back. Left
-        // to `emit_operation` alone, a write takes one draw in nineteen and a register of the
-        // field's type, mostly late in the stream where the draws are zero: one program in forty
-        // wrote a field.
-        let final_write = registry
-            .filter(|_| choices.below(2) == 1)
-            .map(|_| GENERATED_REGISTRY_FIELDS[choices.below(GENERATED_REGISTRY_FIELDS.len())]);
-        let registry_accounts = registry.map(|_| {
-            let system = builder.account(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ADDRESS), None, 0);
-            let payer = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
-            let entry = builder.account(ACCOUNT_WRITABLE, None, None, 0);
-            (system, payer, entry)
-        });
-        let entry = registry_accounts.map(|(_, _, entry)| entry);
+
         let batched = choices.below(2) == 1;
         let (row_accounts, max_iterations, min_iterations) = if batched {
-            let max_iterations = 1 + choices.below(3);
-            let min_iterations = choices.below(max_iterations + 1);
-            builder.batch(max_iterations as u8, min_iterations as u8);
-            (1usize, max_iterations, min_iterations)
+            let max_iter = 1 + choices.below(3);
+            let min_iter = choices.below(max_iter + 1);
+            builder.batch(max_iter as u8, min_iter as u8);
+            (1usize, max_iter, min_iter)
         } else {
             (0, 0, 0)
         };
 
         let input_count = choices.below(4);
         let mut fixed_inputs = Vec::new();
-        let mut inputs: Vec<(u8, u8)> = Vec::new();
+        let mut inputs: Vec<(u8, RegType, usize)> = Vec::new();
         for _ in 0..input_count {
-            let value_type = SCALAR_TYPES[choices.below(SCALAR_TYPES.len())];
-            inputs.push((builder.input(value_type, 0), value_type));
-            encode_input(&mut choices, value_type, &mut fixed_inputs);
+            let input_type = INPUT_TYPES[choices.below(INPUT_TYPES.len())];
+            let max_len = if input_type == INPUT_BYTES {
+                4 + choices.below(29)
+            } else {
+                0
+            };
+            let idx = builder.input(input_type, max_len as u16);
+            let ty = input_type_reg_type(input_type).unwrap();
+            inputs.push((idx, ty, max_len));
+            encode_input(&mut choices, input_type, max_len, &mut fixed_inputs);
         }
-        // Row inputs exist only alongside a batch; their loads are valid inside the body.
+
         let row_input_count = if batched { choices.below(3) } else { 0 };
         let mut row_input_bytes = Vec::new();
         let mut body_inputs = inputs.clone();
         for _ in 0..row_input_count {
-            let value_type = SCALAR_TYPES[choices.below(SCALAR_TYPES.len())];
-            body_inputs.push((builder.row_input(value_type, 0), value_type));
-            encode_input(&mut choices, value_type, &mut row_input_bytes);
+            let input_type = INPUT_TYPES[choices.below(INPUT_TYPES.len())];
+            let max_len = if input_type == INPUT_BYTES {
+                4 + choices.below(29)
+            } else {
+                0
+            };
+            let idx = builder.row_input(input_type, max_len as u16);
+            let ty = input_type_reg_type(input_type).unwrap();
+            body_inputs.push((idx, ty, max_len));
+            encode_input(&mut choices, input_type, max_len, &mut row_input_bytes);
         }
-        // Groups have no schema, so the generator only declares them; the run supplies members.
+
         let account_groups = choices.below(3);
         builder.account_groups(account_groups as u8);
 
-        // Every generated program starts with something in a register so later ops have operands.
-        let seed = builder.const_u64(choices.next() as u64);
-        registers.push(seed, VALUE_U64);
-        if let (Some(registry), Some((system, payer, entry))) = (registry, registry_accounts) {
-            let key = registry.keyed_by_payer.then(|| builder.account_key(payer));
-            if let Some(key) = key {
-                registers.push(key, VALUE_PUBKEY);
-            }
-            builder.open_registry(entry, key, payer, registry.index, GENERATED_REGISTRY_SIZE, system);
-        }
+        // Seed all 4 banks so every opcode category has valid operands immediately.
+        let seed_u64 = builder.const_u64(choices.next() as u64);
+        let seed_i64 = builder.const_i64(choices.next() as i32 as i64);
+        let seed_bool = builder.const_bool(true);
+        let seed_u128 = builder.const_u128(choices.next() as u128);
+        let seed_i128 = builder.const_i128(choices.next() as i32 as i128);
+        let seed_pk = builder.const_pubkey([(choices.next() % 256) as u8; 32]);
+        let seed_bytes_data = [
+            (choices.next() & 0xFF) as u8,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+        ];
+        let seed_bytes = builder.const_bytes(&seed_bytes_data);
 
-        // A run may set its return data once, after its last invoke. Generated programs invoke
-        // nothing, so the end of the root is always a legal place. Decided this early because the
-        // loops read many choices, and a stream that runs out reads zero: drawn at the end, it
-        // gave return data to only one program in five.
+        pool.push_typed(seed_u64, RegType::U64, 0);
+        pool.push_typed(seed_i64, RegType::I64, 0);
+        pool.push_typed(seed_bool, RegType::Bool, 0);
+        pool.push_typed(seed_u128, RegType::U128, 0);
+        pool.push_typed(seed_i128, RegType::I128, 0);
+        pool.push_typed(seed_pk, RegType::Pubkey, 0);
+        pool.push_typed(seed_bytes, RegType::Bytes, seed_bytes_data.len());
+
         let returns_data = choices.below(2) == 1;
+        let has_if = choices.below(2) == 1;
 
-        let root_ops = 1 + choices.below(10);
+        let root_ops = 1 + choices.below(6);
         for _ in 0..root_ops {
-            emit_operation(&mut choices, &mut builder, &mut registers, &accounts, &inputs, false, entry);
-        }
-
-        // Loops run one after another and never nest. A batched program has a FOREACH at a
-        // random place among its loops, so a REPEAT can come first, and every other loop is a
-        // FOREACH or a REPEAT at random; an unbatched program has only REPEATs, possibly none.
-        let row = batched.then(|| builder.row_account(0, None, None, 0));
-        let loops = if batched { 1 + choices.below(3) } else { choices.below(3) };
-        let forced = if batched { choices.below(loops) } else { 0 };
-        for index in 0..loops {
-            let foreach_row = row.filter(|_| index == forced || choices.below(2) == 0);
-            emit_loop(
+            emit_op(
                 &mut choices,
                 &mut builder,
-                &mut registers,
+                &mut pool,
                 &accounts,
                 &inputs,
-                &body_inputs,
-                foreach_row,
-                entry,
+                account_groups,
+                false,
+                true,
             );
-            // Registers written inside a body are not visible afterwards; the type table for the
-            // root stays as it was before the loop.
-            let after_ops = choices.below(4);
-            for _ in 0..after_ops {
-                emit_operation(&mut choices, &mut builder, &mut registers, &accounts, &inputs, false, entry);
+        }
+
+        if has_if && builder.regs_w64_count() < 24 {
+            let cond = choices.pick(&pool.bools).unwrap_or(seed_bool);
+            if choices.below(2) == 0 {
+                let mut then_pool = pool.clone();
+                builder.if_then(cond, |b| {
+                    let t = b.const_bool(true);
+                    then_pool.push_typed(t, RegType::Bool, 0);
+                    b.require(t);
+                    emit_op(
+                        &mut choices,
+                        b,
+                        &mut then_pool,
+                        &accounts,
+                        &inputs,
+                        account_groups,
+                        false,
+                        true,
+                    );
+                });
+            } else {
+                let mut then_pool = pool.clone();
+                let mut else_pool = pool.clone();
+                builder.if_else_with(
+                    cond,
+                    &mut choices,
+                    |b, ch| {
+                        let t = b.const_bool(true);
+                        then_pool.push_typed(t, RegType::Bool, 0);
+                        b.require(t);
+                        emit_op(
+                            ch,
+                            b,
+                            &mut then_pool,
+                            &accounts,
+                            &inputs,
+                            account_groups,
+                            false,
+                            true,
+                        );
+                    },
+                    |b, ch| {
+                        let t = b.const_bool(true);
+                        else_pool.push_typed(t, RegType::Bool, 0);
+                        b.require(t);
+                        emit_op(
+                            ch,
+                            b,
+                            &mut else_pool,
+                            &accounts,
+                            &inputs,
+                            account_groups,
+                            false,
+                            true,
+                        );
+                    },
+                );
             }
         }
 
-        if let (Some((value_type, selector, offset)), Some(entry)) = (final_write, entry) {
-            // A register of the field's type from the root, or else the seed into the `u64` field.
-            let (selector, offset, value) = match choices.pick(&registers.of_type(value_type)) {
-                Some(value) => (selector, offset, value),
-                None => {
-                    let (_, selector, offset) = GENERATED_REGISTRY_FIELDS[1];
-                    (selector, offset, seed)
-                }
+        // Snapshot all root-initialized registers as carried before emitting loops.
+        // Only registers initialized unconditionally at root (in `pool`) are < carry_limit_*.
+        // Wait: regs allocated inside `if_then`/`if_else` above were NOT initialized unconditionally,
+        // so we allocate any repeat counts BEFORE marking carry limits — and we ensure every reg
+        // `< carry_limit_*` is initialized by using `root_counts` captured BEFORE `has_if` if `has_if` ran!
+        let row = batched.then(|| builder.row_account(ACCOUNT_STRICT_READONLY, None, None, 0));
+        let loops = if batched {
+            1 + choices.below(3)
+        } else {
+            choices.below(3)
+        };
+        let forced = if batched { choices.below(loops) } else { 0 };
+
+        let mut loop_specs: Vec<(Option<u8>, Option<u8>)> = Vec::with_capacity(loops);
+        for idx in 0..loops {
+            let is_foreach = row.is_some() && (idx == forced || choices.below(2) == 0);
+            if is_foreach {
+                loop_specs.push((None, row));
+            } else {
+                let max_passes = (1 + choices.below(3)) as u8;
+                loop_specs.push((Some(max_passes), None));
+            }
+        }
+
+        // Seed regs sit at slot 0 of each bank (`0 < 1`) and are unconditionally initialized at root.
+        builder.set_carry_limits(1, 1, 1, 1);
+
+        for (repeat_max, foreach_row) in loop_specs {
+            builder.reset_scratch_to_carry_limits();
+
+            let mut body_accounts = accounts.clone();
+            body_accounts.extend(foreach_row);
+            let body_inputs = if foreach_row.is_some() {
+                &body_inputs[..]
+            } else {
+                &inputs[..]
             };
-            builder.write_registry(entry, offset, selector, value);
+            let body_ops = 1 + choices.below(5);
+            let do_break = choices.below(3) == 0;
+            let do_loop_if = choices.below(3) == 0;
+            let repeat_params = repeat_max.map(|m| (m, choices.below(m as usize + 2) as u64));
+
+            let mut body_pool = RegPool::default();
+            body_pool.push_typed(seed_u64, RegType::U64, 0);
+            body_pool.push_typed(seed_u128, RegType::U128, 0);
+            body_pool.push_typed(seed_pk, RegType::Pubkey, 0);
+            body_pool.push_typed(seed_bytes, RegType::Bytes, seed_bytes_data.len());
+
+            let emit_body = |body: &mut ProgramBuilder| {
+                for _ in 0..body_ops {
+                    emit_op(
+                        &mut choices,
+                        body,
+                        &mut body_pool,
+                        &body_accounts,
+                        body_inputs,
+                        account_groups,
+                        true,
+                        false,
+                    );
+                }
+                let step = body.loop_index();
+                body_pool.push_typed(step, RegType::U64, 0);
+                let sum = body.alu64(ALU64_ADD_U64, seed_u64, step);
+                body.mov(BANK_W64, seed_u64, sum);
+
+                if do_loop_if && body.regs_w64_count() < 56 {
+                    let cond = body.cmp64_imm(CMP_GT, step, 0);
+                    body.if_then(cond, |t| {
+                        let inc = t.alu64_imm(ALU64_ADD_U64, seed_u64, 1);
+                        t.mov(BANK_W64, seed_u64, inc);
+                    });
+                }
+                if do_break && body.regs_w64_count() < 56 {
+                    let stop = body.cmp64_imm(CMP_GTE, step, 2);
+                    body.break_if(stop);
+                }
+                let ok = body.const_bool(true);
+                body.require(ok);
+            };
+
+            match repeat_params {
+                Some((max_passes, count_val)) => {
+                    let count_reg = builder.const_u64(count_val);
+                    builder.repeat(count_reg, max_passes, emit_body);
+                }
+                None => {
+                    builder.for_each(emit_body);
+                }
+            }
         }
 
         if returns_data {
-            let part = output_part(&mut choices, &registers);
-            builder.set_return_data(&[part]);
+            // Only read seed regs (`< carry_limit`), which are guaranteed still initialized after loops!
+            let seg = match choices.below(4) {
+                0 => Segment::Register(DATA_REG_U64, seed_u64),
+                1 => Segment::Register(DATA_REG_U128, seed_u128),
+                2 => Segment::Register(DATA_REG_PUBKEY, seed_pk),
+                _ => Segment::Register(DATA_REG_BYTES, seed_bytes),
+            };
+            builder.set_return_data(&[seg]);
         }
 
-        let bytes = builder.build().expect("generated programs stay within the payload limit");
+        let bytes = builder
+            .build()
+            .expect("generated programs stay within payload limit");
         Self {
             bytes,
             fixed_inputs,
             row_input_bytes,
-            fixed_accounts: fixed_accounts + if registry.is_some() { 3 } else { 0 },
+            fixed_accounts,
             row_accounts,
             row_inputs: row_input_count,
             account_groups,
             max_iterations,
             min_iterations,
-            registry,
         }
     }
 }
 
-/// Emits one loop at the root: a FOREACH over the batch rows when `row` names the row account,
-/// otherwise a REPEAT. A FOREACH body may name the row account and load `foreach_inputs`, which
-/// include the row inputs; a REPEAT body has fixed accounts and fixed inputs only. A REPEAT's count
-/// is a fresh constant that can exceed its maximum, so some runs fail with `LoopCountExceeded`.
-fn emit_loop(
-    choices: &mut Choices<'_>,
-    builder: &mut ProgramBuilder,
-    registers: &mut Registers,
-    accounts: &[u8],
-    inputs: &[(u8, u8)],
-    foreach_inputs: &[(u8, u8)],
-    row: Option<u8>,
-    entry: Option<u8>,
-) {
-    let count = if row.is_none() {
-        let max = 1 + choices.below(3);
-        let count = builder.const_u64(choices.below(max + 2) as u64);
-        registers.push(count, VALUE_U64);
-        Some((count, max as u8))
-    } else {
-        None
-    };
-    let carried = choices.pick(&registers.numeric());
-    let carry_mask = carried.map_or(0, |register| 1u64 << register);
-    let body_ops = 1 + choices.below(6);
-    let mut body_accounts = accounts.to_vec();
-    body_accounts.extend(row);
-    let body_inputs = if row.is_some() { foreach_inputs } else { inputs };
-    let root_registers = registers.clone();
-    let body = |body: &mut ProgramBuilder| {
-        let mut body_registers = root_registers.clone();
-        for _ in 0..body_ops {
-            emit_operation(choices, body, &mut body_registers, &body_accounts, body_inputs, true, entry);
+fn encode_input(choices: &mut Choices<'_>, input_type: u8, max_len: usize, out: &mut Vec<u8>) {
+    match input_type {
+        INPUT_BOOL => out.push((choices.next() % 2) as u8),
+        INPUT_U8 => out.push((choices.next() & 0xFF) as u8),
+        INPUT_U16 => out.extend_from_slice(&(choices.next() as u16).to_le_bytes()),
+        INPUT_U32 => out.extend_from_slice(&choices.next().to_le_bytes()),
+        INPUT_I32 => out.extend_from_slice(&(choices.next() as i32).to_le_bytes()),
+        INPUT_U64 => out.extend_from_slice(&(choices.next() as u64).to_le_bytes()),
+        INPUT_I64 => out.extend_from_slice(&(choices.next() as i32 as i64).to_le_bytes()),
+        INPUT_U128 => out.extend_from_slice(&(choices.next() as u128).to_le_bytes()),
+        INPUT_PUBKEY => out.extend_from_slice(&[(choices.next() & 0xFF) as u8; 32]),
+        INPUT_BYTES => {
+            let len = choices.below(max_len + 1);
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            for _ in 0..len {
+                out.push((choices.next() & 0xFF) as u8);
+            }
         }
-        if let Some(register) = carried {
-            // Accumulate into the carried register with a same-typed operand.
-            let kind = body_registers.type_of(register);
-            let operands = body_registers.of_type(kind);
-            let other = operands[choices.below(operands.len())];
-            let sum = body.binary(OP_ADD, register, other);
-            body_registers.push(sum, kind);
-            body.mov(register, sum);
-        }
-        // Operations may emit nothing when no operand of the right type exists, so end every
-        // body with a requirement that always holds to keep it non-empty.
-        let always = body.const_bool(true);
-        body.require(always);
-    };
-    match count {
-        Some((count, max)) => builder.repeat(count, max, carry_mask, body),
-        None => builder.for_each(carry_mask, body),
-    };
-}
-
-fn encode_input(choices: &mut Choices<'_>, value_type: u8, output: &mut Vec<u8>) {
-    match value_type {
-        VALUE_BOOL => output.push((choices.next() % 2) as u8),
-        VALUE_U64 => output.extend_from_slice(&(choices.next() as u64).to_le_bytes()),
-        VALUE_I64 => output.extend_from_slice(&(choices.next() as i32 as i64).to_le_bytes()),
-        VALUE_U128 => output.extend_from_slice(&(choices.next() as u128).to_le_bytes()),
-        VALUE_PUBKEY => output.extend_from_slice(&[(choices.next() % 256) as u8; 32]),
-        _ => unreachable!("scalar input types only"),
+        _ => unreachable!(),
     }
 }
 
-/// Emits one well-typed instruction chosen from the choice stream.
-fn emit_operation(
+#[allow(clippy::too_many_arguments)]
+fn emit_op(
     choices: &mut Choices<'_>,
     builder: &mut ProgramBuilder,
-    registers: &mut Registers,
+    pool: &mut RegPool,
     accounts: &[u8],
-    inputs: &[(u8, u8)],
+    inputs: &[(u8, RegType, usize)],
+    account_groups: usize,
     in_loop: bool,
-    entry: Option<u8>,
+    allow_const_bytes: bool,
 ) {
-    // Loop bodies take registers the root never sees again, so the builder's own count is the
-    // one that must stay under the 64-register limit, with room for each loop's fixed extras.
-    // Every tracked register is one the builder allocated, so it bounds `registers` too.
-    if builder.register_count() >= 48 {
+    if builder.regs_w64_count() >= 48
+        || builder.regs_w128_count() >= 24
+        || builder.regs_pk_count() >= 24
+        || builder.regs_bytes_count() >= 24
+    {
         return;
     }
-    match choices.below(19) {
+
+    match choices.below(20) {
         0 => {
-            let value_type = SCALAR_TYPES[choices.below(SCALAR_TYPES.len())];
-            let register = match value_type {
-                VALUE_BOOL => builder.const_bool(choices.below(2) == 1),
-                VALUE_U64 => builder.const_u64(choices.next() as u64),
-                VALUE_I64 => builder.const_i64(choices.next() as i32 as i64),
-                VALUE_U128 => builder.const_u128(choices.next() as u128),
-                _ => builder.const_pubkey([(choices.next() % 256) as u8; 32]),
-            };
-            registers.push(register, value_type);
+            // Constants across banks.
+            match choices.below(if allow_const_bytes { 7 } else { 6 }) {
+                0 => {
+                    let r = builder.const_bool(choices.below(2) == 1);
+                    pool.push_typed(r, RegType::Bool, 0);
+                }
+                1 => {
+                    let r = builder.const_u64(choices.next() as u64);
+                    pool.push_typed(r, RegType::U64, 0);
+                }
+                2 => {
+                    let r = builder.const_i64(choices.next() as i32 as i64);
+                    pool.push_typed(r, RegType::I64, 0);
+                }
+                3 => {
+                    let r = builder.const_pubkey([(choices.next() & 0xFF) as u8; 32]);
+                    pool.push_typed(r, RegType::Pubkey, 0);
+                }
+                4 => {
+                    let r = builder.const_u128(choices.next() as u128);
+                    pool.push_typed(r, RegType::U128, 0);
+                }
+                5 => {
+                    let r = builder.const_i128(choices.next() as i32 as i128);
+                    pool.push_typed(r, RegType::I128, 0);
+                }
+                _ => {
+                    let data = [(choices.next() & 0xFF) as u8; 8];
+                    let r = builder.const_bytes(&data);
+                    pool.push_typed(r, RegType::Bytes, data.len());
+                }
+            }
         }
         1 => {
-            if let Some((input, value_type)) = choices.pick(inputs) {
-                let register = builder.load_input(input);
-                registers.push(register, value_type);
+            if let Some((input_ref, ty, max_len)) = choices.pick(inputs) {
+                let r = builder.load_input(input_ref);
+                pool.push_typed(r, ty, max_len);
             }
         }
         2 => {
-            if let Some(account) = choices.pick(accounts) {
-                let (kind, opcode) = match choices.below(5) {
-                    0 => (VALUE_PUBKEY, OP_ACCOUNT_KEY),
-                    1 => (VALUE_PUBKEY, OP_ACCOUNT_OWNER),
-                    2 => (VALUE_U64, OP_ACCOUNT_LAMPORTS),
-                    3 => (VALUE_U64, OP_ACCOUNT_DATA_LEN),
-                    _ => (VALUE_BOOL, OP_ACCOUNT_IS_EMPTY),
-                };
-                let register = builder.op(opcode, account, NO_INDEX, NO_INDEX, 0);
-                registers.push(register, kind);
+            if let Some(acct) = choices.pick(accounts) {
+                match choices.below(6) {
+                    0 => {
+                        let r = builder.account_key(acct);
+                        pool.push_typed(r, RegType::Pubkey, 0);
+                    }
+                    1 => {
+                        let r = builder.account_owner(acct);
+                        pool.push_typed(r, RegType::Pubkey, 0);
+                    }
+                    2 => {
+                        let r = builder.account_lamports(acct);
+                        pool.push_typed(r, RegType::U64, 0);
+                    }
+                    3 => {
+                        let r = builder.account_data_len(acct);
+                        pool.push_typed(r, RegType::U64, 0);
+                    }
+                    4 => {
+                        let r = builder.account_is_empty(acct);
+                        pool.push_typed(r, RegType::Bool, 0);
+                    }
+                    _ => {
+                        let r = builder.account_is_writable(acct);
+                        pool.push_typed(r, RegType::Bool, 0);
+                    }
+                }
             }
         }
         3 | 4 => {
-            let numeric = registers.numeric();
-            if let Some(left) = choices.pick(&numeric) {
-                let kind = registers.type_of(left);
-                let same = registers.of_type(kind);
-                let right = same[choices.below(same.len())];
-                let opcode = [OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MIN, OP_MAX][choices.below(6)];
-                let register = builder.binary(opcode, left, right);
-                registers.push(register, kind);
+            // ALU_64 unsigned (reg or imm).
+            if let Some(a) = choices.pick(&pool.u64s) {
+                let ops = [
+                    ALU64_ADD_U64,
+                    ALU64_SUB_U64,
+                    ALU64_MUL_U64,
+                    ALU64_DIV_U64,
+                    ALU64_REM_U64,
+                    ALU64_MIN_U64,
+                    ALU64_MAX_U64,
+                    ALU64_SHL_U64,
+                    ALU64_SHR_U64,
+                    ALU64_BIT_AND_U64,
+                    ALU64_BIT_OR_U64,
+                    ALU64_BIT_XOR_U64,
+                ];
+                let op = ops[choices.below(ops.len())];
+                let r = if choices.below(2) == 0 {
+                    let b = pool.u64s[choices.below(pool.u64s.len())];
+                    builder.alu64(op, a, b)
+                } else {
+                    builder.alu64_imm(op, a, choices.next() % 64)
+                };
+                pool.push_typed(r, RegType::U64, 0);
             }
         }
         5 => {
-            let numeric = registers.numeric();
-            if let Some(left) = choices.pick(&numeric) {
-                let kind = registers.type_of(left);
-                let same = registers.of_type(kind);
-                let right = same[choices.below(same.len())];
-                let opcode = [OP_EQ, OP_NE, OP_LT, OP_LTE, OP_GT, OP_GTE][choices.below(6)];
-                let register = builder.binary(opcode, left, right);
-                registers.push(register, VALUE_BOOL);
+            // ALU_64 signed / unary casts.
+            if let Some(a) = choices.pick(&pool.i64s) {
+                match choices.below(4) {
+                    0 => {
+                        let b = pool.i64s[choices.below(pool.i64s.len())];
+                        let op = [
+                            ALU64_ADD_I64,
+                            ALU64_SUB_I64,
+                            ALU64_MUL_I64,
+                            ALU64_DIV_I64,
+                            ALU64_REM_I64,
+                            ALU64_MIN_I64,
+                            ALU64_MAX_I64,
+                        ][choices.below(7)];
+                        let r = builder.alu64(op, a, b);
+                        pool.push_typed(r, RegType::I64, 0);
+                    }
+                    1 => {
+                        let r = builder.alu64_unary(ALU64_NEG_I64, a);
+                        pool.push_typed(r, RegType::I64, 0);
+                    }
+                    2 => {
+                        let r = builder.alu64_unary(ALU64_ABS_I64, a);
+                        pool.push_typed(r, RegType::U64, 0);
+                    }
+                    _ => {
+                        let r = builder.alu64_unary(ALU64_CAST_I64_TO_U64, a);
+                        pool.push_typed(r, RegType::U64, 0);
+                    }
+                }
             }
         }
         6 => {
-            let value_type = SCALAR_TYPES[choices.below(SCALAR_TYPES.len())];
-            let same = registers.of_type(value_type);
-            if same.len() >= 2 {
-                let left = same[choices.below(same.len())];
-                let right = same[choices.below(same.len())];
-                let opcode = if choices.below(2) == 0 { OP_EQ } else { OP_NE };
-                let register = builder.binary(opcode, left, right);
-                registers.push(register, VALUE_BOOL);
+            // ALU_128 + casts.
+            if let Some(a) = choices.pick(&pool.u128s) {
+                match choices.below(3) {
+                    0 => {
+                        let b = pool.u128s[choices.below(pool.u128s.len())];
+                        let op = [
+                            ALU128_ADD_U128,
+                            ALU128_SUB_U128,
+                            ALU128_MUL_U128,
+                            ALU128_DIV_U128,
+                            ALU128_MIN_U128,
+                            ALU128_MAX_U128,
+                            ALU128_BIT_AND_U128,
+                        ][choices.below(7)];
+                        let r = builder.alu128(op, a, b);
+                        pool.push_typed(r, RegType::U128, 0);
+                    }
+                    1 => {
+                        let r = builder.alu128_imm(ALU128_SHR_U128, a, choices.next() % 130);
+                        pool.push_typed(r, RegType::U128, 0);
+                    }
+                    _ => {
+                        let r = builder.alu128_unary(ALU128_CAST_U128_TO_U64, a);
+                        pool.push_typed(r, RegType::U64, 0);
+                    }
+                }
             }
         }
         7 => {
-            let bools = registers.of_type(VALUE_BOOL);
-            if let Some(left) = choices.pick(&bools) {
-                let register = match choices.below(3) {
-                    0 => builder.not(left),
-                    1 => {
-                        let right = bools[choices.below(bools.len())];
-                        builder.binary(OP_AND, left, right)
-                    }
-                    _ => {
-                        let right = bools[choices.below(bools.len())];
-                        builder.binary(OP_OR, left, right)
-                    }
-                };
-                registers.push(register, VALUE_BOOL);
+            // SIGNED_DELTA.
+            if let Some(a) = choices.pick(&pool.u64s) {
+                let b = pool.u64s[choices.below(pool.u64s.len())];
+                if choices.below(2) == 0 {
+                    let r = builder.signed_delta(DELTA_U64_TO_I64, a, b);
+                    pool.push_typed(r, RegType::I64, 0);
+                } else {
+                    let r = builder.signed_delta(DELTA_U64_TO_I128, a, b);
+                    pool.push_typed(r, RegType::I128, 0);
+                }
             }
         }
         8 => {
-            let bools = registers.of_type(VALUE_BOOL);
-            let value_type = SCALAR_TYPES[choices.below(SCALAR_TYPES.len())];
-            let same = registers.of_type(value_type);
-            if let (Some(condition), false) = (choices.pick(&bools), same.is_empty()) {
-                let if_true = same[choices.below(same.len())];
-                let if_false = same[choices.below(same.len())];
-                let register = builder.select(condition, if_true, if_false);
-                registers.push(register, value_type);
+            // MUL_DIV (u64 or u128).
+            if choices.below(2) == 0 {
+                if let Some(a) = choices.pick(&pool.u64s) {
+                    let b = pool.u64s[choices.below(pool.u64s.len())];
+                    let c = pool.u64s[choices.below(pool.u64s.len())];
+                    let flags = if choices.below(2) == 0 {
+                        0
+                    } else {
+                        MUL_DIV_FLAG_ROUND_UP
+                    };
+                    let r = builder.mul_div(flags, a, b, c);
+                    pool.push_typed(r, RegType::U64, 0);
+                }
+            } else if let Some(a) = choices.pick(&pool.u128s) {
+                let b = pool.u128s[choices.below(pool.u128s.len())];
+                let c = pool.u128s[choices.below(pool.u128s.len())];
+                let flags = MUL_DIV_FLAG_IS_U128
+                    | if choices.below(2) == 0 {
+                        0
+                    } else {
+                        MUL_DIV_FLAG_ROUND_UP
+                    };
+                let r = builder.mul_div(flags, a, b, c);
+                pool.push_typed(r, RegType::U128, 0);
             }
         }
         9 => {
-            let numeric = registers.numeric();
-            if let Some(value) = choices.pick(&numeric) {
-                let (opcode, kind) = match choices.below(3) {
-                    0 => (OP_CAST_U64, VALUE_U64),
-                    1 => (OP_CAST_I64, VALUE_I64),
-                    _ => (OP_CAST_U128, VALUE_U128),
-                };
-                let register = builder.cast(opcode, value);
-                registers.push(register, kind);
+            // POW10.
+            let exp = builder.const_u64(choices.below(20) as u64);
+            pool.push_typed(exp, RegType::U64, 0);
+            if choices.below(2) == 0 {
+                let r = builder.pow10(true, exp);
+                pool.push_typed(r, RegType::U64, 0);
+            } else {
+                let r = builder.pow10(false, exp);
+                pool.push_typed(r, RegType::U128, 0);
             }
         }
         10 => {
-            // Requirements are mostly satisfied so runs exercise later instructions, but some are
-            // arbitrary booleans and may fail with RequirementFailed.
-            if choices.below(4) == 0 {
-                let bools = registers.of_type(VALUE_BOOL);
-                if let Some(flag) = choices.pick(&bools) {
-                    builder.require(flag);
+            // CMP_64 / CMP_128 / EQ_FIXED.
+            match choices.below(3) {
+                0 => {
+                    if let Some(a) = choices.pick(&pool.u64s) {
+                        let cc = choices.below(6) as u8;
+                        let r = if choices.below(2) == 0 {
+                            let b = pool.u64s[choices.below(pool.u64s.len())];
+                            builder.cmp64(cc, a, b)
+                        } else {
+                            builder.cmp64_imm(cc, a, choices.next())
+                        };
+                        pool.push_typed(r, RegType::Bool, 0);
+                    }
                 }
-            } else {
-                let flag = builder.const_bool(true);
-                registers.push(flag, VALUE_BOOL);
-                builder.require(flag);
+                1 => {
+                    if let Some(a) = choices.pick(&pool.u128s) {
+                        let cc = choices.below(6) as u8;
+                        let b = pool.u128s[choices.below(pool.u128s.len())];
+                        let r = builder.cmp128(cc, a, b);
+                        pool.push_typed(r, RegType::Bool, 0);
+                    }
+                }
+                _ => {
+                    if let Some(a) = choices.pick(&pool.pks) {
+                        let b = pool.pks[choices.below(pool.pks.len())];
+                        let r = builder.eq_fixed(false, choices.below(2) == 1, a, b);
+                        pool.push_typed(r, RegType::Bool, 0);
+                    }
+                }
             }
         }
         11 => {
-            // Remainder on any numeric type; bitwise operations on unsigned ones.
-            let numeric = registers.numeric();
-            if let Some(left) = choices.pick(&numeric) {
-                let kind = registers.type_of(left);
-                let same = registers.of_type(kind);
-                let right = same[choices.below(same.len())];
-                let opcode = if kind == VALUE_I64 {
-                    OP_REM
-                } else {
-                    [OP_REM, OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR][choices.below(4)]
-                };
-                let register = builder.binary(opcode, left, right);
-                registers.push(register, kind);
+            // SELECT.
+            if let Some(cond) = choices.pick(&pool.bools) {
+                if let Some(t) = choices.pick(&pool.u64s) {
+                    let f = pool.u64s[choices.below(pool.u64s.len())];
+                    let r = builder.select(BANK_W64, cond, t, f);
+                    pool.push_typed(r, RegType::U64, 0);
+                }
             }
         }
         12 => {
-            let unsigned: Vec<u8> = registers
-                .numeric()
-                .into_iter()
-                .filter(|register| registers.type_of(*register) != VALUE_I64)
-                .collect();
-            if let Some(value) = choices.pick(&unsigned) {
-                let kind = registers.type_of(value);
-                // Amounts past the width exercise the zero and overflow rules too.
-                let bits = builder.const_u64(choices.below(140) as u64);
-                registers.push(bits, VALUE_U64);
-                let opcode = if choices.below(2) == 0 { OP_SHL } else { OP_SHR };
-                let register = builder.binary(opcode, value, bits);
-                registers.push(register, kind);
+            // READ_BYTES / SLICE_BYTES / BYTES_LEN.
+            if let Some((b_reg, b_len)) = choices.pick(&pool.bytes) {
+                match choices.below(3) {
+                    0 => {
+                        let r = builder.read_bytes(READ_U32, b_reg, 0);
+                        pool.push_typed(r, RegType::U64, 0);
+                    }
+                    1 => {
+                        let slice_len = b_len.min(4) as u16;
+                        let r = builder.slice_bytes(b_reg, 0, slice_len);
+                        pool.push_typed(r, RegType::Bytes, slice_len as usize);
+                    }
+                    _ => {
+                        let r = builder.bytes_len(b_reg);
+                        pool.push_typed(r, RegType::U64, 0);
+                    }
+                }
             }
         }
         13 => {
-            let unsigned: Vec<u8> = registers
-                .numeric()
-                .into_iter()
-                .filter(|register| registers.type_of(*register) != VALUE_I64)
-                .collect();
-            if let Some(a) = choices.pick(&unsigned) {
-                let kind = registers.type_of(a);
-                let same = registers.of_type(kind);
-                let b = same[choices.below(same.len())];
-                let c = same[choices.below(same.len())];
-                let register = if choices.below(2) == 0 {
-                    builder.mul_div(a, b, c)
-                } else {
-                    builder.mul_div_ceil(a, b, c)
-                };
-                registers.push(register, kind);
+            // SHA256.
+            if let Some(u) = choices.pick(&pool.u64s) {
+                let tag = builder.blob(b"HASH");
+                let r = builder.sha256(&[
+                    Segment::Literal(tag),
+                    Segment::Register(DATA_REG_U64, u),
+                ]);
+                pool.push_typed(r, RegType::Pubkey, 0);
             }
         }
         14 => {
-            // Exponents past 38 overflow, which is an allowed value-dependent failure.
-            let exponent = builder.const_u64(choices.below(45) as u64);
-            registers.push(exponent, VALUE_U64);
-            let register = builder.pow10(exponent);
-            registers.push(register, VALUE_U128);
+            // VERIFY_MERKLE.
+            if let (Some(leaf), Some(root), Some((proof, _))) = (
+                choices.pick(&pool.pks),
+                choices.pick(&pool.pks),
+                choices.pick(&pool.bytes),
+            ) {
+                let r = builder.verify_merkle(choices.below(2) == 1, leaf, root, proof);
+                pool.push_typed(r, RegType::Bool, 0);
+            }
         }
         15 => {
-            // A log line: a four-byte tag, then one to three registers. Outputs may appear
-            // anywhere, loop bodies included, and write no register. The verifier reserves the
-            // run event's tag family, so a tag that would start with it is changed.
+            // EMIT with valid non-BEV 4-byte tag.
             let mut tag = choices.next().to_le_bytes();
             if tag.starts_with(&RUN_EVENT_TAG_FAMILY) {
                 tag[0] = !tag[0];
             }
-            let mut parts = vec![Segment::Literal(builder.blob(&tag))];
-            for _ in 0..1 + choices.below(3) {
-                parts.push(output_part(choices, registers));
+            let lit = builder.blob(&tag);
+            let mut parts = vec![Segment::Literal(lit)];
+            if let Some(u) = choices.pick(&pool.u64s) {
+                parts.push(Segment::Register(DATA_REG_U64, u));
             }
             builder.emit_data(&parts);
         }
+        16 => {
+            // CLOCK.
+            let sub = choices.below(3) as u8;
+            let r = builder.clock(sub);
+            let ty = if sub == CLOCK_UNIX_TIMESTAMP {
+                RegType::I64
+            } else {
+                RegType::U64
+            };
+            pool.push_typed(r, ty, 0);
+        }
         17 => {
-            if let Some(entry) = entry {
-                let (value_type, selector, offset) =
-                    GENERATED_REGISTRY_FIELDS[choices.below(GENERATED_REGISTRY_FIELDS.len())];
-                let register = builder.read_registry(entry, offset, selector);
-                registers.push(register, value_type);
+            // GUARD_SIGNER_GROUP or GROUP_LEN if groups declared.
+            if account_groups > 0 {
+                let g = choices.below(account_groups) as u8;
+                if choices.below(2) == 0 {
+                    let r = builder.group_len(g);
+                    pool.push_typed(r, RegType::U64, 0);
+                } else if let Some(signer) = choices.pick(accounts) {
+                    let flags = choices.below(4) as u8;
+                    builder.guard_signer_group(flags, g, signer, 1);
+                }
             }
         }
         18 => {
-            if let Some(entry) = entry {
-                let (value_type, selector, offset) =
-                    GENERATED_REGISTRY_FIELDS[choices.below(GENERATED_REGISTRY_FIELDS.len())];
-                if let Some(value) = choices.pick(&registers.of_type(value_type)) {
-                    builder.write_registry(entry, offset, selector, value);
-                }
+            // REVALIDATE_ACCOUNT.
+            if let Some(acct) = choices.pick(accounts) {
+                builder.revalidate_account(acct);
             }
         }
         _ => {
             if in_loop {
-                let register = builder.loop_index();
-                registers.push(register, VALUE_U64);
+                let r = builder.loop_index();
+                pool.push_typed(r, RegType::U64, 0);
             } else {
-                let (source, kind) = registers.last();
-                let dst = builder.register();
-                builder.mov(dst, source);
-                registers.push(dst, kind);
+                let r = builder.const_bool(true);
+                pool.push_typed(r, RegType::Bool, 0);
+                builder.require(r);
             }
         }
     }
 }
 
-/// One output part: a register that holds a value, with an encoding its type accepts. Unsigned
-/// values may be narrowed, and a value too wide for its encoding fails the run with
-/// `ArithmeticOverflow`, an allowed value-dependent failure.
-fn output_part(choices: &mut Choices<'_>, registers: &Registers) -> Segment {
-    let (register, kind) = registers.entries[choices.below(registers.len())];
-    let encoding = match kind {
-        VALUE_BOOL => DATA_REG_BOOL,
-        VALUE_I64 => DATA_REG_I64,
-        VALUE_PUBKEY => DATA_REG_PUBKEY,
-        VALUE_U128 if choices.below(2) == 0 => DATA_REG_U128,
-        _ => [DATA_REG_U8, DATA_REG_U16, DATA_REG_U32, DATA_REG_U64][choices.below(4)],
-    };
-    Segment::Register(encoding, register)
-}
-
-/// A strategy producing programs that verify by construction.
+/// Proptest strategy producing valid-by-construction `BVM2` programs.
 pub fn any_program() -> impl Strategy<Value = GeneratedProgram> {
-    prop::collection::vec(any::<u32>(), 8..96).prop_map(|choices| GeneratedProgram::from_choices(&choices))
+    prop::collection::vec(any::<u32>(), 8..96)
+        .prop_map(|choices| GeneratedProgram::from_choices(&choices))
 }

@@ -1,16 +1,19 @@
-//! The template tree: what [`Template`] holds before it compiles. It mirrors the TypeScript SDK's
-//! `Template`, `Expression`, `Step` and `DataPart` one to one, so the compiler can lower it to the
-//! same bytes.
+//! The `BVM2` template tree: what [`Template`] holds before it compiles. It mirrors the TypeScript
+//! SDK's `Template`, `TemplateModule`, `Expression`, `Step` and `DataPart` one to one, so the
+//! compiler lowers it to byte-for-byte identical `BVM2` bytecode.
 
 use solana_program::pubkey::Pubkey;
 
-/// The type of a run input, a row input, or a registry field.
-///
-/// A registry field takes one of the five fixed-width types: `Bool`, `U64`, `I64`, `U128` or
-/// `Pubkey`.
+use super::modules::{InlineModuleOptions, TemplateModule};
+
+/// The wire type of a run input or batch row input (`BVM2` narrow and wide wire types).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Type {
     Bool,
+    U8,
+    U16,
+    U32,
+    I32,
     U64,
     I64,
     U128,
@@ -23,8 +26,8 @@ impl Type {
     pub(crate) fn value_type(self) -> ValueType {
         match self {
             Type::Bool => ValueType::Bool,
-            Type::U64 => ValueType::U64,
-            Type::I64 => ValueType::I64,
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => ValueType::U64,
+            Type::I32 | Type::I64 => ValueType::I64,
             Type::U128 => ValueType::U128,
             Type::Pubkey => ValueType::Pubkey,
             Type::Bytes(_) => ValueType::Bytes,
@@ -38,19 +41,32 @@ impl Type {
         }
     }
 
-    /// The type's name as the TypeScript SDK spells it.
+    /// The wire input type's name as the TypeScript SDK spells it.
     pub fn name(self) -> &'static str {
-        self.value_type().name()
+        match self {
+            Type::Bool => "bool",
+            Type::U8 => "u8",
+            Type::U16 => "u16",
+            Type::U32 => "u32",
+            Type::I32 => "i32",
+            Type::U64 => "u64",
+            Type::I64 => "i64",
+            Type::U128 => "u128",
+            Type::Pubkey => "pubkey",
+            Type::Bytes(_) => "bytes",
+        }
     }
 }
 
-/// What a value is at run time: every register holds one of these.
+/// What a value is at run time across the four `BVM2` typed register banks (`w64`, `w128`, `pk`,
+/// `bytes`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ValueType {
     Bool,
     U64,
     I64,
     U128,
+    I128,
     Pubkey,
     Bytes,
 }
@@ -62,13 +78,14 @@ impl ValueType {
             ValueType::U64 => "u64",
             ValueType::I64 => "i64",
             ValueType::U128 => "u128",
+            ValueType::I128 => "i128",
             ValueType::Pubkey => "pubkey",
             ValueType::Bytes => "bytes",
         }
     }
 }
 
-/// A width read from account data, return data, instruction data or a registry field.
+/// A scalar width read from account data, a `bytes` register, return data, or instruction data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ReadType {
     Bool,
@@ -79,6 +96,7 @@ pub enum ReadType {
     U64,
     I64,
     U128,
+    I128,
     Pubkey,
 }
 
@@ -90,7 +108,7 @@ impl ReadType {
             ReadType::U16 => 2,
             ReadType::U32 | ReadType::I32 => 4,
             ReadType::U64 | ReadType::I64 => 8,
-            ReadType::U128 => 16,
+            ReadType::U128 | ReadType::I128 => 16,
             ReadType::Pubkey => 32,
         }
     }
@@ -105,6 +123,7 @@ impl ReadType {
             ReadType::U64 => "u64",
             ReadType::I64 => "i64",
             ReadType::U128 => "u128",
+            ReadType::I128 => "i128",
             ReadType::Pubkey => "pubkey",
         }
     }
@@ -117,14 +136,13 @@ pub(crate) enum Literal {
     U64(u64),
     I64(i64),
     U128(u128),
+    I128(i128),
     Pubkey([u8; 32]),
     Bytes(Vec<u8>),
 }
 
 /// A reference to a declared account: a fixed account by name, or an account of the current
 /// batch row (valid inside `step::for_each` only).
-///
-/// A `&str` converts to a fixed account, so most places that take an account take its name.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum AccountRef {
     Fixed(String),
@@ -163,36 +181,31 @@ impl From<&AccountRef> for AccountRef {
     }
 }
 
-/// The registry entry a fixed account holds. Build it with [`account::registry`](super::account::registry).
-#[derive(Clone, Debug)]
-pub(crate) struct RegistrySpec {
-    pub name: String,
-    pub key: Option<Expr>,
-    pub payer: String,
+/// A 1..=8 byte discriminator pin checked on account data at `offset`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscriminatorPin {
+    pub offset: u16,
+    pub bytes: Vec<u8>,
 }
 
-/// The constraints a declared account must meet: the TypeScript SDK's account declaration.
+/// The `BVM2` `AccountConstraint` v2 declaration for a fixed or batch-row account.
 ///
-/// Start from [`account::readonly`](super::account::readonly), [`account::signer`](super::account::signer),
-/// [`account::writable`](super::account::writable) or [`account::program`](super::account::program), and
-/// chain the rest:
-///
-/// ```
-/// use ballista_sdk::template::account;
-/// use ballista_sdk::TOKEN_PROGRAM_ID;
-///
-/// let vault = account::writable().owner(TOKEN_PROGRAM_ID).min_data_length(165);
-/// ```
+/// Supports up to two owner pins (`.owners([TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID])`), 1..=8B
+/// Anchor discriminator pins (`.discriminator(...)` / `.discriminator_at(...)`),
+/// `.dynamic_writable()`, and `.strict_readonly()`.
 #[derive(Clone, Debug, Default)]
 pub struct Account {
     pub(crate) signer: bool,
     pub(crate) writable: bool,
+    pub(crate) dynamic_writable: bool,
+    pub(crate) strict_readonly: bool,
     pub(crate) executable: bool,
     pub(crate) address: Option<[u8; 32]>,
     pub(crate) owner: Option<[u8; 32]>,
+    pub(crate) owners: Option<Vec<[u8; 32]>>,
     pub(crate) min_data_length: u32,
+    pub(crate) discriminator: Option<DiscriminatorPin>,
     pub(crate) unsafe_unpinned: bool,
-    pub(crate) registry: Option<RegistrySpec>,
     /// A builder method used where it does not apply, reported when the template compiles.
     pub(crate) misuse: Option<String>,
 }
@@ -215,6 +228,20 @@ impl Account {
         self
     }
 
+    /// The account may be passed either writable or read-only at runtime; CPIs marked
+    /// `.dynamic_writable(...)` forward its actual runtime writability.
+    pub fn dynamic_writable(mut self) -> Self {
+        self.dynamic_writable = true;
+        self
+    }
+
+    /// The account MUST be read-only at runtime (enforced before step 0, and required for
+    /// zero-copy `account_data_bytes` reads in templates with CPIs).
+    pub fn strict_readonly(mut self) -> Self {
+        self.strict_readonly = true;
+        self
+    }
+
     /// The account must be an executable program.
     pub fn executable(mut self) -> Self {
         self.executable = true;
@@ -233,10 +260,36 @@ impl Account {
         self
     }
 
+    /// The account must be owned by one of these 1 or 2 distinct programs (e.g.
+    /// `[TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]`).
+    pub fn owners<P: Into<Pubkey>>(mut self, owners: impl IntoIterator<Item = P>) -> Self {
+        self.owners = Some(owners.into_iter().map(|p| p.into().to_bytes()).collect());
+        self
+    }
+
     /// The account must hold at least this many bytes of data. The compiler raises it on its own
-    /// to cover every fixed-offset read.
+    /// to cover every fixed-offset read and discriminator pin.
     pub fn min_data_length(mut self, length: u32) -> Self {
         self.min_data_length = length;
+        self
+    }
+
+    /// Pins a 1..=8 byte discriminator at offset 0 of the account's data (e.g.
+    /// `anchor_account_discriminator("PriceUpdateV2")`).
+    pub fn discriminator(mut self, bytes: impl AsRef<[u8]>) -> Self {
+        self.discriminator = Some(DiscriminatorPin {
+            offset: 0,
+            bytes: bytes.as_ref().to_vec(),
+        });
+        self
+    }
+
+    /// Pins a 1..=8 byte discriminator at `offset` in the account's data.
+    pub fn discriminator_at(mut self, offset: u16, bytes: impl AsRef<[u8]>) -> Self {
+        self.discriminator = Some(DiscriminatorPin {
+            offset,
+            bytes: bytes.as_ref().to_vec(),
+        });
         self
     }
 
@@ -245,21 +298,6 @@ impl Account {
     /// address. The template then trusts whatever account the caller passes here.
     pub fn unsafe_unpinned(mut self) -> Self {
         self.unsafe_unpinned = true;
-        self
-    }
-
-    /// For a registry account: the `pubkey` expression that keys its entry, evaluated before the
-    /// first step. Without one, the account holds the registry's one template-wide entry.
-    pub fn key(mut self, key: impl Into<Expr>) -> Self {
-        match &mut self.registry {
-            Some(registry) => registry.key = Some(key.into()),
-            None => {
-                self.misuse = Some(
-                    "key() applies only to a registry account: build it with account::registry"
-                        .into(),
-                )
-            }
-        }
         self
     }
 }
@@ -272,14 +310,21 @@ pub enum AccountField {
     Lamports,
     DataLength,
     IsEmpty,
+    IsWritable,
 }
 
-/// Where a data read starts: a fixed byte offset, which raises the account's minimum data length,
-/// or a `u64` expression read at run time.
+/// Where a data or byte-slice read starts: a fixed byte offset (`u16`), or a `u64` expression
+/// evaluated at run time.
 #[derive(Clone, Debug)]
 pub enum Offset {
     Static(i64),
     Dynamic(Expr),
+}
+
+impl From<u16> for Offset {
+    fn from(offset: u16) -> Self {
+        Offset::Static(offset.into())
+    }
 }
 
 impl From<u32> for Offset {
@@ -315,6 +360,103 @@ impl From<Expr> for Offset {
 impl From<&Expr> for Offset {
     fn from(offset: &Expr) -> Self {
         Offset::Dynamic(offset.clone())
+    }
+}
+
+/// How many bytes a byte-slice read takes: a static byte count or a `u64` expression evaluated at
+/// run time.
+#[derive(Clone, Debug)]
+pub enum Length {
+    Static(i64),
+    Dynamic(Expr),
+}
+
+impl From<u16> for Length {
+    fn from(len: u16) -> Self {
+        Length::Static(len.into())
+    }
+}
+
+impl From<u32> for Length {
+    fn from(len: u32) -> Self {
+        Length::Static(len.into())
+    }
+}
+
+impl From<i32> for Length {
+    fn from(len: i32) -> Self {
+        Length::Static(len.into())
+    }
+}
+
+impl From<u64> for Length {
+    fn from(len: u64) -> Self {
+        Length::Static(i64::try_from(len).unwrap_or(i64::MAX))
+    }
+}
+
+impl From<usize> for Length {
+    fn from(len: usize) -> Self {
+        Length::Static(i64::try_from(len).unwrap_or(i64::MAX))
+    }
+}
+
+impl From<Expr> for Length {
+    fn from(len: Expr) -> Self {
+        Length::Dynamic(len)
+    }
+}
+
+impl From<&Expr> for Length {
+    fn from(len: &Expr) -> Self {
+        Length::Dynamic(len.clone())
+    }
+}
+
+/// Merkle hashing order for `OP_VERIFY_MERKLE`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MerkleMode {
+    /// Sorted pair order: `sha256(min(a, b) || max(a, b))`, 32 bytes per proof level.
+    #[default]
+    Sorted,
+    /// Positional order: 33 bytes per proof level (`side: u8` + 32-byte sibling).
+    Positional,
+}
+
+/// Optional target signed width for `OP_SIGNED_DELTA`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignedDeltaTarget {
+    I64,
+    I128,
+}
+
+/// Target numeric type accepted by `expr::cast` / `Expr::cast`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CastTarget {
+    Valid(CastType),
+    Invalid(&'static str),
+}
+
+impl From<Type> for CastTarget {
+    fn from(ty: Type) -> Self {
+        match ty {
+            Type::U64 => CastTarget::Valid(CastType::U64),
+            Type::I64 => CastTarget::Valid(CastType::I64),
+            Type::U128 => CastTarget::Valid(CastType::U128),
+            other => CastTarget::Invalid(other.name()),
+        }
+    }
+}
+
+impl From<ValueType> for CastTarget {
+    fn from(ty: ValueType) -> Self {
+        match ty {
+            ValueType::U64 => CastTarget::Valid(CastType::U64),
+            ValueType::I64 => CastTarget::Valid(CastType::I64),
+            ValueType::U128 => CastTarget::Valid(CastType::U128),
+            ValueType::I128 => CastTarget::Valid(CastType::I128),
+            other => CastTarget::Invalid(other.name()),
+        }
     }
 }
 
@@ -377,13 +519,14 @@ pub(crate) enum InstructionField {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CastType {
+pub enum CastType {
     U64,
     I64,
     U128,
+    I128,
 }
 
-/// The expression tree, as the TypeScript SDK's `Expression` union.
+/// The expression tree, mirroring the TypeScript SDK's `Expression` union one to one.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
     Input(String),
@@ -396,17 +539,36 @@ pub(crate) enum Node {
         offset: Box<Offset>,
         ty: ReadType,
     },
+    ReadBytes {
+        value: Box<Expr>,
+        offset: Box<Offset>,
+        ty: ReadType,
+    },
+    SliceBytes {
+        value: Box<Expr>,
+        offset: Box<Offset>,
+        length: Box<Length>,
+    },
     ReturnData {
         offset: i64,
         ty: ReadType,
     },
     ClockSlot,
     ClockUnixTimestamp,
+    ClockEpoch,
     LoopIndex,
+    AccountGroupLength(String),
     Pda {
         program: AccountRef,
         seeds: Vec<Expr>,
         bump: Option<Box<Expr>>,
+    },
+    Sha256(Vec<DataPart>),
+    VerifyMerkle {
+        leaf: Box<Expr>,
+        root: Box<Expr>,
+        proof: Box<Expr>,
+        mode: MerkleMode,
     },
     Binary {
         op: BinaryOp,
@@ -419,7 +581,17 @@ pub(crate) enum Node {
         divisor: Box<Expr>,
         round_up: bool,
     },
-    PowerOfTen(Box<Expr>),
+    PowerOfTen {
+        exponent: Box<Expr>,
+        u64_out: bool,
+    },
+    SignedDelta {
+        after: Box<Expr>,
+        before: Box<Expr>,
+        target: Option<SignedDeltaTarget>,
+    },
+    Neg(Box<Expr>),
+    Abs(Box<Expr>),
     Not(Box<Expr>),
     Select {
         condition: Box<Expr>,
@@ -453,95 +625,20 @@ pub(crate) enum Node {
         sysvar: AccountRef,
         index: Box<Expr>,
         offset: Box<Expr>,
-        length: usize,
+        length: Box<Length>,
     },
     AccountDataBytes {
         account: AccountRef,
-        offset: Box<Expr>,
-        length: usize,
+        offset: Box<Offset>,
+        length: Box<Length>,
     },
     BytesLength(Box<Expr>),
-    Registry {
-        account: String,
-        field: String,
-    },
-    GroupLength(String),
-    /// `groupAny` when `count` is false, `groupCount` when it is true.
-    GroupFilter {
-        group: String,
-        count: bool,
-        filter: GroupFilter,
-    },
     /// An expression a constructor refused; compiling it fails with this message.
     Invalid(String),
 }
 
-/// What [`expr::group_any`](super::expr::group_any) and [`expr::group_count`](super::expr::group_count)
-/// test each member of an account group against: the TypeScript SDK's `GroupFilter`. A member
-/// matches when all of these hold:
-///
-/// - its owner is one of the programs, one or two (Token and Token-2022, say);
-/// - its data holds at least the minimum length, by default just enough for every match;
-/// - for each match, its data at the offset holds the value, encoded as invocation data encodes
-///   a value of its type: a `pubkey` as 32 bytes, a `u64` or `i64` as 8 little-endian bytes, a
-///   `u128` as 16, a `bool` as one byte;
-/// - its address is none of the except keys.
-///
-/// ```
-/// use ballista_sdk::template::prelude::*;
-///
-/// // A token account owned by `user`, other than `destination`.
-/// let filter = GroupFilter::new()
-///     .program(TOKEN_PROGRAM_ID)
-///     .equals(32, account_key("user"))
-///     .except_key(account_key("destination"));
-/// ```
-#[derive(Clone, Debug, Default)]
-pub struct GroupFilter {
-    pub(crate) programs: Vec<[u8; 32]>,
-    pub(crate) min_data_length: Option<u32>,
-    pub(crate) matches: Vec<(u16, Expr)>,
-    pub(crate) except_keys: Vec<Expr>,
-}
-
-impl GroupFilter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A program the member's owner may be. Name one or two.
-    pub fn program(mut self, program: impl Into<Pubkey>) -> Self {
-        self.programs.push(program.into().to_bytes());
-        self
-    }
-
-    /// The fewest data bytes a member may hold. Without it, the filter needs just enough bytes
-    /// for every match.
-    pub fn min_data_length(mut self, length: u32) -> Self {
-        self.min_data_length = Some(length);
-        self
-    }
-
-    /// The member's data at `offset` must hold `value`, a `bool`, `u64`, `i64`, `u128` or
-    /// `pubkey`. One to four per filter.
-    pub fn equals(mut self, offset: u16, value: impl Into<Expr>) -> Self {
-        self.matches.push((offset, value.into()));
-        self
-    }
-
-    /// A member at this address, a `pubkey`, never matches. Up to four per filter.
-    pub fn except_key(mut self, key: impl Into<Expr>) -> Self {
-        self.except_keys.push(key.into());
-        self
-    }
-}
-
 /// A value computed at run time: an input, a constant, an account's field or data, a variable, or
-/// arithmetic and logic over other expressions. Build one with the functions in
-/// [`expr`](super::expr), and combine them with `+ - * / %`, `& | ^ << >>`, `!` and the comparison
-/// methods (`.gt()`, `.lte()`, `.eq()` and the rest).
-///
-/// A bare integer converts to a `u64` constant wherever an expression is expected.
+/// arithmetic and logic over other expressions.
 #[derive(Clone, Debug)]
 pub struct Expr(pub(crate) Node);
 
@@ -551,7 +648,7 @@ impl Expr {
     }
 }
 
-/// One piece of invocation data, an emitted log, or return data.
+/// One piece of invocation data, SHA-256 input, an emitted log, or return data.
 #[derive(Clone, Debug)]
 pub struct DataPart(pub(crate) DataNode);
 
@@ -561,15 +658,17 @@ pub(crate) enum DataNode {
     Encoded(Encoding, Expr),
 }
 
-/// How an expression's value is written into invocation data.
+/// How an expression's value is written into invocation data, `sha256`, `emit`, or `set_return_data`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
     U8,
     U16,
     U32,
+    I32,
     U64,
     I64,
     U128,
+    I128,
     Pubkey,
     Bool,
     Bytes,
@@ -581,9 +680,11 @@ impl Encoding {
             Encoding::U8 => "u8",
             Encoding::U16 => "u16",
             Encoding::U32 => "u32",
+            Encoding::I32 => "i32",
             Encoding::U64 => "u64",
             Encoding::I64 => "i64",
             Encoding::U128 => "u128",
+            Encoding::I128 => "i128",
             Encoding::Pubkey => "pubkey",
             Encoding::Bool => "bool",
             Encoding::Bytes => "bytes",
@@ -597,6 +698,7 @@ pub(crate) struct InvokeAccount {
     pub account: AccountRef,
     pub signer: bool,
     pub writable: bool,
+    pub dynamic_writable: bool,
 }
 
 /// A cross-program invocation. Build one with [`step::invoke`](super::step::invoke) or a helper
@@ -615,30 +717,52 @@ pub struct Invoke {
 impl Invoke {
     /// Passes `account` read-only and unsigned.
     pub fn readonly(self, account: impl Into<AccountRef>) -> Self {
-        self.account(account, false, false)
+        self.account_full(account, false, false, false)
     }
 
     /// Passes `account` writable, unsigned.
     pub fn writable(self, account: impl Into<AccountRef>) -> Self {
-        self.account(account, false, true)
+        self.account_full(account, false, true, false)
+    }
+
+    /// Passes `account` with its runtime writability (requires `Account::dynamic_writable()`).
+    pub fn dynamic_writable(self, account: impl Into<AccountRef>) -> Self {
+        self.account_full(account, false, false, true)
     }
 
     /// Passes `account` as a read-only signer.
     pub fn signer(self, account: impl Into<AccountRef>) -> Self {
-        self.account(account, true, false)
+        self.account_full(account, true, false, false)
     }
 
     /// Passes `account` as a writable signer.
     pub fn writable_signer(self, account: impl Into<AccountRef>) -> Self {
-        self.account(account, true, true)
+        self.account_full(account, true, true, false)
     }
 
-    /// Passes `account` with the given privileges. Each must also be declared on the account.
-    pub fn account(mut self, account: impl Into<AccountRef>, signer: bool, writable: bool) -> Self {
+    /// Passes `account` as a signer with runtime writability (requires `Account::dynamic_writable()`).
+    pub fn dynamic_writable_signer(self, account: impl Into<AccountRef>) -> Self {
+        self.account_full(account, true, false, true)
+    }
+
+    /// Passes `account` with the given static privileges. Each must also be declared on the account.
+    pub fn account(self, account: impl Into<AccountRef>, signer: bool, writable: bool) -> Self {
+        self.account_full(account, signer, writable, false)
+    }
+
+    /// Passes `account` with explicit signer, writable, and dynamic_writable flags.
+    pub fn account_full(
+        mut self,
+        account: impl Into<AccountRef>,
+        signer: bool,
+        writable: bool,
+        dynamic_writable: bool,
+    ) -> Self {
         self.accounts.push(InvokeAccount {
             account: account.into(),
             signer,
             writable,
+            dynamic_writable,
         });
         self
     }
@@ -686,6 +810,92 @@ impl Invoke {
     }
 }
 
+/// A structured `OP_GUARD_SIGNER_GROUP` anti-drain check on a forwarded account group.
+/// Converts into a [`Step`].
+#[derive(Clone, Debug)]
+pub struct GuardSignerGroup {
+    pub(crate) group: String,
+    pub(crate) signer: AccountRef,
+    pub(crate) allowed: Vec<AccountRef>,
+    pub(crate) require_sorted_unique: bool,
+    pub(crate) allow_signer_writable: bool,
+    pub(crate) label: Option<String>,
+}
+
+impl GuardSignerGroup {
+    /// Allows `account` (a fixed or batch-row account) to appear writable in the guarded group
+    /// even when owned by or authorized by `signer`.
+    pub fn allow(mut self, account: impl Into<AccountRef>) -> Self {
+        self.allowed.push(account.into());
+        self
+    }
+
+    /// Allows multiple accounts to appear writable in the guarded group.
+    pub fn allowed<A: Into<AccountRef>>(mut self, accounts: impl IntoIterator<Item = A>) -> Self {
+        self.allowed.extend(accounts.into_iter().map(Into::into));
+        self
+    }
+
+    /// Requires the group's account keys to be strictly ascending (duplicate-free).
+    pub fn require_sorted_unique(mut self) -> Self {
+        self.require_sorted_unique = true;
+        self
+    }
+
+    /// Allows the signer account itself to appear writable in the group (disabled by default).
+    pub fn allow_signer_writable(mut self) -> Self {
+        self.allow_signer_writable = true;
+        self
+    }
+
+    /// Names the step in the source map.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = non_empty(label.into());
+        self
+    }
+}
+
+/// Fluent builder for structured `if` / `else` blocks (`OP_IF` / `OP_ELSE` / `OP_ENDIF`).
+/// Converts into a [`Step`].
+#[derive(Clone, Debug)]
+pub struct IfBranch {
+    pub(crate) condition: Expr,
+    pub(crate) then_steps: Vec<Step>,
+    pub(crate) else_steps: Option<Vec<Step>>,
+    pub(crate) label: Option<String>,
+}
+
+impl IfBranch {
+    pub fn then_step(mut self, step: impl Into<Step>) -> Self {
+        self.then_steps.push(step.into());
+        self
+    }
+
+    pub fn then_steps<S: Into<Step>>(mut self, steps: impl IntoIterator<Item = S>) -> Self {
+        self.then_steps.extend(steps.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn else_step(mut self, step: impl Into<Step>) -> Self {
+        self.else_steps
+            .get_or_insert_with(Vec::new)
+            .push(step.into());
+        self
+    }
+
+    pub fn else_steps<S: Into<Step>>(mut self, steps: impl IntoIterator<Item = S>) -> Self {
+        self.else_steps
+            .get_or_insert_with(Vec::new)
+            .extend(steps.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = non_empty(label.into());
+        self
+    }
+}
+
 /// A loop: [`step::for_each`](super::step::for_each) over the batch rows, or
 /// [`step::repeat`](super::step::repeat) a counted number of times. It converts into a [`Step`].
 #[derive(Clone, Debug)]
@@ -724,7 +934,7 @@ impl Loop {
     }
 }
 
-/// One step of a template, as the TypeScript SDK's `Step` union.
+/// One step of a template, mirroring the TypeScript SDK's `Step` union.
 #[derive(Clone, Debug)]
 pub struct Step(pub(crate) StepNode);
 
@@ -744,6 +954,26 @@ pub(crate) enum StepNode {
         value: Expr,
         label: Option<String>,
     },
+    If {
+        condition: Expr,
+        then_steps: Vec<Step>,
+        else_steps: Option<Vec<Step>>,
+        label: Option<String>,
+    },
+    BreakIf {
+        condition: Expr,
+        label: Option<String>,
+    },
+    RevalidateAccount {
+        account: AccountRef,
+        label: Option<String>,
+    },
+    CaptureReturnData {
+        name: String,
+        expected_program: Option<AccountRef>,
+        label: Option<String>,
+    },
+    GuardSignerGroup(GuardSignerGroup),
     Invoke(Invoke),
     Emit {
         parts: Vec<DataPart>,
@@ -753,13 +983,12 @@ pub(crate) enum StepNode {
         parts: Vec<DataPart>,
         label: Option<String>,
     },
-    SetRegistry {
-        account: String,
-        field: String,
-        value: Expr,
+    Loop(Loop),
+    Inline {
+        module: TemplateModule,
+        options: InlineModuleOptions,
         label: Option<String>,
     },
-    Loop(Loop),
     /// A step a helper refused; compiling it fails with this message.
     Invalid(String),
 }
@@ -773,9 +1002,14 @@ impl Step {
             StepNode::Require { label: slot, .. }
             | StepNode::Let { label: slot, .. }
             | StepNode::Assign { label: slot, .. }
+            | StepNode::If { label: slot, .. }
+            | StepNode::BreakIf { label: slot, .. }
+            | StepNode::RevalidateAccount { label: slot, .. }
+            | StepNode::CaptureReturnData { label: slot, .. }
             | StepNode::Emit { label: slot, .. }
             | StepNode::SetReturnData { label: slot, .. }
-            | StepNode::SetRegistry { label: slot, .. } => *slot = label,
+            | StepNode::Inline { label: slot, .. } => *slot = label,
+            StepNode::GuardSignerGroup(guard) => guard.label = label,
             StepNode::Invoke(invoke) => invoke.label = label,
             StepNode::Loop(body) => body.label = label,
             StepNode::Invalid(_) => {}
@@ -788,9 +1022,14 @@ impl Step {
             StepNode::Require { label, .. }
             | StepNode::Let { label, .. }
             | StepNode::Assign { label, .. }
+            | StepNode::If { label, .. }
+            | StepNode::BreakIf { label, .. }
+            | StepNode::RevalidateAccount { label, .. }
+            | StepNode::CaptureReturnData { label, .. }
             | StepNode::Emit { label, .. }
             | StepNode::SetReturnData { label, .. }
-            | StepNode::SetRegistry { label, .. } => label.as_deref(),
+            | StepNode::Inline { label, .. } => label.as_deref(),
+            StepNode::GuardSignerGroup(guard) => guard.label.as_deref(),
             StepNode::Invoke(invoke) => invoke.label.as_deref(),
             StepNode::Loop(body) => body.label.as_deref(),
             StepNode::Invalid(_) => None,
@@ -810,12 +1049,30 @@ impl From<Loop> for Step {
     }
 }
 
+impl From<GuardSignerGroup> for Step {
+    fn from(guard: GuardSignerGroup) -> Self {
+        Step(StepNode::GuardSignerGroup(guard))
+    }
+}
+
+impl From<IfBranch> for Step {
+    fn from(branch: IfBranch) -> Self {
+        let else_steps = branch.else_steps.filter(|steps| !steps.is_empty());
+        Step(StepNode::If {
+            condition: branch.condition,
+            then_steps: branch.then_steps,
+            else_steps,
+            label: branch.label,
+        })
+    }
+}
+
 pub(crate) fn non_empty(label: String) -> Option<String> {
     (!label.is_empty()).then_some(label)
 }
 
-/// The batch a template runs `step::for_each` over: up to `max_iterations` rows of accounts, and
-/// optionally of inputs, supplied by the caller at run time.
+/// The batch a template runs `step::for_each` over: up to `max_iterations` (1..=64) rows of
+/// accounts, and optionally of row inputs, supplied by the caller at run time.
 #[derive(Clone, Debug)]
 pub struct Batch {
     pub(crate) max_iterations: i64,
@@ -825,7 +1082,7 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// A batch of at most `max_iterations` rows, from 1 to 60.
+    /// A batch of at most `max_iterations` rows, from 1 to 64.
     pub fn new(max_iterations: u8) -> Self {
         Batch {
             max_iterations: max_iterations.into(),
@@ -855,34 +1112,12 @@ impl Batch {
     }
 }
 
-/// A template definition, the TypeScript SDK's `defineTemplate` input: inputs, registries,
-/// accounts, an optional batch, account groups, and steps. [`Template::compile`] lowers it to the
-/// bytes a template account holds.
-///
-/// ```
-/// use ballista_sdk::template::prelude::*;
-/// use ballista_sdk::SYSTEM_PROGRAM_ID;
-///
-/// let sweep = Template::new()
-///     .input("reserve", Type::U64)
-///     .account("systemProgram", account::program(SYSTEM_PROGRAM_ID))
-///     .account("vault", account::signer().writable())
-///     .account("destination", account::writable())
-///     .step(step::let_("balance", lamports("vault")))
-///     .step(step::require(var("balance").gt(input("reserve"))).label("aboveReserve"))
-///     .step(system_transfer(
-///         "systemProgram",
-///         "vault",
-///         "destination",
-///         var("balance") - input("reserve"),
-///     ));
-/// let compiled = sweep.compile().unwrap();
-/// assert_eq!(compiled.input_order, ["reserve"]);
-/// ```
+/// A `BVM2` template definition, mirroring the TypeScript SDK's `defineTemplate` input: inputs,
+/// accounts, an optional batch, account groups, and steps (including compile-time inlined
+/// [`TemplateModule`]s). [`Template::compile`] lowers it to `BVM2` bytecode.
 #[derive(Clone, Debug, Default)]
 pub struct Template {
     pub(crate) inputs: Vec<(String, Type)>,
-    pub(crate) registries: Vec<(String, Vec<(String, Type)>)>,
     pub(crate) accounts: Vec<(String, Account)>,
     pub(crate) batch: Option<Batch>,
     pub(crate) emit_event: bool,
@@ -907,26 +1142,6 @@ impl Template {
         self
     }
 
-    /// Declares a registry: state that outlives a run, one entry per key. Its fields are packed in
-    /// the order given. The registry's index, part of its entries' addresses, is its position
-    /// among the registries declared.
-    pub fn registry<N: Into<String>>(
-        mut self,
-        name: impl Into<String>,
-        fields: impl IntoIterator<Item = (N, Type)>,
-    ) -> Self {
-        let name = name.into();
-        if self.registries.iter().any(|(other, _)| *other == name) {
-            self.duplicates.push(format!("registry {name}"));
-        }
-        let fields = fields
-            .into_iter()
-            .map(|(field, ty)| (field.into(), ty))
-            .collect();
-        self.registries.push((name, fields));
-        self
-    }
-
     /// Declares a fixed account. Accounts are passed in declaration order.
     pub fn account(mut self, name: impl Into<String>, account: Account) -> Self {
         let name = name.into();
@@ -943,14 +1158,13 @@ impl Template {
         self
     }
 
-    /// Declares a caller-sized group of accounts, supplied at run time after the batch rows. An
-    /// invocation names it with `.account_group(name)` to forward its members.
+    /// Declares a caller-sized group of accounts, supplied at run time after the batch rows.
     pub fn account_group(mut self, name: impl Into<String>) -> Self {
         self.account_groups.push(name.into());
         self
     }
 
-    /// Emits a `BEV1` data log after every successful run.
+    /// Emits a 48-byte `BEV2` data log after every successful run.
     pub fn emit_event(mut self) -> Self {
         self.emit_event = true;
         self
@@ -962,9 +1176,15 @@ impl Template {
         self
     }
 
-    /// Appends steps, in order: the output of a helper such as `rate_limit`, or a `Vec<Step>`.
+    /// Appends steps, in order.
     pub fn steps<S: Into<Step>>(mut self, steps: impl IntoIterator<Item = S>) -> Self {
         self.steps.extend(steps.into_iter().map(Into::into));
+        self
+    }
+
+    /// Inlines a reusable [`TemplateModule`] at compile time (0 extra SVM CPI frames).
+    pub fn inline_module(mut self, module: TemplateModule, options: InlineModuleOptions) -> Self {
+        self.steps.push(super::builders::step::inline(module, options));
         self
     }
 }

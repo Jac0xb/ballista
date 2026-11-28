@@ -1,22 +1,26 @@
-//! Property tests: parsing and verifying arbitrary or mutated bytes must never panic.
-//!
-//! The on-chain program relies on `ProgramView::parse` and `verify` to reject every malformed
-//! payload with an error. A panic here would abort finalization with no error code.
+//! Property tests: parsing, verifying, disassembling, and instruction/trailer decoding of
+//! arbitrary or mutated bytes must NEVER panic.
 
+use ballista_common::instruction::{BallistaInstruction, PostConditionTrailer};
 use ballista_common::template::{
-    ProgramBuilder, ProgramView, Segment, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE,
-    DATA_REG_U64, VALUE_U64,
+    disassemble, ProgramBuilder, ProgramView, Segment, TemplateAccount, ACCOUNT_EXECUTABLE,
+    ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY, ACCOUNT_WRITABLE, BALLISTA_PROGRAM_ADDRESS,
+    DATA_REG_BYTES, DATA_REG_U64, INPUT_U64, SYSTEM_PROGRAM_ADDRESS,
 };
 use proptest::prelude::*;
 
-/// A representative valid program: guarded system transfer inside a batch with a PDA check.
 fn representative_program() -> Vec<u8> {
     let mut builder = ProgramBuilder::new();
-    let system = builder.account(ACCOUNT_EXECUTABLE, Some([1; 32]), None, 0);
+    let system = builder.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(SYSTEM_PROGRAM_ADDRESS),
+        None,
+        0,
+    );
     let source = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
     let recipient = builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
     builder.batch(4, 0);
-    let amount_input = builder.input(VALUE_U64, 0);
+    let amount_input = builder.input(INPUT_U64, 0);
     let amount = builder.load_input(amount_input);
     let literal = builder.blob(&[2, 0, 0, 0]);
     let cpi = builder.cpi(
@@ -30,39 +34,44 @@ fn representative_program() -> Vec<u8> {
             Segment::Register(DATA_REG_U64, amount),
         ],
     );
-    builder.for_each(0, |body| {
+    builder.mark_carry_limits();
+    builder.for_each(|body| {
         let key = body.account_key(recipient);
         let seed = body.const_bytes(b"seed");
-        let derived = body.derive_pda(system, &[Segment::Register(9, seed)]);
-        let differs = body.binary(24, derived, key);
+        let derived = body.derive_pda(system, &[Segment::Register(DATA_REG_BYTES, seed)]);
+        let differs = body.eq_fixed(false, true, derived, key);
         body.invoke(cpi, Some(differs));
     });
     let bytes = builder.build().expect("representative program builds");
     ProgramView::parse(&bytes)
-        .and_then(|program| program.verify())
+        .and_then(|program| program.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None))
         .expect("representative program verifies");
     bytes
 }
 
 fn parse_and_verify(bytes: &[u8]) {
-    // The run path's reader must not panic either, and must see exactly the sections `parse` sees
-    // wherever `parse` succeeds.
     let finalized = ProgramView::parse_finalized(bytes);
     if let Ok(program) = ProgramView::parse(bytes) {
         let finalized = finalized.expect("parse_finalized accepts what parse accepts");
         assert!(
             same_sections(&program, &finalized),
-            "parse_finalized splits the payload as parse does"
+            "parse_finalized splits the payload identically to parse"
         );
-        let _ = program.verify();
+        let manifest = program.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None).ok();
+        let _ = disassemble(&program, manifest.as_ref());
     }
+    let _ = BallistaInstruction::parse(bytes);
+    let _ = PostConditionTrailer::parse(bytes);
+    let _ = TemplateAccount::parse(bytes);
+    let _ = TemplateAccount::finalized_unchecked(bytes);
 }
 
 fn same_sections(left: &ProgramView<'_>, right: &ProgramView<'_>) -> bool {
     core::ptr::eq(left.header, right.header)
         && core::ptr::eq(left.accounts, right.accounts)
         && core::ptr::eq(left.inputs, right.inputs)
-        && core::ptr::eq(left.instructions, right.instructions)
+        && core::ptr::eq(left.consts_u64, right.consts_u64)
+        && core::ptr::eq(left.code, right.code)
         && core::ptr::eq(left.cpis, right.cpis)
         && core::ptr::eq(left.cpi_accounts, right.cpi_accounts)
         && core::ptr::eq(left.data_segments, right.data_segments)
@@ -79,13 +88,12 @@ proptest! {
     }
 
     #[test]
-    fn a_valid_header_with_arbitrary_body_never_panics(
+    fn a_valid_bvm2_header_with_arbitrary_body_never_panics(
         body in proptest::collection::vec(any::<u8>(), 0..1_024),
-        counts in proptest::collection::vec(any::<u8>(), 20),
+        header_rest in proptest::collection::vec(any::<u8>(), 43),
     ) {
-        // Keep magic and version valid so parsing reaches the section arithmetic.
-        let mut bytes = b"BVM1\x01".to_vec();
-        bytes.extend_from_slice(&counts[..19]);
+        let mut bytes = b"BVM2\x02".to_vec();
+        bytes.extend_from_slice(&header_rest[..43]);
         bytes.extend_from_slice(&body);
         parse_and_verify(&bytes);
     }
@@ -100,7 +108,10 @@ proptest! {
     }
 
     #[test]
-    fn truncations_and_extensions_never_panic(cut in 0usize..512, extra in proptest::collection::vec(any::<u8>(), 0..64)) {
+    fn truncations_and_extensions_never_panic(
+        cut in 0usize..512,
+        extra in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
         let mut bytes = representative_program();
         bytes.truncate(cut.min(bytes.len()));
         bytes.extend_from_slice(&extra);
@@ -108,15 +119,14 @@ proptest! {
     }
 
     #[test]
-    fn instruction_field_mutations_never_panic(
-        instruction in 0usize..8,
-        field in 0usize..16,
+    fn code_word_mutations_never_panic(
+        word_index in 0usize..16,
+        byte_in_word in 0usize..4,
         value in any::<u8>(),
     ) {
         let mut bytes = representative_program();
-        // Header, two fixed accounts, one row account, one input.
-        let instruction_start = 24 + 3 * 8 + 4;
-        let offset = instruction_start + instruction * 16 + field;
+        let off_code = u16::from_le_bytes([bytes[36], bytes[37]]) as usize;
+        let offset = off_code + word_index * 4 + byte_in_word;
         if offset < bytes.len() {
             bytes[offset] = value;
         }

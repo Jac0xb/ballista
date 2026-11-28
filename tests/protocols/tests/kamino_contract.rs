@@ -11,7 +11,7 @@ use {
     },
     ballista_sdk::{
         ballista_common::template::{
-            ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, DATA_REG_BYTES, VALUE_BYTES,
+            ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, DATA_REG_BYTES, INPUT_BYTES,
         },
         run_instruction, ProgramBuilder, RunInputs, Segment,
     },
@@ -35,7 +35,7 @@ fn forward_template(target: Address) -> Vec<u8> {
     let program = builder.account(ACCOUNT_EXECUTABLE, Some(target.to_bytes()), None, 0);
     let signer = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
     builder.account_groups(1);
-    let data_input = builder.input(VALUE_BYTES, 512);
+    let data_input = builder.input(INPUT_BYTES, 512);
     let data = builder.load_input(data_input);
     let cpi = builder.cpi_with_group(
         program,

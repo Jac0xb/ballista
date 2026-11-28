@@ -2,197 +2,197 @@
   {
     "case": "Empty run",
     "counterRead": 115,
-    "instrumentationOverhead": 1256,
+    "instrumentationOverhead": 1265,
     "invokes": 0,
     "rows": [
       {
         "phase": "Entrypoint and account deserialization",
-        "units": 8
+        "units": 7
       },
       {
         "phase": "Instruction parse and dispatch",
-        "units": 17
+        "units": 24
       },
       {
         "phase": "Template account load and header parse",
-        "units": 143
+        "units": 244
       },
       {
         "phase": "Runtime account validation",
-        "units": 88
+        "units": 64
       },
       {
         "phase": "Run input parse",
-        "units": 77
+        "units": 59
       },
       {
         "phase": "Register file allocation",
-        "units": 33
+        "units": 54
       },
       {
         "phase": "Invocation scratch allocation",
-        "units": 61
+        "units": 43
       },
       {
         "phase": "Interpreter, including invokes",
-        "units": 137
+        "units": 121
       },
       {
         "phase": "Return and unattributed remainder",
-        "units": 31
+        "units": 37
       }
     ],
-    "total": 595
+    "total": 653
   },
   {
     "case": "Payroll, 1 row",
     "counterRead": 115,
-    "instrumentationOverhead": 1734,
+    "instrumentationOverhead": 1722,
     "invokes": 1,
     "rows": [
       {
         "phase": "Entrypoint and account deserialization",
-        "units": 61
+        "units": 62
       },
       {
         "phase": "Instruction parse and dispatch",
-        "units": 17
+        "units": 24
       },
       {
         "phase": "Template account load and header parse",
-        "units": 143
+        "units": 244
       },
       {
         "phase": "Runtime account validation",
-        "units": 231
+        "units": 343
       },
       {
         "phase": "Run input parse",
-        "units": 135
+        "units": 179
       },
       {
         "phase": "Register file allocation",
-        "units": 32
+        "units": 54
       },
       {
         "phase": "Invocation scratch allocation",
-        "units": 71
+        "units": 120
       },
       {
         "phase": "Interpreter, other instructions",
-        "units": 543
+        "units": 403
       },
       {
         "phase": "Invoke build: accounts and data",
-        "units": 333
+        "units": 434
       },
       {
         "phase": "Invoke itself: runtime and callee",
-        "units": 1178
+        "units": 1179
       },
       {
         "phase": "Return and unattributed remainder",
-        "units": 13
+        "units": 40
       }
     ],
-    "total": 2757
+    "total": 3082
   },
   {
     "case": "Payroll, 30 rows",
     "counterRead": 115,
-    "instrumentationOverhead": 15538,
+    "instrumentationOverhead": 15091,
     "invokes": 30,
     "rows": [
       {
         "phase": "Entrypoint and account deserialization",
-        "units": 488
+        "units": 489
       },
       {
         "phase": "Instruction parse and dispatch",
-        "units": 17
+        "units": 24
       },
       {
         "phase": "Template account load and header parse",
-        "units": 143
+        "units": 244
       },
       {
         "phase": "Runtime account validation",
-        "units": 1478
+        "units": 1822
       },
       {
         "phase": "Run input parse",
-        "units": 135
+        "units": 179
       },
       {
         "phase": "Register file allocation",
-        "units": 32
+        "units": 54
       },
       {
         "phase": "Invocation scratch allocation",
-        "units": 71
+        "units": 120
       },
       {
         "phase": "Interpreter, other instructions",
-        "units": 5096
+        "units": 3535
       },
       {
         "phase": "Invoke build: accounts and data",
-        "units": 4364
+        "units": 4262
       },
       {
         "phase": "Invoke itself: runtime and callee",
-        "units": 35340
+        "units": 35370
       },
       {
         "phase": "Return and unattributed remainder",
-        "units": 0
+        "units": 11
       }
     ],
-    "total": 46713
+    "total": 46110
   },
   {
     "case": "Sum 30 rows, no invoke",
     "counterRead": 115,
-    "instrumentationOverhead": 1254,
+    "instrumentationOverhead": 1263,
     "invokes": 0,
     "rows": [
       {
         "phase": "Entrypoint and account deserialization",
-        "units": 460
+        "units": 461
       },
       {
         "phase": "Instruction parse and dispatch",
-        "units": 17
+        "units": 24
       },
       {
         "phase": "Template account load and header parse",
-        "units": 143
+        "units": 244
       },
       {
         "phase": "Runtime account validation",
-        "units": 1325
+        "units": 1688
       },
       {
         "phase": "Run input parse",
-        "units": 80
+        "units": 59
       },
       {
         "phase": "Register file allocation",
-        "units": 49
+        "units": 54
       },
       {
         "phase": "Invocation scratch allocation",
-        "units": 61
+        "units": 43
       },
       {
         "phase": "Interpreter, including invokes",
-        "units": 8849
+        "units": 6129
       },
       {
         "phase": "Return and unattributed remainder",
-        "units": 33
+        "units": 39
       }
     ],
-    "total": 11017
+    "total": 8741
   }
 ]

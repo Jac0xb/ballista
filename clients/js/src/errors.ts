@@ -1,26 +1,29 @@
 import type { CompiledTemplate, SourceMapEntry } from './compiler.js';
 import { BALLISTA_PROGRAM_ADDRESS } from './instructions.js';
 
-/** First runtime error code; kinds follow `RUNTIME_ERROR_NAMES` in order. */
+/** First runtime error code; kinds follow `RUNTIME_ERROR_NAMES` in order (`6000..=6033`). */
 export const RUNTIME_ERROR_BASE = 6000;
-/** First verifier error code; kinds follow `VERIFIER_ERROR_NAMES` in order. */
+/** First verifier error code; kinds follow `VERIFIER_ERROR_NAMES` in order (`6100..=6137`). */
 export const VERIFIER_ERROR_BASE = 6100;
 
-/** Runtime failures raised by the program, in code order. Shared with Rust via `fixtures/`. */
+/** Runtime failures raised by the program, in code order (`6000..=6033`). Shared with Rust via `fixtures/`. */
 export const RUNTIME_ERROR_NAMES = [
   'InvalidInstructionData',
   'InvalidTemplateAccount',
   'InvalidTemplateProgram',
   'TemplateNotUploading',
   'TemplateNotFinalized',
+  'TemplateImmutable',
   'InvalidCreator',
   'InvalidChunkOffset',
   'HashMismatch',
+  'CapabilityMismatch',
   'InvalidRunInputs',
   'InvalidRuntimeAccount',
   'InvalidAccountRange',
   'InvalidRegister',
   'TypeMismatch',
+  'InvalidBoolData',
   'ArithmeticOverflow',
   'DivisionByZero',
   'RequirementFailed',
@@ -32,12 +35,16 @@ export const RUNTIME_ERROR_NAMES = [
   'CpiAccountLimitExceeded',
   'LoopCountExceeded',
   'InstructionOutOfRange',
+  'BytesOutOfRange',
   'WritableAccountBytesRead',
-  'InvalidRegistryEntry',
-  'RegistryReentry',
+  'StrictReadonlyViolation',
+  'SignerGroupViolation',
+  'InvalidPostCondition',
+  'PostConditionFailed',
+  'AccountNotWritable',
 ] as const;
 
-/** Verifier failures raised at create and finalize, in code order. */
+/** Verifier failures raised at create, finalize, and runInline, in code order (`6100..=6137`). */
 export const VERIFIER_ERROR_NAMES = [
   'Truncated',
   'PayloadTooLarge',
@@ -55,12 +62,16 @@ export const VERIFIER_ERROR_NAMES = [
   'InvalidInput',
   'InvalidInstruction',
   'InvalidCpi',
+  'InvalidCpiAccount',
   'InvalidDataSegment',
+  'InvalidConst',
+  'InvalidPubkey',
   'InvalidRegister',
   'RegisterNotInitialized',
   'TypeMismatch',
   'InvalidBlobRange',
   'ExcessiveCpiExpansion',
+  'ExcessiveComputeUnits',
   'InvalidFlags',
   'InvalidCarry',
   'ReadOutOfBounds',
@@ -69,9 +80,9 @@ export const VERIFIER_ERROR_NAMES = [
   'InvalidMinIterations',
   'TooManyAccountGroups',
   'InvalidLoop',
+  'InvalidBranch',
   'InvalidOutput',
   'InvalidIntrospection',
-  'InvalidRegistry',
   'InvalidAccountGroup',
 ] as const;
 
@@ -84,18 +95,20 @@ export interface DecodedBallistaError {
   /** The low 16 bits: the error kind. */
   kind: number;
   name: RuntimeErrorName | VerifierErrorName;
-  /** The high 16 bits: program counter, account index, input index, count, or verifier context. */
+  /** The high 16 bits: word PC, account index, input index, CPI account count, post-condition index, or verifier context. */
   context: number;
   source: 'runtime' | 'verifier';
 }
 
+export interface FailedInvocation {
+  program: string;
+  height: number;
+  invocation: number;
+}
+
 /**
- * Splits a Ballista custom error code into kind and context. The code can be a `bigint`, as Kit's
- * RPC returns a simulation's `Custom` code. Returns `undefined` for codes outside Ballista's
- * ranges, which belong to another program and pass through Ballista unchanged.
- *
- * A code inside the ranges can still be another program's: Anchor programs number their errors
- * from 6000 too. `decodeBallistaFailure` checks the logs for which program failed.
+ * Splits a Ballista custom error code into kind and context. Accepts a `bigint`, as Kit's RPC
+ * returns a simulation's `Custom` code. Returns `undefined` for codes outside Ballista's ranges.
  */
 export function decodeBallistaError(code: number | bigint): DecodedBallistaError | undefined {
   const value = typeof code === 'bigint' ? (code >= 0n && code <= 0xffff_ffffn ? Number(code) : -1) : code;
@@ -111,32 +124,47 @@ export function decodeBallistaError(code: number | bigint): DecodedBallistaError
   return undefined;
 }
 
+const INVOKE_LINE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) invoke \[(\d+)\]$/;
+const SUCCESS_LINE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) success$/;
+const FAILED_LINE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) failed: /;
+
 /**
- * The program whose failure ended a transaction, named by its first `Program <address> failed:`
- * log line. The program that failed logs that line first, and every caller up the stack repeats
- * the error after it, so the first names the program the transaction's error code belongs to.
- *
- * Returns `undefined` when no line names one: the runtime refused the transaction before a program
- * ran, the program logs nothing (as a precompile does), or the logs were cut off at Solana's log
- * limit, which leaves a `Log truncated` line.
+ * The invocation whose failure ended a transaction, tracking stack `height` and `invocation` number
+ * so nested Ballista calls can be distinguished from top-level calls (`F9`).
  */
-export function failedProgram(logs: readonly string[]): string | undefined {
+export function failedInvocation(logs: readonly string[]): FailedInvocation | undefined {
+  const stack: { program: string; height: number; invocation: number }[] = [];
+  let invocations = 0;
   for (const line of logs) {
-    const match = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) failed: /.exec(line);
-    if (match) return match[1];
+    const invoke = INVOKE_LINE.exec(line);
+    if (invoke) {
+      stack.push({ program: invoke[1]!, height: Number(invoke[2]), invocation: invocations });
+      invocations += 1;
+      continue;
+    }
+    const success = SUCCESS_LINE.exec(line);
+    if (success) {
+      if (stack.at(-1)?.program === success[1]) stack.pop();
+      continue;
+    }
+    const failed = FAILED_LINE.exec(line);
+    if (failed) {
+      const top = stack.at(-1);
+      if (top && top.program === failed[1]) {
+        return { program: top.program, height: top.height, invocation: top.invocation };
+      }
+      return { program: failed[1]!, height: Math.max(1, stack.length), invocation: Math.max(0, invocations - 1) };
+    }
   }
   return undefined;
 }
 
-/**
- * Decodes `code` as Ballista's only when the logs show that Ballista is the program that failed.
- * Anchor programs number their errors from 6000 too, so a Jupiter route's 6001 would otherwise
- * read as Ballista's `InvalidTemplateAccount`.
- *
- * Returns `undefined` when another program failed, and when the logs name no failed program;
- * `failedProgram` tells the two apart. `programAddress` is Ballista's unless you pass another
- * deployment's.
- */
+/** The program whose failure ended a transaction, named by its first `Program <address> failed:` log line. */
+export function failedProgram(logs: readonly string[]): string | undefined {
+  return failedInvocation(logs)?.program;
+}
+
+/** Decodes `code` as Ballista's only when the logs show that Ballista is the program that failed. */
 export function decodeBallistaFailure(
   code: number | bigint,
   logs: readonly string[],
@@ -147,48 +175,98 @@ export function decodeBallistaFailure(
 
 export interface RunErrorExplanation {
   error: DecodedBallistaError;
-  /** The authoring step that emitted the failing instruction, when the context is a program counter. */
+  /** The authoring step that emitted the failing instruction, when the context is a word PC. */
   step?: SourceMapEntry;
   /** The runtime account that failed validation, when the context is an account index. */
   account?: { index: number; name: string; row?: number };
   /** The input that failed to decode, when the context is an input index. */
   input?: string;
+  /** Batch row index when a row input failed to decode. */
+  row?: number;
+  /** Post-condition index (`0..15`), when a caller-attached post-condition failed or was invalid. */
+  postCondition?: number;
+  /** Set when the failure originated in a deeper nested Ballista invocation (`height > expectedHeight`). */
+  nestedHeight?: number;
   message: string;
 }
 
-/** Where `explainRunError` checks which program failed. */
+/** Options controlling log attribution in `explainRunError`. */
 export interface ExplainRunErrorOptions {
   /** The failed transaction's logs. With them, a code is explained only if Ballista failed. */
   logs?: readonly string[];
   /** The Ballista deployment to expect in the logs. Defaults to `BALLISTA_PROGRAM_ADDRESS`. */
   programAddress?: string;
+  /** Expected invocation height for this compiled template (default `1`). Deeper Ballista failures are not attributed to this template's source map. */
+  expectedHeight?: number;
 }
+
+const NON_PC_RUNTIME_ERRORS = new Set<RuntimeErrorName>([
+  'InvalidInstructionData',
+  'InvalidTemplateAccount',
+  'TemplateNotUploading',
+  'TemplateNotFinalized',
+  'TemplateImmutable',
+  'InvalidCreator',
+  'InvalidChunkOffset',
+  'HashMismatch',
+  'CapabilityMismatch',
+  'AccountNotWritable',
+]);
 
 /**
  * Maps a failed run's custom error code back to the template that produced it: the step for VM
- * failures, the account for constraint failures, or the input for decoding failures.
+ * failures, the account for constraint failures, the fixed/row input for decoding failures, the CPI
+ * account total for `CpiAccountLimitExceeded`, or the post-condition index for trailer failures.
  *
- * Pass the transaction's `logs` to explain the code only when Ballista is the program that
- * failed, as `decodeBallistaFailure` decodes it; without them, a called program's code in
- * Ballista's ranges is explained as Ballista's.
+ * When `options.logs` is supplied and a deeper nested Ballista invocation failed (`height >
+ * expectedHeight`), the error is NOT attributed to this outer template's `sourceMap`.
  */
 export function explainRunError(
   code: number | bigint,
   compiled: CompiledTemplate,
   options: ExplainRunErrorOptions = {},
 ): RunErrorExplanation | undefined {
-  const error = options.logs
-    ? decodeBallistaFailure(code, options.logs, options.programAddress)
-    : decodeBallistaError(code);
+  const expectedProgram = options.programAddress ?? BALLISTA_PROGRAM_ADDRESS;
+  const expectedHeight = options.expectedHeight ?? 1;
+
+  let failed: FailedInvocation | undefined;
+  if (options.logs) {
+    failed = failedInvocation(options.logs);
+    if (!failed || failed.program !== expectedProgram) return undefined;
+  }
+
+  const error = decodeBallistaError(code);
   if (!error) return undefined;
+
+  if (failed && failed.height > expectedHeight) {
+    return {
+      error,
+      nestedHeight: failed.height,
+      message: `${error.name} in nested Ballista invocation at height ${failed.height} (context ${error.context})`,
+    };
+  }
+
   if (error.source === 'verifier') {
     return { error, message: `${error.name} (verifier context ${error.context})` };
   }
+
   switch (error.name) {
     case 'InvalidRunInputs': {
-      const input = compiled.inputOrder[error.context];
-      const message = input ? `${error.name}: input ${input} could not be decoded` : `${error.name}: unexpected trailing input bytes`;
-      return { error, ...(input ? { input } : {}), message };
+      if (error.context === 0xffff) {
+        return { error, message: `${error.name}: malformed group prefix, trailing input bytes, or input overflow` };
+      }
+      if (error.context < compiled.inputOrder.length) {
+        const input = compiled.inputOrder[error.context]!;
+        return { error, input, message: `${error.name}: input ${input} could not be decoded` };
+      }
+      const rowCount = compiled.rowInputOrder.length;
+      if (rowCount > 0) {
+        const offset = error.context - compiled.inputOrder.length;
+        const row = Math.floor(offset / rowCount);
+        const input = compiled.rowInputOrder[offset % rowCount]!;
+        return { error, input, row, message: `${error.name}: row input ${input} in row ${row} could not be decoded` };
+      }
+      return { error, message: `${error.name}: unexpected trailing input bytes` };
     }
     case 'InvalidAccountRange':
       return { error, message: `${error.name}: ${error.context} runtime accounts or iterations were supplied` };
@@ -197,7 +275,27 @@ export function explainRunError(
       const where = account.row === undefined ? account.name : `${account.name} in row ${account.row}`;
       return { error, account, message: `${error.name}: account ${where} does not satisfy its constraint` };
     }
+    case 'CpiAccountLimitExceeded':
+      return { error, message: `${error.name}: CPI attempted to pass ${error.context} accounts (maximum is 64)` };
+    case 'InvalidPostCondition':
+      if (error.context === 0xffff) {
+        return { error, message: `${error.name}: malformed post-condition trailer` };
+      }
+      return {
+        error,
+        postCondition: error.context,
+        message: `${error.name}: post-condition #${error.context} is invalid`,
+      };
+    case 'PostConditionFailed':
+      return {
+        error,
+        postCondition: error.context,
+        message: `${error.name}: post-condition #${error.context} failed`,
+      };
     default: {
+      if (NON_PC_RUNTIME_ERRORS.has(error.name as RuntimeErrorName)) {
+        return { error, message: error.name };
+      }
       const step = compiled.sourceMap.find((entry) => entry.pc === error.context);
       const where = step ? ` at ${step.path}${step.label ? ` (${step.label})` : ''}` : ` at instruction ${error.context}`;
       return { error, ...(step ? { step } : {}), message: `${error.name}${where}` };

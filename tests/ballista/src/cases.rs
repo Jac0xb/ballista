@@ -3,14 +3,19 @@
 //! Each case is one instruction against a fixed account set, built from the same `ProgramBuilder`
 //! the SDK compiles to. `benches/compute_units.rs` benches them; `ceilings.rs` asserts none of
 //! them costs more than the committed ceiling.
-use ballista_common::instruction::{IX_CREATE_TEMPLATE, IX_RUN};
+use ballista_common::instruction::{
+    encode_create_template, encode_post_conditions, encode_run, encode_run_inline, PostCondition,
+    RunFlags, IX_RUN,
+};
 use ballista_common::template::{
-    ProgramBuilder, Segment, TemplateAccountHeader, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER,
-    ACCOUNT_WRITABLE, DATA_REG_PUBKEY, DATA_REG_U64, INSTRUCTIONS_SYSVAR_ID, NO_INDEX, OP_ADD, OP_AND, OP_BIT_AND,
-    OP_BIT_OR, OP_BIT_XOR, OP_CAST_U64, OP_EQ, OP_GTE, OP_INSTRUCTION_ACCOUNT,
-    OP_INSTRUCTION_ACCOUNT_COUNT, OP_INSTRUCTION_ACCOUNT_FLAGS, OP_INSTRUCTION_COUNT,
-    OP_INSTRUCTION_DATA_LEN, OP_INSTRUCTION_INDEX, OP_INSTRUCTION_PROGRAM, OP_LT, OP_LTE,
-    OP_READ_I32, OP_READ_I64, OP_READ_U64, OP_READ_U8, OP_REM, OP_SHL, OP_SHR, VALUE_U64,
+    ProgramBuilder, ProgramView, Segment, TemplateAccountHeader, ACCOUNT_EXECUTABLE,
+    ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY, ACCOUNT_WRITABLE, ALU128_CAST_U64_TO_U128,
+    ALU64_ADD_U64, ALU64_BIT_AND_U64, ALU64_BIT_OR_U64, ALU64_BIT_XOR_U64, ALU64_BOOL_AND,
+    ALU64_CAST_I64_TO_U64, ALU64_REM_U64, ALU64_SHL_U64, ALU64_SHR_U64, BANK_W64, CMP_EQ,
+    CMP_GTE, CMP_LT, CMP_LTE, DATA_REG_U64, INPUT_BYTES, INPUT_U64, INSTRUCTIONS_SYSVAR_ID,
+    IX_META_ACCT_COUNT, IX_META_ACCT_FLAGS, IX_META_ACCT_KEY, IX_META_COUNT, IX_META_CURRENT_IDX,
+    IX_META_DATA_LEN, IX_META_PROGRAM, MUL_DIV_FLAG_IS_U128, MUL_DIV_FLAG_ROUND_UP, READ_I32,
+    READ_U64, READ_U8,
 };
 use mollusk_svm::{program::loader_keys::LOADER_V3, Mollusk};
 use solana_account::Account;
@@ -76,7 +81,13 @@ pub fn cases() -> Vec<(&'static str, Case)> {
     let creator = key(0);
     vec![
         ("run, empty template", empty_run(creator)),
+        ("run, inline empty template", inline_empty_run()),
         ("run, one system transfer", one_transfer(creator, 2)),
+        ("run, inline one system transfer", inline_one_transfer()),
+        (
+            "run, one system transfer with post-condition",
+            one_transfer_with_post_condition(creator, 16),
+        ),
         ("run, payroll 8 rows", payroll(creator, 3, 8)),
         ("run, payroll 30 rows", payroll(creator, 4, 30)),
         ("run, sum 30 rows, no cpi", sum_rows(creator, 5, 30)),
@@ -88,8 +99,14 @@ pub fn cases() -> Vec<(&'static str, Case)> {
         ("run, math opcodes, no cpi", math_ops(creator, 10)),
         ("run, count loop 30 passes, no cpi", count_loop(creator, 11, 30)),
         ("run, introspection, no cpi", introspection(creator, 13)),
-        ("run, registry open and update", registry_update(creator, 14)),
-        ("run, group filter over 8 token accounts, no cpi", group_filter(creator, 15)),
+        (
+            "run, guard signer group over 8 token accounts, no cpi",
+            guard_signer_group_case(creator, 14),
+        ),
+        (
+            "run, merkle allowlist 4-level proof, no cpi",
+            merkle_allowlist_case(creator, 15),
+        ),
     ]
 }
 
@@ -99,18 +116,31 @@ pub struct Case {
     pub accounts: Vec<(Pubkey, Account)>,
 }
 
+fn hashv(slices: &[&[u8]]) -> [u8; 32] {
+    solana_sha256_hasher::hashv(slices).to_bytes()
+}
+
 /// Builds the finalized template account directly, so each case measures the run alone.
-fn finalized_template(creator: &Pubkey, template_id: u16, payload: &[u8]) -> (Pubkey, Account) {
+pub fn finalized_template(creator: &Pubkey, template_id: u16, payload: &[u8]) -> (Pubkey, Account) {
     let (address, bump) = Pubkey::find_program_address(
         &[TEMPLATE_SEED, creator.as_ref(), &template_id.to_le_bytes()],
         &ID,
     );
     let hash = solana_sha256_hasher::hash(payload).to_bytes();
-    let mut header =
-        TemplateAccountHeader::new_uploading(creator.to_bytes(), template_id, bump, payload.len(), hash)
-            .expect("header");
-    header.set_written_len(payload.len()).expect("written len");
-    header.finalize().expect("finalize");
+    let view = ProgramView::parse(payload).expect("valid BVM2 payload");
+    let manifest = view
+        .verify(&ID.to_bytes(), 0, Some(&hashv))
+        .expect("payload verifies");
+    let header = TemplateAccountHeader::new_finalized(
+        creator.to_bytes(),
+        template_id,
+        bump,
+        0,
+        payload.len(),
+        hash,
+        manifest,
+    )
+    .expect("header");
     let mut data = header.as_bytes().to_vec();
     data.extend_from_slice(payload);
     let mut account = Account::new(10_000_000, data.len(), &ID);
@@ -125,6 +155,17 @@ fn run_case(
     runtime: Vec<(AccountMeta, Account)>,
     inputs: Vec<u8>,
 ) -> Case {
+    run_case_with_flags(creator, template_id, payload, runtime, RunFlags::NONE, inputs)
+}
+
+fn run_case_with_flags(
+    creator: Pubkey,
+    template_id: u16,
+    payload: Vec<u8>,
+    runtime: Vec<(AccountMeta, Account)>,
+    run_flags: RunFlags,
+    run_data: Vec<u8>,
+) -> Case {
     let (template, template_account) = finalized_template(&creator, template_id, &payload);
     let mut metas = vec![AccountMeta::new_readonly(template, false)];
     let mut accounts = vec![(template, template_account)];
@@ -132,13 +173,32 @@ fn run_case(
         accounts.push((meta.pubkey, account));
         metas.push(meta);
     }
-    let mut data = vec![IX_RUN];
-    data.extend_from_slice(&inputs);
     Case {
         instruction: Instruction {
             program_id: ID,
             accounts: metas,
-            data,
+            data: encode_run(run_flags, &run_data),
+        },
+        accounts,
+    }
+}
+
+fn inline_case(
+    payload: Vec<u8>,
+    runtime: Vec<(AccountMeta, Account)>,
+    inputs: Vec<u8>,
+) -> Case {
+    let mut metas = Vec::with_capacity(runtime.len());
+    let mut accounts = Vec::with_capacity(runtime.len());
+    for (meta, account) in runtime {
+        accounts.push((meta.pubkey, account));
+        metas.push(meta);
+    }
+    Case {
+        instruction: Instruction {
+            program_id: ID,
+            accounts: metas,
+            data: encode_run_inline(RunFlags::NONE, &payload, &inputs),
         },
         accounts,
     }
@@ -161,37 +221,64 @@ fn with_data(index: u16) -> (Pubkey, Account) {
     (key(index), account)
 }
 
-/// A template that asserts a constant: the floor any run pays before doing work.
-fn empty_run(creator: Pubkey) -> Case {
+fn empty_payload() -> Vec<u8> {
     let mut builder = ProgramBuilder::new();
     let flag = builder.const_bool(true);
     builder.require(flag);
-    run_case(creator, 1, builder.build().expect("builds"), Vec::new(), Vec::new())
+    builder.build().expect("builds")
 }
 
-/// One System transfer of an input amount: the smallest useful template.
-fn one_transfer(creator: Pubkey, template_id: u16) -> Case {
+/// A template that asserts a constant: the floor any run pays before doing work.
+fn empty_run(creator: Pubkey) -> Case {
+    run_case(creator, 1, empty_payload(), Vec::new(), Vec::new())
+}
+
+/// Zero-rent ephemeral inline execution of the empty template.
+fn inline_empty_run() -> Case {
+    inline_case(empty_payload(), Vec::new(), Vec::new())
+}
+
+fn one_transfer_payload() -> Vec<u8> {
     let mut builder = ProgramBuilder::new();
-    let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+    let system = builder.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(system_program::id().to_bytes()),
+        None,
+        0,
+    );
     let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
     let to = builder.account(ACCOUNT_WRITABLE, None, None, 0);
-    let amount_input = builder.input(VALUE_U64, 0);
+    let amount_input = builder.input(INPUT_U64, 0);
     let amount = builder.load_input(amount_input);
     let selector = builder.blob(&2u32.to_le_bytes());
     let cpi = builder.cpi(
         system,
-        &[(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE), (to, ACCOUNT_WRITABLE)],
-        &[Segment::Literal(selector), Segment::Register(DATA_REG_U64, amount)],
+        &[
+            (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
+            (to, ACCOUNT_WRITABLE),
+        ],
+        &[
+            Segment::Literal(selector),
+            Segment::Register(DATA_REG_U64, amount),
+        ],
     );
     builder.invoke(cpi, None);
+    builder.build().expect("builds")
+}
+
+/// One System transfer of an input amount: the smallest useful template.
+fn one_transfer(creator: Pubkey, template_id: u16) -> Case {
     let (signer, signer_account) = funded(template_id * 100 + 1);
     let (recipient, recipient_account) = funded(template_id * 100 + 2);
     run_case(
         creator,
         template_id,
-        builder.build().expect("builds"),
+        one_transfer_payload(),
         vec![
-            (AccountMeta::new_readonly(system_program::id(), false), system_program_account()),
+            (
+                AccountMeta::new_readonly(system_program::id(), false),
+                system_program_account(),
+            ),
             (AccountMeta::new(signer, true), signer_account),
             (AccountMeta::new(recipient, false), recipient_account),
         ],
@@ -199,25 +286,95 @@ fn one_transfer(creator: Pubkey, template_id: u16) -> Case {
     )
 }
 
+/// One System transfer executed ephemerally via `RunInline` with zero template rent.
+fn inline_one_transfer() -> Case {
+    let (signer, signer_account) = funded(2501);
+    let (recipient, recipient_account) = funded(2502);
+    inline_case(
+        one_transfer_payload(),
+        vec![
+            (
+                AccountMeta::new_readonly(system_program::id(), false),
+                system_program_account(),
+            ),
+            (AccountMeta::new(signer, true), signer_account),
+            (AccountMeta::new(recipient, false), recipient_account),
+        ],
+        1_000u64.to_le_bytes().to_vec(),
+    )
+}
+
+/// One System transfer with a caller-attached Lighthouse v2 post-condition trailer verifying the
+/// sender's maximum debit and recipient's minimum SOL delta.
+fn one_transfer_with_post_condition(creator: Pubkey, template_id: u16) -> Case {
+    let (signer, signer_account) = funded(template_id * 100 + 1);
+    let (recipient, recipient_account) = funded(template_id * 100 + 2);
+    let mut run_data = 1_000u64.to_le_bytes().to_vec();
+    let trailer = encode_post_conditions(&[
+        PostCondition::SolMaxDebit {
+            account_index: 1,
+            max_debit: 1_000,
+        },
+        PostCondition::SolMinDelta {
+            account_index: 2,
+            min_delta: 1_000,
+        },
+    ])
+    .expect("trailer");
+    run_data.extend_from_slice(&trailer);
+    run_case_with_flags(
+        creator,
+        template_id,
+        one_transfer_payload(),
+        vec![
+            (
+                AccountMeta::new_readonly(system_program::id(), false),
+                system_program_account(),
+            ),
+            (AccountMeta::new(signer, true), signer_account),
+            (AccountMeta::new(recipient, false), recipient_account),
+        ],
+        RunFlags::HAS_TRAILER,
+        run_data,
+    )
+}
+
 /// A batch of `rows` System transfers, the payroll shape from the cookbook.
 fn payroll(creator: Pubkey, template_id: u16, rows: u8) -> Case {
     let mut builder = ProgramBuilder::new();
-    let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+    let system = builder.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(system_program::id().to_bytes()),
+        None,
+        0,
+    );
     let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
     let to = builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
     builder.batch(rows, 1);
-    let amount_input = builder.input(VALUE_U64, 0);
+    let amount_input = builder.input(INPUT_U64, 0);
     let amount = builder.load_input(amount_input);
+    builder.mark_carry_limits();
     let selector = builder.blob(&2u32.to_le_bytes());
     let cpi = builder.cpi(
         system,
-        &[(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE), (to, ACCOUNT_WRITABLE)],
-        &[Segment::Literal(selector), Segment::Register(DATA_REG_U64, amount)],
+        &[
+            (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
+            (to, ACCOUNT_WRITABLE),
+        ],
+        &[
+            Segment::Literal(selector),
+            Segment::Register(DATA_REG_U64, amount),
+        ],
     );
-    builder.for_each(0, |body| body.invoke(cpi, None));
+    builder.for_each(|body| {
+        body.invoke(cpi, None);
+    });
     let (signer, signer_account) = funded(template_id * 100 + 1);
     let mut runtime = vec![
-        (AccountMeta::new_readonly(system_program::id(), false), system_program_account()),
+        (
+            AccountMeta::new_readonly(system_program::id(), false),
+            system_program_account(),
+        ),
         (AccountMeta::new(signer, true), signer_account),
     ];
     for row in 0..rows {
@@ -233,18 +390,18 @@ fn payroll(creator: Pubkey, template_id: u16, rows: u8) -> Case {
     )
 }
 
-/// Two account-data reads and a band check: guardrails with no CPI at all.
+/// An account-data read and a band check: guardrails with no CPI at all.
 fn oracle_band(creator: Pubkey, template_id: u16) -> Case {
     let mut builder = ProgramBuilder::new();
-    let oracle = builder.account(0, None, None, 128);
-    let price = builder.read(OP_READ_U64, oracle, 64);
-    let low_input = builder.input(VALUE_U64, 0);
-    let high_input = builder.input(VALUE_U64, 0);
+    let oracle = builder.account(ACCOUNT_STRICT_READONLY, None, None, 128);
+    let price = builder.read_account_scalar(READ_U64, oracle, 64);
+    let low_input = builder.input(INPUT_U64, 0);
+    let high_input = builder.input(INPUT_U64, 0);
     let low = builder.load_input(low_input);
     let high = builder.load_input(high_input);
-    let above = builder.binary(OP_GTE, price, low);
-    let below = builder.binary(OP_LTE, price, high);
-    let within = builder.binary(OP_AND, above, below);
+    let above = builder.cmp64(CMP_GTE, price, low);
+    let below = builder.cmp64(CMP_LTE, price, high);
+    let within = builder.alu64(ALU64_BOOL_AND, above, below);
     builder.require(within);
     let (account_key, account) = with_data(template_id * 100 + 1);
     let mut inputs = 1u64.to_le_bytes().to_vec();
@@ -258,46 +415,45 @@ fn oracle_band(creator: Pubkey, template_id: u16) -> Case {
     )
 }
 
-/// Every opcode from `OP_MUL_DIV` up, as a price check scaled by an oracle's exponent would use
-/// them. They all run in `extended_instruction`, behind the dispatch loop's fallback arm, and no
-/// other case reaches it.
+/// Wide arithmetic, `MUL_DIV`, `POW10`, bitwise ops, and signed reads.
 fn math_ops(creator: Pubkey, template_id: u16) -> Case {
     let mut builder = ProgramBuilder::new();
-    let oracle = builder.account(0, None, None, 128);
+    let oracle = builder.account(ACCOUNT_STRICT_READONLY, None, None, 128);
     // `with_data` stores 7 at offset 64: read as the oracle's i32 exponent, a scale of 10^7.
-    let exponent = builder.read(OP_READ_I32, oracle, 64);
-    let exponent = builder.cast(OP_CAST_U64, exponent);
-    let scale = builder.pow10(exponent);
+    let exponent_i64 = builder.read_account_scalar(READ_I32, oracle, 64);
+    let exponent = builder.alu64_unary(ALU64_CAST_I64_TO_U64, exponent_i64);
+    let scale = builder.pow10(false, exponent);
     // 3.0 units at that scale, priced at 12,345 each: 37,035.
     let amount = builder.const_u128(3 * 10u128.pow(7));
     let price = builder.const_u128(12_345);
-    let value = builder.mul_div(amount, price, scale);
+    let value = builder.mul_div(MUL_DIV_FLAG_IS_U128, amount, price, scale);
     // A 30 basis-point fee on 1,000,003, rounded down and up: 3,000 and 3,001.
     let gross = builder.const_u64(1_000_003);
     let bps = builder.const_u64(30);
     let basis = builder.const_u64(10_000);
-    let fee_floor = builder.mul_div(gross, bps, basis);
-    let fee_ceiling = builder.mul_div_ceil(gross, bps, basis);
+    let fee_floor = builder.mul_div(0, gross, bps, basis);
+    let fee_ceiling = builder.mul_div(MUL_DIV_FLAG_ROUND_UP, gross, bps, basis);
     // What is left over past whole lots of 1,000: 3.
     let lot = builder.const_u64(1_000);
-    let odd_lot = builder.binary(OP_REM, gross, lot);
+    let odd_lot = builder.alu64(ALU64_REM_U64, gross, lot);
     // A flag byte taken out of a word and put back: 0xab00 twice, which cancel.
     let flags = builder.const_u64(0xabcd);
     let mask = builder.const_u64(0xff00);
     let eight = builder.const_u64(8);
-    let high = builder.binary(OP_BIT_AND, flags, mask);
-    let byte = builder.binary(OP_SHR, high, eight);
-    let back = builder.binary(OP_SHL, byte, eight);
-    let cancelled = builder.binary(OP_BIT_XOR, back, high);
-    let merged = builder.binary(OP_BIT_OR, cancelled, odd_lot);
+    let high = builder.alu64(ALU64_BIT_AND_U64, flags, mask);
+    let byte = builder.alu64(ALU64_SHR_U64, high, eight);
+    let back = builder.alu64(ALU64_SHL_U64, byte, eight);
+    let cancelled = builder.alu64(ALU64_BIT_XOR_U64, back, high);
+    let merged = builder.alu64(ALU64_BIT_OR_U64, cancelled, odd_lot);
     let expected_value = builder.const_u128(37_035);
-    let value_right = builder.binary(OP_EQ, value, expected_value);
-    let rounded_up = builder.binary(OP_LT, fee_floor, fee_ceiling);
+    let value_right = builder.cmp128(CMP_EQ, value, expected_value);
+    let rounded_up = builder.cmp64(CMP_LT, fee_floor, fee_ceiling);
     let three = builder.const_u64(3);
-    let bits_right = builder.binary(OP_EQ, merged, three);
-    let both = builder.binary(OP_AND, value_right, rounded_up);
-    let all = builder.binary(OP_AND, both, bits_right);
+    let bits_right = builder.cmp64(CMP_EQ, merged, three);
+    let both = builder.alu64(ALU64_BOOL_AND, value_right, rounded_up);
+    let all = builder.alu64(ALU64_BOOL_AND, both, bits_right);
     builder.require(all);
+    let _wide = builder.alu128_unary(ALU128_CAST_U64_TO_U128, three);
     let (account_key, account) = with_data(template_id * 100 + 1);
     run_case(
         creator,
@@ -311,7 +467,12 @@ fn math_ops(creator: Pubkey, template_id: u16) -> Case {
 /// The canonical-bump search against a single derivation with the bump supplied.
 fn pda_case(creator: Pubkey, template_id: u16, supply_bump: bool) -> Case {
     let mut builder = ProgramBuilder::new();
-    let program = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+    let program = builder.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(system_program::id().to_bytes()),
+        None,
+        0,
+    );
     let seed = builder.blob(b"seed");
     let derived = if supply_bump {
         let canonical = Pubkey::find_program_address(&[b"seed"], &system_program::id()).1;
@@ -320,7 +481,7 @@ fn pda_case(creator: Pubkey, template_id: u16, supply_bump: bool) -> Case {
     } else {
         builder.derive_pda(program, &[Segment::Literal(seed)])
     };
-    let same = builder.binary(OP_EQ, derived, derived);
+    let same = builder.eq_fixed(false, false, derived, derived);
     builder.require(same);
     run_case(
         creator,
@@ -335,12 +496,12 @@ fn pda_case(creator: Pubkey, template_id: u16, supply_bump: bool) -> Case {
 }
 
 /// A read and an input, logged with a tag and then returned: the two output opcodes and their
-/// syscalls, `sol_log_data` and `sol_set_return_data`.
+/// syscalls, `sol_log_data` (2-slice template-attributed) and `sol_set_return_data`.
 fn output_case(creator: Pubkey, template_id: u16) -> Case {
     let mut builder = ProgramBuilder::new();
-    let oracle = builder.account(0, None, None, 128);
-    let price = builder.read(OP_READ_U64, oracle, 64);
-    let amount_input = builder.input(VALUE_U64, 0);
+    let oracle = builder.account(ACCOUNT_STRICT_READONLY, None, None, 128);
+    let price = builder.read_account_scalar(READ_U64, oracle, 64);
+    let amount_input = builder.input(INPUT_U64, 0);
     let amount = builder.load_input(amount_input);
     let tag = builder.blob(b"BOUT");
     builder.emit_data(&[
@@ -362,41 +523,49 @@ fn output_case(creator: Pubkey, template_id: u16) -> Case {
     )
 }
 
-/// Reading and comparing a field on every row, with no CPI: the cost of iteration by itself.
+/// Reading and accumulating lamports on every row, with no CPI: the cost of iteration by itself.
 fn sum_rows(creator: Pubkey, template_id: u16, rows: u8) -> Case {
     let mut builder = ProgramBuilder::new();
-    let row = builder.row_account(0, None, None, 0);
+    let row = builder.row_account(ACCOUNT_STRICT_READONLY, None, None, 0);
     builder.batch(rows, 1);
     let total = builder.const_u64(0);
-    builder.for_each(1u64 << total, |body| {
+    builder.mark_carry_limits();
+    builder.for_each(|body| {
         let lamports = body.account_lamports(row);
-        let next = body.binary(OP_ADD, total, lamports);
-        body.mov(total, next);
+        let next = body.alu64(ALU64_ADD_U64, total, lamports);
+        body.mov(BANK_W64, total, next);
     });
     let limit = builder.const_u64(u64::MAX);
-    let under = builder.binary(OP_LTE, total, limit);
+    let under = builder.cmp64(CMP_LTE, total, limit);
     builder.require(under);
     let mut runtime = Vec::new();
     for row in 0..rows {
         let (address, account) = funded(template_id * 100 + 1 + row as u16);
         runtime.push((AccountMeta::new_readonly(address, false), account));
     }
-    run_case(creator, template_id, builder.build().expect("builds"), runtime, Vec::new())
+    run_case(
+        creator,
+        template_id,
+        builder.build().expect("builds"),
+        runtime,
+        Vec::new(),
+    )
 }
 
 /// Adding up the pass index over thirty passes of a count loop: what a pass costs without rows.
 fn count_loop(creator: Pubkey, template_id: u16, passes: u8) -> Case {
     let mut builder = ProgramBuilder::new();
-    let count_input = builder.input(VALUE_U64, 0);
+    let count_input = builder.input(INPUT_U64, 0);
     let total = builder.const_u64(0);
     let count = builder.load_input(count_input);
-    builder.repeat(count, passes, 1u64 << total, |body| {
+    builder.mark_carry_limits();
+    builder.repeat(count, passes, |body| {
         let index = body.loop_index();
-        let next = body.binary(OP_ADD, total, index);
-        body.mov(total, next);
+        let next = body.alu64(ALU64_ADD_U64, total, index);
+        body.mov(BANK_W64, total, next);
     });
     let limit = builder.const_u64(u64::MAX);
-    let under = builder.binary(OP_LTE, total, limit);
+    let under = builder.cmp64(CMP_LTE, total, limit);
     builder.require(under);
     run_case(
         creator,
@@ -410,30 +579,41 @@ fn count_loop(creator: Pubkey, template_id: u16, passes: u8) -> Case {
 /// Uploading a template in one instruction: the one-time cost a template pays before any run.
 fn upload(template_id: u16) -> Case {
     let mut builder = ProgramBuilder::new();
-    let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+    let system = builder.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(system_program::id().to_bytes()),
+        None,
+        0,
+    );
     let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
     let to = builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
     builder.batch(30, 1);
-    let amount_input = builder.input(VALUE_U64, 0);
+    let amount_input = builder.input(INPUT_U64, 0);
     let amount = builder.load_input(amount_input);
+    builder.mark_carry_limits();
     let selector = builder.blob(&2u32.to_le_bytes());
     let cpi = builder.cpi(
         system,
-        &[(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE), (to, ACCOUNT_WRITABLE)],
-        &[Segment::Literal(selector), Segment::Register(DATA_REG_U64, amount)],
+        &[
+            (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
+            (to, ACCOUNT_WRITABLE),
+        ],
+        &[
+            Segment::Literal(selector),
+            Segment::Register(DATA_REG_U64, amount),
+        ],
     );
-    builder.for_each(0, |body| body.invoke(cpi, None));
+    builder.for_each(|body| {
+        body.invoke(cpi, None);
+    });
     let bytes = builder.build().expect("builds");
     let (signer, signer_account) = funded(template_id * 100 + 1);
     let (template, _) = Pubkey::find_program_address(
         &[TEMPLATE_SEED, signer.as_ref(), &template_id.to_le_bytes()],
         &ID,
     );
-    let mut data = Vec::with_capacity(35 + bytes.len());
-    data.push(IX_CREATE_TEMPLATE);
-    data.extend_from_slice(&template_id.to_le_bytes());
-    data.extend_from_slice(&solana_sha256_hasher::hash(&bytes).to_bytes());
-    data.extend_from_slice(&bytes);
+    let hash = solana_sha256_hasher::hash(&bytes).to_bytes();
+    let data = encode_create_template(template_id, 0, &hash, &bytes);
     Case {
         instruction: Instruction {
             program_id: ID,
@@ -453,59 +633,71 @@ fn upload(template_id: u16) -> Case {
 }
 
 /// Every introspection and byte opcode once, against the run's own instruction. Alone in its
-/// transaction it is instruction 0, the template is its first account, and its data is the
-/// `IX_RUN` discriminator and then the one `u64` input, which the template compares with the same
-/// eight bytes read from an account.
+/// transaction it is instruction 0, the template is its first account, and its data is `[IX_RUN,
+/// run_flags]` (2 bytes) followed by the one `u64` input (10 bytes total), which the template
+/// compares with the same eight bytes read from an account.
 fn introspection(creator: Pubkey, template_id: u16) -> Case {
     let (template, _) = Pubkey::find_program_address(
         &[TEMPLATE_SEED, creator.as_ref(), &template_id.to_le_bytes()],
         &ID,
     );
     let mut builder = ProgramBuilder::new();
-    let instructions = builder.account(0, Some(INSTRUCTIONS_SYSVAR_ID), None, 0);
-    let oracle = builder.account(0, None, None, 128);
-    builder.input(VALUE_U64, 0);
+    let instructions = builder.account(
+        ACCOUNT_STRICT_READONLY,
+        Some(INSTRUCTIONS_SYSVAR_ID),
+        None,
+        0,
+    );
+    let oracle = builder.account(ACCOUNT_STRICT_READONLY, None, None, 128);
+    builder.input(INPUT_U64, 0);
     let zero = builder.const_u64(0);
-    let one = builder.const_u64(1);
+    let two = builder.const_u64(2);
     let at_price = builder.const_u64(64);
-    let current = builder.introspect(OP_INSTRUCTION_INDEX, instructions, NO_INDEX, NO_INDEX);
-    let input = builder.read_instruction_bytes(instructions, current, one, 8);
-    let checks = [
-        (
-            builder.introspect(OP_INSTRUCTION_COUNT, instructions, NO_INDEX, NO_INDEX),
-            builder.const_u64(1),
-        ),
-        (
-            builder.introspect(OP_INSTRUCTION_PROGRAM, instructions, current, NO_INDEX),
-            builder.const_pubkey(ID.to_bytes()),
-        ),
-        (
-            builder.introspect(OP_INSTRUCTION_ACCOUNT_COUNT, instructions, current, NO_INDEX),
-            builder.const_u64(3),
-        ),
-        (
-            builder.introspect(OP_INSTRUCTION_ACCOUNT, instructions, current, zero),
-            builder.const_pubkey(template.to_bytes()),
-        ),
-        (
-            builder.introspect(OP_INSTRUCTION_ACCOUNT_FLAGS, instructions, current, zero),
-            zero,
-        ),
-        (
-            builder.introspect(OP_INSTRUCTION_DATA_LEN, instructions, current, NO_INDEX),
-            builder.const_u64(9),
-        ),
-        (
-            builder.read_instruction_data(OP_READ_U8, instructions, current, zero),
-            builder.const_u64(IX_RUN as u64),
-        ),
-        (input, builder.read_account_bytes(oracle, at_price, 8)),
-        (builder.bytes_len(input), builder.const_u64(8)),
-    ];
-    for (value, expected) in checks {
-        let same = builder.binary(OP_EQ, value, expected);
-        builder.require(same);
-    }
+    let current = builder.ix_meta(IX_META_CURRENT_IDX, instructions, 0, 0);
+    let input = builder.ix_read_bytes(instructions, current, two, 8);
+    let ix_count = builder.ix_meta(IX_META_COUNT, instructions, 0, 0);
+    let one_c = builder.const_u64(1);
+    let c0 = builder.cmp64(CMP_EQ, ix_count, one_c);
+    builder.require(c0);
+
+    let ix_prog = builder.ix_meta(IX_META_PROGRAM, instructions, current, 0);
+    let ballista_pk = builder.const_pubkey(ID.to_bytes());
+    let c1 = builder.eq_fixed(false, false, ix_prog, ballista_pk);
+    builder.require(c1);
+
+    let acct_count = builder.ix_meta(IX_META_ACCT_COUNT, instructions, current, 0);
+    let three_c = builder.const_u64(3);
+    let c2 = builder.cmp64(CMP_EQ, acct_count, three_c);
+    builder.require(c2);
+
+    let first_acct = builder.ix_meta(IX_META_ACCT_KEY, instructions, current, zero);
+    let tpl_pk = builder.const_pubkey(template.to_bytes());
+    let c3 = builder.eq_fixed(false, false, first_acct, tpl_pk);
+    builder.require(c3);
+
+    let first_flags = builder.ix_meta(IX_META_ACCT_FLAGS, instructions, current, zero);
+    let c4 = builder.cmp64(CMP_EQ, first_flags, zero);
+    builder.require(c4);
+
+    let data_len = builder.ix_meta(IX_META_DATA_LEN, instructions, current, 0);
+    let ten_c = builder.const_u64(10);
+    let c5 = builder.cmp64(CMP_EQ, data_len, ten_c);
+    builder.require(c5);
+
+    let disc = builder.ix_read_scalar(READ_U8, instructions, current, zero);
+    let ix_run_c = builder.const_u64(IX_RUN as u64);
+    let c6 = builder.cmp64(CMP_EQ, disc, ix_run_c);
+    builder.require(c6);
+
+    let oracle_bytes = builder.read_account_bytes_dyn(oracle, at_price, Err(8));
+    let c7 = builder.eq_fixed(true, false, input, oracle_bytes);
+    builder.require(c7);
+
+    let input_len = builder.bytes_len(input);
+    let eight_c = builder.const_u64(8);
+    let c8 = builder.cmp64(CMP_EQ, input_len, eight_c);
+    builder.require(c8);
+
     let (oracle_key, oracle_account) = with_data(template_id * 100 + 1);
     let mut case = run_case(
         creator,
@@ -521,72 +713,15 @@ fn introspection(creator: Pubkey, template_id: u16) -> Case {
     case
 }
 
-/// A run that opens an existing registry entry, reads two fields and writes both back: the steady
-/// state of a rate limit, after the first run has created the entry.
-fn registry_update(creator: Pubkey, template_id: u16) -> Case {
-    let mut builder = ProgramBuilder::new();
-    let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
-    let payer = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
-    let entry = builder.account(ACCOUNT_WRITABLE, None, None, 0);
-    let key = builder.account_key(payer);
-    builder.open_registry(entry, Some(key), payer, 0, 16, system);
-    let spent = builder.read_registry(entry, 0, OP_READ_U64);
-    builder.read_registry(entry, 8, OP_READ_I64);
-    let amount = builder.const_u64(100);
-    let total = builder.binary(OP_ADD, spent, amount);
-    builder.write_registry(entry, 0, OP_READ_U64, total);
-    let now = builder.clock_timestamp();
-    builder.write_registry(entry, 8, OP_READ_I64, now);
-
-    let (template, _) = Pubkey::find_program_address(
-        &[TEMPLATE_SEED, creator.as_ref(), &template_id.to_le_bytes()],
-        &ID,
-    );
-    let (payer_key, payer_account) = funded(template_id * 100 + 1);
-    let (address, _) = Pubkey::find_program_address(
-        &[b"registry", template.as_ref(), &[0], payer_key.as_ref()],
-        &ID,
-    );
-    let mut data = vec![0u8; 72 + 16];
-    data[..8].copy_from_slice(b"BREG\x01\x00\x00\x00");
-    data[8..40].copy_from_slice(template.as_ref());
-    data[40..72].copy_from_slice(payer_key.as_ref());
-    let mut entry_account = Account::new(1_503_360, data.len(), &ID);
-    entry_account.data = data;
-    run_case(
-        creator,
-        template_id,
-        builder.build().expect("builds"),
-        vec![
-            (AccountMeta::new_readonly(system_program::id(), false), system_program_account()),
-            (AccountMeta::new(payer_key, true), payer_account),
-            (AccountMeta::new(address, false), entry_account),
-        ],
-        Vec::new(),
-    )
-}
-
-/// The exclusion check a route needs: no member of the group is a Token account owned by the
-/// signer, other than the declared destination. Eight members, the destination among them and
-/// seven pool vaults owned by others, so every member reaches the owner-field comparison.
-fn group_filter(creator: Pubkey, template_id: u16) -> Case {
+/// First-class anti-drain guard (`GUARD_SIGNER_GROUP`) over 8 writable token accounts: one
+/// allowlisted destination owned by the signer plus seven third-party pool vaults.
+fn guard_signer_group_case(creator: Pubkey, template_id: u16) -> Case {
     const TOKEN: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
     let mut builder = ProgramBuilder::new();
     let user = builder.account(ACCOUNT_SIGNER, None, None, 0);
-    let destination = builder.account(0, None, None, 0);
+    let destination = builder.account(ACCOUNT_WRITABLE, None, Some(TOKEN.to_bytes()), 165);
     builder.account_groups(1);
-    let user_key = builder.account_key(user);
-    let destination_key = builder.account_key(destination);
-    let found = builder.group_filter(
-        false,
-        0,
-        &[TOKEN.to_bytes()],
-        &[(32, DATA_REG_PUBKEY, user_key)],
-        &[destination_key],
-        165,
-    );
-    let none = builder.not(found);
-    builder.require(none);
+    builder.guard_signer_group(0, 0, user, 1u64 << destination);
 
     let token_account = |owner: Pubkey| {
         let mut account = Account::new(2_039_280, 165, &TOKEN);
@@ -597,13 +732,71 @@ fn group_filter(creator: Pubkey, template_id: u16) -> Case {
     let destination_key = key(template_id * 100 + 2);
     let mut runtime = vec![
         (AccountMeta::new_readonly(user_key, true), user_account),
-        (AccountMeta::new_readonly(destination_key, false), token_account(user_key)),
-        (AccountMeta::new(destination_key, false), token_account(user_key)),
+        (
+            AccountMeta::new(destination_key, false),
+            token_account(user_key),
+        ),
+        // Group 0: the allowlisted destination, then seven pool vaults owned by other addresses.
+        (
+            AccountMeta::new(destination_key, false),
+            token_account(user_key),
+        ),
     ];
-    for index in 0..7 {
+    for index in 0..7u16 {
         let vault = key(template_id * 100 + 10 + index);
-        let pool = key(template_id * 100 + 30 + index);
-        runtime.push((AccountMeta::new(vault, false), token_account(pool)));
+        let pool_authority = key(template_id * 100 + 50 + index);
+        runtime.push((AccountMeta::new(vault, false), token_account(pool_authority)));
     }
-    run_case(creator, template_id, builder.build().expect("builds"), runtime, vec![8])
+    run_case(
+        creator,
+        template_id,
+        builder.build().expect("builds"),
+        runtime,
+        vec![8],
+    )
+}
+
+/// Zero-rent Merkle allowlist verification: `SHA256` leaf hash + 4-level sorted `VERIFY_MERKLE`.
+fn merkle_allowlist_case(creator: Pubkey, template_id: u16) -> Case {
+    let member_key = key(template_id * 100 + 1);
+    let siblings: [[u8; 32]; 4] = [
+        [0x11; 32],
+        [0x22; 32],
+        [0x33; 32],
+        [0x44; 32],
+    ];
+    let mut cur = solana_sha256_hasher::hash(member_key.as_ref()).to_bytes();
+    let mut proof = Vec::with_capacity(128);
+    for sib in &siblings {
+        proof.extend_from_slice(sib);
+        let (a, b) = if cur <= *sib { (&cur, sib) } else { (sib, &cur) };
+        cur = solana_sha256_hasher::hashv(&[a, b]).to_bytes();
+    }
+    let root = cur;
+
+    let mut builder = ProgramBuilder::new();
+    let member = builder.account(ACCOUNT_SIGNER, None, None, 0);
+    let proof_in = builder.input(INPUT_BYTES, 128);
+    let member_pk = builder.account_key(member);
+    let leaf = builder.sha256(&[Segment::Register(
+        ballista_common::template::DATA_REG_PUBKEY,
+        member_pk,
+    )]);
+    let root_reg = builder.const_pubkey(root);
+    let proof_reg = builder.load_input(proof_in);
+    let ok = builder.verify_merkle(false, leaf, root_reg, proof_reg);
+    builder.require(ok);
+
+    let mut inputs = (proof.len() as u16).to_le_bytes().to_vec();
+    inputs.extend_from_slice(&proof);
+    run_case(
+        creator,
+        template_id,
+        builder.build().expect("builds"),
+        vec![(
+            AccountMeta::new_readonly(member_key, true),
+            Account::new(1_000_000_000, 0, &system_program::id()),
+        )],
+        inputs,
+    )
 }

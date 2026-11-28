@@ -15,10 +15,8 @@
 //! more than their bytes do. Only the bump byte changes between attempts.
 use core::mem::MaybeUninit;
 
-use ballista_common::template::REGISTRY_SEED;
+pub use ballista_common::template::TEMPLATE_SEED;
 use solana_address::Address;
-
-pub const TEMPLATE_SEED: &[u8] = b"template";
 
 /// The marker every PDA preimage ends with.
 pub const PDA_MARKER: &[u8; 21] = b"ProgramDerivedAddress";
@@ -29,7 +27,7 @@ pub const MAX_SEEDS: usize = 16;
 /// The bytes after the seeds in a canonical search: the bump, the program id, and the marker.
 pub const PREIMAGE_SUFFIX_LEN: usize = 1 + 32 + PDA_MARKER.len();
 /// Room for any seed list `create_program_address` accepts.
-const GENERAL_PREIMAGE_LEN: usize = preimage_capacity(MAX_SEEDS * MAX_SEED_LEN);
+pub const GENERAL_PREIMAGE_LEN: usize = preimage_capacity(MAX_SEEDS * MAX_SEED_LEN);
 
 /// Buffer length for a preimage whose seeds total at most `seed_bytes` bytes.
 pub const fn preimage_capacity(seed_bytes: usize) -> usize {
@@ -234,32 +232,15 @@ pub fn create_program_address(seeds: &[&[u8]], program_id: &Address) -> Option<A
 /// Seed bytes of a template PDA: the tag, the creator, and the little-endian id.
 const TEMPLATE_PREIMAGE_LEN: usize = preimage_capacity(TEMPLATE_SEED.len() + 32 + 2);
 
-/// The template PDA and its canonical bump, exactly what `Address::find_program_address` returns
-/// for `["template", creator, id]`. The seeds have fixed lengths, so every copy has a fixed size.
+/// The template PDA and its canonical bump, matching `Address::try_find_program_address` for
+/// `["template", creator, id]`. Returns `None` if no bump in `1..=255` lies off the curve
+/// (never panics).
 #[inline(never)]
-pub fn get_template_address(creator: &Address, id: u16) -> (Address, u8) {
+pub fn get_template_address(creator: &Address, id: u16) -> Option<(Address, u8)> {
     let mut preimage = Preimage::<TEMPLATE_PREIMAGE_LEN>::new();
-    preimage
-        .push_seed(TEMPLATE_SEED)
-        .and_then(|()| preimage.push_seed(creator.as_ref()))
-        .and_then(|()| preimage.push_seed(&id.to_le_bytes()))
-        .and_then(|()| preimage.find(&crate::ID))
-        .unwrap_or_else(|| panic!("Unable to find a viable program address bump seed"))
-}
-
-/// Seed bytes of a registry entry: the tag, the template, the registry index and the key.
-const REGISTRY_PREIMAGE_LEN: usize = preimage_capacity(REGISTRY_SEED.len() + 32 + 1 + 32);
-
-/// A registry entry's address and canonical bump, exactly what `Address::find_program_address`
-/// returns for `["registry", template, [index], key]`. Only an open that creates an entry derives
-/// it; an existing entry is proven by its header. `None` only if no bump from 255 down works.
-#[inline(never)]
-pub fn get_registry_address(template: &Address, index: u8, key: &[u8; 32]) -> Option<(Address, u8)> {
-    let mut preimage = Preimage::<REGISTRY_PREIMAGE_LEN>::new();
-    preimage.push_seed(REGISTRY_SEED)?;
-    preimage.push_seed(template.as_ref())?;
-    preimage.push_seed(&[index])?;
-    preimage.push_seed(key)?;
+    preimage.push_seed(TEMPLATE_SEED)?;
+    preimage.push_seed(creator.as_ref())?;
+    preimage.push_seed(&id.to_le_bytes())?;
     preimage.find(&crate::ID)
 }
 
@@ -295,9 +276,6 @@ mod tests {
         assert_eq!(MAX_SEEDS, solana_address::MAX_SEEDS);
     }
 
-    /// The host build hashes with `sha2` and tests the curve with `curve25519-dalek`, as
-    /// `solana-address` does, so this pins the preimage layout, the bump order and the seed
-    /// bounds; the syscall path is compared against the runtime in the Mollusk suite.
     #[test]
     fn find_and_create_match_the_address_crate() {
         let mut rng = SplitMix(0xba11_157a);
@@ -322,8 +300,6 @@ mod tests {
             let (_, canonical) = expected.expect("a bump exists");
             deepest = deepest.min(canonical);
 
-            // Every bump from the canonical one up, all but which land on the curve, plus a
-            // random one that may land on either side, and zero, which only a caller can supply.
             let random = rng.next() as u8;
             for bump in (canonical..=u8::MAX).chain([random, 0]) {
                 let bump_seed = [bump];
@@ -350,73 +326,12 @@ mod tests {
             let id = rng.next() as u16;
             assert_eq!(
                 get_template_address(&creator, id),
-                Address::find_program_address(
-                    &[TEMPLATE_SEED, creator.as_ref(), &id.to_le_bytes()],
-                    &crate::ID
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn registry_addresses_match_find_program_address() {
-        let mut rng = SplitMix(11);
-        for _ in 0..500 {
-            let template = rng.address();
-            let index = (rng.next() % 8) as u8;
-            let key = rng.address().to_bytes();
-            assert_eq!(
-                get_registry_address(&template, index, &key),
                 Some(Address::find_program_address(
-                    &[REGISTRY_SEED, template.as_ref(), &[index], &key],
+                    &[TEMPLATE_SEED, creator.as_ref(), &id.to_le_bytes()],
                     &crate::ID
                 ))
             );
         }
-    }
-
-    /// The first 64 cases of `registry_addresses_match_find_program_address`, each with the
-    /// address and bump this program derives for it, are the vectors both SDKs derive entry
-    /// addresses against: `fixtures/registry-entry-addresses.txt`, one line per case,
-    /// `template index key address bump`, the 32-byte values in hex. `UPDATE_FIXTURES=1` rewrites
-    /// the file.
-    #[test]
-    fn registry_addresses_match_the_shared_vectors() {
-        use std::fmt::Write;
-
-        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        let mut rng = SplitMix(11);
-        let mut vectors = String::from(
-            "# template index key address bump: get_registry_address over SplitMix(11), as in \
-             programs/ballista/src/utils/pda.rs\n",
-        );
-        for _ in 0..64 {
-            let template = rng.address();
-            let index = (rng.next() % 8) as u8;
-            let key = rng.address().to_bytes();
-            let (address, bump) = get_registry_address(&template, index, &key).expect("a bump");
-            writeln!(
-                vectors,
-                "{} {index} {} {} {bump}",
-                hex(template.as_ref()),
-                hex(&key),
-                hex(address.as_ref())
-            )
-            .unwrap();
-        }
-        if std::env::var("UPDATE_FIXTURES").as_deref() == Ok("1") {
-            let path = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/registry-entry-addresses.txt"
-            );
-            std::fs::write(path, &vectors).expect("write the vectors");
-            return;
-        }
-        assert_eq!(
-            include_str!("../../../../fixtures/registry-entry-addresses.txt"),
-            vectors,
-            "run with UPDATE_FIXTURES=1 to rewrite the vectors"
-        );
     }
 
     #[test]

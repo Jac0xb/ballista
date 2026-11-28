@@ -1,6 +1,7 @@
 /** Harvest positions that earned: docs/examples/protocols/orca-harvest.md. */
 // #region template
 import {
+  TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   compileTemplate,
@@ -20,6 +21,7 @@ import {
 } from './shared.js';
 
 const position = account.iteration('position');
+const TOKEN_PROGRAMS = [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES];
 const aboveFloor = (offset: number) =>
   expression.greaterThan(
     expression.accountData(position, offset, 'u64'),
@@ -28,24 +30,21 @@ const aboveFloor = (offset: number) =>
 
 export const orcaHarvestManyPositions = defineTemplate({
   inputs: {
-    /** Fees at or below this, in either token's base units, are left for a later harvest. */
     dustFloor: { type: 'u64' },
   },
   accounts: {
     whirlpoolProgram: { executable: true, address: addressBytes(ORCA_WHIRLPOOL) },
     tokenProgram: { executable: true, address: TOKEN_PROGRAM_ADDRESS_BYTES },
     positionAuthority: { signer: true },
-    /** Written by each row's `update_fees_and_rewards`. */
     whirlpool: { writable: true },
-    /** Must belong to each row's position holder (`positionBelongsToTheFeeOwner`). */
     tokenOwnerAccountA: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: TOKEN_PROGRAMS,
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
     tokenOwnerAccountB: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: TOKEN_PROGRAMS,
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
     tokenVaultA: { writable: true },
@@ -55,26 +54,23 @@ export const orcaHarvestManyPositions = defineTemplate({
     maxIterations: 12,
     minIterations: 1,
     row: {
+      /** Owner + 8-byte Anchor `Position` discriminator pinned. */
       position: {
         writable: true,
         owner: addressBytes(ORCA_WHIRLPOOL),
         minDataLength: ORCA_POSITION.length,
+        discriminator: ORCA_POSITION.discriminator,
       },
-      /**
-       * Read for its owner field, the row's real holder (`positionBelongsToTheFeeOwner`). A row's
-       * NFT can be held by either Token or Token-2022, so its owning program is not pinned;
-       * Whirlpools' own mint and amount checks on this account make that read trustworthy without
-       * one.
-       */
-      positionTokenAccount: { unsafeUnpinned: true, minDataLength: TOKEN_ACCOUNT_LENGTH },
-      /** The tick array holding the position's lower tick; `update_fees_and_rewards` reads it. */
+      /** 2-owner `[TOKEN, TOKEN_2022]` pin — zero `unsafeUnpinned` needed in BVM2! */
+      positionTokenAccount: {
+        owners: TOKEN_PROGRAMS,
+        minDataLength: TOKEN_ACCOUNT_LENGTH,
+      },
       tickArrayLower: {},
-      /** The tick array holding the position's upper tick. */
       tickArrayUpper: {},
     },
   },
   steps: [
-    // Fixed accounts, shared by every row: read once for the whole batch, not once per row.
     step.let(
       'feeOwnerA',
       expression.accountData(account.fixed('tokenOwnerAccountA'), TOKEN_ACCOUNT_OWNER_OFFSET, 'pubkey'),
@@ -96,8 +92,6 @@ export const orcaHarvestManyPositions = defineTemplate({
           ),
           'readPositionHolder',
         ),
-        // Whirlpools checks only the fee accounts' mints. The holder is the NFT account's owner, not
-        // `positionAuthority`, which may be a delegate.
         step.require(
           expression.and(
             expression.equal(expression.variable('positionHolder'), expression.variable('feeOwnerA')),
@@ -105,8 +99,6 @@ export const orcaHarvestManyPositions = defineTemplate({
           ),
           'positionBelongsToTheFeeOwner',
         ),
-        // Folds the pool's fee growth into the position, so the owed fees are current. Whirlpools
-        // refuses it for a position without liquidity, which earns nothing.
         step.invoke({
           program: account.fixed('whirlpoolProgram'),
           accounts: [
@@ -136,7 +128,6 @@ export const orcaHarvestManyPositions = defineTemplate({
             { account: account.fixed('tokenProgram'), signer: false, writable: false },
           ],
           data: [data.literal(ORCA_COLLECT_FEES)],
-          // This row's own fees, just updated, decide whether it collects.
           when: expression.or(aboveFloor(ORCA_POSITION.feeOwedA), aboveFloor(ORCA_POSITION.feeOwedB)),
           label: 'collectIfWorthIt',
         }),

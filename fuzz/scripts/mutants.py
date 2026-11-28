@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
-"""Mutation score for the verifier fuzz harness: does it notice a deleted verifier rule?
+"""Mutation score for the BVM2 verifier fuzz harness: does it notice a deleted verifier rule?
 
     python3 fuzz/scripts/mutants.py [SECONDS] [MUTANT ...]
 
-For each mutant, in a throwaway `git worktree` of HEAD (this checkout is never touched): delete one
-rule from common/src/template/verify.rs, then
-
-  1. run the support crate's stable tests (`cargo test -p ballista-fuzz-support`), which replay
-     every template, every negative mutation of each, and every seed;
-  2. run the `structured` fuzz target from an empty corpus for up to SECONDS (default 120), and
-     record how long it takes to crash.
-
-A mutant that survives both is a rule the harness does not test; the script then exits 1 (and 2
-when a mutant does not build), so CI can run it nightly. `verify-cpi-privilege` is the critic's
-mutant (scripts/critic/mutate.py on branch claude/critic-tests); the existing proptests in
-common/tests pass under it. Needs cargo-fuzz and a nightly toolchain, as fuzz/scripts/run.sh does.
+For each mutant, in a throwaway `git worktree` of HEAD: delete one rule from
+common/src/template/verify.rs or common/src/kernel.rs, then run the support crate's stable tests
+and optionally the `structured` fuzz target.
 """
 
 import os
@@ -29,112 +20,66 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 VERIFY = "common/src/template/verify.rs"
 
-# name: (snippet in verify.rs, replacement). Each snippet must appear exactly once.
 MUTANTS = {
-    # The CPI privilege ceiling: a record's flags within its slot's declaration.
     "verify-cpi-privilege": (
-        "            if cpi_account.flags & !constraint.flags != 0 {\n                return Err(TemplateError::InvalidCpi(index));",
-        "            if false && cpi_account.flags & !constraint.flags != 0 {\n                return Err(TemplateError::InvalidCpi(index));",
+        "            if !authorize_cpi_account_flags_static(constraint.flags, rec.flags) {\n                return Err(TemplateError::InvalidCpiAccount(rec_idx));",
+        "            if false && !authorize_cpi_account_flags_static(constraint.flags, rec.flags) {\n                return Err(TemplateError::InvalidCpiAccount(rec_idx));",
     ),
-    # A record's flags are signer and writable only.
-    "verify-cpi-record-flags": (
-        "            if cpi_account.flags & !(ACCOUNT_SIGNER | ACCOUNT_WRITABLE) != 0 {",
-        "            if false && cpi_account.flags & !(ACCOUNT_SIGNER | ACCOUNT_WRITABLE) != 0 {",
-    ),
-    # A record names a declared slot.
-    "verify-cpi-record-declared": (
-        "                .account_constraint(cpi_account.account, in_row_loop)\n                .ok_or(TemplateError::InvalidCpi(index))?;",
-        "                .account_constraint(cpi_account.account, in_row_loop)\n                .unwrap_or(&AccountConstraint { flags: 3, address_index: 255, owner_index: 255, reserved: 0, min_data_len_le: [0; 4] });",
-    ),
-    # A CPI forwards a declared account group, if any.
     "verify-cpi-group": (
-        "            if group >= self.header.account_group_count() {",
-        "            if false && group >= self.header.account_group_count() {",
+        "            if group >= self.header.account_group_count() {\n                return Err(TemplateError::InvalidCpi(cpi_idx));",
+        "            if false && group >= self.header.account_group_count() {\n                return Err(TemplateError::InvalidCpi(cpi_idx));",
     ),
-    # The program a CPI calls is declared executable.
     "verify-cpi-program-executable": (
-        "        if program.flags & ACCOUNT_EXECUTABLE == 0 {\n            return Err(TemplateError::InvalidCpi(index));",
-        "        if false && program.flags & ACCOUNT_EXECUTABLE == 0 {\n            return Err(TemplateError::InvalidCpi(index));",
+        "        if (program.flags & ACCOUNT_EXECUTABLE) == 0 {\n            return Err(TemplateError::InvalidCpi(cpi_idx));",
+        "        if false && (program.flags & ACCOUNT_EXECUTABLE) == 0 {\n            return Err(TemplateError::InvalidCpi(cpi_idx));",
     ),
-    # The worst-case CPI count is at most 64.
     "verify-cpi-count": (
-        "        if root_cpis > MAX_EXPANDED_CPIS {",
-        "        if false && root_cpis > MAX_EXPANDED_CPIS {",
+        "        if expanded_cpis > MAX_EXPANDED_CPIS {",
+        "        if false && expanded_cpis > MAX_EXPANDED_CPIS {",
     ),
-    # A loop body's invokes count once per pass.
-    "verify-loop-cpi-passes": (
-        "                        body_cpis\n                            .checked_mul(max_passes)",
-        "                        body_cpis\n                            .checked_mul(1)",
+    "verify-wc-cu": (
+        "        if worst_case_vm_cu > MAX_WORST_CASE_VM_CU {",
+        "        if false && worst_case_vm_cu > MAX_WORST_CASE_VM_CU {",
     ),
-    # A register is written before it is read.
     "verify-read-before-write": (
-        "        registers[index as usize].ok_or(TemplateError::RegisterNotInitialized(index))",
-        "        Ok(registers[index as usize].unwrap_or(RegisterInfo::scalar(VALUE_BOOL)))",
+        "        env.get(bank, reg)\n            .ok_or(TemplateError::RegisterNotInitialized(reg))",
+        "        Ok(env.get(bank, reg).unwrap_or(SlotInfo { reg_type: RegType::Bool, bytes_max_len: 0, tainted: false }))",
     ),
-    # A fixed-offset read stays inside the declared minimum length.
     "verify-read-bounds": (
-        "        if end > constraint.min_data_len() {",
-        "        if false && end > constraint.min_data_len() {",
+        "                        if end > constraint.min_data_len() {\n                            return Err(TemplateError::ReadOutOfBounds(pc));",
+        "                        if false && end > constraint.min_data_len() {\n                            return Err(TemplateError::ReadOutOfBounds(pc));",
     ),
-    # Return data is read only after an unguarded invoke.
-    "verify-return-data-guard": (
-        ".is_some_and(|record| record.opcode == OP_INVOKE && record.b == NO_INDEX);",
-        ".is_some_and(|record| record.opcode == OP_INVOKE);",
-    ),
-    # An EMIT's tag does not start with the run event's family.
     "verify-emit-tag": (
-        "if tag.len() >= MIN_EMIT_TAG_LEN && !tag.starts_with(&RUN_EVENT_TAG_FAMILY) =>",
-        "if tag.len() >= MIN_EMIT_TAG_LEN =>",
+        "                if tag.starts_with(&RUN_EVENT_TAG_FAMILY) {\n                    return Err(TemplateError::InvalidOutput(pc));",
+        "                if false && tag.starts_with(&RUN_EVENT_TAG_FAMILY) {\n                    return Err(TemplateError::InvalidOutput(pc));",
     ),
-    # No CPI lists a registry entry writable.
-    "verify-registry-entry-writable": (
-        ".any(|meta| meta.account == instruction.a && meta.flags & ACCOUNT_WRITABLE != 0)",
-        ".any(|meta| false && meta.account == instruction.a && meta.flags & ACCOUNT_WRITABLE != 0)",
-    ),
-    # Introspection reads only the Instructions sysvar.
     "verify-introspection-pin": (
-        ".is_some_and(|address| address.bytes == INSTRUCTIONS_SYSVAR_ID);",
-        ".is_some_and(|_| true);",
+        "            .is_some_and(|pk| pk.bytes == INSTRUCTIONS_SYSVAR_ID);",
+        "            .is_some_and(|_| true);",
     ),
-    # Return data is set before no invoke.
-    "verify-return-data-last": (
-        ".any(|record| matches!(record.opcode, OP_INVOKE | OP_SET_RETURN_DATA))",
-        ".any(|record| matches!(record.opcode, OP_SET_RETURN_DATA))",
+    "verify-return-data-before-invoke": (
+        "                if env.has_set_return_data {\n                    return Err(TemplateError::InvalidOutput(pc));",
+        "                if false && env.has_set_return_data {\n                    return Err(TemplateError::InvalidOutput(pc));",
     ),
-    # Every registry open precedes every invoke.
-    "verify-registry-open-after-invoke": (
-        "                OP_SET_RETURN_DATA | OP_INVOKE => return Err(invalid),",
-        "                OP_SET_RETURN_DATA => return Err(invalid),",
+    "verify-unreferenced-cpi": (
+        "        if let Some(i) = first_unmarked(&cpis_used, self.cpis.len()) {",
+        "        if let Some(i) = first_unmarked(&cpis_used, 0) {",
     ),
-    # A field an opcode leaves unused holds 0xff, or zero for the immediate.
-    "verify-unused-fields": (
-        "        if operands & unused != unused\n",
-        "        if false && operands & unused != unused\n",
+    "verify-unreferenced-cpi-account": (
+        "        if let Some(i) = first_unmarked(&cpi_accts_used, self.cpi_accounts.len()) {",
+        "        if let Some(i) = first_unmarked(&cpi_accts_used, 0) {",
     ),
-    # A literal data segment names no register, whatever uses it.
-    "verify-segment-literal-register": (
-        "            if segment.register != NO_INDEX\n                || !valid_range",
-        "            if !valid_range",
-    ),
-    # A register data segment has no blob offset or length, whatever uses it.
-    "verify-segment-register-fields": (
-        "        if segment.offset() != 0 || segment.len() != 0 {",
-        "        if false && (segment.offset() != 0 || segment.len() != 0) {",
-    ),
-    # A bad invocation data segment is named by its index in the table.
-    "verify-cpi-segment-index": (
-        "self.verify_segment(descriptor.segment_start() + offset, segment, registers)",
-        "self.verify_segment(offset, segment, registers)",
-    ),
-    # Every CPI descriptor is invoked.
-    "verify-uninvoked-descriptor": (
-        "first_unmarked(&invoked, self.cpis.len())",
-        "first_unmarked(&invoked, 0)",
-    ),
-    # Every data segment is named by an invoked CPI, an output or a PDA's seeds.
     "verify-unreferenced-segment": (
-        "first_unmarked(&named, self.data_segments.len())",
-        "first_unmarked(&named, 0)",
+        "        if let Some(i) = first_unmarked(&segs_used, self.data_segments.len()) {",
+        "        if let Some(i) = first_unmarked(&segs_used, 0) {",
+    ),
+    "verify-unreferenced-const": (
+        "        if let Some(i) = first_unmarked(&consts_used, self.consts_u64.len()) {",
+        "        if let Some(i) = first_unmarked(&consts_used, 0) {",
+    ),
+    "verify-unreferenced-pubkey": (
+        "        if let Some(i) = first_unmarked(&pubkeys_used, self.pubkeys.len()) {",
+        "        if let Some(i) = first_unmarked(&pubkeys_used, 0) {",
     ),
 }
 
@@ -168,14 +113,12 @@ def main():
             if built != 0:
                 rows.append((name, "does not build", "-"))
                 continue
-            tests = run(["cargo", "test", "--release", "-p", "ballista-fuzz-support"], tree / "fuzz", logs / f"{name}.tests.log")
+            tests = run(["cargo", "test", "--release", "--manifest-path", "fuzz/support/Cargo.toml"], tree, logs / f"{name}.tests.log")
             failed = re.findall(r"^test (\S+) \.\.\. FAILED", (logs / f"{name}.tests.log").read_text(), re.M)
             corpus = scratch / "corpus" / name
             shutil.rmtree(corpus, ignore_errors=True)
             corpus.mkdir(parents=True)
-            binary = tree / "fuzz/target/aarch64-apple-darwin/release/structured"
-            if not binary.exists():
-                binary = next((tree / "fuzz/target").glob("*/release/structured"))
+            binary = next((tree / "fuzz/target").glob("*/release/structured"))
             start = time.time()
             fuzzed = run(
                 [str(binary), str(corpus), f"-max_total_time={seconds}", "-max_len=11000", "-timeout=5",
@@ -185,20 +128,12 @@ def main():
             elapsed = time.time() - start
             log = (logs / f"{name}.fuzz.log").read_text()
             lines = log.splitlines()
-            panic = next(
-                (lines[i + 1] for i, line in enumerate(lines[:-1]) if "panicked at" in line),
-                "",
-            )
+            panic = next((lines[i + 1] for i, line in enumerate(lines[:-1]) if "panicked at" in line), "")
             found = f"crash in {elapsed:.0f} s: {panic[:90]}" if fuzzed not in (0, None) else f"survived {seconds} s"
             rows.append((name, f"{len(failed)} failing" if tests != 0 else "all pass", found))
-            print(f"{name:32} tests: {rows[-1][1]:12} fuzz: {found}", flush=True)
+            print(f"{name:34} tests: {rows[-1][1]:12} fuzz: {found}", flush=True)
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT, capture_output=True)
-    print()
-    print(f"{'mutant':32} {'support tests':14} structured target")
-    for name, tests, found in rows:
-        print(f"{name:32} {tests:14} {found}")
-    print(f"logs: {logs}")
     survivors = [name for name, tests, found in rows if tests == "all pass" and found.startswith("survived")]
     if any(tests == "does not build" for _, tests, _ in rows):
         return 2

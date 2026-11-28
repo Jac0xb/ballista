@@ -1,17 +1,15 @@
-//! The `structured` target's input: a near-valid program, then structure-aware mutations.
+//! The `structured` target's input: a near-valid `BVM2` program, then structure-aware mutations.
 //!
 //! The first byte picks where the program comes from:
 //!
 //! - `0`: `GeneratedProgram::from_choices` in `ballista-common`, which verifies by construction;
-//! - `1`: this crate's [`gen`](crate::gen), which reaches CPIs, PDAs, introspection, byte reads and
-//!   several registry entries;
-//! - `2`: a real template, as a little-endian `u16` length and that many bytes. The seed corpus
-//!   holds every fixture this way.
+//! - `1`: this crate's [`gen`](crate::gen), which exercises all 37 `BVM2` opcodes, CPIs, PDAs,
+//!   introspection, `GUARD_SIGNER_GROUP`, `IF`/`ELSE`, `VERIFY_MERKLE`, and `AccountConstraint` v2;
+//! - `2`: a real `BVM2` template, as a little-endian `u16` length and that many bytes.
 //!
 //! The bytes after that drive zero to four rounds of [`mutate`](crate::mutate). The result goes
-//! through the `parse` and `verify` checks, then, if it verifies, the CPI ceiling pass and the
-//! reference checker, and finally one [negative mutation](crate::negative): a single rule broken,
-//! which `verify` must refuse with that rule's error.
+//! through `parse` and `verify`, then, if it verifies, the CPI ceiling pass, reference checker,
+//! `CapabilityManifest` parity check, and one [negative mutation](crate::negative).
 
 use arbitrary::Unstructured;
 use ballista_common::template::generate::GeneratedProgram;
@@ -23,7 +21,7 @@ use crate::{
 };
 
 /// Builds the program `data` describes, and a number that picks which rule to break if it
-/// verifies. Public so tests can see what a corpus entry turns into.
+/// verifies.
 pub fn build(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     let (&mode, rest) = data.split_first()?;
     let (base, rest) = match mode % 3 {
@@ -60,7 +58,9 @@ pub fn build(data: &[u8]) -> Option<(Vec<u8>, usize)> {
 }
 
 pub fn run(data: &[u8]) {
-    let Some((bytes, choice)) = build(data) else { return };
+    let Some((bytes, choice)) = build(data) else {
+        return;
+    };
     harness::parse(&bytes);
     if harness::verify(&bytes).is_none() {
         return;
@@ -68,6 +68,5 @@ pub fn run(data: &[u8]) {
     if let Some(violation) = harness::differential(&bytes) {
         harness::note_known(&violation);
     }
-    // Then break one rule of the accepted program, which `verify` must refuse.
     harness::negative(&bytes, choice);
 }

@@ -1,35 +1,17 @@
 # Assertions and snapshots
 
-This page shows how a template checks conditions with `step.require`, and how a snapshot lets it
-compare an account before and after a call.
-
-`step.require(condition)` fails the whole transaction unless its condition is true. A condition can
-combine account reads, inputs, the clock, checked arithmetic, comparisons, and the boolean
-operators `and`, `or`, and `not`. Inputs come from the caller, so a check that an input can turn
-off, such as one joined with `or` to an input flag, protects nothing.
+Check live invariants with `step.require`, compare pre- and post-CPI state with `step.snapshot` and `expression.signedDelta`, and re-verify account layouts mid-run with `step.revalidateAccount`.
 
 ## Why snapshots exist
 
-Reading an account is live: `expression.accountField(vault, 'lamports')` reads the balance again
-every time it appears. After a [CPI](/reference/glossary#cpi) changes the balance, every read
-returns the new value, and the old one is gone.
+Account reads (`accountField` and `accountData`) are live: reading a balance before a CPI and again after it returns the before and after values. `step.snapshot(name, value)` (an alias for `step.let`) evaluates once and holds the value in a typed register for the rest of the run—costing zero accounts and zero rent.
 
-`step.snapshot(name, value)` reads once and keeps the result for the rest of the run. Compare it
-with a live read after the call to check what the call did. `step.let` is the same step, named for
-values that aren't a before-and-after; read either with `expression.snapshot` or
-`expression.variable`.
-
-- **Scope.** A name is readable only by the steps after it. One defined inside a loop is gone after
-  the loop.
-- **Fixed.** A name can't be reassigned, except a variable a loop
-  [carries](/guide/batching#carry-a-total-across-rows), which `step.assign` updates.
-- **Free.** Names cost no accounts or rent and vanish with the transaction.
+- **Scoped:** Visible to steps after the binding; bindings inside a loop or `if` branch stay local to that block.
+- **Reassignment:** Only carried variables inside loops and outer variables updated inside `step.if`/`else` can be updated via `step.assign`.
 
 ## Exact lamport delta
 
-This template requires the sender and recipient to be different accounts, records the sender's
-balance in [lamports](/reference/glossary#lamports), transfers an amount, then requires that the
-balance fell by exactly that amount.
+Require distinct sender and recipient slots, snapshot `sender`'s balance before transferring, and require the exact debit afterward.
 
 ::: code-group
 
@@ -43,27 +25,36 @@ balance fell by exactly that amount.
 
 :::
 
-The first `require` refuses one account in both slots. A run accepts that and checks each slot on
-its own, so a check that adds up changes across accounts could count one account twice. Here an
-alias would only fail the exact check, at a less clear step. See
-[Aliased accounts](/guide/trust-model#aliased-accounts).
+## Exact signed deltas (`signedDelta`)
+
+Unsigned subtraction (`before - after`) fails if an account gained balance instead of losing it. When a CPI can either credit or debit an account, use `expression.signedDelta(after, before, 'i64' | 'i128')` (`OP_SIGNED_DELTA`), which computes exact signed `after - before` cleanly:
+
+```ts
+step.snapshot('before', expression.accountData(account.fixed('vault'), 64, 'u64'));
+// ... CPI that may credit or debit vault ...
+step.let('delta', expression.signedDelta(expression.accountData(account.fixed('vault'), 64, 'u64'), expression.snapshot('before'), 'i128'));
+step.require(expression.greaterThanOrEqual(expression.variable('delta'), expression.i128(-50_000n)), 'boundedNetLoss');
+```
+
+## Mid-run account revalidation (`revalidateAccount`)
+
+If an untrusted CPI might close, resize, or change the owner/discriminator of an account between two steps, call `step.revalidateAccount(account.fixed('position'))` (`OP_REVALIDATE_ACCOUNT`) after the CPI. It re-runs the slot's full `AccountConstraint` v2 check (owner A/B, executable, `minDataLength`, discriminator) and fails with `AccountConstraintFailed` (`6023`) on mismatch.
 
 ## Token amount delta
 
-The same check works for tokens. An SPL token account stores its balance as a `u64` at byte offset
-64. [Exact token debit](/examples/token-accounts#exact-token-debit) is the complete template, in
-TypeScript and Rust.
+SPL Token and Token-2022 accounts both store their `u64` balance at byte offset 64. See [Exact token debit](/examples/token-accounts#exact-token-debit) for the complete template:
 
 ```ts
-step.snapshot(
-  'sourceBefore',
-  expression.accountData(account.fixed('source'), 64, 'u64'),
-),
-tokenTransfer({ /* ... */ }),
+step.snapshot('sourceBefore', expression.accountData(account.fixed('source'), 64, 'u64'));
+tokenTransfer({ /* ... */ });
 step.require(
   expression.equal(
     expression.accountData(account.fixed('source'), 64, 'u64'),
     expression.subtract(expression.snapshot('sourceBefore'), expression.input('amount')),
   ),
-),
+);
 ```
+
+## Caller-side assertions (Lighthouse v2 trailers)
+
+Snapshots inside a template are authored by the template creator. To enforce **caller-side** balance, debit, token-authority, owner, or data assertions on *any* template—even one you did not write—attach a [Lighthouse v2 post-condition trailer](/guide/inline-and-trailers) at run time.

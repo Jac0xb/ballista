@@ -1,135 +1,99 @@
 # Glossary
 
-Short definitions of the words these docs use. Each term has its own link, such as
-`/reference/glossary#cpi`.
+Short definitions of Solana and Ballista `BVM2` terms used throughout these docs.
 
 ## Solana terms
 
 ### CPI
 
-Cross-program invocation: one program calling another inside the same transaction. Every call a
-template makes is a CPI from the Ballista program.
+Cross-program invocation: one program calling another inside the same transaction. Every call a template makes is a CPI from Ballista (`invoke_signed_unchecked(..., &[])`).
 
 ### PDA
 
-Program-derived address: an address computed from a program ID and a list of seeds, the byte
-strings it is derived from. It has no private key, so only that program can sign for it. Deriving
-one takes a bump, one extra seed byte that makes the result a valid program address; the canonical
-bump is the highest that does. Templates only compare addresses with derived ones (`assertPda`);
-see [When Ballista signs](/guide/trust-model#signing).
+Program-derived address: an off-curve address derived from a program ID, seeds, and a bump (`255..=1`). Ballista derives PDAs via `sol_sha256` + `sol_curve_validate_point` (~300 CU per bump attempt) solely to compare addresses (`assertPda`), never to sign template CPIs; see [Signing](/guide/trust-model#signing).
 
 ### ATA
 
-Associated token account: the standard token account for a given wallet and mint, at a PDA of the
-Associated Token Account program. `assertAta` checks that an account is the right one.
+Associated token account: the canonical token account PDA for `(owner, tokenProgram, mint)`. `assertAta` verifies it on chain.
 
 ### Lamports
 
-The smallest unit of SOL. One SOL is 1,000,000,000 lamports.
+The smallest unit of SOL (`1 SOL = 1,000,000,000 lamports`).
 
 ### Rent
 
-The lamports an account must hold for its size to stay on chain, the rent-exempt minimum. Closing
-the account returns them. A [registry entry](#entry) is never closed, so its rent stays locked.
+The rent-exempt minimum lamports an on-chain account must hold for its byte size. Closable templates (`immutable: false`, default) and unfinished uploads (`CancelTemplate`) return 100% of rent to the creator; `IMMUTABLE` templates keep their rent locked permanently; `RunInline` requires zero rent.
 
 ### Compute units
 
-Solana's measure of how much work a transaction does. Each transaction has a compute-unit limit,
-and fails if it uses more. [Compute](/reference/limits#compute) says how to set it.
+Solana's execution budget unit (CU). Every `BVM2` template has a statically verified worst-case VM compute bound (`worst_case_vm_cu <= 400,000 CU`). See [Compute](/reference/limits#compute).
 
 ### Discriminator
 
-The leading bytes of an instruction's data that tell a program which instruction to run. Anchor
-programs use 8 bytes derived from the instruction's name.
+Leading bytes that identify an instruction or account type. Anchor uses 8 bytes (`sha256("global:<handler>")` for instructions, `sha256("account:<Name>")` for accounts). `AccountConstraint` v2 pins 1–8 byte account discriminators natively.
 
 ### Instructions sysvar
 
-A read-only account, `Sysvar1nstructions1111111111111111111111111`, in which Solana lists the
-transaction's instructions. A template reads the other instructions through it; see
-[Introspection](/reference/language#introspection).
+Read-only account `Sysvar1nstructions1111111111111111111111111` listing all instructions in the transaction; see [Introspection](/reference/language#introspection).
 
-## Ballista terms
+## Ballista `BVM2` terms
 
 ### Template
 
-A stored sequence of steps, with the inputs and accounts they use. It is uploaded once, locked, and
-then anyone can run it. See [How it works](/guide/mental-model).
+A compiled `BVM2` bytecode payload declaring accounts, inputs, optional batch rows/groups, and steps. It can be stored on chain once (`CreateTemplate` / chunked upload) or executed ephemerally (`RunInline`).
+
+### CapabilityManifest
+
+A 48-byte deterministic summary computed by the on-chain verifier and stamped into bytes `80..128` of every finalized `TemplateAccountHeader` v3: `cap_flags`, `worst_case_vm_cu`, `max_expanded_cpis`, `max_cpi_accounts`, `max_signer_slots`, `max_writable_slots`, `pinned_callee_count`, `max_cpi_data_len`, and `callee_set_hash`. See [Capabilities & `RunChecked`](/guide/capabilities).
+
+### `RunChecked`
+
+Instruction `7`: runs a stored template only if its stored `payload_hash` matches `expected_payload_hash` and its `CapabilityManifest.cap_flags` includes every bit in `required_cap_flags`.
+
+### `RunInline`
+
+Instruction `8`: verifies and executes ephemeral `BVM2` bytecode carried directly in instruction data (`<= 4,096 B`) with no template PDA and zero rent.
+
+### Post-condition trailer
+
+A compact caller-attached binary block (`1..=16` assertions, `<= 512 B`) appended after `run_inputs` when `RUN_FLAG_HAS_TRAILER` is set. Ballista snapshots pre-state before instruction 0 and checks post-state after execution in Frame 1, enabling safe runs of untrusted templates. See [`RunInline` & Lighthouse trailers](/guide/inline-and-trailers).
+
+### Merkle allowlist
+
+A zero-rent, stateless membership and per-caller parameter check built from `OP_SHA256` and `OP_VERIFY_MERKLE` against a pinned 32-byte Merkle root (`merkleAllowlist`). Replaces `BVM1`'s removed `RegistryEntry` accounts.
+
+### TemplateModule
+
+A reusable compile-time template fragment (`defineModule` / `TemplateModule`) spliced into a host template via `step.inline` / `inlineModule` with zero extra SVM CPI frames.
 
 ### Step
 
-One item in a template's step list: `let`, `require`, `invoke`, `assign`, `setRegistry`, a loop
-(`forEach` or `repeat`), or an output (`emit` or `setReturnData`). Steps run in order. See
-[Steps](/reference/language#steps).
+One item in a template's step list: `let`/`snapshot`, `assign`, `require`, `if`/`else`, `forEach`, `repeat`, `breakIf`, `revalidateAccount`, `captureReturnData`, `guardSignerGroup`, `invoke`, `emit`, `setReturnData`, or compile-time `inline`.
 
 ### Run input
 
-A typed value the caller sends with a run, such as an amount or a deadline. A **row input** is sent
-once per batch row.
+A typed value passed with each run (`bool`, `u8`, `u16`, `u32`, `i32`, `u64`, `i64`, `u128`, `pubkey`, or `bytes`). **Row inputs** repeat once per batch row.
 
-### Batch
+### Batch & row
 
-The part of a template that repeats: a row of accounts, and optionally row inputs, that the caller
-supplies once per item. The template sets the maximum number of rows. See
-[Batch execution](/guide/batching).
-
-### Row
-
-One set of batch accounts and row inputs. `forEach` runs its steps once per row, and
-`account.iteration(name)` names the current row's account.
-
-### Count loop
-
-A loop that runs its steps a number of times read at run time, up to a maximum the template sets
-(at most 255), without rows: `step.repeat`. A template can have up to 8 loops of either kind, one
-after another. See [Loops](/reference/language#loops).
-
-### Pass
-
-One run through a loop's steps: once per row for `forEach`, once per count for `repeat`. Values
-marked as carried keep their result from one pass to the next.
+A repeated row of 1–16 accounts (and up to 8 row inputs) processed by `step.forEach`.
 
 ### Account group
 
-A list of accounts, sized by the caller at run time, that one call passes along. The template
-can count them and test them against a filter, but not read them freely. See
-[Account groups](/guide/accounts-and-cpis#account-groups).
+A caller-sized list of remaining accounts (up to 8 groups per template) forwarded to a CPI. Protect signer-delegating group CPIs with `step.guardSignerGroup`.
 
 ### Runtime accounts
 
-The accounts passed to a run after the template account: fixed accounts, then batch rows, then
-account group members. At most 120, but about 61 fit in one transaction; see
-[accounts per transaction](/reference/limits#accounts-per-transaction).
+Accounts passed to a run excluding the template PDA: fixed accounts, batch rows, then account-group members (`<= 63` on `Run`/`RunChecked`, `<= 64` on `RunInline`).
 
-### Register
+### Register bank
 
-A numbered slot that holds one value during a run. A `let` binding names one. A template uses at
-most 64 ([register budget](/reference/limits#registers)), and nothing in them survives the run.
-State that must outlive a run goes in a [registry](#registry).
-
-### Registry
-
-State a template keeps between runs: named fields declared in `registries`, 1 to 512 bytes in all.
-The values live in entries, one for each key. A template declares up to 8 registries. See
-[Registries](/reference/language#registries).
-
-### Entry
-
-A registry entry: an account Ballista owns that holds one registry's fields for one key of one
-template, after a 72-byte header. The first run that opens it creates it, and only that template's
-runs can write it. Anyone can read it, and it is never closed. See
-[Registry entries](/reference/wire-format#registry-entries).
-
-### Payer
-
-The account that pays a registry entry's [rent](#rent) when a run creates the entry. The template
-names it in `account.registry`, and it must sign and be writable.
+One of four untagged typed register banks (`w64` ≤ 64, `w128` ≤ 32, `pk` ≤ 32, `bytes` ≤ 32), partitioned at `carry_limit_*` into root/carried registers and loop-local scratch. Registers never outlive a transaction.
 
 ### Verifier
 
-The part of the Ballista program that checks a whole template once, at upload, before it can be
-run. It rejects anything malformed or able to exceed a [limit](/reference/limits).
+The linear-time static checker (`ProgramView::verify` + `common/src/kernel.rs`) that validates `BVM2` payloads before `CreateTemplate`, `FinalizeTemplate`, or `RunInline` and computes `CapabilityManifest`.
 
 ### Finalize
 
-The last upload step: the verifier checks the template, then locks it. A finalized template can
-never be changed or closed. See [Template lifecycle](/guide/template-lifecycle).
+The verification step that stamps `CapabilityManifest` and locks a stored template's bytecode against edits. Closable templates (`immutable: false`) can later be closed with `CloseTemplate` to reclaim rent; `IMMUTABLE` templates (`immutable: true`) stay permanent.

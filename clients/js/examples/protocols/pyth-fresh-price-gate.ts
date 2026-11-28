@@ -12,9 +12,16 @@ import {
   expression,
   step,
 } from '@jac0xb/ballista';
-import { JUPITER_ROUTE, JUPITER_V6, PYTH, PYTH_RECEIVER, addressBytes } from './shared.js';
+import {
+  JUPITER_ROUTE,
+  JUPITER_ROUTE_MAX_ARGS_LENGTH,
+  JUPITER_ROUTE_MIN_ARGS_LENGTH,
+  JUPITER_V6,
+  PYTH,
+  PYTH_RECEIVER,
+  addressBytes,
+} from './shared.js';
 
-/** Valid only once the verification level has been pinned to `Full`; see the require below. */
 const price = expression.accountData(account.fixed('priceUpdate'), PYTH.price, 'i64');
 const confidence = expression.accountData(account.fixed('priceUpdate'), PYTH.confidence, 'u64');
 const publishTime = expression.accountData(account.fixed('priceUpdate'), PYTH.publishTime, 'i64');
@@ -22,49 +29,34 @@ const publishTime = expression.accountData(account.fixed('priceUpdate'), PYTH.pu
 /** The route's platform fee account and rate are chosen by whoever builds the run: cap the rate. */
 export const MAX_PLATFORM_FEE_BPS = 0n;
 
+const routeArgs = expression.input('routeArgs');
+const routeLen = expression.variable('routeLen');
+
 export const pythFreshPriceGate = defineTemplate({
   inputs: {
-    /**
-     * The Pyth feed the price must come from, as its 32-byte id: SOL/USD's is
-     * `ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d`.
-     */
     feedId: { type: 'pubkey' },
-    /**
-     * The feed's exponent, which the three bounds below are in units of: SOL/USD's is −8. The
-     * account holds it as an i32.
-     */
-    exponent: { type: 'i64' },
-    /** How stale a price may be, in seconds. */
+    exponent: { type: 'i32' },
     maximumAge: { type: 'i64' },
-    /** The widest confidence interval the caller will act on. */
     maximumConfidence: { type: 'u64' },
     floorPrice: { type: 'i64' },
     ceilingPrice: { type: 'i64' },
-    /** `route_plan` as the Swap API encoded it: the bytes between the discriminator and `in_amount`. */
-    routePlan: { type: 'bytes', maxLength: 512 },
-    /** The route's `in_amount`. */
-    inAmount: { type: 'u64' },
-    /** The quote's `quoted_out_amount`. */
-    quotedOutAmount: { type: 'u64' },
-    /** The quote's `slippage_bps`. */
-    slippageBps: { type: 'u64' },
-    /** The quote's `platform_fee_bps`, at most `MAX_PLATFORM_FEE_BPS`. */
-    platformFeeBps: { type: 'u64' },
+    /** Complete Jupiter `route` args after the 8-byte discriminator. */
+    routeArgs: { type: 'bytes', maxLength: JUPITER_ROUTE_MAX_ARGS_LENGTH },
   },
   accounts: {
-    /**
-     * Pinning the owner is what makes the offsets meaningful: without it a caller could pass any
-     * account whose bytes happen to satisfy the comparisons. It does not say which feed the price
-     * belongs to; `priceIsTheExpectedFeed` does.
-     */
-    priceUpdate: { owner: addressBytes(PYTH_RECEIVER), minDataLength: PYTH.length },
+    priceUpdate: {
+      owner: addressBytes(PYTH_RECEIVER),
+      minDataLength: PYTH.length,
+      discriminator: PYTH.discriminator,
+    },
     actionProgram: { executable: true, address: addressBytes(JUPITER_V6) },
     tokenProgram: { executable: true, address: TOKEN_PROGRAM_ADDRESS_BYTES },
     actor: { signer: true, writable: true },
+    sourceAta: { writable: true },
+    destinationAta: { writable: true },
   },
   accountGroups: ['actionAccounts'],
   steps: [
-    // Fixes the layout. Without this the offsets below are a guess.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('priceUpdate'), PYTH.verificationLevel, 'u8'),
@@ -72,8 +64,6 @@ export const pythFreshPriceGate = defineTemplate({
       ),
       'priceIsFullyVerified',
     ),
-
-    // Which feed the price belongs to. Its offset, like the rest, assumes the level just pinned.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('priceUpdate'), PYTH.feedId, 'pubkey'),
@@ -81,8 +71,6 @@ export const pythFreshPriceGate = defineTemplate({
       ),
       'priceIsTheExpectedFeed',
     ),
-
-    // What the raw integers below mean. At another exponent each bound is off by a power of ten.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('priceUpdate'), PYTH.exponent, 'i32'),
@@ -90,7 +78,6 @@ export const pythFreshPriceGate = defineTemplate({
       ),
       'priceExponentIsExpected',
     ),
-
     step.require(
       expression.lessThanOrEqual(
         expression.subtract(expression.clockUnixTimestamp(), publishTime),
@@ -98,36 +85,44 @@ export const pythFreshPriceGate = defineTemplate({
       ),
       'priceIsFresh',
     ),
-
-    // A wide confidence interval means the publishers disagree; treat it as no price at all.
     step.require(
       expression.lessThanOrEqual(confidence, expression.input('maximumConfidence')),
       'publishersAgree',
     ),
-
     step.require(expression.greaterThanOrEqual(price, expression.input('floorPrice')), 'priceAboveFloor'),
     step.require(expression.lessThanOrEqual(price, expression.input('ceilingPrice')), 'priceBelowCeiling'),
 
-    // The fee account sits in the route's own accounts: any nonzero rate pays whoever chose it.
+    step.let('routeLen', expression.bytesLength(routeArgs), 'measureRouteArgs'),
     step.require(
-      expression.lessThanOrEqual(expression.input('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
+      expression.greaterThanOrEqual(routeLen, expression.u64(JUPITER_ROUTE_MIN_ARGS_LENGTH)),
+      'routeArgsWellFormed',
+    ),
+    step.let(
+      'platformFeeBps',
+      expression.readBytes(routeArgs, expression.subtract(routeLen, expression.u64(1)), 'u8'),
+      'readPlatformFeeBps',
+    ),
+    step.require(
+      expression.lessThanOrEqual(expression.variable('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
       'platformFeeWithinCap',
     ),
+    step.guardSignerGroup({
+      group: 'actionAccounts',
+      signer: account.fixed('actor'),
+      allowed: [account.fixed('sourceAta'), account.fixed('destinationAta')],
+      allowSignerWritable: true,
+      label: 'guardActionAccounts',
+    }),
     step.invoke({
       program: account.fixed('actionProgram'),
       accounts: [
         { account: account.fixed('tokenProgram'), signer: false, writable: false },
         { account: account.fixed('actor'), signer: true, writable: false },
+        { account: account.fixed('sourceAta'), signer: false, writable: true },
+        { account: account.fixed('destinationAta'), signer: false, writable: true },
       ],
       accountGroup: 'actionAccounts',
-      data: [
-        data.literal(JUPITER_ROUTE),
-        data.encode('bytes', expression.input('routePlan')),
-        data.encode('u64', expression.input('inAmount')),
-        data.encode('u64', expression.input('quotedOutAmount')),
-        data.encode('u16', expression.input('slippageBps')),
-        data.encode('u8', expression.input('platformFeeBps')),
-      ],
+      data: [data.literal(JUPITER_ROUTE), data.encode('bytes', routeArgs)],
       label: 'actOnTheOracle',
     }),
   ],

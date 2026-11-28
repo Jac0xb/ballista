@@ -1,41 +1,43 @@
 # Ballista
 
-Ballista is a transaction engine for Solana that makes complex, conditional onchain actions
-reusable. Instead of deploying a custom helper program, you store a multi-step transaction as an
-immutable, shareable template.
+Ballista is a non-custodial transaction engine for Solana (`BVM2` + Lighthouse v2). Instead of deploying and auditing a custom helper program for every multi-step workflow, you compile a bounded, statically verifiable template once—or ship it inline with zero rent—and let wallets and signers verify exactly what it can do before signing.
 
-As it runs, a template reads live state, does checked math, loops over accounts, calls other
-programs, verifies their results, and remembers state between runs, all or nothing. Ballista is a
-public good: MIT licensed, with no protocol fee.
+As it runs, a template reads live account state, runs checked 64- and 128-bit math, branches with `if`/`else`, loops over accounts, verifies stateless Merkle allowlists, guards forwarded account groups against drain attacks, calls other programs, and enforces results atomically. Ballista is a public good: MIT licensed, with no protocol fee.
 
-[Documentation](https://ballista.sh/) · [Getting started](https://ballista.sh/guide/getting-started) · [How it works](https://ballista.sh/guide/mental-model) · [Examples](https://ballista.sh/examples/)
+[Documentation](https://ballista.sh/) · [Getting started](https://ballista.sh/guide/getting-started) · [How it works](https://ballista.sh/guide/mental-model) · [Ballista Studio](https://ballista.sh/guide/studio) · [Examples](https://ballista.sh/examples/)
 
 > [!WARNING]
-> **Not audited.** Ballista is on mainnet, but no third party has audited the program or the SDKs.
-> Use it at your own risk. [Details](https://ballista.sh/guide/security#audit-status)
+> **Pre-release, unaudited, not yet on mainnet.** `BVM2` (`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`) is a pre-release devnet and localnet build. No third party has audited the program or SDKs. Do not deploy real funds to mainnet until an independent audit completes and an immutable release is published. [Details](https://ballista.sh/guide/security#audit-status)
 
-## Why it exists
+## Why Ballista exists
 
-A Solana transaction fixes its instruction data when it is signed, so it cannot move whatever
-balance is there, repay exactly what is owed, or make one payment depend on the one before it. The
-usual answer is a custom program, even for a few lines of logic. With Ballista you upload the
-sequence once, the program checks and locks it, and anyone can run it with new inputs.
+A plain Solana transaction fixes its instruction data when it is signed. It cannot spend *whatever balance arrived*, repay *exactly what a swap produced*, skip an already-completed step, or cap total spend across a basket.
+
+The usual fix is a custom Solana program—and a custom audit—for a few dozen lines of orchestration glue. Ballista gives you **Zero-Deploy, Zero-Audit Trust Compression**:
+
+- **Bounded, verifiable bytecode (`BVM2`).** A compact 4-byte-aligned ISA with 37 orthogonal opcodes, 4 typed register banks, and a linear-time static verifier that computes a worst-case VM compute bound (`<= 400,000 CU`) before any run. Every one of the 12 flagship mainnet protocol templates compiles to under 958 bytes and uploads in a single transaction.
+- **On-chain `CapabilityManifest` and `RunChecked`.** Every finalized template stores a 48-byte manifest of safety guarantees (pinned callees, no self-reentry, no clock branches, scanned account groups, immutability) and a deterministic `callee_set_hash`. Callers can pin both the payload hash and required capability flags on chain with `RunChecked`.
+- **Zero permanent rent traps.** Stored templates default to closable (`CloseTemplate` refunds 100% of rent to the creator), with opt-in `IMMUTABLE` lock-in when third parties rely on permanence. Small workflows can skip storage altogether with zero-rent ephemeral `RunInline`. Permanent, unclosable `RegistryEntry` accounts have been removed in favor of zero-rent stateless Merkle allowlists (`SHA256` + `VERIFY_MERKLE`).
+- **Caller-attached Lighthouse v2 post-condition trailers.** Wallets and routers can append up to 16 post-conditions (`SOL_MIN_DELTA`, `SOL_MAX_DEBIT`, `TOKEN_MIN_DELTA`, `TOKEN_MAX_DEBIT`, `TOKEN_AUTHORITY_UNCHANGED`, `ACCOUNT_OWNER_IS`, `ACCOUNT_DATA_EQ`) to any `Run`, `RunChecked`, or `RunInline`—safely bounding even untrusted templates inside Frame 1.
+- **Signing transparency and Ballista Studio.** Deterministic disassembly (`disassembleTemplate` / `disassemble`) and [Ballista Studio](studio/) turn raw `BVM2` bytecode into a visual flowchart and plain-English signing report with Squads v4 policy readiness checks.
 
 ## What a template can do
 
 - [Amounts read at run time](https://ballista.sh/guide/runtime-values): read a balance, then spend it.
-- [Conditional calls](https://ballista.sh/guide/conditional): skip a call instead of failing the transaction.
-- [Loops over rows and counts](https://ballista.sh/guide/loops): pay creditors in order, or collect only from funded accounts.
-- [Remember state between runs](https://ballista.sh/guide/registries): a daily limit per caller, or an allowlist.
-- [Safety guardrails](https://ballista.sh/guide/guardrails): check a result after a call returns, such as a swap's minimum output, and undo everything if it fails.
+- [Conditional calls and `if`/`else`](https://ballista.sh/guide/conditional): branch on live state or skip optional calls cleanly.
+- [Loops over rows and counts](https://ballista.sh/guide/loops): iterate over batch rows or runtime counts, with early `breakIf` exit.
+- [Stateless Merkle allowlists](https://ballista.sh/guide/merkle-allowlists): gate callers and per-user caps with `SHA256` + `VERIFY_MERKLE` at zero rent.
+- [Safety guardrails](https://ballista.sh/guide/guardrails): enforce deadlines, oracle bands, `GUARD_SIGNER_GROUP` anti-drain checks, mid-run `revalidateAccount`, and post-call balance deltas.
+- [Capability manifests & `RunChecked`](https://ballista.sh/guide/capabilities): inspect and enforce safety flags on chain before step 0.
+- [`RunInline` & Lighthouse trailers](https://ballista.sh/guide/inline-and-trailers): run ephemeral bytecode with zero rent and attach wallet-side outcome guards.
+- [Compile-time module composition](https://ballista.sh/guide/composition): inline reusable adapters (`pythPriceAdapter`, `orcaPositionAdapter`, `jupiterRouteAdapter`) with zero extra SVM CPI frames.
+- [Ballista Studio](https://ballista.sh/guide/studio): drag-and-drop visual editor, 13-template library (6 starters, 6 DeFi workflows, 1 red-flag demo), paste-hex decoder, and natural-language signing preview.
 
-The [examples](https://ballista.sh/examples/) cover payments, token accounts and composition, plus
-[twelve protocol templates](https://ballista.sh/examples/protocols/) for Jupiter, Kamino, Orca,
-pump.fun, Pyth and signed quotes, tested against snapshots of the mainnet programs.
+The [examples](https://ballista.sh/examples/) cover payments, token accounts, and composition, plus [twelve protocol templates](https://ballista.sh/examples/protocols/) for Jupiter, Kamino, Orca, pump.fun, Pyth, and signed quotes, tested locally against snapshots of mainnet programs.
 
 ## Example
 
-This template pays creditors in order from what a treasury holds above a reserve, read as it runs.
+This template pays creditors in priority order from what a treasury holds above a reserve, read while the transaction runs.
 
 ```ts
 export const waterfallUntilTheMoneyRunsOut = defineTemplate({
@@ -73,23 +75,22 @@ export const waterfallUntilTheMoneyRunsOut = defineTemplate({
 });
 ```
 
-`carry` passes `remaining` from row to row, so each payment depends on the ones before it, and
-`when` skips the transfer once the money runs out. The
-[Loops guide](https://ballista.sh/guide/loops#waterfall-until-the-money-runs-out) has the imports,
-the Rust version, and the code that runs it.
+`carry` passes `remaining` from row to row with zero per-pass snapshot copies, and `when` skips transfers once funds run out. The [Loops guide](https://ballista.sh/guide/loops#waterfall-until-the-money-runs-out) has the full imports, the Rust version, and the run builder.
 
 ## When to write your own program instead
 
-A template has no authority of its own and every loop has a fixed maximum, so write a program for
-custody or PDA signing, protocol-owned state, routes past Solana's
-[account and CPI limits](https://ballista.sh/reference/limits), compute-critical or unbounded work,
-or automation with no signer. [Details](https://ballista.sh/guide/why-ballista#boundary)
+Ballista is strictly non-custodial: it never holds resting funds and never signs a template's CPIs (`invoke_signed_unchecked(..., &[])`). Write your own program when you need:
+
+- asset custody or PDA signing authority;
+- mutable protocol-owned state shared across transactions;
+- more than Solana's 64-account transaction lock limit or 5-frame CPI depth;
+- unbounded work or automation with no signer.
+
+See [When to write your own program](https://ballista.sh/guide/why-ballista#boundary).
 
 ## Try it
 
-Neither the program nor the SDKs are published yet, so you build them from this repository. You
-need the [Solana CLI](https://solana.com/docs/intro/installation), Rust, and for TypeScript,
-Node.js 22 or later and pnpm.
+Neither the program nor the SDKs are published yet, so build them from this repository. You need the [Solana CLI](https://solana.com/docs/intro/installation), Rust, and (for TypeScript and Studio) Node.js 22+ and pnpm.
 
 ```bash
 git clone https://github.com/Jac0xb/ballista.git && cd ballista
@@ -98,7 +99,7 @@ solana-test-validator --reset \
   --bpf-program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR target/deploy/ballista.so
 ```
 
-Then, in a second terminal, upload a template, run it, and decode a failed run:
+In a second terminal, upload a template, run it, and decode a failed run:
 
 ```bash
 pnpm install && pnpm build:sdk
@@ -106,8 +107,15 @@ pnpm --dir clients/js exec tsx examples/start/getting-started.ts           # Typ
 cargo run --manifest-path clients/rust/examples/getting-started/Cargo.toml  # or Rust
 ```
 
-[Getting started](https://ballista.sh/guide/getting-started) walks through the same five steps and
-sets up a project of your own.
+Or open **Ballista Studio** directly in your browser (static offline bundle, zero server required):
+
+```bash
+node studio/build.mjs
+open studio/dist/index.html
+# or serve locally: python3 -m http.server -d studio/dist 4173
+```
+
+[Getting started](https://ballista.sh/guide/getting-started) walks through the same five steps and sets up a standalone project.
 
 ## Contributing
 
@@ -115,21 +123,23 @@ Run these from the repository root after `pnpm install`.
 
 | Command | What it does |
 | --- | --- |
-| `pnpm test` | Rust core and property tests, then the TypeScript SDK tests |
+| `pnpm test` | Rust core/property tests and TypeScript SDK tests |
 | `pnpm check` | Rust check, SDK typecheck and tests, and a docs build |
-| `pnpm build:program` | Build the onchain program |
-| `pnpm build:sdk` | Build the TypeScript SDK |
-| `pnpm test:integration` | Run the built program's integration tests (`build:program` first) |
-| `pnpm fixtures` | Regenerate the shared compiler fixtures after a compiler change |
-| `pnpm docs:dev` | Serve the docs from `docs/` locally |
+| `pnpm build:program` | Build the onchain `BVM2` SBF program |
+| `pnpm build:sdk` | Build the TypeScript SDK (`@jac0xb/ballista`) |
+| `pnpm test:integration` | Run the Mollusk SBF integration suite (`build:program` first) |
+| `pnpm fixtures` | Regenerate shared `BVM2` compiler fixtures |
+| `node studio/build.mjs` | Build the standalone Ballista Studio static bundle (`studio/dist/`) |
+| `pnpm docs:dev` | Serve the documentation site locally |
 
 ## Repository layout
 
-- `programs/ballista`: the onchain program, built with Pinocchio.
-- `common`: the template format, parser and verifier, shared by the program and the Rust SDK.
-- `clients/js`, `clients/rust`: the TypeScript (`@jac0xb/ballista`) and Rust (`ballista-sdk`) SDKs, with runnable examples.
-- `tests/ballista`, `tests/protocols`: integration tests, and the protocol templates run against mainnet snapshots.
-- `certora`, `kani`, `fuzz`, `fuzz-executor`: formal verification and fuzzing.
+- `programs/ballista`: the onchain `BVM2` + Lighthouse v2 program, built with Pinocchio.
+- `common`: wire format, parser, linear-time verifier, deterministic disassembler, trailer codec, and `#[forbid(unsafe_code)]` security kernel (`common/src/kernel.rs`) shared by the program and Rust SDK.
+- `clients/js`, `clients/rust`: the TypeScript (`@jac0xb/ballista`) and Rust (`ballista-sdk`) SDKs, with runnable examples and compile-time protocol adapters.
+- `studio`: **Ballista Studio** — zero-dependency visual flowchart editor styled in the Ballista Field Manual theme, 13-template library (6 starters, 6 DeFi workflows, 1 security demo — all 12 official templates `READY`), paste-hex decoder, and Template → Natural-Language signing explainer (`111/111` Vitest tests).
+- `tests/ballista`, `tests/protocols`: Mollusk SBF integration tests and LiteSVM protocol tests against mainnet snapshots.
+- `certora`, `kani`, `fuzz`, `fuzz-executor`: formal verification (requires migration from `BVM1` to `BVM2`) and fuzzing.
 - `docs`: the source of [ballista.sh](https://ballista.sh/).
 
 ## License

@@ -1,200 +1,198 @@
-//! The compiler: a line-by-line port of the TypeScript SDK's `compiler.ts`, so a template
-//! compiles to the same bytes in either language. Where this file and `compiler.ts` differ in
-//! structure, the order of every table write still matches, because that order is the bytes.
+//! `BVM2` compiler: expands inline modules, performs AST literal/input analysis, lowers steps and
+//! expressions into typed-bank IR (`w64`, `w128`, `pk`, `bytes`), runs unconditional two-zone
+//! per-bank linear-scan register allocation with `carry_limit_*` loop partitioning, encodes the
+//! 48-byte `ProgramHeader` and all 10 sections, and verifies through `ProgramView::parse` +
+//! `verify`.
+//!
+//! Mirrors `clients/js/src/compiler.ts` line-for-line so Rust and TypeScript produce byte-for-byte
+//! identical `BVM2` payloads.
 
 use std::collections::{HashMap, HashSet};
 
 use ballista_common::template::{
-    ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, INSTRUCTION_FLAG_DYNAMIC_OFFSET,
-    ITERATION_ACCOUNT_BIT, NO_INDEX, PROGRAM_FLAG_EMIT_EVENT,
-};
-use ballista_common::template::{
-    DATA_LITERAL, DATA_REG_BOOL, DATA_REG_BYTES, DATA_REG_I64, DATA_REG_PUBKEY, DATA_REG_U128,
-    DATA_REG_U16, DATA_REG_U32, DATA_REG_U64, DATA_REG_U8,
-};
-use ballista_common::template::{
-    INSTRUCTIONS_SYSVAR_ID, MAX_CPI_ACCOUNTS, MAX_CPI_DATA_LEN, MAX_EXPANDED_CPIS, MAX_PDA_SEEDS,
-    MAX_PDA_SEED_LEN, MAX_REGISTERS, MAX_REGISTRY_OPENS, MAX_RETURN_DATA_LEN,
-    MAX_TEMPLATE_PAYLOAD_LEN, MAX_VM_INSTRUCTIONS, MIN_EMIT_TAG_LEN, REGISTRY_OPEN_CPIS,
-    RUN_EVENT_TAG_FAMILY, TEMPLATE_PROGRAM_MAGIC, TEMPLATE_PROGRAM_VERSION,
-};
-use ballista_common::template::{
-    OP_ACCOUNT_DATA_LEN, OP_ACCOUNT_IS_EMPTY, OP_ACCOUNT_KEY, OP_ACCOUNT_LAMPORTS,
-    OP_ACCOUNT_OWNER, OP_ADD, OP_AND, OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BYTES_LEN, OP_CAST_I64,
-    OP_CAST_U128, OP_CAST_U64, OP_CLOCK_SLOT, OP_CLOCK_TIMESTAMP, OP_CONST_BOOL, OP_CONST_BYTES,
-    OP_CONST_I64, OP_CONST_PUBKEY, OP_CONST_U128, OP_CONST_U64, OP_CREATE_PDA, OP_DERIVE_PDA,
-    OP_DIV, OP_EMIT, OP_EQ, OP_FOREACH, OP_GROUP_ANY, OP_GROUP_COUNT, OP_GROUP_LENGTH, OP_GT,
-    OP_GTE, OP_INSTRUCTION_ACCOUNT, OP_INSTRUCTION_ACCOUNT_COUNT, OP_INSTRUCTION_ACCOUNT_FLAGS,
-    OP_INSTRUCTION_COUNT, OP_INSTRUCTION_DATA_LEN, OP_INSTRUCTION_INDEX, OP_INSTRUCTION_PROGRAM,
-    OP_INVOKE, OP_LOAD_INPUT, OP_LOOP_INDEX, OP_LT, OP_LTE, OP_MAX, OP_MIN, OP_MOVE, OP_MUL,
-    OP_MUL_DIV, OP_MUL_DIV_CEIL, OP_NE, OP_NOT, OP_OPEN_REGISTRY, OP_OR, OP_POW10,
-    OP_READ_ACCOUNT_BYTES, OP_READ_BOOL, OP_READ_I32, OP_READ_I64, OP_READ_INSTRUCTION_BYTES,
-    OP_READ_INSTRUCTION_DATA, OP_READ_PUBKEY, OP_READ_REGISTRY, OP_READ_U128, OP_READ_U16,
-    OP_READ_U32, OP_READ_U64, OP_READ_U8, OP_REM, OP_REPEAT, OP_REQUIRE, OP_RETURN_DATA, OP_SELECT,
-    OP_SET_RETURN_DATA, OP_SHL, OP_SHR, OP_SUB, OP_WRITE_REGISTRY,
+    disassemble, pack_b4, pack_r3, CapabilityManifest, ProgramView, ACCOUNT_DYNAMIC_WRITABLE,
+    ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY, ACCOUNT_WRITABLE,
+    ALU128_ABS_I128, ALU128_BIT_AND_U128, ALU128_BIT_OR_U128, ALU128_BIT_XOR_U128,
+    ALU128_CAST_I128_TO_I64, ALU128_CAST_I128_TO_U128, ALU128_CAST_I128_TO_U64,
+    ALU128_CAST_I64_TO_I128, ALU128_CAST_I64_TO_U128, ALU128_CAST_U128_TO_I128,
+    ALU128_CAST_U128_TO_I64, ALU128_CAST_U128_TO_U64, ALU128_CAST_U64_TO_I128,
+    ALU128_CAST_U64_TO_U128, ALU128_NEG_I128, ALU128_SHL_U128, ALU128_SHR_U128, ALU64_ABS_I64,
+    ALU64_BIT_AND_U64, ALU64_BIT_OR_U64, ALU64_BIT_XOR_U64, ALU64_BOOL_AND, ALU64_BOOL_NOT,
+    ALU64_BOOL_OR, ALU64_CAST_I64_TO_U64, ALU64_CAST_U64_TO_I64, ALU64_NEG_I64, ALU64_SHL_U64,
+    ALU64_SHR_U64, ALU_FLAG_IMM_RHS, BANK_BYTES, BANK_PK, BANK_W128, BANK_W64, CLOCK_EPOCH,
+    CLOCK_SLOT, CLOCK_UNIX_TIMESTAMP, CMP_EQ, CMP_FLAG_BOOL, CMP_FLAG_IMM_RHS, CMP_FLAG_SIGNED,
+    CMP_GT, CMP_GTE, CMP_LT, CMP_LTE, CMP_NE, CONST_BOOL, CONST_BYTES, CONST_I128, CONST_I64,
+    CONST_PUBKEY, CONST_U128, CONST_U64, DATA_LITERAL, DATA_REG_BOOL, DATA_REG_BYTES, DATA_REG_I128,
+    DATA_REG_I32, DATA_REG_I64, DATA_REG_PUBKEY, DATA_REG_U128, DATA_REG_U16, DATA_REG_U32,
+    DATA_REG_U64, DATA_REG_U8, DELTA_I64_TO_I128, DELTA_U128_TO_I128, DELTA_U64_TO_I128,
+    DELTA_U64_TO_I64, EQ_FIXED_FLAG_BYTES, EQ_FIXED_FLAG_NE, GUARD_FLAG_ALLOW_SIGNER_WRITABLE,
+    GUARD_FLAG_REQUIRE_SORTED_UNIQUE, INPUT_BOOL, INPUT_BYTES, INPUT_I32, INPUT_I64, INPUT_PUBKEY,
+    INPUT_U128, INPUT_U16, INPUT_U32, INPUT_U64, INPUT_U8, INSTRUCTIONS_SYSVAR_ID,
+    ITERATION_ACCOUNT_BIT, IX_META_ACCT_COUNT, IX_META_ACCT_FLAGS, IX_META_ACCT_KEY, IX_META_COUNT,
+    IX_META_CURRENT_IDX, IX_META_DATA_LEN, IX_META_PROGRAM, MAX_CODE_WORDS, MAX_CONSTS_U64,
+    MAX_CPI_ACCOUNTS, MAX_CPI_DATA_LEN, MAX_CPI_DESCRIPTORS, MAX_EXPANDED_CPIS, MAX_IF_DEPTH,
+    MAX_PDA_SEEDS, MAX_PDA_SEED_LEN, MAX_PUBKEYS, MAX_REGS_BYTES, MAX_REGS_PK, MAX_REGS_W128,
+    MAX_REGS_W64, MAX_RETURN_DATA_LEN, MAX_TEMPLATE_PAYLOAD_LEN, MAX_VM_INSTRUCTIONS,
+    MAX_WORST_CASE_VM_CU, MERKLE_FLAG_POSITIONAL, META_DATA_LEN, META_GROUP_LEN, META_IS_EMPTY,
+    META_IS_WRITABLE, META_KEY, META_LAMPORTS, META_LOOP_INDEX, META_OWNER, MIN_EMIT_TAG_LEN,
+    MUL_DIV_FLAG_IS_U128, MUL_DIV_FLAG_ROUND_UP, NO_INDEX, OP_ACCOUNT_META, OP_ALU_128, OP_ALU_64,
+    OP_BREAK_IF, OP_BYTES_LEN, OP_CAPTURE_RETURN_DATA, OP_CLOCK, OP_CMP_128, OP_CMP_64, OP_CONST,
+    OP_CREATE_PDA, OP_DERIVE_PDA, OP_ELSE, OP_EMIT, OP_ENDIF, OP_EQ_FIXED, OP_FOREACH,
+    OP_GUARD_SIGNER_GROUP, OP_IF, OP_INVOKE, OP_IX_META, OP_IX_READ, OP_LOAD_INPUT, OP_MOVE,
+    OP_MUL_DIV, OP_POW10, OP_READ_ACCOUNT, OP_READ_BYTES, OP_REPEAT, OP_REQUIRE,
+    OP_REVALIDATE_ACCOUNT, OP_SELECT, OP_SET_RETURN_DATA, OP_SHA256, OP_SIGNED_DELTA,
+    OP_SLICE_BYTES, OP_VERIFY_MERKLE, POW10_FLAG_U128, POW10_FLAG_U64, PROGRAM_FLAG_EMIT_EVENT,
+    PROGRAM_HEADER_LEN, READ_BOOL, READ_BYTES, READ_FLAG_DYN_LEN, READ_FLAG_DYN_OFFSET, READ_I128,
+    READ_I32, READ_I64, READ_PUBKEY, READ_U128, READ_U16, READ_U32, READ_U64, READ_U8,
+    RUN_EVENT_TAG_FAMILY, SLICE_FLAG_DYN_LEN, SLICE_FLAG_DYN_OFFSET, TEMPLATE_PROGRAM_MAGIC,
+    TEMPLATE_PROGRAM_VERSION,
 };
 
+use crate::inspect::{inspection_from_view, TemplateInspection};
+
 use super::model::*;
-use super::reuse::{self, Record};
+use super::modules::expand_inline_modules;
 use super::validate;
 use super::CompileError;
 
-/// One emitted VM instruction mapped back to the step that produced it.
+/// Statistics and capability inspection for a compiled `BVM2` template.
+pub type CompileStats = TemplateInspection;
+
+/// Maps one emitted VM instruction back to the authoring step that produced it (using word PC).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceMapEntry {
-    /// Instruction index, which is also the program counter reported in run errors.
+    /// Word offset (`0..code_word_count`) of this instruction's word 0, matching the VM's `pc`.
     pub pc: usize,
-    /// Step path such as `steps[2]` or `steps[1].steps[0]`.
+    /// Step path such as `steps[2]`, `steps[1].then[0]`, or `steps[1].steps[0]`.
     pub path: String,
     pub label: Option<String>,
 }
 
-/// Sizes of a compiled template, as the TypeScript SDK's `CompileStats`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CompileStats {
-    pub payload_bytes: usize,
-    pub fixed_accounts: usize,
-    pub batch_stride: usize,
-    pub batch_max_iterations: usize,
-    pub batch_min_iterations: usize,
-    pub inputs: usize,
-    /// The registers the header declares, after reuse when the template needed more than 64.
-    pub registers: usize,
-    pub instructions: usize,
-    pub cpis: usize,
-    pub max_expanded_cpis: usize,
-    pub max_cpi_data_length: usize,
-    pub emit_event: bool,
-    pub row_inputs: usize,
-    pub account_groups: usize,
-}
-
-/// A compiled template: the bytes to upload, their hash, and the orders a run follows.
+/// The output of [`Template::compile`]: verified `BVM2` bytes, SHA-256 payload hash,
+/// [`CapabilityManifest`], declaration orders, inspection stats, and word-PC source map.
 #[derive(Clone, Debug)]
 pub struct CompiledTemplate {
-    /// The template account's payload.
-    pub bytes: Vec<u8>,
-    /// SHA-256 of `bytes`, which the template account records.
-    pub hash: [u8; 32],
-    /// Fixed inputs in declaration order: the order the run data encodes them in.
-    pub input_order: Vec<String>,
-    /// Each fixed input's type, in `input_order`.
-    pub input_types: Vec<Type>,
-    /// Row inputs in declaration order; each batch row supplies these.
-    pub row_input_order: Vec<String>,
-    /// Each row input's type, in `row_input_order`.
-    pub row_input_types: Vec<Type>,
-    /// Fixed accounts in declaration order: the order a run passes them in.
-    pub fixed_account_order: Vec<String>,
-    /// Batch row accounts in declaration order.
-    pub batch_account_order: Vec<String>,
-    /// Account groups in declaration order; the run data prefix and metas follow it.
-    pub account_group_order: Vec<String>,
-    /// Registries in declaration order: a registry's index, part of its entries' addresses, is
-    /// its position here.
-    pub registry_order: Vec<String>,
-    pub stats: CompileStats,
-    pub source_map: Vec<SourceMapEntry>,
-    /// The definition, for [`CompiledTemplate::run`] to check a run against.
     pub(crate) template: Template,
+    pub bytes: Vec<u8>,
+    pub hash: [u8; 32],
+    pub input_order: Vec<String>,
+    pub(crate) input_types: Vec<Type>,
+    pub row_input_order: Vec<String>,
+    pub(crate) row_input_types: Vec<Type>,
+    pub fixed_account_order: Vec<String>,
+    pub batch_account_order: Vec<String>,
+    pub account_group_order: Vec<String>,
+    pub stats: CompileStats,
+    pub manifest: CapabilityManifest,
+    pub source_map: Vec<SourceMapEntry>,
 }
 
 impl CompiledTemplate {
-    /// The index of registry `name`, for [`find_registry_entry_address`](crate::find_registry_entry_address).
-    pub fn registry_index(&self, name: &str) -> Option<u8> {
-        self.registry_order
-            .iter()
-            .position(|registry| registry == name)
-            .map(|index| index as u8)
-    }
-
-    /// The source map entry for program counter `pc`, as a run error reports it.
+    /// The authoring step that emitted word PC `pc`.
     pub fn source(&self, pc: usize) -> Option<&SourceMapEntry> {
         self.source_map.iter().find(|entry| entry.pc == pc)
+    }
+
+    /// Deterministic human-readable `BVM2` disassembly including this template's
+    /// [`CapabilityManifest`], matching `clients/js/src/disassemble.ts` byte-for-byte.
+    pub fn disassemble(&self) -> String {
+        let view = ProgramView::parse(&self.bytes).expect("compiled bytes are always valid");
+        disassemble(&view, Some(&self.manifest))
     }
 }
 
 impl Template {
-    /// Compiles the template to the bytes a template account holds, the same bytes the
-    /// TypeScript SDK's `compileTemplate` produces for the same template.
-    ///
-    /// Fails, with the TypeScript compiler's message, for a template the TypeScript SDK refuses:
-    /// a malformed declaration, an unknown name, a type mismatch, an invoked or PDA program that
-    /// pins no address, an account read as data that pins neither owner nor address, a template
-    /// past the wire format's limits, and the rest.
+    /// Expands any inline modules, validates the template, compiles it to `BVM2` bytecode, and
+    /// verifies the result through [`ProgramView::parse`] + [`ProgramView::verify`].
     pub fn compile(&self) -> Result<CompiledTemplate, CompileError> {
         validate::template(self)?;
-        Compiler::new(self).compile()
+        let expanded = expand_inline_modules(self);
+        validate::template(&expanded)?;
+        Compiler::new(expanded).compile()
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Value {
-    register: usize,
-    ty: ValueType,
-    max_length: usize,
+// ------------------------------------------------------------------------------- helper tables
+
+fn fail<T>(message: impl Into<String>) -> Result<T, CompileError> {
+    Err(CompileError::new(message))
 }
 
-type Bindings = Vec<(String, Value)>;
-
-fn binding<'a>(bindings: &'a Bindings, name: &str) -> Option<&'a Value> {
-    bindings
-        .iter()
-        .find(|(other, _)| other == name)
-        .map(|(_, value)| value)
-}
-
-fn bind(bindings: &mut Bindings, name: &str, value: Value) {
-    match bindings.iter_mut().find(|(other, _)| other == name) {
-        Some(slot) => slot.1 = value,
-        None => bindings.push((name.to_string(), value)),
+fn bank_for_type(ty: ValueType) -> u8 {
+    match ty {
+        ValueType::Bool | ValueType::U64 | ValueType::I64 => BANK_W64,
+        ValueType::U128 | ValueType::I128 => BANK_W128,
+        ValueType::Pubkey => BANK_PK,
+        ValueType::Bytes => BANK_BYTES,
     }
 }
 
-/// The loop a step sits in: `Rows` for a `forEach` body, `Count` for a `repeat` body.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LoopKind {
-    Rows,
-    Count,
-}
-
-#[derive(Clone, Debug)]
-struct RegistryLayout {
-    index: usize,
-    size: usize,
-    fields: Vec<(String, RegistryField)>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RegistryField {
-    offset: usize,
-    ty: ReadType,
-}
-
-/// The key a use-count or a constant is filed under, as `literalKey` and `input:<name>`.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-enum UseKey {
-    Literal(Literal),
-    Input(String),
-}
-
-fn error(message: impl Into<String>) -> CompileError {
-    CompileError::new(message)
-}
-
-fn require_type(value: &Value, expected: ValueType, context: &str) -> Result<(), CompileError> {
-    if value.ty != expected {
-        return Err(error(format!(
-            "{context} requires {}; received {}",
-            expected.name(),
-            value.ty.name()
-        )));
+fn bank_limit(bank: u8) -> usize {
+    match bank {
+        BANK_W64 => MAX_REGS_W64,
+        BANK_W128 => MAX_REGS_W128,
+        BANK_PK => MAX_REGS_PK,
+        BANK_BYTES => MAX_REGS_BYTES,
+        _ => unreachable!(),
     }
-    Ok(())
+}
+
+fn bank_name(bank: u8) -> &'static str {
+    match bank {
+        BANK_W64 => "w64",
+        BANK_W128 => "w128",
+        BANK_PK => "pk",
+        BANK_BYTES => "bytes",
+        _ => "unknown",
+    }
+}
+
+fn read_result_type(ty: ReadType) -> ValueType {
+    match ty {
+        ReadType::Bool => ValueType::Bool,
+        ReadType::U8 | ReadType::U16 | ReadType::U32 | ReadType::U64 => ValueType::U64,
+        ReadType::I32 | ReadType::I64 => ValueType::I64,
+        ReadType::U128 => ValueType::U128,
+        ReadType::I128 => ValueType::I128,
+        ReadType::Pubkey => ValueType::Pubkey,
+    }
+}
+
+fn read_kind_code(ty: ReadType) -> u8 {
+    match ty {
+        ReadType::Bool => READ_BOOL,
+        ReadType::U8 => READ_U8,
+        ReadType::U16 => READ_U16,
+        ReadType::U32 => READ_U32,
+        ReadType::I32 => READ_I32,
+        ReadType::U64 => READ_U64,
+        ReadType::I64 => READ_I64,
+        ReadType::U128 => READ_U128,
+        ReadType::I128 => READ_I128,
+        ReadType::Pubkey => READ_PUBKEY,
+    }
+}
+
+fn input_type_code(ty: Type) -> u8 {
+    match ty {
+        Type::Bool => INPUT_BOOL,
+        Type::U8 => INPUT_U8,
+        Type::U16 => INPUT_U16,
+        Type::U32 => INPUT_U32,
+        Type::I32 => INPUT_I32,
+        Type::U64 => INPUT_U64,
+        Type::I64 => INPUT_I64,
+        Type::U128 => INPUT_U128,
+        Type::Pubkey => INPUT_PUBKEY,
+        Type::Bytes(_) => INPUT_BYTES,
+    }
 }
 
 fn is_numeric(ty: ValueType) -> bool {
-    matches!(ty, ValueType::U64 | ValueType::I64 | ValueType::U128)
+    matches!(
+        ty,
+        ValueType::U64 | ValueType::I64 | ValueType::U128 | ValueType::I128
+    )
 }
 
 fn is_unsigned(ty: ValueType) -> bool {
@@ -205,98 +203,83 @@ fn fixed_value_length(ty: ValueType) -> usize {
     match ty {
         ValueType::Bool => 1,
         ValueType::U64 | ValueType::I64 => 8,
-        ValueType::U128 => 16,
+        ValueType::U128 | ValueType::I128 => 16,
         ValueType::Pubkey => 32,
         ValueType::Bytes => 0,
     }
 }
 
-pub(crate) fn read_opcode(ty: ReadType) -> u8 {
-    match ty {
-        ReadType::Bool => OP_READ_BOOL,
-        ReadType::U8 => OP_READ_U8,
-        ReadType::U16 => OP_READ_U16,
-        ReadType::U32 => OP_READ_U32,
-        ReadType::I32 => OP_READ_I32,
-        ReadType::U64 => OP_READ_U64,
-        ReadType::I64 => OP_READ_I64,
-        ReadType::U128 => OP_READ_U128,
-        ReadType::Pubkey => OP_READ_PUBKEY,
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use core::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn literal_key(lit: &Literal) -> String {
+    match lit {
+        Literal::Bool(v) => format!("bool:{v}"),
+        Literal::U64(v) => format!("u64:{v}"),
+        Literal::I64(v) => format!("i64:{v}"),
+        Literal::U128(v) => format!("u128:{v}"),
+        Literal::I128(v) => format!("i128:{v}"),
+        Literal::Pubkey(pk) => format!("pubkey:{}", hex_lower(pk)),
+        Literal::Bytes(b) => format!("bytes:{}", hex_lower(b)),
     }
 }
 
-fn read_result_type(ty: ReadType) -> ValueType {
-    match ty {
-        ReadType::Bool => ValueType::Bool,
-        ReadType::U8 | ReadType::U16 | ReadType::U32 | ReadType::U64 => ValueType::U64,
-        ReadType::I32 | ReadType::I64 => ValueType::I64,
-        ReadType::U128 => ValueType::U128,
-        ReadType::Pubkey => ValueType::Pubkey,
+#[derive(Clone, Copy)]
+struct ImmLit {
+    ty: ValueType,
+    word: u32,
+}
+
+fn is_imm_binary_op(op: BinaryOp) -> bool {
+    !matches!(op, BinaryOp::And | BinaryOp::Or)
+}
+
+fn imm_rhs_literal(op: BinaryOp, right: &Expr) -> Option<(ImmLit, &Literal)> {
+    if !is_imm_binary_op(op) {
+        return None;
+    }
+    let Node::Literal(lit) = &right.0 else {
+        return None;
+    };
+    match *lit {
+        Literal::U64(v) if v <= u64::from(u32::MAX) => Some((
+            ImmLit {
+                ty: ValueType::U64,
+                word: v as u32,
+            },
+            lit,
+        )),
+        Literal::U128(v) if v <= u128::from(u32::MAX) => Some((
+            ImmLit {
+                ty: ValueType::U128,
+                word: v as u32,
+            },
+            lit,
+        )),
+        Literal::I64(v) if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v) => Some((
+            ImmLit {
+                ty: ValueType::I64,
+                word: (v as i32) as u32,
+            },
+            lit,
+        )),
+        Literal::I128(v) if (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&v) => Some((
+            ImmLit {
+                ty: ValueType::I128,
+                word: (v as i32) as u32,
+            },
+            lit,
+        )),
+        _ => None,
     }
 }
 
-/// A registry field's read width, as `RegistryFieldType` names it.
-pub(crate) fn registry_read_type(ty: Type) -> Option<ReadType> {
-    match ty {
-        Type::Bool => Some(ReadType::Bool),
-        Type::U64 => Some(ReadType::U64),
-        Type::I64 => Some(ReadType::I64),
-        Type::U128 => Some(ReadType::U128),
-        Type::Pubkey => Some(ReadType::Pubkey),
-        Type::Bytes(_) => None,
-    }
-}
-
-fn value_type_code(ty: Type) -> u8 {
-    match ty {
-        Type::Bool => 1,
-        Type::U64 => 2,
-        Type::I64 => 3,
-        Type::U128 => 4,
-        Type::Pubkey => 5,
-        Type::Bytes(_) => 6,
-    }
-}
-
-fn range_immediate(offset: usize, length: usize) -> u64 {
-    offset as u64 | ((length as u64) << 32)
-}
-
-fn registry_field_immediate(field: RegistryField) -> u64 {
-    field.offset as u64 | (u64::from(read_opcode(field.ty)) << 16)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn instruction_record(
-    operation: u8,
-    dst: u8,
-    a: u8,
-    b: u8,
-    c: u8,
-    immediate: u64,
-    flags: u8,
-) -> Record {
-    let mut record = [0u8; 16];
-    record[0] = operation;
-    record[1] = dst;
-    record[2] = a;
-    record[3] = b;
-    record[4] = c;
-    record[5] = flags;
-    record[6..14].copy_from_slice(&immediate.to_le_bytes());
-    record
-}
-
-fn segment_record(kind: u8, register: u8, offset: u16, length: u16) -> [u8; 8] {
-    let mut record = [0u8; 8];
-    record[0] = kind;
-    record[1] = register;
-    record[2..4].copy_from_slice(&offset.to_le_bytes());
-    record[4..6].copy_from_slice(&length.to_le_bytes());
-    record
-}
-
-/// The conjuncts of a requirement: `and(and(a, b), c)` is three separate assertions.
 fn flatten_conjunction<'a>(condition: &'a Expr, into: &mut Vec<&'a Expr>) {
     if let Node::Binary {
         op: BinaryOp::And,
@@ -311,1090 +294,2132 @@ fn flatten_conjunction<'a>(condition: &'a Expr, into: &mut Vec<&'a Expr>) {
     }
 }
 
-// ----------------------------------------------------------------------------- tree walking
+// ------------------------------------------------------------------------------- AST analysis
 
-/// Visits every expression in `steps` in the order the TypeScript compiler's walk of the parsed
-/// object tree reaches them: each node before its children, children in schema field order.
-/// `collectLiterals`, `countUses` and `collectInputNames` all walk that order.
-fn walk_steps(steps: &[Step], visit: &mut dyn FnMut(&Expr)) {
-    for step in steps {
-        match &step.0 {
-            StepNode::Require { condition, .. } => walk_expr(condition, visit),
-            StepNode::Let { value, .. }
-            | StepNode::Assign { value, .. }
-            | StepNode::SetRegistry { value, .. } => walk_expr(value, visit),
-            StepNode::Invoke(invoke) => {
-                walk_parts(&invoke.data, visit);
-                if let Some(when) = &invoke.when {
-                    walk_expr(when, visit);
+struct LiteralUseStats {
+    literal: Literal,
+    non_imm_uses: usize,
+    imm_uses: usize,
+}
+
+struct AstAnalysis {
+    input_uses: HashMap<String, usize>,
+    literal_order: Vec<(String, LiteralUseStats)>,
+    literal_indices: HashMap<String, usize>,
+    has_cpis: bool,
+}
+
+fn analyze_ast(steps: &[Step]) -> AstAnalysis {
+    let mut analysis = AstAnalysis {
+        input_uses: HashMap::new(),
+        literal_order: Vec::new(),
+        literal_indices: HashMap::new(),
+        has_cpis: false,
+    };
+
+    fn record_lit(a: &mut AstAnalysis, lit: &Literal, is_imm: bool) {
+        let key = literal_key(lit);
+        let idx = if let Some(&existing) = a.literal_indices.get(&key) {
+            existing
+        } else {
+            let idx = a.literal_order.len();
+            a.literal_order.push((
+                key.clone(),
+                LiteralUseStats {
+                    literal: lit.clone(),
+                    non_imm_uses: 0,
+                    imm_uses: 0,
+                },
+            ));
+            a.literal_indices.insert(key, idx);
+            idx
+        };
+        if is_imm {
+            a.literal_order[idx].1.imm_uses += 1;
+        } else {
+            a.literal_order[idx].1.non_imm_uses += 1;
+        }
+    }
+
+    fn visit_parts(a: &mut AstAnalysis, parts: &[DataPart]) {
+        for p in parts {
+            if let DataNode::Encoded(_, val) = &p.0 {
+                visit_expr(a, val);
+            }
+        }
+    }
+
+    fn visit_offset(a: &mut AstAnalysis, offset: &Offset) {
+        if let Offset::Dynamic(e) = offset {
+            visit_expr(a, e);
+        }
+    }
+
+    fn visit_length(a: &mut AstAnalysis, length: &Length) {
+        if let Length::Dynamic(e) = length {
+            visit_expr(a, e);
+        }
+    }
+
+    fn visit_expr(a: &mut AstAnalysis, expr: &Expr) {
+        match &expr.0 {
+            Node::Input(name) => {
+                *a.input_uses.entry(name.clone()).or_insert(0) += 1;
+            }
+            Node::Literal(lit) => record_lit(a, lit, false),
+            Node::Binary { op, left, right } => {
+                visit_expr(a, left);
+                if let Some((_, lit)) = imm_rhs_literal(*op, right) {
+                    record_lit(a, lit, true);
+                } else {
+                    visit_expr(a, right);
                 }
             }
-            StepNode::Emit { parts, .. } | StepNode::SetReturnData { parts, .. } => {
-                walk_parts(parts, visit)
+            Node::AccountData { offset, .. } => visit_offset(a, offset),
+            Node::AccountDataBytes { offset, length, .. } => {
+                visit_offset(a, offset);
+                visit_length(a, length);
             }
-            StepNode::Loop(body) => {
-                if let Some((count, _)) = &body.repeat {
-                    walk_expr(count, visit);
+            Node::ReadBytes { value, offset, .. } => {
+                visit_expr(a, value);
+                visit_offset(a, offset);
+            }
+            Node::SliceBytes {
+                value,
+                offset,
+                length,
+            } => {
+                visit_expr(a, value);
+                visit_offset(a, offset);
+                visit_length(a, length);
+            }
+            Node::Pda { seeds, bump, .. } => {
+                for s in seeds {
+                    visit_expr(a, s);
                 }
-                walk_steps(&body.steps, visit);
+                if let Some(b) = bump {
+                    visit_expr(a, b);
+                }
             }
-            StepNode::Invalid(_) => {}
+            Node::Sha256(parts) => visit_parts(a, parts),
+            Node::VerifyMerkle {
+                leaf, root, proof, ..
+            } => {
+                visit_expr(a, leaf);
+                visit_expr(a, root);
+                visit_expr(a, proof);
+            }
+            Node::MultiplyDivide {
+                left,
+                right,
+                divisor,
+                ..
+            } => {
+                visit_expr(a, left);
+                visit_expr(a, right);
+                visit_expr(a, divisor);
+            }
+            Node::PowerOfTen { exponent, .. } => visit_expr(a, exponent),
+            Node::SignedDelta { after, before, .. } => {
+                visit_expr(a, after);
+                visit_expr(a, before);
+            }
+            Node::Neg(v)
+            | Node::Abs(v)
+            | Node::Not(v)
+            | Node::Cast { value: v, .. }
+            | Node::BytesLength(v) => visit_expr(a, v),
+            Node::Select {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                visit_expr(a, condition);
+                visit_expr(a, if_true);
+                visit_expr(a, if_false);
+            }
+            Node::Instruction { index, .. } => visit_expr(a, index),
+            Node::InstructionAccount {
+                index, position, ..
+            } => {
+                visit_expr(a, index);
+                visit_expr(a, position);
+            }
+            Node::InstructionData { index, offset, .. } => {
+                visit_expr(a, index);
+                visit_expr(a, offset);
+            }
+            Node::InstructionDataBytes {
+                index,
+                offset,
+                length,
+                ..
+            } => {
+                visit_expr(a, index);
+                visit_expr(a, offset);
+                visit_length(a, length);
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_steps(a: &mut AstAnalysis, list: &[Step]) {
+        for s in list {
+            match &s.0 {
+                StepNode::Require { condition, .. } => {
+                    let mut conjuncts = Vec::new();
+                    flatten_conjunction(condition, &mut conjuncts);
+                    for c in conjuncts {
+                        visit_expr(a, c);
+                    }
+                }
+                StepNode::Let { value, .. } | StepNode::Assign { value, .. } => {
+                    visit_expr(a, value);
+                }
+                StepNode::If {
+                    condition,
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    visit_expr(a, condition);
+                    visit_steps(a, then_steps);
+                    if let Some(e) = else_steps {
+                        visit_steps(a, e);
+                    }
+                }
+                StepNode::BreakIf { condition, .. } => visit_expr(a, condition),
+                StepNode::Invoke(invoke) => {
+                    a.has_cpis = true;
+                    visit_parts(a, &invoke.data);
+                    if let Some(when) = &invoke.when {
+                        visit_expr(a, when);
+                    }
+                }
+                StepNode::Emit { parts, .. } | StepNode::SetReturnData { parts, .. } => {
+                    visit_parts(a, parts);
+                }
+                StepNode::Loop(body) => {
+                    if let Some((count, _)) = &body.repeat {
+                        visit_expr(a, count);
+                    }
+                    visit_steps(a, &body.steps);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    visit_steps(&mut analysis, steps);
+    analysis
+}
+
+fn collect_assign_targets(steps: &[Step], order: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for s in steps {
+        match &s.0 {
+            StepNode::Assign { name, .. } => {
+                if seen.insert(name.clone()) {
+                    order.push(name.clone());
+                }
+            }
+            StepNode::If {
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                collect_assign_targets(then_steps, order, seen);
+                if let Some(e) = else_steps {
+                    collect_assign_targets(e, order, seen);
+                }
+            }
+            _ => {}
         }
     }
 }
 
-fn walk_parts(parts: &[DataPart], visit: &mut dyn FnMut(&Expr)) {
-    for part in parts {
-        if let DataNode::Encoded(_, value) = &part.0 {
-            walk_expr(value, visit);
+// ------------------------------------------------------------------------------- IR types
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VRegRef {
+    bank: u8,
+    vreg: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExprResult {
+    bank: u8,
+    vreg: usize,
+    ty: ValueType,
+    max_length: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoopKind {
+    Rows,
+    Count,
+}
+
+struct IrSegment {
+    kind: u8,
+    bank: Option<u8>,
+    vreg: usize,
+    offset: u16,
+    len: u16,
+}
+
+struct IrCpi {
+    program_account: u8,
+    account_group: u8,
+    account_start: u16,
+    account_len: u8,
+    segment_start: u16,
+    segment_len: u8,
+    max_data_len: u16,
+}
+
+struct LoopSpan {
+    start_pc: usize,
+    body_start_pc: usize,
+    end_pc: usize,
+    carried: Vec<VRegRef>,
+}
+
+struct IfAssignSpan {
+    endif_pc: usize,
+    assigned: Vec<VRegRef>,
+}
+
+enum IrOp {
+    LoadInput {
+        dst: VRegRef,
+        input_ref: u8,
+    },
+    ConstB4 {
+        kind: u8,
+        dst: VRegRef,
+        arg: u8,
+    },
+    ConstBlob {
+        kind: u8,
+        dst: VRegRef,
+        offset: u16,
+        len: u16,
+    },
+    Move {
+        bank: u8,
+        dst: usize,
+        src: usize,
+    },
+    R3Reg {
+        op: u8,
+        dst: VRegRef,
+        a: VRegRef,
+        b: Option<VRegRef>,
+        sub: u8,
+    },
+    R3Imm {
+        op: u8,
+        dst: VRegRef,
+        a: VRegRef,
+        sub: u8,
+        imm: u32,
+    },
+    MulDiv {
+        flags: u8,
+        bank: u8,
+        dst: usize,
+        a: usize,
+        b: usize,
+        c: usize,
+    },
+    Pow10 {
+        flag: u8,
+        dst: VRegRef,
+        exp_w64: usize,
+    },
+    Select {
+        bank: u8,
+        dst: usize,
+        cond_w64: usize,
+        if_true: usize,
+        if_false: usize,
+    },
+    Require {
+        cond_w64: usize,
+    },
+    If {
+        cond_w64: usize,
+        skip: u16,
+    },
+    Else {
+        skip: u16,
+    },
+    Endif,
+    ForEach {
+        body_words: u16,
+    },
+    Repeat {
+        count_w64: usize,
+        max: u8,
+        body_words: u16,
+    },
+    BreakIf {
+        cond_w64: usize,
+    },
+    AccountMeta {
+        sub: u8,
+        dst: VRegRef,
+        arg: u8,
+    },
+    ReadAccount {
+        sub_flags: u8,
+        dst: VRegRef,
+        acct_ref: u8,
+        dyn_off: Option<usize>,
+        static_off: u16,
+        dyn_len: Option<usize>,
+        static_len: u16,
+    },
+    RevalidateAccount {
+        acct_ref: u8,
+    },
+    ReadBytes {
+        sub_flags: u8,
+        dst: VRegRef,
+        src_bytes: usize,
+        dyn_off: Option<usize>,
+        static_off: u16,
+    },
+    SliceBytes {
+        flags: u8,
+        dst_bytes: usize,
+        src_bytes: usize,
+        dyn_off: Option<usize>,
+        static_off: u16,
+        dyn_len: Option<usize>,
+        static_len: u16,
+    },
+    BytesLen {
+        dst_w64: usize,
+        src_bytes: usize,
+    },
+    CaptureReturnData {
+        dst_bytes: usize,
+        expected_prog: u8,
+    },
+    Sha256 {
+        dst_pk: usize,
+        seg_start: u16,
+        seg_len: u8,
+    },
+    VerifyMerkle {
+        flags: u8,
+        dst_w64: usize,
+        leaf_pk: usize,
+        root_pk: usize,
+        proof_bytes: usize,
+    },
+    Pda {
+        op: u8,
+        dst_pk: usize,
+        prog_ref: u8,
+        seg_start: u16,
+        seg_len: u8,
+        bump_w64: Option<usize>,
+    },
+    Clock {
+        sub: u8,
+        dst_w64: usize,
+    },
+    IxMeta {
+        sub: u8,
+        dst: VRegRef,
+        sysvar_ref: u8,
+        ix_w64: Option<usize>,
+        pos_w64: Option<usize>,
+    },
+    IxRead {
+        sub_flags: u8,
+        dst: VRegRef,
+        sysvar_ref: u8,
+        ix_w64: usize,
+        off_w64: usize,
+        dyn_len: Option<usize>,
+        static_len: u16,
+    },
+    Invoke {
+        cpi_index: u8,
+        guard_w64: Option<usize>,
+    },
+    GuardSignerGroup {
+        flags: u8,
+        group_idx: u8,
+        signer_ref: u8,
+        lo: u32,
+        hi: u32,
+    },
+    Output {
+        op: u8,
+        seg_start: u16,
+        seg_len: u8,
+    },
+}
+
+struct IrInst {
+    pc: usize,
+    word_count: usize,
+    write: Option<VRegRef>,
+    reads: Vec<VRegRef>,
+    seg_range: Option<(usize, usize)>,
+    op: IrOp,
+}
+
+impl IrInst {
+    fn encode(&self, phys: &dyn Fn(u8, usize) -> u8) -> Vec<u32> {
+        match &self.op {
+            IrOp::LoadInput { dst, input_ref } => {
+                vec![pack_b4(OP_LOAD_INPUT, phys(dst.bank, dst.vreg), *input_ref, 0)]
+            }
+            IrOp::ConstB4 { kind, dst, arg } => {
+                vec![pack_b4(OP_CONST, *kind, phys(dst.bank, dst.vreg), *arg)]
+            }
+            IrOp::ConstBlob {
+                kind,
+                dst,
+                offset,
+                len,
+            } => vec![
+                pack_b4(OP_CONST, *kind, phys(dst.bank, dst.vreg), 0),
+                pack_b4(
+                    (*offset & 0xff) as u8,
+                    (*offset >> 8) as u8,
+                    (*len & 0xff) as u8,
+                    (*len >> 8) as u8,
+                ),
+            ],
+            IrOp::Move { bank, dst, src } => vec![pack_b4(
+                OP_MOVE,
+                *bank,
+                phys(*bank, *dst),
+                phys(*bank, *src),
+            )],
+            IrOp::R3Reg {
+                op,
+                dst,
+                a,
+                b,
+                sub,
+            } => vec![pack_r3(
+                *op,
+                phys(dst.bank, dst.vreg),
+                phys(a.bank, a.vreg),
+                b.map_or(0, |r| phys(r.bank, r.vreg)),
+                *sub,
+            )],
+            IrOp::R3Imm {
+                op,
+                dst,
+                a,
+                sub,
+                imm,
+            } => vec![
+                pack_r3(*op, phys(dst.bank, dst.vreg), phys(a.bank, a.vreg), 0, *sub),
+                *imm,
+            ],
+            IrOp::MulDiv {
+                flags,
+                bank,
+                dst,
+                a,
+                b,
+                c,
+            } => vec![
+                pack_b4(OP_MUL_DIV, *flags, phys(*bank, *dst), phys(*bank, *a)),
+                pack_b4(phys(*bank, *b), phys(*bank, *c), 0, 0),
+            ],
+            IrOp::Pow10 { flag, dst, exp_w64 } => vec![pack_b4(
+                OP_POW10,
+                *flag,
+                phys(dst.bank, dst.vreg),
+                phys(BANK_W64, *exp_w64),
+            )],
+            IrOp::Select {
+                bank,
+                dst,
+                cond_w64,
+                if_true,
+                if_false,
+            } => vec![
+                pack_b4(
+                    OP_SELECT,
+                    *bank,
+                    phys(*bank, *dst),
+                    phys(BANK_W64, *cond_w64),
+                ),
+                pack_b4(phys(*bank, *if_true), phys(*bank, *if_false), 0, 0),
+            ],
+            IrOp::Require { cond_w64 } => {
+                vec![pack_b4(OP_REQUIRE, phys(BANK_W64, *cond_w64), 0, 0)]
+            }
+            IrOp::If { cond_w64, skip } => vec![pack_b4(
+                OP_IF,
+                phys(BANK_W64, *cond_w64),
+                (*skip & 0xff) as u8,
+                (*skip >> 8) as u8,
+            )],
+            IrOp::Else { skip } => vec![pack_b4(
+                OP_ELSE,
+                0,
+                (*skip & 0xff) as u8,
+                (*skip >> 8) as u8,
+            )],
+            IrOp::Endif => vec![pack_b4(OP_ENDIF, 0, 0, 0)],
+            IrOp::ForEach { body_words } => vec![pack_b4(
+                OP_FOREACH,
+                0,
+                (*body_words & 0xff) as u8,
+                (*body_words >> 8) as u8,
+            )],
+            IrOp::Repeat {
+                count_w64,
+                max,
+                body_words,
+            } => vec![
+                pack_b4(OP_REPEAT, phys(BANK_W64, *count_w64), *max, 0),
+                pack_b4((*body_words & 0xff) as u8, (*body_words >> 8) as u8, 0, 0),
+            ],
+            IrOp::BreakIf { cond_w64 } => {
+                vec![pack_b4(OP_BREAK_IF, phys(BANK_W64, *cond_w64), 0, 0)]
+            }
+            IrOp::AccountMeta { sub, dst, arg } => vec![pack_b4(
+                OP_ACCOUNT_META,
+                *sub,
+                phys(dst.bank, dst.vreg),
+                *arg,
+            )],
+            IrOp::ReadAccount {
+                sub_flags,
+                dst,
+                acct_ref,
+                dyn_off,
+                static_off,
+                dyn_len,
+                static_len,
+            } => {
+                let (off_lo, off_hi) = match dyn_off {
+                    Some(v) => (phys(BANK_W64, *v), 0),
+                    None => ((*static_off & 0xff) as u8, (*static_off >> 8) as u8),
+                };
+                let (len_lo, len_hi) = match dyn_len {
+                    Some(v) => (phys(BANK_W64, *v), 0),
+                    None => ((*static_len & 0xff) as u8, (*static_len >> 8) as u8),
+                };
+                vec![
+                    pack_b4(
+                        OP_READ_ACCOUNT,
+                        *sub_flags,
+                        phys(dst.bank, dst.vreg),
+                        *acct_ref,
+                    ),
+                    pack_b4(off_lo, off_hi, len_lo, len_hi),
+                ]
+            }
+            IrOp::RevalidateAccount { acct_ref } => {
+                vec![pack_b4(OP_REVALIDATE_ACCOUNT, *acct_ref, 0, 0)]
+            }
+            IrOp::ReadBytes {
+                sub_flags,
+                dst,
+                src_bytes,
+                dyn_off,
+                static_off,
+            } => {
+                let (off_lo, off_hi) = match dyn_off {
+                    Some(v) => (phys(BANK_W64, *v), 0),
+                    None => ((*static_off & 0xff) as u8, (*static_off >> 8) as u8),
+                };
+                vec![
+                    pack_b4(
+                        OP_READ_BYTES,
+                        *sub_flags,
+                        phys(dst.bank, dst.vreg),
+                        phys(BANK_BYTES, *src_bytes),
+                    ),
+                    pack_b4(off_lo, off_hi, 0, 0),
+                ]
+            }
+            IrOp::SliceBytes {
+                flags,
+                dst_bytes,
+                src_bytes,
+                dyn_off,
+                static_off,
+                dyn_len,
+                static_len,
+            } => {
+                let (off_lo, off_hi) = match dyn_off {
+                    Some(v) => (phys(BANK_W64, *v), 0),
+                    None => ((*static_off & 0xff) as u8, (*static_off >> 8) as u8),
+                };
+                let (len_lo, len_hi) = match dyn_len {
+                    Some(v) => (phys(BANK_W64, *v), 0),
+                    None => ((*static_len & 0xff) as u8, (*static_len >> 8) as u8),
+                };
+                vec![
+                    pack_b4(
+                        OP_SLICE_BYTES,
+                        *flags,
+                        phys(BANK_BYTES, *dst_bytes),
+                        phys(BANK_BYTES, *src_bytes),
+                    ),
+                    pack_b4(off_lo, off_hi, len_lo, len_hi),
+                ]
+            }
+            IrOp::BytesLen { dst_w64, src_bytes } => vec![pack_b4(
+                OP_BYTES_LEN,
+                phys(BANK_W64, *dst_w64),
+                phys(BANK_BYTES, *src_bytes),
+                0,
+            )],
+            IrOp::CaptureReturnData {
+                dst_bytes,
+                expected_prog,
+            } => vec![pack_b4(
+                OP_CAPTURE_RETURN_DATA,
+                phys(BANK_BYTES, *dst_bytes),
+                *expected_prog,
+                0,
+            )],
+            IrOp::Sha256 {
+                dst_pk,
+                seg_start,
+                seg_len,
+            } => vec![
+                pack_b4(OP_SHA256, phys(BANK_PK, *dst_pk), *seg_len, 0),
+                pack_b4((*seg_start & 0xff) as u8, (*seg_start >> 8) as u8, 0, 0),
+            ],
+            IrOp::VerifyMerkle {
+                flags,
+                dst_w64,
+                leaf_pk,
+                root_pk,
+                proof_bytes,
+            } => vec![
+                pack_b4(
+                    OP_VERIFY_MERKLE,
+                    *flags,
+                    phys(BANK_W64, *dst_w64),
+                    phys(BANK_PK, *leaf_pk),
+                ),
+                pack_b4(
+                    phys(BANK_PK, *root_pk),
+                    phys(BANK_BYTES, *proof_bytes),
+                    0,
+                    0,
+                ),
+            ],
+            IrOp::Pda {
+                op,
+                dst_pk,
+                prog_ref,
+                seg_start,
+                seg_len,
+                bump_w64,
+            } => vec![
+                pack_b4(*op, 0, phys(BANK_PK, *dst_pk), *prog_ref),
+                pack_b4(
+                    (*seg_start & 0xff) as u8,
+                    (*seg_start >> 8) as u8,
+                    *seg_len,
+                    bump_w64.map_or(0, |v| phys(BANK_W64, v)),
+                ),
+            ],
+            IrOp::Clock { sub, dst_w64 } => {
+                vec![pack_b4(OP_CLOCK, *sub, phys(BANK_W64, *dst_w64), 0)]
+            }
+            IrOp::IxMeta {
+                sub,
+                dst,
+                sysvar_ref,
+                ix_w64,
+                pos_w64,
+            } => vec![
+                pack_b4(OP_IX_META, *sub, phys(dst.bank, dst.vreg), *sysvar_ref),
+                pack_b4(
+                    ix_w64.map_or(0, |v| phys(BANK_W64, v)),
+                    pos_w64.map_or(0, |v| phys(BANK_W64, v)),
+                    0,
+                    0,
+                ),
+            ],
+            IrOp::IxRead {
+                sub_flags,
+                dst,
+                sysvar_ref,
+                ix_w64,
+                off_w64,
+                dyn_len,
+                static_len,
+            } => {
+                let (len_lo, len_hi) = match dyn_len {
+                    Some(v) => (phys(BANK_W64, *v), 0),
+                    None => ((*static_len & 0xff) as u8, (*static_len >> 8) as u8),
+                };
+                vec![
+                    pack_b4(OP_IX_READ, *sub_flags, phys(dst.bank, dst.vreg), *sysvar_ref),
+                    pack_b4(
+                        phys(BANK_W64, *ix_w64),
+                        phys(BANK_W64, *off_w64),
+                        len_lo,
+                        len_hi,
+                    ),
+                ]
+            }
+            IrOp::Invoke {
+                cpi_index,
+                guard_w64,
+            } => vec![pack_b4(
+                OP_INVOKE,
+                *cpi_index,
+                guard_w64.map_or(NO_INDEX, |v| phys(BANK_W64, v)),
+                0,
+            )],
+            IrOp::GuardSignerGroup {
+                flags,
+                group_idx,
+                signer_ref,
+                lo,
+                hi,
+            } => vec![
+                pack_b4(OP_GUARD_SIGNER_GROUP, *flags, *group_idx, *signer_ref),
+                *lo,
+                *hi,
+            ],
+            IrOp::Output {
+                op,
+                seg_start,
+                seg_len,
+            } => vec![
+                pack_b4(*op, 0, *seg_len, 0),
+                pack_b4((*seg_start & 0xff) as u8, (*seg_start >> 8) as u8, 0, 0),
+            ],
         }
     }
 }
 
-fn walk_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
-    visit(expr);
-    match &expr.0 {
-        Node::AccountData { offset, .. } => {
-            if let Offset::Dynamic(offset) = offset.as_ref() {
-                walk_expr(offset, visit);
-            }
-        }
-        Node::Pda { seeds, bump, .. } => {
-            for seed in seeds {
-                walk_expr(seed, visit);
-            }
-            if let Some(bump) = bump {
-                walk_expr(bump, visit);
-            }
-        }
-        Node::Binary { left, right, .. } => {
-            walk_expr(left, visit);
-            walk_expr(right, visit);
-        }
-        Node::MultiplyDivide {
-            left,
-            right,
-            divisor,
-            ..
-        } => {
-            walk_expr(left, visit);
-            walk_expr(right, visit);
-            walk_expr(divisor, visit);
-        }
-        Node::PowerOfTen(value) | Node::Not(value) | Node::BytesLength(value) => {
-            walk_expr(value, visit)
-        }
-        Node::Cast { value, .. } => walk_expr(value, visit),
-        Node::Select {
-            condition,
-            if_true,
-            if_false,
-        } => {
-            walk_expr(condition, visit);
-            walk_expr(if_true, visit);
-            walk_expr(if_false, visit);
-        }
-        Node::Instruction { index, .. } => walk_expr(index, visit),
-        Node::InstructionAccount {
-            index, position, ..
-        } => {
-            walk_expr(index, visit);
-            walk_expr(position, visit);
-        }
-        Node::InstructionData { index, offset, .. }
-        | Node::InstructionDataBytes { index, offset, .. } => {
-            walk_expr(index, visit);
-            walk_expr(offset, visit);
-        }
-        Node::AccountDataBytes { offset, .. } => walk_expr(offset, visit),
-        // The TypeScript walk reaches a filter's fields in schema order: the programs, which hold
-        // no expression, the floor, each match's value, then the except keys.
-        Node::GroupFilter { filter, .. } => {
-            for (_, value) in &filter.matches {
-                walk_expr(value, visit);
-            }
-            for key in &filter.except_keys {
-                walk_expr(key, visit);
-            }
-        }
-        Node::Input(_)
-        | Node::RowInput(_)
-        | Node::Variable(_)
-        | Node::Literal(_)
-        | Node::AccountField(..)
-        | Node::ReturnData { .. }
-        | Node::ClockSlot
-        | Node::ClockUnixTimestamp
-        | Node::LoopIndex
-        | Node::InstructionCount(_)
-        | Node::CurrentInstructionIndex(_)
-        | Node::Registry { .. }
-        | Node::GroupLength(_)
-        | Node::Invalid(_) => {}
+// ------------------------------------------------------------------------------- Compiler
+
+struct Allocation {
+    counts: [u8; 4],
+    carry_limits: [u8; 4],
+    assigned: [Vec<u8>; 4],
+}
+
+impl Allocation {
+    fn phys(&self, bank: u8, vreg: usize) -> u8 {
+        let target = self.assigned[bank as usize][vreg];
+        debug_assert_ne!(target, NO_INDEX);
+        target
     }
 }
 
-fn count_cpis(steps: &[Step]) -> usize {
-    steps
-        .iter()
-        .map(|step| match &step.0 {
-            StepNode::Invoke(_) => 1,
-            StepNode::Loop(body) => count_cpis(&body.steps),
-            _ => 0,
-        })
-        .sum()
-}
+struct Compiler {
+    template: Template,
+    input_indices: HashMap<String, usize>,
+    row_input_indices: HashMap<String, usize>,
+    fixed_indices: HashMap<String, usize>,
+    batch_indices: HashMap<String, usize>,
+    account_group_indices: HashMap<String, usize>,
 
-/// The most invocations a run can reach: each loop's body runs its maximum number of times.
-fn worst_case_cpis(steps: &[Step], batch_max_iterations: usize) -> usize {
-    steps
-        .iter()
-        .map(|step| match &step.0 {
-            StepNode::Loop(body) => match &body.repeat {
-                None => count_cpis(&body.steps) * batch_max_iterations,
-                Some((_, max)) => count_cpis(&body.steps) * (*max as usize),
-            },
-            StepNode::Invoke(_) => 1,
-            _ => 0,
-        })
-        .sum()
-}
+    fixed_inputs: HashMap<String, ExprResult>,
+    hoisted_constants: HashMap<String, ExprResult>,
+    analysis: AstAnalysis,
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-// ------------------------------------------------------------------------------------ compiler
-
-struct Location {
-    path: String,
-    label: Option<String>,
-}
-
-struct Compiler<'t> {
-    template: &'t Template,
-    input_indices: HashMap<&'t str, usize>,
-    row_input_indices: HashMap<&'t str, usize>,
-    fixed_indices: HashMap<&'t str, usize>,
-    batch_indices: HashMap<&'t str, usize>,
-    account_group_indices: HashMap<&'t str, usize>,
-    /// The register each referenced fixed input was loaded into, before the first step.
-    fixed_inputs: Vec<(String, Value)>,
-    /// The register each distinct constant was materialized into, in insertion order.
-    constants: Vec<(Literal, Value)>,
+    consts_u64: Vec<u64>,
+    const_u64_indices: HashMap<u64, u8>,
     pubkeys: Vec<[u8; 32]>,
+    pubkey_indices: HashMap<[u8; 32], u8>,
     blob: Vec<u8>,
-    account_records: Vec<[u8; 8]>,
-    input_records: Vec<[u8; 4]>,
-    instructions: Vec<Record>,
-    cpis: Vec<[u8; 12]>,
+
+    ir: Vec<IrInst>,
+    cpis: Vec<IrCpi>,
     cpi_accounts: Vec<[u8; 2]>,
-    data_segments: Vec<[u8; 8]>,
-    /// Highest byte any fixed-offset read touches, per fixed (`false`) or row (`true`) account.
-    required_data_length: HashMap<(bool, String), usize>,
+    segments: Vec<IrSegment>,
+    required_data_length: HashMap<String, u32>,
     source_map: Vec<SourceMapEntry>,
-    /// The registers each loop carries, by the loop's program counter.
-    loop_carries: HashMap<usize, Vec<usize>>,
-    registries: Vec<(String, RegistryLayout)>,
-    opened_entries: HashSet<String>,
-    keyed_entry: Option<String>,
-    uses: HashMap<UseKey, usize>,
-    location: Location,
-    next_register: usize,
-    max_cpi_data_length: usize,
+    loop_spans: Vec<LoopSpan>,
+    if_assign_spans: Vec<IfAssignSpan>,
+
+    next_vreg: [usize; 4],
+    current_word_pc: usize,
+    loc_path: String,
+    loc_label: Option<String>,
+    has_invoked: bool,
     return_data_set: bool,
 }
 
-fn index_map<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
-    let mut map = HashMap::new();
-    for (index, name) in names.enumerate() {
-        map.entry(name).or_insert(index);
-    }
-    map
-}
-
-impl<'t> Compiler<'t> {
-    fn new(template: &'t Template) -> Self {
-        let empty: &'t [(String, Type)] = &[];
-        let row_inputs = template
-            .batch
-            .as_ref()
-            .map_or(empty, |batch| &batch.row_inputs[..]);
-        let row: &'t [(String, Account)] =
-            template.batch.as_ref().map_or(&[], |batch| &batch.row[..]);
-        let mut uses = HashMap::new();
-        walk_steps(&template.steps, &mut |expr| {
-            let key = match &expr.0 {
-                Node::Literal(literal) => UseKey::Literal(literal.clone()),
-                Node::Input(name) => UseKey::Input(name.clone()),
-                _ => return,
-            };
-            *uses.entry(key).or_insert(0) += 1;
-        });
-        let registries = template
-            .registries
+impl Compiler {
+    fn new(template: Template) -> Self {
+        let input_indices = template
+            .inputs
             .iter()
             .enumerate()
-            .map(|(index, (name, fields))| {
-                let mut offset = 0;
-                let mut layout = RegistryLayout {
-                    index,
-                    size: 0,
-                    fields: Vec::new(),
-                };
-                for (field, ty) in fields {
-                    let ty = registry_read_type(*ty).unwrap_or(ReadType::U64);
-                    layout
-                        .fields
-                        .push((field.clone(), RegistryField { offset, ty }));
-                    offset += ty.width();
-                }
-                layout.size = offset;
-                (name.clone(), layout)
-            })
+            .map(|(i, (n, _))| (n.clone(), i))
             .collect();
-        Compiler {
+        let row_input_indices = template
+            .batch
+            .as_ref()
+            .map(|b| {
+                b.row_inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (n, _))| (n.clone(), i))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fixed_indices = template
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| (n.clone(), i))
+            .collect();
+        let batch_indices = template
+            .batch
+            .as_ref()
+            .map(|b| {
+                b.row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (n, _))| (n.clone(), i))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let account_group_indices = template
+            .account_groups
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i))
+            .collect();
+
+        let analysis = analyze_ast(&template.steps);
+
+        Self {
             template,
-            input_indices: index_map(template.inputs.iter().map(|(name, _)| name.as_str())),
-            row_input_indices: index_map(row_inputs.iter().map(|(name, _)| name.as_str())),
-            fixed_indices: index_map(template.accounts.iter().map(|(name, _)| name.as_str())),
-            batch_indices: index_map(row.iter().map(|(name, _)| name.as_str())),
-            account_group_indices: index_map(template.account_groups.iter().map(String::as_str)),
-            fixed_inputs: Vec::new(),
-            constants: Vec::new(),
+            input_indices,
+            row_input_indices,
+            fixed_indices,
+            batch_indices,
+            account_group_indices,
+            fixed_inputs: HashMap::new(),
+            hoisted_constants: HashMap::new(),
+            analysis,
+            consts_u64: Vec::new(),
+            const_u64_indices: HashMap::new(),
             pubkeys: Vec::new(),
+            pubkey_indices: HashMap::new(),
             blob: Vec::new(),
-            account_records: Vec::new(),
-            input_records: Vec::new(),
-            instructions: Vec::new(),
+            ir: Vec::new(),
             cpis: Vec::new(),
             cpi_accounts: Vec::new(),
-            data_segments: Vec::new(),
+            segments: Vec::new(),
             required_data_length: HashMap::new(),
             source_map: Vec::new(),
-            loop_carries: HashMap::new(),
-            registries,
-            opened_entries: HashSet::new(),
-            keyed_entry: None,
-            uses,
-            location: Location {
-                path: "template".into(),
-                label: None,
-            },
-            next_register: 0,
-            max_cpi_data_length: 0,
+            loop_spans: Vec::new(),
+            if_assign_spans: Vec::new(),
+            next_vreg: [0; 4],
+            current_word_pc: 0,
+            loc_path: String::from("template"),
+            loc_label: None,
+            has_invoked: false,
             return_data_set: false,
         }
     }
 
-    fn row_inputs(&self) -> &'t [(String, Type)] {
-        self.template
-            .batch
-            .as_ref()
-            .map_or(&[], |batch| &batch.row_inputs[..])
-    }
-
-    fn row(&self) -> &'t [(String, Account)] {
-        self.template
-            .batch
-            .as_ref()
-            .map_or(&[], |batch| &batch.row[..])
-    }
-
-    fn fixed_account(&self, name: &str) -> Option<&'t Account> {
-        self.fixed_indices
-            .get(name)
-            .map(|&index| &self.template.accounts[index].1)
-    }
-
-    fn set_location(&mut self, path: String, label: Option<&str>) {
-        self.location = Location {
-            path,
-            label: label.map(str::to_string),
-        };
-    }
-
     fn compile(mut self) -> Result<CompiledTemplate, CompileError> {
-        let template = self.template;
-        // Fixed inputs load once, before any step.
-        let mut used = HashSet::new();
-        walk_steps(&template.steps, &mut |expr| {
-            if let Node::Input(name) = &expr.0 {
-                used.insert(name.clone());
-            }
-        });
-        for (index, (name, ty)) in template.inputs.iter().enumerate() {
-            if !used.contains(name) || self.fixed_inputs.iter().any(|(other, _)| other == name) {
+        // 1. Hoist used fixed inputs in declaration order before step 0.
+        let inputs_snapshot = self.template.inputs.clone();
+        for (index, (name, ty)) in inputs_snapshot.into_iter().enumerate() {
+            if !self.analysis.input_uses.contains_key(&name) {
                 continue;
             }
             self.set_location(format!("inputs.{name}"), None);
-            let value = self.emit(
-                OP_LOAD_INPUT,
-                ty.value_type(),
-                ty.max_length(),
-                index as u8,
-                NO_INDEX,
-                NO_INDEX,
-                0,
-                0,
-            )?;
-            self.fixed_inputs.push((name.clone(), value));
+            let val_ty = ty.value_type();
+            let max_length = ty.max_length();
+            let dst = self.alloc_vreg(val_ty);
+            self.push_ir(
+                1,
+                Some(dst),
+                Vec::new(),
+                None,
+                IrOp::LoadInput {
+                    dst,
+                    input_ref: index as u8,
+                },
+            );
+            self.fixed_inputs.insert(
+                name,
+                ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty: val_ty,
+                    max_length,
+                },
+            );
         }
-        // Constants are hoisted for the same reasons, and shared between uses.
-        let mut literals: Vec<Literal> = Vec::new();
-        walk_steps(&template.steps, &mut |expr| {
-            if let Node::Literal(literal) = &expr.0 {
-                if !literals.contains(literal) {
-                    literals.push(literal.clone());
-                }
-            }
-        });
-        for (constant_index, literal) in literals.into_iter().enumerate() {
-            self.set_location(format!("constants[{constant_index}]"), None);
-            let value = self.emit_literal(&literal)?;
-            self.constants.push((literal, value));
+
+        // 2. Hoist constants in first-seen insertion order when used non-IMM or often enough.
+        let literals_to_hoist: Vec<(String, Literal)> = self
+            .analysis
+            .literal_order
+            .iter()
+            .filter_map(|(key, stat)| {
+                let should_hoist = stat.non_imm_uses > 0
+                    || (matches!(stat.literal, Literal::U64(_) | Literal::I64(_))
+                        && stat.imm_uses >= 4)
+                    || (matches!(stat.literal, Literal::U128(_) | Literal::I128(_))
+                        && stat.imm_uses >= 7);
+                should_hoist.then(|| (key.clone(), stat.literal.clone()))
+            })
+            .collect();
+        for (const_idx, (key, lit)) in literals_to_hoist.into_iter().enumerate() {
+            self.set_location(format!("constants[{const_idx}]"), None);
+            let res = self.emit_literal(&lit)?;
+            self.hoisted_constants.insert(key, res);
         }
-        self.compile_registry_opens()?;
+
+        // 3. Compile steps into typed-bank IR.
         self.set_location("template".into(), None);
-        // Steps compile first so every static read has already raised its account's data floor.
+        let root_steps = self.template.steps.clone();
+        let mut root_bindings = HashMap::new();
+        let mut root_loop_locals = HashSet::new();
         self.compile_steps(
-            &template.steps,
+            &root_steps,
             None,
-            &mut Vec::new(),
+            0,
+            &mut root_bindings,
+            &HashSet::new(),
+            &mut root_loop_locals,
             &HashSet::new(),
             "steps",
         )?;
-        for (name, constraint) in &template.accounts {
-            let floor = self
+
+        if self.ir.len() > MAX_VM_INSTRUCTIONS {
+            return fail(format!(
+                "Template uses {} VM instructions; maximum is {MAX_VM_INSTRUCTIONS}",
+                self.ir.len()
+            ));
+        }
+        if self.current_word_pc == 0 || self.current_word_pc > MAX_CODE_WORDS {
+            return fail(format!(
+                "Template uses {} code words; maximum is {MAX_CODE_WORDS}",
+                self.current_word_pc
+            ));
+        }
+        if self.cpis.len() > MAX_CPI_DESCRIPTORS {
+            return fail(format!(
+                "Template uses {} CPI descriptors; maximum is {MAX_CPI_DESCRIPTORS}",
+                self.cpis.len()
+            ));
+        }
+        if self.consts_u64.len() > MAX_CONSTS_U64 {
+            return fail(format!(
+                "Template uses {} u64 constants; maximum is {MAX_CONSTS_U64}",
+                self.consts_u64.len()
+            ));
+        }
+
+        // 4. Two-zone per-bank linear-scan register allocation.
+        let allocation = self.allocate_registers()?;
+
+        // 5. Encode account constraints (after steps have raised inferred minDataLength floors).
+        let mut account_records: Vec<[u8; 16]> = Vec::new();
+        let fixed_snapshot = self.template.accounts.clone();
+        for (name, constraint) in &fixed_snapshot {
+            let inferred = self
                 .required_data_length
-                .get(&(false, name.clone()))
+                .get(&fixed_key(name))
                 .copied()
                 .unwrap_or(0);
-            let record = self.compile_account_constraint(constraint, floor)?;
-            self.account_records.push(record);
+            account_records.push(self.compile_account_constraint(constraint, inferred)?);
         }
-        for (name, constraint) in self.row() {
-            let floor = self
+        let batch_snapshot: Vec<(String, Account)> = self
+            .template
+            .batch
+            .as_ref()
+            .map(|b| b.row.clone())
+            .unwrap_or_default();
+        for (name, constraint) in &batch_snapshot {
+            let inferred = self
                 .required_data_length
-                .get(&(true, name.clone()))
+                .get(&row_key(name))
                 .copied()
                 .unwrap_or(0);
-            let record = self.compile_account_constraint(constraint, floor)?;
-            self.account_records.push(record);
+            account_records.push(self.compile_account_constraint(constraint, inferred)?);
         }
-        for (_, ty) in template.inputs.iter().chain(self.row_inputs()) {
-            let mut record = [0u8; 4];
-            record[0] = value_type_code(*ty);
-            record[2..4].copy_from_slice(&(ty.max_length() as u16).to_le_bytes());
-            self.input_records.push(record);
+        if self.pubkeys.len() > MAX_PUBKEYS {
+            return fail(format!(
+                "Template uses {} pubkey constants; maximum is {MAX_PUBKEYS}",
+                self.pubkeys.len()
+            ));
         }
-
-        let registers = if self.next_register > MAX_REGISTERS {
-            self.reuse_registers()?
-        } else {
-            self.next_register
-        };
-        if self.instructions.len() > MAX_VM_INSTRUCTIONS {
-            return Err(error("Template uses more than 128 VM instructions"));
-        }
-        if self.cpis.len() > 0xff
-            || self.cpi_accounts.len() > 0xffff
-            || self.data_segments.len() > 0xffff
-        {
-            return Err(error("Template table count exceeds the wire format"));
-        }
-        if self.pubkeys.len() > 0xff || self.blob.len() > 0xffff {
-            return Err(error("Template constants exceed the wire format"));
+        if self.blob.len() > usize::from(u16::MAX) {
+            return fail("Template blob exceeds 65535 bytes");
         }
 
-        let opens = template
-            .accounts
-            .iter()
-            .filter(|(_, constraint)| constraint.registry.is_some())
-            .count();
-        let batch_max = template
+        // 6. Encode input descriptors (4B each).
+        let mut input_records: Vec<[u8; 4]> = Vec::new();
+        for (_, ty) in &self.template.inputs {
+            input_records.push(compile_input(*ty));
+        }
+        let row_input_entries: Vec<(String, Type)> = self
+            .template
             .batch
             .as_ref()
-            .map_or(0, |batch| batch.max_iterations as usize);
-        let batch_min = template
-            .batch
-            .as_ref()
-            .map_or(0, |batch| batch.min_iterations as usize);
-        let max_expanded_cpis =
-            worst_case_cpis(&template.steps, batch_max) + REGISTRY_OPEN_CPIS * opens;
-        if max_expanded_cpis > MAX_EXPANDED_CPIS {
-            return Err(error(format!(
-                "Template can expand to {max_expanded_cpis} CPIs; maximum is 64"
-            )));
+            .map(|b| b.row_inputs.clone())
+            .unwrap_or_default();
+        for (_, ty) in &row_input_entries {
+            input_records.push(compile_input(*ty));
         }
 
-        let row = self.row();
-        let row_inputs = self.row_inputs();
-        let mut bytes = Vec::new();
+        // 7. Encode code stream words.
+        let phys_fn = |bank: u8, vreg: usize| allocation.phys(bank, vreg);
+        let mut code_bytes = Vec::with_capacity(self.current_word_pc * 4);
+        for inst in &self.ir {
+            let words = inst.encode(&phys_fn);
+            debug_assert_eq!(words.len(), inst.word_count);
+            for w in words {
+                code_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        // 8. Encode CPI descriptors (12B each) and DataSegments (6B each).
+        let mut cpi_bytes = Vec::with_capacity(self.cpis.len() * 12);
+        for cpi in &self.cpis {
+            cpi_bytes.push(cpi.program_account);
+            cpi_bytes.push(cpi.account_group);
+            cpi_bytes.extend_from_slice(&cpi.account_start.to_le_bytes());
+            cpi_bytes.push(cpi.account_len);
+            cpi_bytes.push(cpi.segment_len);
+            cpi_bytes.extend_from_slice(&cpi.segment_start.to_le_bytes());
+            cpi_bytes.extend_from_slice(&cpi.max_data_len.to_le_bytes());
+            cpi_bytes.extend_from_slice(&[0, 0]);
+        }
+
+        let mut seg_bytes = Vec::with_capacity(self.segments.len() * 6);
+        for seg in &self.segments {
+            seg_bytes.push(seg.kind);
+            seg_bytes.push(match seg.bank {
+                None => NO_INDEX,
+                Some(bank) => allocation.phys(bank, seg.vreg),
+            });
+            seg_bytes.extend_from_slice(&seg.offset.to_le_bytes());
+            seg_bytes.extend_from_slice(&seg.len.to_le_bytes());
+        }
+
+        // 9. Compute exact section offsets and serialize 48B ProgramHeader + all sections.
+        let fixed_acct_count = self.template.accounts.len();
+        let batch_stride = batch_snapshot.len();
+        let fixed_in_count = self.template.inputs.len();
+        let row_in_count = row_input_entries.len();
+
+        let off_inputs = PROGRAM_HEADER_LEN + 16 * (fixed_acct_count + batch_stride);
+        let off_consts = off_inputs + 4 * (fixed_in_count + row_in_count);
+        let off_code = off_consts + 8 * self.consts_u64.len();
+        let off_cpis = off_code + 4 * self.current_word_pc;
+        let off_cpi_accounts = off_cpis + 12 * self.cpis.len();
+        let off_segments = off_cpi_accounts + 2 * self.cpi_accounts.len();
+        let off_pubkeys = off_segments + 6 * self.segments.len();
+        let off_blob = off_pubkeys + 32 * self.pubkeys.len();
+        let total_len = off_blob + self.blob.len();
+
+        if total_len > MAX_TEMPLATE_PAYLOAD_LEN {
+            return fail(format!(
+                "Compiled template is {total_len} bytes; maximum is {MAX_TEMPLATE_PAYLOAD_LEN}"
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(total_len);
         bytes.extend_from_slice(&TEMPLATE_PROGRAM_MAGIC);
         bytes.push(TEMPLATE_PROGRAM_VERSION);
-        bytes.push(template.accounts.len() as u8);
-        bytes.push(row.len() as u8);
-        bytes.push(batch_max as u8);
-        bytes.push(template.inputs.len() as u8);
-        bytes.push(registers as u8);
-        bytes.push(self.instructions.len() as u8);
-        bytes.push(self.cpis.len() as u8);
-        bytes.extend_from_slice(&(self.cpi_accounts.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(self.data_segments.len() as u16).to_le_bytes());
-        bytes.push(self.pubkeys.len() as u8);
-        bytes.push(if template.emit_event {
+        bytes.push(if self.template.emit_event {
             PROGRAM_FLAG_EMIT_EVENT
         } else {
             0
         });
+        bytes.push(fixed_acct_count as u8);
+        bytes.push(batch_stride as u8);
+        bytes.push(
+            self.template
+                .batch
+                .as_ref()
+                .map_or(0, |b| b.min_iterations as u8),
+        );
+        bytes.push(
+            self.template
+                .batch
+                .as_ref()
+                .map_or(0, |b| b.max_iterations as u8),
+        );
+        bytes.push(fixed_in_count as u8);
+        bytes.push(row_in_count as u8);
+        bytes.push(self.template.account_groups.len() as u8);
+        bytes.push(allocation.counts[BANK_W64 as usize]);
+        bytes.push(allocation.counts[BANK_W128 as usize]);
+        bytes.push(allocation.counts[BANK_PK as usize]);
+        bytes.push(allocation.counts[BANK_BYTES as usize]);
+        bytes.push(allocation.carry_limits[BANK_W64 as usize]);
+        bytes.push(allocation.carry_limits[BANK_W128 as usize]);
+        bytes.push(allocation.carry_limits[BANK_PK as usize]);
+        bytes.push(allocation.carry_limits[BANK_BYTES as usize]);
+        bytes.push(self.consts_u64.len() as u8);
+        bytes.push(self.cpis.len() as u8);
+        bytes.push(self.pubkeys.len() as u8);
+        bytes.extend_from_slice(&(self.current_word_pc as u16).to_le_bytes());
+        bytes.extend_from_slice(&(self.cpi_accounts.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&(self.segments.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&(self.blob.len() as u16).to_le_bytes());
-        bytes.push(batch_min as u8);
-        bytes.push(row_inputs.len() as u8);
-        bytes.push(template.account_groups.len() as u8);
-        bytes.push(0);
-        for record in &self.account_records {
-            bytes.extend_from_slice(record);
+        bytes.extend_from_slice(&(off_inputs as u16).to_le_bytes());
+        bytes.extend_from_slice(&(off_consts as u16).to_le_bytes());
+        bytes.extend_from_slice(&(off_code as u16).to_le_bytes());
+        bytes.extend_from_slice(&(off_cpis as u16).to_le_bytes());
+        bytes.extend_from_slice(&(off_cpi_accounts as u16).to_le_bytes());
+        bytes.extend_from_slice(&(off_segments as u16).to_le_bytes());
+        bytes.extend_from_slice(&(off_pubkeys as u16).to_le_bytes());
+        bytes.extend_from_slice(&(off_blob as u16).to_le_bytes());
+        debug_assert_eq!(bytes.len(), PROGRAM_HEADER_LEN);
+
+        for rec in &account_records {
+            bytes.extend_from_slice(rec);
         }
-        for record in &self.input_records {
-            bytes.extend_from_slice(record);
+        for rec in &input_records {
+            bytes.extend_from_slice(rec);
         }
-        for record in &self.instructions {
-            bytes.extend_from_slice(record);
+        for &c in &self.consts_u64 {
+            bytes.extend_from_slice(&c.to_le_bytes());
         }
-        for record in &self.cpis {
-            bytes.extend_from_slice(record);
+        bytes.extend_from_slice(&code_bytes);
+        bytes.extend_from_slice(&cpi_bytes);
+        for rec in &self.cpi_accounts {
+            bytes.extend_from_slice(rec);
         }
-        for record in &self.cpi_accounts {
-            bytes.extend_from_slice(record);
-        }
-        for record in &self.data_segments {
-            bytes.extend_from_slice(record);
-        }
-        for pubkey in &self.pubkeys {
-            bytes.extend_from_slice(pubkey);
+        bytes.extend_from_slice(&seg_bytes);
+        for pk in &self.pubkeys {
+            bytes.extend_from_slice(pk);
         }
         bytes.extend_from_slice(&self.blob);
-        if bytes.len() > MAX_TEMPLATE_PAYLOAD_LEN {
-            return Err(error(format!(
-                "Compiled template is {} bytes; maximum is 10240",
-                bytes.len()
-            )));
+        debug_assert_eq!(bytes.len(), total_len);
+
+        // 10. Parse + verify via `ballista-common` to enforce all on-chain invariants and build
+        //     the exact `CapabilityManifest`.
+        let view = ProgramView::parse(&bytes)
+            .map_err(|err| CompileError::new(format!("Internal bytecode parse error: {err}")))?;
+        let hasher = |slices: &[&[u8]]| solana_sha256_hasher::hashv(slices).to_bytes();
+        let manifest = view
+            .verify(&crate::ID.to_bytes(), 0, Some(&hasher))
+            .map_err(|err| match err {
+                ballista_common::template::TemplateError::ExcessiveCpiExpansion => {
+                    CompileError::new(format!(
+                        "Template can expand to more than {MAX_EXPANDED_CPIS} CPIs"
+                    ))
+                }
+                ballista_common::template::TemplateError::ExcessiveComputeUnits => {
+                    CompileError::new(format!(
+                        "Template worst-case VM CU exceeds limit of {MAX_WORST_CASE_VM_CU}"
+                    ))
+                }
+                other => CompileError::new(format!("Bytecode verification failed: {other}")),
+            })?;
+
+        if usize::from(manifest.max_expanded_cpis) > MAX_EXPANDED_CPIS {
+            return fail(format!(
+                "Template can expand to {} CPIs; maximum is {MAX_EXPANDED_CPIS}",
+                manifest.max_expanded_cpis
+            ));
+        }
+        if manifest.worst_case_vm_cu() > MAX_WORST_CASE_VM_CU {
+            return fail(format!(
+                "Template worst-case VM CU ({}) exceeds limit of {MAX_WORST_CASE_VM_CU}",
+                manifest.worst_case_vm_cu()
+            ));
         }
 
-        let hash = solana_sha256_hasher::hash(&bytes).to_bytes();
-        let names =
-            |entries: &[(String, Type)]| entries.iter().map(|(name, _)| name.clone()).collect();
-        let types = |entries: &[(String, Type)]| entries.iter().map(|(_, ty)| *ty).collect();
+        let stats = inspection_from_view(bytes.len(), &view, manifest);
+        let hash = crate::template_hash(&bytes);
+
+        let input_order = self.template.inputs.iter().map(|(n, _)| n.clone()).collect();
+        let input_types = self.template.inputs.iter().map(|(_, t)| *t).collect();
+        let row_input_order = row_input_entries.iter().map(|(n, _)| n.clone()).collect();
+        let row_input_types = row_input_entries.iter().map(|(_, t)| *t).collect();
+        let fixed_account_order = self
+            .template
+            .accounts
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        let batch_account_order = batch_snapshot.iter().map(|(n, _)| n.clone()).collect();
+        let account_group_order = self.template.account_groups.clone();
+
         Ok(CompiledTemplate {
-            hash,
-            input_order: names(&template.inputs),
-            input_types: types(&template.inputs),
-            row_input_order: names(row_inputs),
-            row_input_types: types(row_inputs),
-            fixed_account_order: template
-                .accounts
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect(),
-            batch_account_order: row.iter().map(|(name, _)| name.clone()).collect(),
-            account_group_order: template.account_groups.clone(),
-            registry_order: self
-                .registries
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect(),
-            stats: CompileStats {
-                payload_bytes: bytes.len(),
-                fixed_accounts: template.accounts.len(),
-                batch_stride: row.len(),
-                batch_max_iterations: batch_max,
-                batch_min_iterations: batch_min,
-                inputs: template.inputs.len(),
-                registers,
-                instructions: self.instructions.len(),
-                cpis: self.cpis.len(),
-                max_expanded_cpis,
-                max_cpi_data_length: self.max_cpi_data_length,
-                emit_event: template.emit_event,
-                row_inputs: row_inputs.len(),
-                account_groups: template.account_groups.len(),
-            },
-            source_map: self.source_map,
+            template: self.template,
             bytes,
-            template: template.clone(),
+            hash,
+            input_order,
+            input_types,
+            row_input_order,
+            row_input_types,
+            fixed_account_order,
+            batch_account_order,
+            account_group_order,
+            stats,
+            manifest,
+            source_map: self.source_map,
         })
+    }
+
+    fn set_location(&mut self, path: String, label: Option<String>) {
+        self.loc_path = path;
+        self.loc_label = label;
+    }
+
+    fn alloc_vreg(&mut self, ty: ValueType) -> VRegRef {
+        let bank = bank_for_type(ty);
+        let vreg = self.next_vreg[bank as usize];
+        self.next_vreg[bank as usize] = vreg + 1;
+        VRegRef { bank, vreg }
+    }
+
+    fn push_ir(
+        &mut self,
+        word_count: usize,
+        write: Option<VRegRef>,
+        reads: Vec<VRegRef>,
+        seg_range: Option<(usize, usize)>,
+        op: IrOp,
+    ) -> usize {
+        let pc = self.current_word_pc;
+        self.ir.push(IrInst {
+            pc,
+            word_count,
+            write,
+            reads,
+            seg_range,
+            op,
+        });
+        self.source_map.push(SourceMapEntry {
+            pc,
+            path: self.loc_path.clone(),
+            label: self.loc_label.clone(),
+        });
+        self.current_word_pc += word_count;
+        pc
+    }
+
+    fn emit_move(&mut self, source: ExprResult) -> ExprResult {
+        let dst = self.alloc_vreg(source.ty);
+        self.push_ir(
+            1,
+            Some(dst),
+            vec![VRegRef {
+                bank: source.bank,
+                vreg: source.vreg,
+            }],
+            None,
+            IrOp::Move {
+                bank: dst.bank,
+                dst: dst.vreg,
+                src: source.vreg,
+            },
+        );
+        ExprResult {
+            bank: dst.bank,
+            vreg: dst.vreg,
+            ty: source.ty,
+            max_length: source.max_length,
+        }
+    }
+
+    fn emit_move_into(&mut self, target: ExprResult, source: ExprResult) {
+        if target.bank == source.bank && target.vreg == source.vreg {
+            return;
+        }
+        self.push_ir(
+            1,
+            Some(VRegRef {
+                bank: target.bank,
+                vreg: target.vreg,
+            }),
+            vec![VRegRef {
+                bank: source.bank,
+                vreg: source.vreg,
+            }],
+            None,
+            IrOp::Move {
+                bank: target.bank,
+                dst: target.vreg,
+                src: source.vreg,
+            },
+        );
+    }
+
+    fn shares_vreg(
+        &self,
+        name: &str,
+        ref_vreg: VRegRef,
+        bindings: &HashMap<String, ExprResult>,
+    ) -> bool {
+        for (other, val) in bindings {
+            if other != name && val.bank == ref_vreg.bank && val.vreg == ref_vreg.vreg {
+                return true;
+            }
+        }
+        for (key, val) in &self.hoisted_constants {
+            if val.bank == ref_vreg.bank && val.vreg == ref_vreg.vreg {
+                let uses = self
+                    .analysis
+                    .literal_indices
+                    .get(key)
+                    .map_or(0, |&i| {
+                        let s = &self.analysis.literal_order[i].1;
+                        s.non_imm_uses + s.imm_uses
+                    });
+                return uses > 1;
+            }
+        }
+        for (input_name, val) in &self.fixed_inputs {
+            if val.bank == ref_vreg.bank && val.vreg == ref_vreg.vreg {
+                return self.analysis.input_uses.get(input_name).copied().unwrap_or(0) > 1;
+            }
+        }
+        false
     }
 
     fn compile_account_constraint(
         &mut self,
         constraint: &Account,
-        inferred: usize,
-    ) -> Result<[u8; 8], CompileError> {
-        let mut record = [0u8; 8];
-        record[0] = (if constraint.signer { ACCOUNT_SIGNER } else { 0 })
-            | (if constraint.writable {
-                ACCOUNT_WRITABLE
-            } else {
-                0
-            })
-            | (if constraint.executable {
-                ACCOUNT_EXECUTABLE
-            } else {
-                0
-            });
-        record[1] = match constraint.address {
-            Some(address) => self.add_pubkey(address)?,
+        inferred_min_data_len: u32,
+    ) -> Result<[u8; 16], CompileError> {
+        let mut flags = 0u8;
+        if constraint.signer {
+            flags |= ACCOUNT_SIGNER;
+        }
+        if constraint.writable {
+            flags |= ACCOUNT_WRITABLE;
+        }
+        if constraint.executable {
+            flags |= ACCOUNT_EXECUTABLE;
+        }
+        if constraint.dynamic_writable {
+            flags |= ACCOUNT_DYNAMIC_WRITABLE;
+        }
+        if constraint.strict_readonly {
+            flags |= ACCOUNT_STRICT_READONLY;
+        }
+
+        let addr_idx = match constraint.address {
+            Some(addr) => self.add_pubkey(addr)?,
             None => NO_INDEX,
         };
-        record[2] = match constraint.owner {
-            Some(owner) => self.add_pubkey(owner)?,
+        let (owner_a, owner_b) = if let Some(owners) = &constraint.owners {
+            (owners.first().copied(), owners.get(1).copied())
+        } else {
+            (constraint.owner, None)
+        };
+        let owner_a_idx = match owner_a {
+            Some(pk) => self.add_pubkey(pk)?,
             None => NO_INDEX,
         };
-        let floor = (constraint.min_data_length as usize).max(inferred);
-        let floor = u32::try_from(floor).map_err(|_| error("Expected u32"))?;
-        record[4..8].copy_from_slice(&floor.to_le_bytes());
-        Ok(record)
-    }
-
-    /// One `OPEN_REGISTRY` per registry account, in declaration order, before the first step.
-    fn compile_registry_opens(&mut self) -> Result<(), CompileError> {
-        let template = self.template;
-        let entries: Vec<&(String, Account)> = template
-            .accounts
-            .iter()
-            .filter(|(_, constraint)| constraint.registry.is_some())
-            .collect();
-        if entries.is_empty() {
-            return Ok(());
-        }
-        if entries.len() > MAX_REGISTRY_OPENS {
-            return Err(error(format!(
-                "A template opens at most {MAX_REGISTRY_OPENS} registry entries"
-            )));
-        }
-        let Some(system_program) = template
-            .accounts
-            .iter()
-            .position(|(_, constraint)| constraint.address == Some([0; 32]))
-        else {
-            return Err(error(
-                "Registry accounts need a fixed account pinned to the System program: declare one with account::system_program()",
-            ));
+        let owner_b_idx = match owner_b {
+            Some(pk) => self.add_pubkey(pk)?,
+            None => NO_INDEX,
         };
-        for (name, constraint) in entries {
-            let registry = constraint.registry.as_ref().expect("filtered on registry");
-            self.set_location(format!("accounts.{name}"), None);
-            let Some((_, layout)) = self
-                .registries
-                .iter()
-                .find(|(other, _)| *other == registry.name)
-            else {
-                return Err(error(format!("Unknown registry: {}", registry.name)));
-            };
-            let (layout_index, layout_size) = (layout.index, layout.size);
-            if !constraint.writable
-                || constraint.signer
-                || constraint.executable
-                || constraint.address.is_some()
-                || constraint.owner.is_some()
-                || constraint.min_data_length != 0
-            {
-                return Err(error(format!(
-                    "{name} must be declared only writable: build it with account::registry"
-                )));
-            }
-            let payer = self.fixed_account(&registry.payer);
-            if !payer
-                .is_some_and(|payer| payer.signer && payer.writable && payer.registry.is_none())
-            {
-                return Err(error(format!(
-                    "{name}'s payer {} must be a fixed account declared signer and writable",
-                    registry.payer
-                )));
-            }
-            let mut key = NO_INDEX;
-            if let Some(expression) = &registry.key {
-                self.keyed_entry = Some(name.clone());
-                let value = self.compile_expression(expression, None, &Vec::new())?;
-                self.keyed_entry = None;
-                require_type(&value, ValueType::Pubkey, &format!("{name}'s key"))?;
-                key = value.register as u8;
-            }
-            let immediate =
-                layout_index as u64 | ((layout_size as u64) << 8) | ((system_program as u64) << 24);
-            self.push_instruction(instruction_record(
-                OP_OPEN_REGISTRY,
-                NO_INDEX,
-                self.fixed_indices[name.as_str()] as u8,
-                key,
-                self.fixed_indices[registry.payer.as_str()] as u8,
-                immediate,
-                0,
-            ));
-            self.opened_entries.insert(name.clone());
-        }
-        Ok(())
-    }
 
-    /// The field `field` of the registry entry in fixed account `account`.
-    fn registry_field(&self, account: &str, field: &str) -> Result<RegistryField, CompileError> {
-        let Some(registry) = self
-            .fixed_account(account)
-            .and_then(|constraint| constraint.registry.as_ref())
-        else {
-            return Err(error(format!("{account} is not a registry account")));
+        let (disc_offset, disc_blob_offset, disc_len) = match &constraint.discriminator {
+            Some(disc) => {
+                let blob_off = self.add_blob(&disc.bytes)?;
+                (disc.offset, blob_off, disc.bytes.len() as u8)
+            }
+            None => (0u16, 0u16, 0u8),
         };
-        self.registries
-            .iter()
-            .find(|(name, _)| *name == registry.name)
-            .and_then(|(_, layout)| layout.fields.iter().find(|(name, _)| name == field))
-            .map(|(_, found)| *found)
-            .ok_or_else(|| error(format!("{} has no field {field}", registry.name)))
+        let disc_end = if disc_len > 0 {
+            u32::from(disc_offset) + u32::from(disc_len)
+        } else {
+            0
+        };
+        let min_data_len = constraint
+            .min_data_length
+            .max(inferred_min_data_len)
+            .max(disc_end);
+
+        let mut out = [0u8; 16];
+        out[0] = flags;
+        out[1] = addr_idx;
+        out[2] = owner_a_idx;
+        out[3] = owner_b_idx;
+        out[4..8].copy_from_slice(&min_data_len.to_le_bytes());
+        out[8..10].copy_from_slice(&disc_offset.to_le_bytes());
+        out[10..12].copy_from_slice(&disc_blob_offset.to_le_bytes());
+        out[12] = disc_len;
+        Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_steps(
         &mut self,
         steps: &[Step],
         loop_kind: Option<LoopKind>,
-        bindings: &mut Bindings,
+        if_depth: usize,
+        bindings: &mut HashMap<String, ExprResult>,
         carried: &HashSet<String>,
+        loop_locals: &mut HashSet<String>,
+        mutable_names: &HashSet<String>,
         path: &str,
     ) -> Result<(), CompileError> {
-        let mut previous: Option<&Step> = None;
         for (index, current) in steps.iter().enumerate() {
             let step_path = format!("{path}[{index}]");
-            self.set_location(step_path.clone(), current.label_text());
+            let step_label = current.label_text().map(str::to_string);
+            self.set_location(step_path.clone(), step_label.clone());
+
             match &current.0 {
                 StepNode::Loop(body) => {
                     if loop_kind.is_some() {
-                        return Err(error("Nested loops are not supported"));
+                        return fail("Nested loops are not supported");
                     }
-                    let mut carry = 0u64;
                     let mut carried_names = HashSet::new();
-                    let mut carried_registers = Vec::new();
-                    for name in body.carry.iter().flatten() {
-                        let Some(mut value) = binding(bindings, name).copied() else {
-                            return Err(error(format!(
+                    let mut carried_refs = Vec::new();
+                    for name in body.carry.as_deref().unwrap_or_default() {
+                        let Some(mut binding) = bindings.get(name).copied() else {
+                            return fail(format!(
                                 "Carried variable must be defined before the loop: {name}"
-                            )));
+                            ));
                         };
-                        if self.shares_register(name, value.register, bindings) {
-                            value = self.emit(
-                                OP_MOVE,
-                                value.ty,
-                                value.max_length,
-                                value.register as u8,
-                                NO_INDEX,
-                                NO_INDEX,
-                                0,
-                                0,
-                            )?;
-                            bind(bindings, name, value);
+                        let vref = VRegRef {
+                            bank: binding.bank,
+                            vreg: binding.vreg,
+                        };
+                        if self.shares_vreg(name, vref, bindings) {
+                            binding = self.emit_move(binding);
+                            bindings.insert(name.clone(), binding);
                         }
                         carried_names.insert(name.clone());
-                        carried_registers.push(value.register);
-                        carry |= 1u64.checked_shl(value.register as u32).unwrap_or(0);
+                        carried_refs.push(VRegRef {
+                            bank: binding.bank,
+                            vreg: binding.vreg,
+                        });
                     }
-                    let mut count = NO_INDEX;
-                    let mut max = NO_INDEX;
-                    if let Some((count_expression, max_passes)) = &body.repeat {
-                        let value = self.compile_expression(count_expression, None, bindings)?;
-                        require_type(&value, ValueType::U64, "repeat count")?;
-                        count = value.register as u8;
-                        max = *max_passes as u8;
-                    }
-                    let (operation, kind, name) = match body.repeat {
-                        Some(_) => (OP_REPEAT, LoopKind::Count, "repeat"),
-                        None => (OP_FOREACH, LoopKind::Rows, "forEach"),
+
+                    let pre_loop_invoked = self.has_invoked;
+                    let (start_pc, body_start_pc) = if let Some((count_expr, max)) = &body.repeat {
+                        let count = self.compile_expression(count_expr, None, bindings)?;
+                        require_type(count, ValueType::U64, "repeat count")?;
+                        let loop_ir_idx = self.ir.len();
+                        let start_pc = self.push_ir(
+                            2,
+                            None,
+                            vec![VRegRef {
+                                bank: count.bank,
+                                vreg: count.vreg,
+                            }],
+                            None,
+                            IrOp::Repeat {
+                                count_w64: count.vreg,
+                                max: *max as u8,
+                                body_words: 0,
+                            },
+                        );
+                        let body_start_pc = self.current_word_pc;
+                        let mut child_bindings = bindings.clone();
+                        let mut child_locals = HashSet::new();
+                        let child_mutable = carried_names.clone();
+                        self.compile_steps(
+                            &body.steps,
+                            Some(LoopKind::Count),
+                            0,
+                            &mut child_bindings,
+                            &carried_names,
+                            &mut child_locals,
+                            &child_mutable,
+                            &format!("{step_path}.steps"),
+                        )?;
+                        let body_words = self.current_word_pc - body_start_pc;
+                        if body_words < 1 || body_words > usize::from(u16::MAX) {
+                            return fail(format!("Invalid repeat body word length: {body_words}"));
+                        }
+                        if let IrOp::Repeat {
+                            body_words: slot, ..
+                        } = &mut self.ir[loop_ir_idx].op
+                        {
+                            *slot = body_words as u16;
+                        }
+                        (start_pc, body_start_pc)
+                    } else {
+                        let loop_ir_idx = self.ir.len();
+                        let start_pc = self.push_ir(
+                            1,
+                            None,
+                            Vec::new(),
+                            None,
+                            IrOp::ForEach { body_words: 0 },
+                        );
+                        let body_start_pc = self.current_word_pc;
+                        let mut child_bindings = bindings.clone();
+                        let mut child_locals = HashSet::new();
+                        let child_mutable = carried_names.clone();
+                        self.compile_steps(
+                            &body.steps,
+                            Some(LoopKind::Rows),
+                            0,
+                            &mut child_bindings,
+                            &carried_names,
+                            &mut child_locals,
+                            &child_mutable,
+                            &format!("{step_path}.steps"),
+                        )?;
+                        let body_words = self.current_word_pc - body_start_pc;
+                        if body_words < 1 || body_words > usize::from(u16::MAX) {
+                            return fail(format!("Invalid forEach body word length: {body_words}"));
+                        }
+                        if let IrOp::ForEach { body_words: slot } = &mut self.ir[loop_ir_idx].op {
+                            *slot = body_words as u16;
+                        }
+                        (start_pc, body_start_pc)
                     };
-                    let loop_pc = self.push_instruction(instruction_record(
-                        operation, NO_INDEX, 0, count, max, carry, 0,
-                    ));
-                    self.loop_carries.insert(loop_pc, carried_registers);
-                    let body_start = self.instructions.len();
-                    let mut inner = bindings.clone();
-                    self.compile_steps(
-                        &body.steps,
-                        Some(kind),
-                        &mut inner,
-                        &carried_names,
-                        &format!("{step_path}.steps"),
-                    )?;
-                    let body_length = self.instructions.len() - body_start;
-                    if body_length == 0 || body_length > 0xff {
-                        return Err(error(format!("Invalid {name} body length")));
+
+                    self.loop_spans.push(LoopSpan {
+                        start_pc,
+                        body_start_pc,
+                        end_pc: self.current_word_pc - 1,
+                        carried: carried_refs,
+                    });
+                    self.has_invoked = pre_loop_invoked;
+                }
+                StepNode::If {
+                    condition,
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    if if_depth + 1 > MAX_IF_DEPTH {
+                        return fail(format!(
+                            "Structured if nesting exceeds maximum depth of {MAX_IF_DEPTH}"
+                        ));
                     }
-                    self.instructions[loop_pc] = instruction_record(
-                        operation,
-                        NO_INDEX,
-                        body_length as u8,
-                        count,
-                        max,
-                        carry,
-                        0,
+                    let mut target_order = Vec::new();
+                    let mut target_seen = HashSet::new();
+                    collect_assign_targets(then_steps, &mut target_order, &mut target_seen);
+                    if let Some(e) = else_steps {
+                        collect_assign_targets(e, &mut target_order, &mut target_seen);
+                    }
+                    let mut outer_assigned = Vec::new();
+                    let mut branch_mutable = mutable_names.clone();
+                    for target_name in &target_order {
+                        let Some(mut binding) = bindings.get(target_name).copied() else {
+                            continue;
+                        };
+                        if loop_kind.is_some()
+                            && !carried.contains(target_name)
+                            && !loop_locals.contains(target_name)
+                        {
+                            continue;
+                        }
+                        let vref = VRegRef {
+                            bank: binding.bank,
+                            vreg: binding.vreg,
+                        };
+                        if self.shares_vreg(target_name, vref, bindings) {
+                            binding = self.emit_move(binding);
+                            bindings.insert(target_name.clone(), binding);
+                        }
+                        outer_assigned.push(VRegRef {
+                            bank: binding.bank,
+                            vreg: binding.vreg,
+                        });
+                        branch_mutable.insert(target_name.clone());
+                    }
+
+                    let cond = self.compile_expression(condition, loop_kind, bindings)?;
+                    require_type(cond, ValueType::Bool, "if condition")?;
+                    let if_ir_idx = self.ir.len();
+                    let if_pc = self.push_ir(
+                        1,
+                        None,
+                        vec![VRegRef {
+                            bank: cond.bank,
+                            vreg: cond.vreg,
+                        }],
+                        None,
+                        IrOp::If {
+                            cond_w64: cond.vreg,
+                            skip: 0,
+                        },
+                    );
+
+                    let pre_invoked = self.has_invoked;
+                    let pre_ret_set = self.return_data_set;
+
+                    let mut then_bindings = bindings.clone();
+                    let mut then_locals = loop_locals.clone();
+                    self.compile_steps(
+                        then_steps,
+                        loop_kind,
+                        if_depth + 1,
+                        &mut then_bindings,
+                        carried,
+                        &mut then_locals,
+                        &branch_mutable,
+                        &format!("{step_path}.then"),
+                    )?;
+                    let then_invoked = self.has_invoked;
+                    let then_ret_set = self.return_data_set;
+
+                    if let Some(else_list) = else_steps.as_ref().filter(|e| !e.is_empty()) {
+                        let else_ir_idx = self.ir.len();
+                        let else_pc =
+                            self.push_ir(1, None, Vec::new(), None, IrOp::Else { skip: 0 });
+                        let if_skip = else_pc - if_pc + 1;
+                        if if_skip < 2 || if_skip > usize::from(u16::MAX) {
+                            return fail(format!("Invalid if skip offset: {if_skip}"));
+                        }
+                        if let IrOp::If { skip, .. } = &mut self.ir[if_ir_idx].op {
+                            *skip = if_skip as u16;
+                        }
+
+                        self.has_invoked = pre_invoked;
+                        self.return_data_set = pre_ret_set;
+                        let mut else_bindings = bindings.clone();
+                        let mut else_locals = loop_locals.clone();
+                        self.compile_steps(
+                            else_list,
+                            loop_kind,
+                            if_depth + 1,
+                            &mut else_bindings,
+                            carried,
+                            &mut else_locals,
+                            &branch_mutable,
+                            &format!("{step_path}.else"),
+                        )?;
+                        let else_invoked = self.has_invoked;
+                        let else_ret_set = self.return_data_set;
+
+                        let endif_pc = self.push_ir(1, None, Vec::new(), None, IrOp::Endif);
+                        let else_skip = endif_pc - else_pc + 1;
+                        if else_skip < 2 || else_skip > usize::from(u16::MAX) {
+                            return fail(format!("Invalid else skip offset: {else_skip}"));
+                        }
+                        if let IrOp::Else { skip } = &mut self.ir[else_ir_idx].op {
+                            *skip = else_skip as u16;
+                        }
+
+                        self.has_invoked = then_invoked && else_invoked;
+                        self.return_data_set = then_ret_set || else_ret_set;
+                        if !outer_assigned.is_empty() {
+                            self.if_assign_spans.push(IfAssignSpan {
+                                endif_pc,
+                                assigned: outer_assigned,
+                            });
+                        }
+                    } else {
+                        let endif_pc = self.push_ir(1, None, Vec::new(), None, IrOp::Endif);
+                        let if_skip = endif_pc - if_pc + 1;
+                        if if_skip < 2 || if_skip > usize::from(u16::MAX) {
+                            return fail(format!("Invalid if skip offset: {if_skip}"));
+                        }
+                        if let IrOp::If { skip, .. } = &mut self.ir[if_ir_idx].op {
+                            *skip = if_skip as u16;
+                        }
+                        self.has_invoked = pre_invoked;
+                        self.return_data_set = pre_ret_set || then_ret_set;
+                        if !outer_assigned.is_empty() {
+                            self.if_assign_spans.push(IfAssignSpan {
+                                endif_pc,
+                                assigned: outer_assigned,
+                            });
+                        }
+                    }
+                }
+                StepNode::BreakIf { condition, .. } => {
+                    if loop_kind.is_none() {
+                        return fail("breakIf is only valid inside a loop");
+                    }
+                    let cond = self.compile_expression(condition, loop_kind, bindings)?;
+                    require_type(cond, ValueType::Bool, "breakIf condition")?;
+                    self.push_ir(
+                        1,
+                        None,
+                        vec![VRegRef {
+                            bank: cond.bank,
+                            vreg: cond.vreg,
+                        }],
+                        None,
+                        IrOp::BreakIf {
+                            cond_w64: cond.vreg,
+                        },
                     );
                 }
                 StepNode::Let { name, value, .. } => {
-                    if binding(bindings, name).is_some() {
-                        return Err(error(format!("Variable already defined: {name}")));
+                    if bindings.contains_key(name) {
+                        return fail(format!("Variable already defined: {name}"));
                     }
-                    let mut result = match &value.0 {
-                        Node::ReturnData { offset, ty } => {
-                            self.compile_return_data(*offset, *ty, previous)?
-                        }
-                        _ => self.compile_expression(value, loop_kind, bindings)?,
-                    };
-                    // A binding keeps the value it was made with, but `assign` rewrites a carried
-                    // variable's register in place. A binding in the body that would share that
-                    // register (a `let` or `snapshot` of the variable) takes a copy in one of its
-                    // own instead, as the TypeScript compiler does.
-                    if loop_kind.is_some()
-                        && carried.iter().any(|carried_name| {
-                            binding(bindings, carried_name)
-                                .is_some_and(|bound| bound.register == result.register)
-                        })
-                    {
-                        result = self.emit(
-                            OP_MOVE,
-                            result.ty,
-                            result.max_length,
-                            result.register as u8,
-                            NO_INDEX,
-                            NO_INDEX,
-                            0,
-                            0,
-                        )?;
+                    let mut val = self.compile_expression(value, loop_kind, bindings)?;
+                    if mutable_names.iter().any(|n| {
+                        bindings
+                            .get(n)
+                            .is_some_and(|c| c.bank == val.bank && c.vreg == val.vreg)
+                    }) {
+                        val = self.emit_move(val);
                     }
-                    bindings.push((name.clone(), result));
+                    bindings.insert(name.clone(), val);
+                    if loop_kind.is_some() {
+                        loop_locals.insert(name.clone());
+                    }
                 }
                 StepNode::Assign { name, value, .. } => {
-                    if loop_kind.is_none() {
-                        return Err(error("assign is only valid inside a loop"));
+                    if loop_kind.is_none() && if_depth == 0 {
+                        return fail("assign is only valid inside a loop or if/else block");
                     }
-                    let target = binding(bindings, name).copied();
-                    let Some(target) = target.filter(|_| carried.contains(name)) else {
-                        return Err(error(format!(
-                            "assign target must be listed in the loop's carry: {name}"
-                        )));
+                    let Some(binding) = bindings.get(name).copied() else {
+                        return fail(format!("Unknown variable: {name}"));
                     };
-                    let result = self.compile_expression(value, loop_kind, bindings)?;
-                    if result.ty != target.ty
-                        || (result.ty == ValueType::Bytes && result.max_length != target.max_length)
+                    if loop_kind.is_some()
+                        && !carried.contains(name)
+                        && !(if_depth > 0 && loop_locals.contains(name))
                     {
-                        return Err(error(format!(
-                            "assign to {name} must keep its {} type and size",
-                            target.ty.name()
-                        )));
+                        return fail(format!(
+                            "assign target must be listed in the loop's carry: {name}"
+                        ));
                     }
-                    self.push_instruction(instruction_record(
-                        OP_MOVE,
-                        target.register as u8,
-                        result.register as u8,
-                        NO_INDEX,
-                        NO_INDEX,
-                        0,
-                        0,
-                    ));
+                    let val = self.compile_expression(value, loop_kind, bindings)?;
+                    if val.ty != binding.ty
+                        || (val.ty == ValueType::Bytes && val.max_length > binding.max_length)
+                    {
+                        return fail(format!(
+                            "assign to {name} must keep its {} type and size",
+                            binding.ty.name()
+                        ));
+                    }
+                    self.emit_move_into(binding, val);
                 }
                 StepNode::Require { condition, .. } => {
                     let mut conjuncts = Vec::new();
                     flatten_conjunction(condition, &mut conjuncts);
                     for conjunct in conjuncts {
-                        let result = self.compile_expression(conjunct, loop_kind, bindings)?;
-                        require_type(&result, ValueType::Bool, "require condition")?;
-                        self.push_instruction(instruction_record(
-                            OP_REQUIRE,
-                            NO_INDEX,
-                            result.register as u8,
-                            NO_INDEX,
-                            NO_INDEX,
-                            0,
-                            0,
-                        ));
+                        let cond = self.compile_expression(conjunct, loop_kind, bindings)?;
+                        require_type(cond, ValueType::Bool, "require condition")?;
+                        self.push_ir(
+                            1,
+                            None,
+                            vec![VRegRef {
+                                bank: cond.bank,
+                                vreg: cond.vreg,
+                            }],
+                            None,
+                            IrOp::Require {
+                                cond_w64: cond.vreg,
+                            },
+                        );
                     }
                 }
-                StepNode::Emit { parts, .. } => {
-                    self.compile_output(true, parts, loop_kind, bindings)?
+                StepNode::RevalidateAccount { account, .. } => {
+                    let acct_ref = self.encode_account_ref(account, loop_kind)?;
+                    self.push_ir(
+                        1,
+                        None,
+                        Vec::new(),
+                        None,
+                        IrOp::RevalidateAccount { acct_ref },
+                    );
                 }
-                StepNode::SetReturnData { parts, .. } => {
-                    self.compile_output(false, parts, loop_kind, bindings)?
-                }
-                StepNode::SetRegistry {
-                    account,
-                    field,
-                    value,
+                StepNode::CaptureReturnData {
+                    name,
+                    expected_program,
                     ..
                 } => {
-                    let found = self.registry_field(account, field)?;
-                    let result = self.compile_expression(value, loop_kind, bindings)?;
-                    if result.ty != read_result_type(found.ty) {
-                        return Err(error(format!(
-                            "{account}.{field}: {field} is a {}, not a {}",
-                            found.ty.name(),
-                            result.ty.name()
-                        )));
+                    if bindings.contains_key(name) {
+                        return fail(format!("Variable already defined: {name}"));
                     }
-                    self.push_instruction(instruction_record(
-                        OP_WRITE_REGISTRY,
-                        NO_INDEX,
-                        result.register as u8,
-                        self.fixed_indices[account.as_str()] as u8,
-                        NO_INDEX,
-                        registry_field_immediate(found),
-                        0,
-                    ));
+                    let expected_prog = if let Some(prog_ref) = expected_program {
+                        let constraint = self.constraint_for(prog_ref, loop_kind)?;
+                        if !constraint.executable {
+                            return fail(
+                                "captureReturnData expectedProgram account must require executable=true",
+                            );
+                        }
+                        self.encode_account_ref(prog_ref, loop_kind)?
+                    } else {
+                        if !self.has_invoked {
+                            return fail(
+                                "captureReturnData without expectedProgram requires a prior unconditional invoke",
+                            );
+                        }
+                        NO_INDEX
+                    };
+                    let dst = self.alloc_vreg(ValueType::Bytes);
+                    self.push_ir(
+                        1,
+                        Some(dst),
+                        Vec::new(),
+                        None,
+                        IrOp::CaptureReturnData {
+                            dst_bytes: dst.vreg,
+                            expected_prog,
+                        },
+                    );
+                    bindings.insert(
+                        name.clone(),
+                        ExprResult {
+                            bank: BANK_BYTES,
+                            vreg: dst.vreg,
+                            ty: ValueType::Bytes,
+                            max_length: MAX_RETURN_DATA_LEN,
+                        },
+                    );
+                    if loop_kind.is_some() {
+                        loop_locals.insert(name.clone());
+                    }
                 }
-                StepNode::Invoke(invoke) => self.compile_invoke(invoke, loop_kind, bindings)?,
-                StepNode::Invalid(message) => return Err(error(message.clone())),
+                StepNode::GuardSignerGroup(guard) => {
+                    let group_idx = self.group_index(&guard.group)?;
+                    let signer_ref = self.encode_account_ref(&guard.signer, loop_kind)?;
+                    let mut allowed_mask = 0u64;
+                    for allowed_ref in &guard.allowed {
+                        match allowed_ref {
+                            AccountRef::Fixed(name) => {
+                                let Some(&idx) = self.fixed_indices.get(name) else {
+                                    return fail(format!("Unknown fixed account: {name}"));
+                                };
+                                allowed_mask |= 1u64 << idx;
+                            }
+                            AccountRef::Iteration(name) => {
+                                if loop_kind != Some(LoopKind::Rows) {
+                                    return fail("Iteration accounts are only valid inside forEach");
+                                }
+                                let Some(&idx) = self.batch_indices.get(name) else {
+                                    return fail(format!("Unknown batch account: {name}"));
+                                };
+                                allowed_mask |= 1u64 << (self.template.accounts.len() + idx);
+                            }
+                        }
+                    }
+                    let mut flags = 0u8;
+                    if guard.require_sorted_unique {
+                        flags |= GUARD_FLAG_REQUIRE_SORTED_UNIQUE;
+                    }
+                    if guard.allow_signer_writable {
+                        flags |= GUARD_FLAG_ALLOW_SIGNER_WRITABLE;
+                    }
+                    let lo = (allowed_mask & 0xffff_ffff) as u32;
+                    let hi = ((allowed_mask >> 32) & 0xffff_ffff) as u32;
+                    self.push_ir(
+                        3,
+                        None,
+                        Vec::new(),
+                        None,
+                        IrOp::GuardSignerGroup {
+                            flags,
+                            group_idx,
+                            signer_ref,
+                            lo,
+                            hi,
+                        },
+                    );
+                }
+                StepNode::Emit { parts, .. } => {
+                    self.compile_output(true, parts, loop_kind, bindings)?;
+                }
+                StepNode::SetReturnData { parts, .. } => {
+                    self.compile_output(false, parts, loop_kind, bindings)?;
+                }
+                StepNode::Invoke(invoke) => {
+                    self.compile_invoke(invoke, loop_kind, bindings)?;
+                    if invoke.when.is_none() {
+                        self.has_invoked = true;
+                    }
+                }
+                StepNode::Inline { .. } => {
+                    return fail("Unexpanded step kind: inline");
+                }
+                StepNode::Invalid(message) => return fail(message.clone()),
             }
-            self.set_location(step_path, current.label_text());
-            previous = Some(current);
+            self.set_location(step_path, step_label);
         }
         Ok(())
-    }
-
-    /// Whether anything besides variable `name` reads `register`: another variable, or a hoisted
-    /// constant or fixed input that appears more than once in the template.
-    fn shares_register(&self, name: &str, register: usize, bindings: &Bindings) -> bool {
-        if bindings
-            .iter()
-            .any(|(other, value)| other != name && value.register == register)
-        {
-            return true;
-        }
-        if let Some((literal, _)) = self
-            .constants
-            .iter()
-            .find(|(_, value)| value.register == register)
-        {
-            return self
-                .uses
-                .get(&UseKey::Literal(literal.clone()))
-                .copied()
-                .unwrap_or(0)
-                > 1;
-        }
-        if let Some((input, _)) = self
-            .fixed_inputs
-            .iter()
-            .find(|(_, value)| value.register == register)
-        {
-            return self
-                .uses
-                .get(&UseKey::Input(input.clone()))
-                .copied()
-                .unwrap_or(0)
-                > 1;
-        }
-        false
     }
 
     fn compile_invoke(
         &mut self,
-        current: &Invoke,
+        invoke: &Invoke,
         loop_kind: Option<LoopKind>,
-        bindings: &Bindings,
+        bindings: &HashMap<String, ExprResult>,
     ) -> Result<(), CompileError> {
         if self.return_data_set {
-            return Err(error(
+            return fail(
                 "invoke cannot follow setReturnData: invoking a program clears the return data",
-            ));
+            );
         }
-        let program_account = self.encode_account_reference(&current.program, loop_kind)?;
-        let program_constraint = self.constraint_for(&current.program, loop_kind)?;
-        require_pinned_program(&current.program, program_constraint, "Invoke program")?;
-        if let (Some(expected), Some(pinned)) =
-            (current.program_address, program_constraint.address)
+        let program_account = self.encode_account_ref(&invoke.program, loop_kind)?;
+        let program_constraint = self.constraint_for(&invoke.program, loop_kind)?.clone();
+        require_pinned_program(&invoke.program, &program_constraint, "Invoke program")?;
+        if let (Some(expected), Some(pinned)) = (invoke.program_address, program_constraint.address)
         {
             if expected != pinned {
-                return Err(error(format!(
+                return fail(format!(
                     "Invoke targets program {} but account {} pins {}",
-                    to_hex(&expected),
-                    current.program.name(),
-                    to_hex(&pinned)
-                )));
+                    hex_lower(&expected),
+                    invoke.program.name(),
+                    hex_lower(&pinned)
+                ));
             }
         }
-        if current.accounts.len() > MAX_CPI_ACCOUNTS {
-            return Err(error("CPI passes more than 64 accounts"));
+        if invoke.accounts.len() > MAX_CPI_ACCOUNTS {
+            return fail(format!("CPI passes more than {MAX_CPI_ACCOUNTS} accounts"));
         }
 
         let account_start = self.cpi_accounts.len();
-        for account in &current.accounts {
-            let reference = self.encode_account_reference(&account.account, loop_kind)?;
-            let constraint = self.constraint_for(&account.account, loop_kind)?;
-            if account.signer && !constraint.signer {
-                return Err(error("CPI signer is not required by its account schema"));
+        for acc in &invoke.accounts {
+            let acc_ref = self.encode_account_ref(&acc.account, loop_kind)?;
+            let constraint = self.constraint_for(&acc.account, loop_kind)?;
+            if acc.signer && !constraint.signer {
+                return fail("CPI signer is not required by its account schema");
             }
-            if account.writable && !constraint.writable {
-                return Err(error("CPI writable account is not writable in its schema"));
+            if acc.writable && !constraint.writable {
+                return fail("CPI writable account is not writable in its schema");
             }
-            if account.writable {
-                if let AccountRef::Fixed(name) = &account.account {
-                    if self
-                        .fixed_account(name)
-                        .is_some_and(|fixed| fixed.registry.is_some())
-                    {
-                        return Err(error(format!(
-                            "{name} is a registry entry: a CPI that passes it writable fails with RegistryReentry"
-                        )));
-                    }
-                }
+            if acc.dynamic_writable && !constraint.dynamic_writable {
+                return fail("CPI dynamicWritable account is not dynamicWritable in its schema");
             }
-            self.cpi_accounts.push([
-                reference,
-                (if account.signer { ACCOUNT_SIGNER } else { 0 })
-                    | (if account.writable {
-                        ACCOUNT_WRITABLE
-                    } else {
-                        0
-                    }),
-            ]);
+            let mut flags = 0u8;
+            if acc.signer {
+                flags |= ACCOUNT_SIGNER;
+            }
+            if acc.writable {
+                flags |= ACCOUNT_WRITABLE;
+            }
+            if acc.dynamic_writable {
+                flags |= ACCOUNT_DYNAMIC_WRITABLE;
+            }
+            self.cpi_accounts.push([acc_ref, flags]);
         }
 
-        let (segment_start, max_data_length) =
-            self.compile_data_parts(&current.data, loop_kind, bindings)?;
-        if max_data_length > MAX_CPI_DATA_LEN {
-            return Err(error("CPI data can exceed 4096 bytes"));
+        let (segment_start, max_data_len) =
+            self.compile_data_parts(&invoke.data, loop_kind, bindings)?;
+        if max_data_len > MAX_CPI_DATA_LEN {
+            return fail(format!("CPI data can exceed {MAX_CPI_DATA_LEN} bytes"));
         }
-        self.max_cpi_data_length = self.max_cpi_data_length.max(max_data_length);
 
-        let mut account_group = NO_INDEX;
-        if let Some(group) = &current.account_group {
-            let Some(&index) = self.account_group_indices.get(group.as_str()) else {
-                return Err(error(format!("Unknown account group: {group}")));
-            };
-            account_group = index as u8;
-        }
-        let mut descriptor = [0u8; 12];
-        descriptor[0] = program_account;
-        descriptor[1] = account_group;
-        descriptor[2..4].copy_from_slice(&(account_start as u16).to_le_bytes());
-        descriptor[4] = current.accounts.len() as u8;
-        descriptor[5] = current.data.len() as u8;
-        descriptor[6..8].copy_from_slice(&(segment_start as u16).to_le_bytes());
-        descriptor[8..10].copy_from_slice(&(max_data_length as u16).to_le_bytes());
-        let cpi_index = self.cpis.len();
-        self.cpis.push(descriptor);
+        let account_group = match &invoke.account_group {
+            Some(group) => self.group_index(group)?,
+            None => NO_INDEX,
+        };
+        let cpi_index = self.cpis.len() as u8;
+        self.cpis.push(IrCpi {
+            program_account,
+            account_group,
+            account_start: account_start as u16,
+            account_len: invoke.accounts.len() as u8,
+            segment_start: segment_start as u16,
+            segment_len: invoke.data.len() as u8,
+            max_data_len: max_data_len as u16,
+        });
 
-        let mut guard = NO_INDEX;
-        if let Some(when) = &current.when {
-            let result = self.compile_expression(when, loop_kind, bindings)?;
-            require_type(&result, ValueType::Bool, "invoke guard")?;
-            guard = result.register as u8;
-        }
-        self.push_instruction(instruction_record(
-            OP_INVOKE,
-            NO_INDEX,
-            cpi_index as u8,
-            guard,
-            NO_INDEX,
-            0,
-            0,
-        ));
+        let guard = match &invoke.when {
+            Some(when) => {
+                let g = self.compile_expression(when, loop_kind, bindings)?;
+                require_type(g, ValueType::Bool, "invoke guard")?;
+                Some(g)
+            }
+            None => None,
+        };
+        let reads = guard
+            .map(|g| {
+                vec![VRegRef {
+                    bank: BANK_W64,
+                    vreg: g.vreg,
+                }]
+            })
+            .unwrap_or_default();
+        self.push_ir(
+            1,
+            None,
+            reads,
+            Some((segment_start, invoke.data.len())),
+            IrOp::Invoke {
+                cpi_index,
+                guard_w64: guard.map(|g| g.vreg),
+            },
+        );
         Ok(())
     }
 
-    /// EMIT and SET_RETURN_DATA: the parts are encoded as invocation data is, to at most 1,024
-    /// bytes.
     fn compile_output(
         &mut self,
-        emit: bool,
+        is_emit: bool,
         parts: &[DataPart],
         loop_kind: Option<LoopKind>,
-        bindings: &Bindings,
+        bindings: &HashMap<String, ExprResult>,
     ) -> Result<(), CompileError> {
-        let kind = if emit { "emit" } else { "setReturnData" };
-        if emit {
-            let tag = match parts.first().map(|part| &part.0) {
-                Some(DataNode::Literal(bytes)) if bytes.len() >= MIN_EMIT_TAG_LEN => bytes,
-                _ => {
-                    return Err(error(format!(
-                        "emit must start with a literal tag of at least {MIN_EMIT_TAG_LEN} bytes, so its log cannot pass for Ballista's run event"
-                    )))
+        if is_emit {
+            let valid_tag = match parts.first().map(|p| &p.0) {
+                Some(DataNode::Literal(bytes)) if bytes.len() >= MIN_EMIT_TAG_LEN => {
+                    if bytes.starts_with(&RUN_EVENT_TAG_FAMILY) {
+                        let family = core::str::from_utf8(&RUN_EVENT_TAG_FAMILY).unwrap_or("BEV");
+                        return fail(format!(
+                            "emit tag cannot start with \"{family}\": that tag family is reserved for Ballista's run event"
+                        ));
+                    }
+                    true
                 }
+                _ => false,
             };
-            if tag.starts_with(&RUN_EVENT_TAG_FAMILY) {
-                return Err(error(
-                    "emit tag cannot start with \"BEV\": that tag family is reserved for Ballista's run event",
+            if !valid_tag {
+                return fail(format!(
+                    "emit must start with a literal tag of at least {MIN_EMIT_TAG_LEN} bytes, so its log cannot pass for Ballista's run event"
                 ));
             }
         } else {
             if loop_kind.is_some() {
-                return Err(error("setReturnData is not allowed inside a loop"));
+                return fail("setReturnData is not allowed inside a loop");
             }
             if self.return_data_set {
-                return Err(error("setReturnData may appear only once"));
+                return fail("setReturnData may appear only once per execution path");
             }
             self.return_data_set = true;
         }
         let (segment_start, max_length) = self.compile_data_parts(parts, loop_kind, bindings)?;
         if max_length > MAX_RETURN_DATA_LEN {
-            return Err(error(format!(
+            let kind = if is_emit { "emit" } else { "setReturnData" };
+            return fail(format!(
                 "{kind} can encode {max_length} bytes; maximum is {MAX_RETURN_DATA_LEN}"
-            )));
+            ));
         }
-        let operation = if emit { OP_EMIT } else { OP_SET_RETURN_DATA };
-        self.push_instruction(instruction_record(
-            operation,
-            NO_INDEX,
-            NO_INDEX,
-            NO_INDEX,
-            NO_INDEX,
-            range_immediate(segment_start, parts.len()),
-            0,
-        ));
+        let op = if is_emit { OP_EMIT } else { OP_SET_RETURN_DATA };
+        self.push_ir(
+            2,
+            None,
+            Vec::new(),
+            Some((segment_start, parts.len())),
+            IrOp::Output {
+                op,
+                seg_start: segment_start as u16,
+                seg_len: parts.len() as u8,
+            },
+        );
         Ok(())
     }
 
-    fn compile_return_data(
-        &mut self,
-        offset: i64,
-        ty: ReadType,
-        previous: Option<&Step>,
-    ) -> Result<Value, CompileError> {
-        let after_unconditional_invoke = matches!(previous.map(|step| &step.0), Some(StepNode::Invoke(invoke)) if invoke.when.is_none());
-        if !after_unconditional_invoke {
-            return Err(error(
-                "returnData must be the value of a let step directly after an unconditional invoke",
-            ));
-        }
-        if offset as usize + ty.width() > MAX_RETURN_DATA_LEN {
-            return Err(error(format!(
-                "returnData read extends past {MAX_RETURN_DATA_LEN} bytes"
-            )));
-        }
-        self.emit(
-            OP_RETURN_DATA,
-            read_result_type(ty),
-            0,
-            read_opcode(ty),
-            NO_INDEX,
-            NO_INDEX,
-            offset as u64,
-            0,
-        )
-    }
-
-    /// Compiles a step's data parts, then appends their segments as one contiguous run and
-    /// returns where it starts, and the most bytes they encode.
     fn compile_data_parts(
         &mut self,
         parts: &[DataPart],
         loop_kind: Option<LoopKind>,
-        bindings: &Bindings,
+        bindings: &HashMap<String, ExprResult>,
     ) -> Result<(usize, usize), CompileError> {
         let mut compiled = Vec::with_capacity(parts.len());
+        let mut total = 0usize;
         for part in parts {
-            compiled.push(self.compile_data_part(part, loop_kind, bindings)?);
+            let (seg, max_len) = self.compile_data_part(part, loop_kind, bindings)?;
+            total += max_len;
+            compiled.push(seg);
         }
-        let segment_start = self.data_segments.len();
-        let mut total = 0;
-        for (record, max_length) in compiled {
-            self.data_segments.push(record);
-            total += max_length;
-        }
+        let segment_start = self.segments.len();
+        self.segments.extend(compiled);
         Ok((segment_start, total))
     }
 
@@ -1402,268 +2427,861 @@ impl<'t> Compiler<'t> {
         &mut self,
         part: &DataPart,
         loop_kind: Option<LoopKind>,
-        bindings: &Bindings,
-    ) -> Result<([u8; 8], usize), CompileError> {
-        let (encoding, value) = match &part.0 {
+        bindings: &HashMap<String, ExprResult>,
+    ) -> Result<(IrSegment, usize), CompileError> {
+        match &part.0 {
             DataNode::Literal(bytes) => {
-                let offset = self.add_blob(bytes)?;
-                return Ok((
-                    segment_record(DATA_LITERAL, NO_INDEX, offset as u16, bytes.len() as u16),
-                    bytes.len(),
-                ));
-            }
-            DataNode::Encoded(encoding, value) => (*encoding, value),
-        };
-        let result = self.compile_expression(value, loop_kind, bindings)?;
-        let context = format!("{} encoding", encoding.name());
-        match encoding {
-            Encoding::U8 | Encoding::U16 | Encoding::U32 | Encoding::U64 => {
-                if !is_unsigned(result.ty) {
-                    return Err(error(format!(
-                        "{} encoding requires u64 or u128",
-                        encoding.name()
-                    )));
+                if bytes.is_empty() {
+                    return fail("Literal data part cannot be empty");
                 }
+                let offset = self.add_blob(bytes)?;
+                Ok((
+                    IrSegment {
+                        kind: DATA_LITERAL,
+                        bank: None,
+                        vreg: 0,
+                        offset,
+                        len: bytes.len() as u16,
+                    },
+                    bytes.len(),
+                ))
             }
-            Encoding::I64 => require_type(&result, ValueType::I64, &context)?,
-            Encoding::U128 => require_type(&result, ValueType::U128, &context)?,
-            Encoding::Pubkey => require_type(&result, ValueType::Pubkey, &context)?,
-            Encoding::Bool => require_type(&result, ValueType::Bool, &context)?,
-            Encoding::Bytes => require_type(&result, ValueType::Bytes, &context)?,
+            DataNode::Encoded(encoding, expr) => {
+                let value = self.compile_expression(expr, loop_kind, bindings)?;
+                let (expected_ty, kind, width) = match encoding {
+                    Encoding::U8 => (ValueType::U64, DATA_REG_U8, 1),
+                    Encoding::U16 => (ValueType::U64, DATA_REG_U16, 2),
+                    Encoding::U32 => (ValueType::U64, DATA_REG_U32, 4),
+                    Encoding::I32 => (ValueType::I64, DATA_REG_I32, 4),
+                    Encoding::U64 => (ValueType::U64, DATA_REG_U64, 8),
+                    Encoding::I64 => (ValueType::I64, DATA_REG_I64, 8),
+                    Encoding::U128 => (ValueType::U128, DATA_REG_U128, 16),
+                    Encoding::I128 => (ValueType::I128, DATA_REG_I128, 16),
+                    Encoding::Pubkey => (ValueType::Pubkey, DATA_REG_PUBKEY, 32),
+                    Encoding::Bool => (ValueType::Bool, DATA_REG_BOOL, 1),
+                    Encoding::Bytes => (ValueType::Bytes, DATA_REG_BYTES, value.max_length),
+                };
+                require_type(value, expected_ty, &format!("{} encoding", encoding.name()))?;
+                Ok((
+                    IrSegment {
+                        kind,
+                        bank: Some(value.bank),
+                        vreg: value.vreg,
+                        offset: 0,
+                        len: 0,
+                    },
+                    width,
+                ))
+            }
         }
-        let (kind, max_length) = match encoding {
-            Encoding::U8 => (DATA_REG_U8, 1),
-            Encoding::U16 => (DATA_REG_U16, 2),
-            Encoding::U32 => (DATA_REG_U32, 4),
-            Encoding::U64 => (DATA_REG_U64, 8),
-            Encoding::I64 => (DATA_REG_I64, 8),
-            Encoding::U128 => (DATA_REG_U128, 16),
-            Encoding::Pubkey => (DATA_REG_PUBKEY, 32),
-            Encoding::Bool => (DATA_REG_BOOL, 1),
-            Encoding::Bytes => (DATA_REG_BYTES, result.max_length),
-        };
-        Ok((
-            segment_record(kind, result.register as u8, 0, 0),
-            max_length,
-        ))
     }
 
     fn compile_expression(
         &mut self,
         current: &Expr,
         loop_kind: Option<LoopKind>,
-        bindings: &Bindings,
-    ) -> Result<Value, CompileError> {
+        bindings: &HashMap<String, ExprResult>,
+    ) -> Result<ExprResult, CompileError> {
         match &current.0 {
             Node::Input(name) => {
-                if let Some((_, loaded)) = self.fixed_inputs.iter().find(|(other, _)| other == name)
-                {
-                    return Ok(*loaded);
+                if let Some(&loaded) = self.fixed_inputs.get(name) {
+                    return Ok(loaded);
                 }
-                let Some(&index) = self.input_indices.get(name.as_str()) else {
-                    return Err(error(format!("Unknown input: {name}")));
+                let Some(&index) = self.input_indices.get(name) else {
+                    return fail(format!("Unknown input: {name}"));
                 };
-                let ty = self.template.inputs[index].1;
-                self.emit(
-                    OP_LOAD_INPUT,
-                    ty.value_type(),
-                    ty.max_length(),
-                    index as u8,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+                let ty_def = self.template.inputs[index].1;
+                let ty = ty_def.value_type();
+                let max_length = ty_def.max_length();
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::LoadInput {
+                        dst,
+                        input_ref: index as u8,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length,
+                })
             }
             Node::RowInput(name) => {
                 if loop_kind != Some(LoopKind::Rows) {
-                    return Err(error("Row inputs are only valid inside forEach"));
+                    return fail("Row inputs are only valid inside forEach");
                 }
-                let Some(&index) = self.row_input_indices.get(name.as_str()) else {
-                    return Err(error(format!("Unknown row input: {name}")));
+                let Some(&index) = self.row_input_indices.get(name) else {
+                    return fail(format!("Unknown row input: {name}"));
                 };
-                let ty = self.row_inputs()[index].1;
-                self.emit(
-                    OP_LOAD_INPUT,
-                    ty.value_type(),
-                    ty.max_length(),
-                    ITERATION_ACCOUNT_BIT | index as u8,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+                let ty_def = self.template.batch.as_ref().unwrap().row_inputs[index].1;
+                let ty = ty_def.value_type();
+                let max_length = ty_def.max_length();
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::LoadInput {
+                        dst,
+                        input_ref: ITERATION_ACCOUNT_BIT | (index as u8),
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length,
+                })
             }
-            Node::Variable(name) => binding(bindings, name)
+            Node::Variable(name) => bindings
+                .get(name)
                 .copied()
-                .ok_or_else(|| error(format!("Unknown variable: {name}"))),
-            Node::Literal(literal) => {
-                if let Some((_, loaded)) = self.constants.iter().find(|(other, _)| other == literal)
-                {
-                    return Ok(*loaded);
+                .ok_or_else(|| CompileError::new(format!("Unknown variable: {name}"))),
+            Node::Literal(lit) => {
+                let key = literal_key(lit);
+                if let Some(&loaded) = self.hoisted_constants.get(&key) {
+                    return Ok(loaded);
                 }
-                let value = self.emit_literal(literal)?;
-                self.constants.push((literal.clone(), value));
-                Ok(value)
+                self.emit_literal(lit)
             }
-            Node::AccountField(account, field) => {
-                let reference = self.encode_account_reference(account, loop_kind)?;
-                let (operation, ty) = match field {
-                    AccountField::Key => (OP_ACCOUNT_KEY, ValueType::Pubkey),
-                    AccountField::Owner => (OP_ACCOUNT_OWNER, ValueType::Pubkey),
-                    AccountField::Lamports => (OP_ACCOUNT_LAMPORTS, ValueType::U64),
-                    AccountField::DataLength => (OP_ACCOUNT_DATA_LEN, ValueType::U64),
-                    AccountField::IsEmpty => (OP_ACCOUNT_IS_EMPTY, ValueType::Bool),
+            Node::AccountField(acct, field) => {
+                let acct_ref = self.encode_account_ref(acct, loop_kind)?;
+                let (sub, ty) = match field {
+                    AccountField::Key => (META_KEY, ValueType::Pubkey),
+                    AccountField::Owner => (META_OWNER, ValueType::Pubkey),
+                    AccountField::Lamports => (META_LAMPORTS, ValueType::U64),
+                    AccountField::DataLength => (META_DATA_LEN, ValueType::U64),
+                    AccountField::IsEmpty => (META_IS_EMPTY, ValueType::Bool),
+                    AccountField::IsWritable => (META_IS_WRITABLE, ValueType::Bool),
                 };
-                self.emit(operation, ty, 0, reference, NO_INDEX, NO_INDEX, 0, 0)
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::AccountMeta {
+                        sub,
+                        dst,
+                        arg: acct_ref,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
+            }
+            Node::LoopIndex => {
+                if loop_kind.is_none() {
+                    return fail("loopIndex is only valid inside a loop");
+                }
+                let dst = self.alloc_vreg(ValueType::U64);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::AccountMeta {
+                        sub: META_LOOP_INDEX,
+                        dst,
+                        arg: 0,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::U64,
+                    max_length: 0,
+                })
+            }
+            Node::AccountGroupLength(group) => {
+                let group_idx = self.group_index(group)?;
+                let dst = self.alloc_vreg(ValueType::U64);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::AccountMeta {
+                        sub: META_GROUP_LEN,
+                        dst,
+                        arg: group_idx,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::U64,
+                    max_length: 0,
+                })
             }
             Node::AccountData {
                 account,
                 offset,
-                ty,
+                ty: read_ty,
             } => {
-                let reference = self.encode_account_reference(account, loop_kind)?;
-                let constraint = self.constraint_for(account, loop_kind)?;
-                refuse_registry_data(account, constraint)?;
-                require_pinned_for_read(account, constraint)?;
-                let operation = read_opcode(*ty);
-                let result_type = read_result_type(*ty);
+                let acct_ref = self.encode_account_ref(account, loop_kind)?;
+                let constraint = self.constraint_for(account, loop_kind)?.clone();
+                require_pinned_for_read(account, &constraint)?;
+                let ty = read_result_type(*read_ty);
+                let kind = read_kind_code(*read_ty);
+                let dst = self.alloc_vreg(ty);
                 match offset.as_ref() {
-                    Offset::Static(offset) => {
-                        let offset = *offset as usize;
-                        self.raise_data_floor(account, offset + ty.width());
-                        self.emit(
-                            operation,
-                            result_type,
-                            0,
-                            reference,
-                            NO_INDEX,
-                            NO_INDEX,
-                            offset as u64,
-                            0,
-                        )
+                    Offset::Static(off) => {
+                        if *off < 0 || *off > i64::from(u16::MAX) {
+                            return fail("Static accountData offset must be u16");
+                        }
+                        self.raise_data_floor(account, (*off as u32) + read_ty.width() as u32);
+                        self.push_ir(
+                            2,
+                            Some(dst),
+                            Vec::new(),
+                            None,
+                            IrOp::ReadAccount {
+                                sub_flags: kind,
+                                dst,
+                                acct_ref,
+                                dyn_off: None,
+                                static_off: *off as u16,
+                                dyn_len: None,
+                                static_len: 0,
+                            },
+                        );
                     }
-                    Offset::Dynamic(offset) => {
-                        let offset = self.compile_expression(offset, loop_kind, bindings)?;
-                        require_type(&offset, ValueType::U64, "accountData offset")?;
-                        self.emit(
-                            operation,
-                            result_type,
-                            0,
-                            reference,
-                            offset.register as u8,
-                            NO_INDEX,
-                            0,
-                            INSTRUCTION_FLAG_DYNAMIC_OFFSET,
-                        )
+                    Offset::Dynamic(off_expr) => {
+                        let off = self.compile_expression(off_expr, loop_kind, bindings)?;
+                        require_type(off, ValueType::U64, "accountData offset")?;
+                        self.push_ir(
+                            2,
+                            Some(dst),
+                            vec![VRegRef {
+                                bank: BANK_W64,
+                                vreg: off.vreg,
+                            }],
+                            None,
+                            IrOp::ReadAccount {
+                                sub_flags: kind | READ_FLAG_DYN_OFFSET,
+                                dst,
+                                acct_ref,
+                                dyn_off: Some(off.vreg),
+                                static_off: 0,
+                                dyn_len: None,
+                                static_len: 0,
+                            },
+                        );
                     }
                 }
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
             }
-            Node::ReturnData { .. } => Err(error(
-                "returnData must be the value of a let step directly after an unconditional invoke",
-            )),
-            Node::ClockSlot => self.emit(
-                OP_CLOCK_SLOT,
-                ValueType::U64,
-                0,
-                NO_INDEX,
-                NO_INDEX,
-                NO_INDEX,
-                0,
-                0,
-            ),
-            Node::ClockUnixTimestamp => self.emit(
-                OP_CLOCK_TIMESTAMP,
-                ValueType::I64,
-                0,
-                NO_INDEX,
-                NO_INDEX,
-                NO_INDEX,
-                0,
-                0,
-            ),
-            Node::LoopIndex => {
-                if loop_kind.is_none() {
-                    return Err(error("loopIndex is only valid inside a loop"));
+            Node::AccountDataBytes {
+                account,
+                offset,
+                length,
+            } => {
+                let acct_ref = self.encode_account_ref(account, loop_kind)?;
+                let constraint = self.constraint_for(account, loop_kind)?.clone();
+                require_pinned_for_read(account, &constraint)?;
+                if constraint.writable || constraint.dynamic_writable {
+                    return fail(format!(
+                        "accountDataBytes reads only read-only accounts; {} is declared writable or dynamicWritable",
+                        account.name()
+                    ));
                 }
-                self.emit(
-                    OP_LOOP_INDEX,
-                    ValueType::U64,
-                    0,
-                    NO_INDEX,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+                if self.analysis.has_cpis && !constraint.strict_readonly {
+                    return fail(format!(
+                        "accountDataBytes in a template with CPIs requires strictReadonly: true on account {}",
+                        account.name()
+                    ));
+                }
+                let mut sub_flags = READ_BYTES;
+                let mut reads = Vec::new();
+                let (dyn_off, static_off) = match offset.as_ref() {
+                    Offset::Static(off) => (None, *off as u16),
+                    Offset::Dynamic(off_expr) => {
+                        let off = self.compile_expression(off_expr, loop_kind, bindings)?;
+                        require_type(off, ValueType::U64, "accountDataBytes offset")?;
+                        sub_flags |= READ_FLAG_DYN_OFFSET;
+                        reads.push(VRegRef {
+                            bank: BANK_W64,
+                            vreg: off.vreg,
+                        });
+                        (Some(off.vreg), 0u16)
+                    }
+                };
+                let (dyn_len, static_len, max_length) = match length.as_ref() {
+                    Length::Static(len) => (None, *len as u16, *len as usize),
+                    Length::Dynamic(len_expr) => {
+                        let len = self.compile_expression(len_expr, loop_kind, bindings)?;
+                        require_type(len, ValueType::U64, "accountDataBytes length")?;
+                        sub_flags |= READ_FLAG_DYN_LEN;
+                        reads.push(VRegRef {
+                            bank: BANK_W64,
+                            vreg: len.vreg,
+                        });
+                        (Some(len.vreg), 0u16, MAX_RETURN_DATA_LEN)
+                    }
+                };
+                if dyn_off.is_none() && dyn_len.is_none() {
+                    self.raise_data_floor(account, u32::from(static_off) + u32::from(static_len));
+                }
+                let dst = self.alloc_vreg(ValueType::Bytes);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    reads,
+                    None,
+                    IrOp::ReadAccount {
+                        sub_flags,
+                        dst,
+                        acct_ref,
+                        dyn_off,
+                        static_off,
+                        dyn_len,
+                        static_len,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_BYTES,
+                    vreg: dst.vreg,
+                    ty: ValueType::Bytes,
+                    max_length,
+                })
+            }
+            Node::ReadBytes {
+                value,
+                offset,
+                ty: read_ty,
+            } => {
+                let src = self.compile_expression(value, loop_kind, bindings)?;
+                require_type(src, ValueType::Bytes, "readBytes source")?;
+                let ty = read_result_type(*read_ty);
+                let kind = read_kind_code(*read_ty);
+                let dst = self.alloc_vreg(ty);
+                match offset.as_ref() {
+                    Offset::Static(off) => {
+                        self.push_ir(
+                            2,
+                            Some(dst),
+                            vec![VRegRef {
+                                bank: BANK_BYTES,
+                                vreg: src.vreg,
+                            }],
+                            None,
+                            IrOp::ReadBytes {
+                                sub_flags: kind,
+                                dst,
+                                src_bytes: src.vreg,
+                                dyn_off: None,
+                                static_off: *off as u16,
+                            },
+                        );
+                    }
+                    Offset::Dynamic(off_expr) => {
+                        let off = self.compile_expression(off_expr, loop_kind, bindings)?;
+                        require_type(off, ValueType::U64, "readBytes offset")?;
+                        self.push_ir(
+                            2,
+                            Some(dst),
+                            vec![
+                                VRegRef {
+                                    bank: BANK_BYTES,
+                                    vreg: src.vreg,
+                                },
+                                VRegRef {
+                                    bank: BANK_W64,
+                                    vreg: off.vreg,
+                                },
+                            ],
+                            None,
+                            IrOp::ReadBytes {
+                                sub_flags: kind | READ_FLAG_DYN_OFFSET,
+                                dst,
+                                src_bytes: src.vreg,
+                                dyn_off: Some(off.vreg),
+                                static_off: 0,
+                            },
+                        );
+                    }
+                }
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
+            }
+            Node::SliceBytes {
+                value,
+                offset,
+                length,
+            } => {
+                let src = self.compile_expression(value, loop_kind, bindings)?;
+                require_type(src, ValueType::Bytes, "sliceBytes source")?;
+                let mut flags = 0u8;
+                let mut reads = vec![VRegRef {
+                    bank: BANK_BYTES,
+                    vreg: src.vreg,
+                }];
+                let (dyn_off, static_off) = match offset.as_ref() {
+                    Offset::Static(off) => (None, *off as u16),
+                    Offset::Dynamic(off_expr) => {
+                        let off = self.compile_expression(off_expr, loop_kind, bindings)?;
+                        require_type(off, ValueType::U64, "sliceBytes offset")?;
+                        flags |= SLICE_FLAG_DYN_OFFSET;
+                        reads.push(VRegRef {
+                            bank: BANK_W64,
+                            vreg: off.vreg,
+                        });
+                        (Some(off.vreg), 0u16)
+                    }
+                };
+                let (dyn_len, static_len, max_length) = match length.as_ref() {
+                    Length::Static(len) => (None, *len as u16, src.max_length.min(*len as usize)),
+                    Length::Dynamic(len_expr) => {
+                        let len = self.compile_expression(len_expr, loop_kind, bindings)?;
+                        require_type(len, ValueType::U64, "sliceBytes length")?;
+                        flags |= SLICE_FLAG_DYN_LEN;
+                        reads.push(VRegRef {
+                            bank: BANK_W64,
+                            vreg: len.vreg,
+                        });
+                        (Some(len.vreg), 0u16, src.max_length)
+                    }
+                };
+                let dst = self.alloc_vreg(ValueType::Bytes);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    reads,
+                    None,
+                    IrOp::SliceBytes {
+                        flags,
+                        dst_bytes: dst.vreg,
+                        src_bytes: src.vreg,
+                        dyn_off,
+                        static_off,
+                        dyn_len,
+                        static_len,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_BYTES,
+                    vreg: dst.vreg,
+                    ty: ValueType::Bytes,
+                    max_length,
+                })
+            }
+            Node::ReturnData { offset, ty: read_ty } => {
+                if !self.has_invoked {
+                    return fail("returnData requires a prior unconditional invoke");
+                }
+                if (*offset as usize) + read_ty.width() > MAX_RETURN_DATA_LEN {
+                    return fail(format!(
+                        "returnData read extends past {MAX_RETURN_DATA_LEN} bytes"
+                    ));
+                }
+                let buf = self.alloc_vreg(ValueType::Bytes);
+                self.push_ir(
+                    1,
+                    Some(buf),
+                    Vec::new(),
+                    None,
+                    IrOp::CaptureReturnData {
+                        dst_bytes: buf.vreg,
+                        expected_prog: NO_INDEX,
+                    },
+                );
+                let ty = read_result_type(*read_ty);
+                let kind = read_kind_code(*read_ty);
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![buf],
+                    None,
+                    IrOp::ReadBytes {
+                        sub_flags: kind,
+                        dst,
+                        src_bytes: buf.vreg,
+                        dyn_off: None,
+                        static_off: *offset as u16,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
+            }
+            Node::BytesLength(value) => {
+                let val = self.compile_expression(value, loop_kind, bindings)?;
+                require_type(val, ValueType::Bytes, "bytesLength")?;
+                let dst = self.alloc_vreg(ValueType::U64);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    vec![VRegRef {
+                        bank: BANK_BYTES,
+                        vreg: val.vreg,
+                    }],
+                    None,
+                    IrOp::BytesLen {
+                        dst_w64: dst.vreg,
+                        src_bytes: val.vreg,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::U64,
+                    max_length: 0,
+                })
+            }
+            Node::ClockSlot | Node::ClockUnixTimestamp | Node::ClockEpoch => {
+                let (sub, ty) = match current.0 {
+                    Node::ClockSlot => (CLOCK_SLOT, ValueType::U64),
+                    Node::ClockUnixTimestamp => (CLOCK_UNIX_TIMESTAMP, ValueType::I64),
+                    Node::ClockEpoch => (CLOCK_EPOCH, ValueType::U64),
+                    _ => unreachable!(),
+                };
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::Clock {
+                        sub,
+                        dst_w64: dst.vreg,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
+            }
+            Node::Sha256(parts) => {
+                let (segment_start, max_length) =
+                    self.compile_data_parts(parts, loop_kind, bindings)?;
+                if max_length > MAX_RETURN_DATA_LEN {
+                    return fail(format!(
+                        "sha256 input can encode {max_length} bytes; maximum is {MAX_RETURN_DATA_LEN}"
+                    ));
+                }
+                let dst = self.alloc_vreg(ValueType::Pubkey);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    Vec::new(),
+                    Some((segment_start, parts.len())),
+                    IrOp::Sha256 {
+                        dst_pk: dst.vreg,
+                        seg_start: segment_start as u16,
+                        seg_len: parts.len() as u8,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_PK,
+                    vreg: dst.vreg,
+                    ty: ValueType::Pubkey,
+                    max_length: 0,
+                })
+            }
+            Node::VerifyMerkle {
+                leaf,
+                root,
+                proof,
+                mode,
+            } => {
+                let leaf_res = self.compile_expression(leaf, loop_kind, bindings)?;
+                let root_res = self.compile_expression(root, loop_kind, bindings)?;
+                let proof_res = self.compile_expression(proof, loop_kind, bindings)?;
+                require_type(leaf_res, ValueType::Pubkey, "verifyMerkle leaf")?;
+                require_type(root_res, ValueType::Pubkey, "verifyMerkle root")?;
+                require_type(proof_res, ValueType::Bytes, "verifyMerkle proof")?;
+                let flags = match mode {
+                    MerkleMode::Sorted => 0,
+                    MerkleMode::Positional => MERKLE_FLAG_POSITIONAL,
+                };
+                let dst = self.alloc_vreg(ValueType::Bool);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![
+                        VRegRef {
+                            bank: BANK_PK,
+                            vreg: leaf_res.vreg,
+                        },
+                        VRegRef {
+                            bank: BANK_PK,
+                            vreg: root_res.vreg,
+                        },
+                        VRegRef {
+                            bank: BANK_BYTES,
+                            vreg: proof_res.vreg,
+                        },
+                    ],
+                    None,
+                    IrOp::VerifyMerkle {
+                        flags,
+                        dst_w64: dst.vreg,
+                        leaf_pk: leaf_res.vreg,
+                        root_pk: root_res.vreg,
+                        proof_bytes: proof_res.vreg,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::Bool,
+                    max_length: 0,
+                })
             }
             Node::Pda {
                 program,
                 seeds,
                 bump,
             } => {
-                let program_account = self.encode_account_reference(program, loop_kind)?;
-                let program_constraint = self.constraint_for(program, loop_kind)?;
-                require_pinned_program(program, program_constraint, "PDA program")?;
+                let prog_ref = self.encode_account_ref(program, loop_kind)?;
+                let prog_constraint = self.constraint_for(program, loop_kind)?.clone();
+                require_pinned_program(program, &prog_constraint, "PDA program")?;
                 if seeds.is_empty() || seeds.len() > MAX_PDA_SEEDS {
-                    return Err(error(format!(
+                    return fail(format!(
                         "PDA derivation requires 1 to {MAX_PDA_SEEDS} seeds"
-                    )));
+                    ));
                 }
-                let mut bump_register = NO_INDEX;
-                if let Some(bump) = bump {
-                    let value = self.compile_expression(bump, loop_kind, bindings)?;
-                    require_type(&value, ValueType::U64, "PDA bump")?;
-                    bump_register = value.register as u8;
-                }
-                let mut values = Vec::with_capacity(seeds.len());
-                for seed in seeds {
-                    let value = self.compile_expression(seed, loop_kind, bindings)?;
-                    let seed_length = if value.ty == ValueType::Bytes {
-                        value.max_length
-                    } else {
-                        fixed_value_length(value.ty)
-                    };
-                    if seed_length > MAX_PDA_SEED_LEN {
-                        return Err(error(format!(
-                            "PDA seed can exceed {MAX_PDA_SEED_LEN} bytes"
-                        )));
+                let bump_res = match bump {
+                    Some(b) => {
+                        let res = self.compile_expression(b, loop_kind, bindings)?;
+                        require_type(res, ValueType::U64, "PDA bump")?;
+                        Some(res)
                     }
-                    values.push(value);
-                }
-                let segment_start = self.data_segments.len();
-                for value in &values {
-                    self.data_segments.push(seed_segment(value));
-                }
-                let operation = if bump.is_none() {
-                    OP_DERIVE_PDA
-                } else {
-                    OP_CREATE_PDA
+                    None => None,
                 };
-                self.emit(
-                    operation,
-                    ValueType::Pubkey,
-                    0,
-                    program_account,
-                    bump_register,
-                    NO_INDEX,
-                    range_immediate(segment_start, seeds.len()),
-                    0,
-                )
+                let mut compiled_seeds = Vec::with_capacity(seeds.len());
+                for s in seeds {
+                    let val = self.compile_expression(s, loop_kind, bindings)?;
+                    let seed_len = if val.ty == ValueType::Bytes {
+                        val.max_length
+                    } else {
+                        fixed_value_length(val.ty)
+                    };
+                    if seed_len > MAX_PDA_SEED_LEN {
+                        return fail(format!(
+                            "PDA seed can exceed {MAX_PDA_SEED_LEN} bytes"
+                        ));
+                    }
+                    compiled_seeds.push(val);
+                }
+                let segment_start = self.segments.len();
+                for s in &compiled_seeds {
+                    self.segments.push(seed_segment(*s));
+                }
+                let seg_len = compiled_seeds.len();
+                let dst = self.alloc_vreg(ValueType::Pubkey);
+                let op = if bump_res.is_some() {
+                    OP_CREATE_PDA
+                } else {
+                    OP_DERIVE_PDA
+                };
+                let reads = bump_res
+                    .map(|b| {
+                        vec![VRegRef {
+                            bank: BANK_W64,
+                            vreg: b.vreg,
+                        }]
+                    })
+                    .unwrap_or_default();
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    reads,
+                    Some((segment_start, seg_len)),
+                    IrOp::Pda {
+                        op,
+                        dst_pk: dst.vreg,
+                        prog_ref,
+                        seg_start: segment_start as u16,
+                        seg_len: seg_len as u8,
+                        bump_w64: bump_res.map(|b| b.vreg),
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_PK,
+                    vreg: dst.vreg,
+                    ty: ValueType::Pubkey,
+                    max_length: 0,
+                })
             }
             Node::Not(value) => {
-                let value = self.compile_expression(value, loop_kind, bindings)?;
-                require_type(&value, ValueType::Bool, "not")?;
-                self.emit(
-                    OP_NOT,
-                    ValueType::Bool,
-                    0,
-                    value.register as u8,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+                let val = self.compile_expression(value, loop_kind, bindings)?;
+                require_type(val, ValueType::Bool, "not")?;
+                let dst = self.alloc_vreg(ValueType::Bool);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    vec![VRegRef {
+                        bank: BANK_W64,
+                        vreg: val.vreg,
+                    }],
+                    None,
+                    IrOp::R3Reg {
+                        op: OP_ALU_64,
+                        dst,
+                        a: VRegRef {
+                            bank: BANK_W64,
+                            vreg: val.vreg,
+                        },
+                        b: None,
+                        sub: ALU64_BOOL_NOT,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::Bool,
+                    max_length: 0,
+                })
+            }
+            Node::Neg(value) => {
+                let val = self.compile_expression(value, loop_kind, bindings)?;
+                match val.ty {
+                    ValueType::I64 => {
+                        let dst = self.alloc_vreg(ValueType::I64);
+                        self.push_ir(
+                            1,
+                            Some(dst),
+                            vec![VRegRef {
+                                bank: BANK_W64,
+                                vreg: val.vreg,
+                            }],
+                            None,
+                            IrOp::R3Reg {
+                                op: OP_ALU_64,
+                                dst,
+                                a: VRegRef {
+                                    bank: BANK_W64,
+                                    vreg: val.vreg,
+                                },
+                                b: None,
+                                sub: ALU64_NEG_I64,
+                            },
+                        );
+                        Ok(ExprResult {
+                            bank: BANK_W64,
+                            vreg: dst.vreg,
+                            ty: ValueType::I64,
+                            max_length: 0,
+                        })
+                    }
+                    ValueType::I128 => {
+                        let dst = self.alloc_vreg(ValueType::I128);
+                        self.push_ir(
+                            1,
+                            Some(dst),
+                            vec![VRegRef {
+                                bank: BANK_W128,
+                                vreg: val.vreg,
+                            }],
+                            None,
+                            IrOp::R3Reg {
+                                op: OP_ALU_128,
+                                dst,
+                                a: VRegRef {
+                                    bank: BANK_W128,
+                                    vreg: val.vreg,
+                                },
+                                b: None,
+                                sub: ALU128_NEG_I128,
+                            },
+                        );
+                        Ok(ExprResult {
+                            bank: BANK_W128,
+                            vreg: dst.vreg,
+                            ty: ValueType::I128,
+                            max_length: 0,
+                        })
+                    }
+                    other => fail(format!("neg requires i64 or i128; received {}", other.name())),
+                }
+            }
+            Node::Abs(value) => {
+                let val = self.compile_expression(value, loop_kind, bindings)?;
+                match val.ty {
+                    ValueType::I64 => {
+                        let dst = self.alloc_vreg(ValueType::U64);
+                        self.push_ir(
+                            1,
+                            Some(dst),
+                            vec![VRegRef {
+                                bank: BANK_W64,
+                                vreg: val.vreg,
+                            }],
+                            None,
+                            IrOp::R3Reg {
+                                op: OP_ALU_64,
+                                dst,
+                                a: VRegRef {
+                                    bank: BANK_W64,
+                                    vreg: val.vreg,
+                                },
+                                b: None,
+                                sub: ALU64_ABS_I64,
+                            },
+                        );
+                        Ok(ExprResult {
+                            bank: BANK_W64,
+                            vreg: dst.vreg,
+                            ty: ValueType::U64,
+                            max_length: 0,
+                        })
+                    }
+                    ValueType::I128 => {
+                        let dst = self.alloc_vreg(ValueType::U128);
+                        self.push_ir(
+                            1,
+                            Some(dst),
+                            vec![VRegRef {
+                                bank: BANK_W128,
+                                vreg: val.vreg,
+                            }],
+                            None,
+                            IrOp::R3Reg {
+                                op: OP_ALU_128,
+                                dst,
+                                a: VRegRef {
+                                    bank: BANK_W128,
+                                    vreg: val.vreg,
+                                },
+                                b: None,
+                                sub: ALU128_ABS_I128,
+                            },
+                        );
+                        Ok(ExprResult {
+                            bank: BANK_W128,
+                            vreg: dst.vreg,
+                            ty: ValueType::U128,
+                            max_length: 0,
+                        })
+                    }
+                    other => fail(format!("abs requires i64 or i128; received {}", other.name())),
+                }
             }
             Node::MultiplyDivide {
                 left,
@@ -1671,108 +3289,306 @@ impl<'t> Compiler<'t> {
                 divisor,
                 round_up,
             } => {
-                let left = self.compile_expression(left, loop_kind, bindings)?;
-                let right = self.compile_expression(right, loop_kind, bindings)?;
-                let divisor = self.compile_expression(divisor, loop_kind, bindings)?;
-                if left.ty != right.ty || left.ty != divisor.ty || !is_unsigned(left.ty) {
-                    return Err(error(
-                        "multiplyDivide requires three u64 or three u128 operands",
-                    ));
+                let l = self.compile_expression(left, loop_kind, bindings)?;
+                let r = self.compile_expression(right, loop_kind, bindings)?;
+                let d = self.compile_expression(divisor, loop_kind, bindings)?;
+                if l.ty != r.ty || l.ty != d.ty || !is_unsigned(l.ty) {
+                    return fail("multiplyDivide requires three u64 or three u128 operands");
                 }
-                let operation = if *round_up {
-                    OP_MUL_DIV_CEIL
-                } else {
-                    OP_MUL_DIV
-                };
-                self.emit(
-                    operation,
-                    left.ty,
-                    0,
-                    left.register as u8,
-                    right.register as u8,
-                    divisor.register as u8,
-                    0,
-                    0,
-                )
+                let is_128 = l.ty == ValueType::U128;
+                let bank = if is_128 { BANK_W128 } else { BANK_W64 };
+                let flags = (if *round_up { MUL_DIV_FLAG_ROUND_UP } else { 0 })
+                    | (if is_128 { MUL_DIV_FLAG_IS_U128 } else { 0 });
+                let dst = self.alloc_vreg(l.ty);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![
+                        VRegRef { bank, vreg: l.vreg },
+                        VRegRef { bank, vreg: r.vreg },
+                        VRegRef { bank, vreg: d.vreg },
+                    ],
+                    None,
+                    IrOp::MulDiv {
+                        flags,
+                        bank,
+                        dst: dst.vreg,
+                        a: l.vreg,
+                        b: r.vreg,
+                        c: d.vreg,
+                    },
+                );
+                Ok(ExprResult {
+                    bank,
+                    vreg: dst.vreg,
+                    ty: l.ty,
+                    max_length: 0,
+                })
             }
-            Node::PowerOfTen(exponent) => {
-                let exponent = self.compile_expression(exponent, loop_kind, bindings)?;
-                require_type(&exponent, ValueType::U64, "powerOfTen")?;
-                self.emit(
-                    OP_POW10,
-                    ValueType::U128,
-                    0,
-                    exponent.register as u8,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+            Node::PowerOfTen { exponent, u64_out } => {
+                let exp = self.compile_expression(exponent, loop_kind, bindings)?;
+                require_type(exp, ValueType::U64, "powerOfTen")?;
+                let out_ty = if *u64_out {
+                    ValueType::U64
+                } else {
+                    ValueType::U128
+                };
+                let dst = self.alloc_vreg(out_ty);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    vec![VRegRef {
+                        bank: BANK_W64,
+                        vreg: exp.vreg,
+                    }],
+                    None,
+                    IrOp::Pow10 {
+                        flag: if *u64_out {
+                            POW10_FLAG_U64
+                        } else {
+                            POW10_FLAG_U128
+                        },
+                        dst,
+                        exp_w64: exp.vreg,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty: out_ty,
+                    max_length: 0,
+                })
+            }
+            Node::SignedDelta {
+                after,
+                before,
+                target,
+            } => {
+                let a = self.compile_expression(after, loop_kind, bindings)?;
+                let b = self.compile_expression(before, loop_kind, bindings)?;
+                if a.ty != b.ty {
+                    return fail("signedDelta requires matching operand types");
+                }
+                let (mode, out_ty) = match (a.ty, target) {
+                    (ValueType::U64, Some(SignedDeltaTarget::I64)) => {
+                        (DELTA_U64_TO_I64, ValueType::I64)
+                    }
+                    (ValueType::U64, _) => (DELTA_U64_TO_I128, ValueType::I128),
+                    (ValueType::I64, Some(SignedDeltaTarget::I64)) => {
+                        return fail("signedDelta(i64, i64) outputs i128");
+                    }
+                    (ValueType::I64, _) => (DELTA_I64_TO_I128, ValueType::I128),
+                    (ValueType::U128, Some(SignedDeltaTarget::I64)) => {
+                        return fail("signedDelta(u128, u128) outputs i128");
+                    }
+                    (ValueType::U128, _) => (DELTA_U128_TO_I128, ValueType::I128),
+                    (other, _) => {
+                        return fail(format!(
+                            "signedDelta requires u64, i64, or u128 operands; received {}",
+                            other.name()
+                        ));
+                    }
+                };
+                let dst = self.alloc_vreg(out_ty);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    vec![
+                        VRegRef {
+                            bank: a.bank,
+                            vreg: a.vreg,
+                        },
+                        VRegRef {
+                            bank: b.bank,
+                            vreg: b.vreg,
+                        },
+                    ],
+                    None,
+                    IrOp::R3Reg {
+                        op: OP_SIGNED_DELTA,
+                        dst,
+                        a: VRegRef {
+                            bank: a.bank,
+                            vreg: a.vreg,
+                        },
+                        b: Some(VRegRef {
+                            bank: b.bank,
+                            vreg: b.vreg,
+                        }),
+                        sub: mode,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty: out_ty,
+                    max_length: 0,
+                })
             }
             Node::Cast { to, value } => {
-                let value = self.compile_expression(value, loop_kind, bindings)?;
-                if !is_numeric(value.ty) {
-                    return Err(error("cast requires a numeric expression"));
+                let val = self.compile_expression(value, loop_kind, bindings)?;
+                if !is_numeric(val.ty) {
+                    return fail("cast requires a numeric expression");
                 }
-                let (operation, ty) = match to {
-                    CastType::U64 => (OP_CAST_U64, ValueType::U64),
-                    CastType::I64 => (OP_CAST_I64, ValueType::I64),
-                    CastType::U128 => (OP_CAST_U128, ValueType::U128),
+                let target_ty = match to {
+                    CastType::U64 => ValueType::U64,
+                    CastType::I64 => ValueType::I64,
+                    CastType::U128 => ValueType::U128,
+                    CastType::I128 => ValueType::I128,
                 };
-                self.emit(
-                    operation,
-                    ty,
-                    0,
-                    value.register as u8,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+                if val.ty == target_ty {
+                    return Ok(val);
+                }
+                let dst = self.alloc_vreg(target_ty);
+                let (op, sub) = match (val.ty, target_ty) {
+                    (ValueType::U64, ValueType::I64) => (OP_ALU_64, ALU64_CAST_U64_TO_I64),
+                    (ValueType::I64, ValueType::U64) => (OP_ALU_64, ALU64_CAST_I64_TO_U64),
+                    (ValueType::U64, ValueType::U128) => (OP_ALU_128, ALU128_CAST_U64_TO_U128),
+                    (ValueType::I64, ValueType::U128) => (OP_ALU_128, ALU128_CAST_I64_TO_U128),
+                    (ValueType::U64, ValueType::I128) => (OP_ALU_128, ALU128_CAST_U64_TO_I128),
+                    (ValueType::I64, ValueType::I128) => (OP_ALU_128, ALU128_CAST_I64_TO_I128),
+                    (ValueType::U128, ValueType::U64) => (OP_ALU_128, ALU128_CAST_U128_TO_U64),
+                    (ValueType::U128, ValueType::I64) => (OP_ALU_128, ALU128_CAST_U128_TO_I64),
+                    (ValueType::I128, ValueType::I64) => (OP_ALU_128, ALU128_CAST_I128_TO_I64),
+                    (ValueType::I128, ValueType::U64) => (OP_ALU_128, ALU128_CAST_I128_TO_U64),
+                    (ValueType::U128, ValueType::I128) => (OP_ALU_128, ALU128_CAST_U128_TO_I128),
+                    (ValueType::I128, ValueType::U128) => (OP_ALU_128, ALU128_CAST_I128_TO_U128),
+                    _ => unreachable!(),
+                };
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    vec![VRegRef {
+                        bank: val.bank,
+                        vreg: val.vreg,
+                    }],
+                    None,
+                    IrOp::R3Reg {
+                        op,
+                        dst,
+                        a: VRegRef {
+                            bank: val.bank,
+                            vreg: val.vreg,
+                        },
+                        b: None,
+                        sub,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty: target_ty,
+                    max_length: 0,
+                })
+            }
+            Node::Select {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                let cond = self.compile_expression(condition, loop_kind, bindings)?;
+                let t = self.compile_expression(if_true, loop_kind, bindings)?;
+                let f = self.compile_expression(if_false, loop_kind, bindings)?;
+                require_type(cond, ValueType::Bool, "select condition")?;
+                require_type(f, t.ty, "select branches")?;
+                let dst = self.alloc_vreg(t.ty);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![
+                        VRegRef {
+                            bank: BANK_W64,
+                            vreg: cond.vreg,
+                        },
+                        VRegRef {
+                            bank: t.bank,
+                            vreg: t.vreg,
+                        },
+                        VRegRef {
+                            bank: f.bank,
+                            vreg: f.vreg,
+                        },
+                    ],
+                    None,
+                    IrOp::Select {
+                        bank: dst.bank,
+                        dst: dst.vreg,
+                        cond_w64: cond.vreg,
+                        if_true: t.vreg,
+                        if_false: f.vreg,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty: t.ty,
+                    max_length: t.max_length.max(f.max_length),
+                })
             }
             Node::InstructionCount(sysvar) | Node::CurrentInstructionIndex(sysvar) => {
-                let sysvar_account = self.encode_sysvar(sysvar)?;
-                let operation = if matches!(current.0, Node::InstructionCount(_)) {
-                    OP_INSTRUCTION_COUNT
-                } else {
-                    OP_INSTRUCTION_INDEX
+                let sysvar_ref = self.encode_sysvar(sysvar)?;
+                let sub = match current.0 {
+                    Node::InstructionCount(_) => IX_META_COUNT,
+                    Node::CurrentInstructionIndex(_) => IX_META_CURRENT_IDX,
+                    _ => unreachable!(),
                 };
-                self.emit(
-                    operation,
-                    ValueType::U64,
-                    0,
-                    sysvar_account,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+                let dst = self.alloc_vreg(ValueType::U64);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::IxMeta {
+                        sub,
+                        dst,
+                        sysvar_ref,
+                        ix_w64: None,
+                        pos_w64: None,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::U64,
+                    max_length: 0,
+                })
             }
             Node::Instruction {
                 sysvar,
                 index,
                 field,
             } => {
-                let sysvar_account = self.encode_sysvar(sysvar)?;
-                let index = self.compile_expression(index, loop_kind, bindings)?;
-                require_type(&index, ValueType::U64, "instruction index")?;
-                let (operation, ty) = match field {
-                    InstructionField::Program => (OP_INSTRUCTION_PROGRAM, ValueType::Pubkey),
-                    InstructionField::AccountCount => {
-                        (OP_INSTRUCTION_ACCOUNT_COUNT, ValueType::U64)
-                    }
-                    InstructionField::DataLength => (OP_INSTRUCTION_DATA_LEN, ValueType::U64),
+                let sysvar_ref = self.encode_sysvar(sysvar)?;
+                let ix = self.compile_expression(index, loop_kind, bindings)?;
+                require_type(ix, ValueType::U64, "instruction index")?;
+                let (sub, ty) = match field {
+                    InstructionField::Program => (IX_META_PROGRAM, ValueType::Pubkey),
+                    InstructionField::AccountCount => (IX_META_ACCT_COUNT, ValueType::U64),
+                    InstructionField::DataLength => (IX_META_DATA_LEN, ValueType::U64),
                 };
-                self.emit(
-                    operation,
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![VRegRef {
+                        bank: BANK_W64,
+                        vreg: ix.vreg,
+                    }],
+                    None,
+                    IrOp::IxMeta {
+                        sub,
+                        dst,
+                        sysvar_ref,
+                        ix_w64: Some(ix.vreg),
+                        pos_w64: None,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
                     ty,
-                    0,
-                    sysvar_account,
-                    index.register as u8,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+                    max_length: 0,
+                })
             }
             Node::InstructionAccount {
                 sysvar,
@@ -1780,48 +3596,90 @@ impl<'t> Compiler<'t> {
                 position,
                 flags,
             } => {
-                let sysvar_account = self.encode_sysvar(sysvar)?;
-                let index = self.compile_expression(index, loop_kind, bindings)?;
-                let position = self.compile_expression(position, loop_kind, bindings)?;
-                require_type(&index, ValueType::U64, "instruction index")?;
-                require_type(&position, ValueType::U64, "instruction account position")?;
-                let (operation, ty) = if *flags {
-                    (OP_INSTRUCTION_ACCOUNT_FLAGS, ValueType::U64)
+                let sysvar_ref = self.encode_sysvar(sysvar)?;
+                let ix = self.compile_expression(index, loop_kind, bindings)?;
+                let pos = self.compile_expression(position, loop_kind, bindings)?;
+                require_type(ix, ValueType::U64, "instruction index")?;
+                require_type(pos, ValueType::U64, "instruction account position")?;
+                let (sub, ty) = if *flags {
+                    (IX_META_ACCT_FLAGS, ValueType::U64)
                 } else {
-                    (OP_INSTRUCTION_ACCOUNT, ValueType::Pubkey)
+                    (IX_META_ACCT_KEY, ValueType::Pubkey)
                 };
-                self.emit(
-                    operation,
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![
+                        VRegRef {
+                            bank: BANK_W64,
+                            vreg: ix.vreg,
+                        },
+                        VRegRef {
+                            bank: BANK_W64,
+                            vreg: pos.vreg,
+                        },
+                    ],
+                    None,
+                    IrOp::IxMeta {
+                        sub,
+                        dst,
+                        sysvar_ref,
+                        ix_w64: Some(ix.vreg),
+                        pos_w64: Some(pos.vreg),
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
                     ty,
-                    0,
-                    sysvar_account,
-                    index.register as u8,
-                    position.register as u8,
-                    0,
-                    0,
-                )
+                    max_length: 0,
+                })
             }
             Node::InstructionData {
                 sysvar,
                 index,
                 offset,
-                ty,
+                ty: read_ty,
             } => {
-                let sysvar_account = self.encode_sysvar(sysvar)?;
-                let index = self.compile_expression(index, loop_kind, bindings)?;
-                let offset = self.compile_expression(offset, loop_kind, bindings)?;
-                require_type(&index, ValueType::U64, "instruction index")?;
-                require_type(&offset, ValueType::U64, "instructionData offset")?;
-                self.emit(
-                    OP_READ_INSTRUCTION_DATA,
-                    read_result_type(*ty),
-                    0,
-                    sysvar_account,
-                    index.register as u8,
-                    offset.register as u8,
-                    u64::from(read_opcode(*ty)),
-                    0,
-                )
+                let sysvar_ref = self.encode_sysvar(sysvar)?;
+                let ix = self.compile_expression(index, loop_kind, bindings)?;
+                let off = self.compile_expression(offset, loop_kind, bindings)?;
+                require_type(ix, ValueType::U64, "instruction index")?;
+                require_type(off, ValueType::U64, "instructionData offset")?;
+                let kind = read_kind_code(*read_ty);
+                let ty = read_result_type(*read_ty);
+                let dst = self.alloc_vreg(ty);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![
+                        VRegRef {
+                            bank: BANK_W64,
+                            vreg: ix.vreg,
+                        },
+                        VRegRef {
+                            bank: BANK_W64,
+                            vreg: off.vreg,
+                        },
+                    ],
+                    None,
+                    IrOp::IxRead {
+                        sub_flags: kind,
+                        dst,
+                        sysvar_ref,
+                        ix_w64: ix.vreg,
+                        off_w64: off.vreg,
+                        dyn_len: None,
+                        static_len: 0,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: dst.bank,
+                    vreg: dst.vreg,
+                    ty,
+                    max_length: 0,
+                })
             }
             Node::InstructionDataBytes {
                 sysvar,
@@ -1829,473 +3687,909 @@ impl<'t> Compiler<'t> {
                 offset,
                 length,
             } => {
-                let sysvar_account = self.encode_sysvar(sysvar)?;
-                let index = self.compile_expression(index, loop_kind, bindings)?;
-                let offset = self.compile_expression(offset, loop_kind, bindings)?;
-                require_type(&index, ValueType::U64, "instruction index")?;
-                require_type(&offset, ValueType::U64, "instructionDataBytes offset")?;
-                self.emit(
-                    OP_READ_INSTRUCTION_BYTES,
-                    ValueType::Bytes,
-                    *length,
-                    sysvar_account,
-                    index.register as u8,
-                    offset.register as u8,
-                    *length as u64,
-                    0,
-                )
-            }
-            Node::AccountDataBytes {
-                account,
-                offset,
-                length,
-            } => {
-                let reference = self.encode_account_reference(account, loop_kind)?;
-                let constraint = self.constraint_for(account, loop_kind)?;
-                refuse_registry_data(account, constraint)?;
-                require_pinned_for_read(account, constraint)?;
-                if constraint.writable {
-                    return Err(error(format!(
-                        "accountDataBytes reads only accounts this instruction cannot write; {} is declared writable",
-                        account.name()
-                    )));
-                }
-                let offset = self.compile_expression(offset, loop_kind, bindings)?;
-                require_type(&offset, ValueType::U64, "accountDataBytes offset")?;
-                self.emit(
-                    OP_READ_ACCOUNT_BYTES,
-                    ValueType::Bytes,
-                    *length,
-                    reference,
-                    offset.register as u8,
-                    NO_INDEX,
-                    *length as u64,
-                    0,
-                )
-            }
-            Node::BytesLength(value) => {
-                let value = self.compile_expression(value, loop_kind, bindings)?;
-                require_type(&value, ValueType::Bytes, "bytesLength")?;
-                self.emit(
-                    OP_BYTES_LEN,
-                    ValueType::U64,
-                    0,
-                    value.register as u8,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
-            }
-            Node::Registry { account, field } => {
-                let found = self.registry_field(account, field)?;
-                if !self.opened_entries.contains(account) {
-                    let keyed = self.keyed_entry.clone().unwrap_or_else(|| account.clone());
-                    return Err(error(if *account == keyed {
-                        format!("{keyed}'s key reads its own entry, which opens only once its key is known")
-                    } else {
-                        format!(
-                            "{keyed}'s key reads {account}, whose entry opens after {keyed}'s: declare {account} before {keyed}"
-                        )
-                    }));
-                }
-                self.emit(
-                    OP_READ_REGISTRY,
-                    read_result_type(found.ty),
-                    0,
-                    self.fixed_indices[account.as_str()] as u8,
-                    NO_INDEX,
-                    NO_INDEX,
-                    registry_field_immediate(found),
-                    0,
-                )
-            }
-            Node::GroupLength(group) => {
-                let group = self.group_index(group)?;
-                self.emit(
-                    OP_GROUP_LENGTH,
-                    ValueType::U64,
-                    0,
-                    group,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
-            }
-            Node::GroupFilter {
-                group,
-                count,
-                filter,
-            } => self.compile_group_filter(group, *count, filter, loop_kind, bindings),
-            Node::Select {
-                condition,
-                if_true,
-                if_false,
-            } => {
-                let condition = self.compile_expression(condition, loop_kind, bindings)?;
-                let if_true = self.compile_expression(if_true, loop_kind, bindings)?;
-                let if_false = self.compile_expression(if_false, loop_kind, bindings)?;
-                require_type(&condition, ValueType::Bool, "select condition")?;
-                require_type(&if_false, if_true.ty, "select branches")?;
-                self.emit(
-                    OP_SELECT,
-                    if_true.ty,
-                    if_true.max_length.max(if_false.max_length),
-                    condition.register as u8,
-                    if_true.register as u8,
-                    if_false.register as u8,
-                    0,
-                    0,
-                )
+                let sysvar_ref = self.encode_sysvar(sysvar)?;
+                let ix = self.compile_expression(index, loop_kind, bindings)?;
+                let off = self.compile_expression(offset, loop_kind, bindings)?;
+                require_type(ix, ValueType::U64, "instruction index")?;
+                require_type(off, ValueType::U64, "instructionDataBytes offset")?;
+                let mut reads = vec![
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: ix.vreg,
+                    },
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: off.vreg,
+                    },
+                ];
+                let mut sub_flags = READ_BYTES;
+                let (dyn_len, static_len, max_length) = match length.as_ref() {
+                    Length::Static(len) => (None, *len as u16, *len as usize),
+                    Length::Dynamic(len_expr) => {
+                        let len = self.compile_expression(len_expr, loop_kind, bindings)?;
+                        require_type(len, ValueType::U64, "instructionDataBytes length")?;
+                        sub_flags |= READ_FLAG_DYN_LEN;
+                        reads.push(VRegRef {
+                            bank: BANK_W64,
+                            vreg: len.vreg,
+                        });
+                        (Some(len.vreg), 0u16, MAX_RETURN_DATA_LEN)
+                    }
+                };
+                let dst = self.alloc_vreg(ValueType::Bytes);
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    reads,
+                    None,
+                    IrOp::IxRead {
+                        sub_flags,
+                        dst,
+                        sysvar_ref,
+                        ix_w64: ix.vreg,
+                        off_w64: off.vreg,
+                        dyn_len,
+                        static_len,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_BYTES,
+                    vreg: dst.vreg,
+                    ty: ValueType::Bytes,
+                    max_length,
+                })
             }
             Node::Binary { op, left, right } => {
-                let left = self.compile_expression(left, loop_kind, bindings)?;
-                let right = self.compile_expression(right, loop_kind, bindings)?;
-                self.compile_binary(*op, left, right)
+                self.compile_binary(*op, left, right, loop_kind, bindings)
             }
-            Node::Invalid(message) => Err(error(message.clone())),
+            Node::Invalid(message) => fail(message.clone()),
         }
-    }
-
-    fn group_index(&self, group: &str) -> Result<u8, CompileError> {
-        self.account_group_indices
-            .get(group)
-            .map(|&index| index as u8)
-            .ok_or_else(|| error(format!("Unknown account group: {group}")))
-    }
-
-    /// `GROUP_ANY` or `GROUP_COUNT`, as `compileGroupFilter`: every match value and except key
-    /// compiles before the filter's segments are appended, matches first, then the programs are
-    /// interned.
-    fn compile_group_filter(
-        &mut self,
-        group: &str,
-        count: bool,
-        filter: &GroupFilter,
-        loop_kind: Option<LoopKind>,
-        bindings: &Bindings,
-    ) -> Result<Value, CompileError> {
-        let kind = if count { "groupCount" } else { "groupAny" };
-        let group = self.group_index(group)?;
-        let mut matches = Vec::with_capacity(filter.matches.len());
-        for (offset, equals) in &filter.matches {
-            let value = self.compile_expression(equals, loop_kind, bindings)?;
-            if value.ty == ValueType::Bytes {
-                return Err(error(format!(
-                    "{kind} match at offset {offset}: a match value is a bool, u64, i64, u128 or pubkey, not bytes"
-                )));
-            }
-            matches.push((*offset, value));
-        }
-        let mut excepts = Vec::with_capacity(filter.except_keys.len());
-        for key in &filter.except_keys {
-            let value = self.compile_expression(key, loop_kind, bindings)?;
-            require_type(&value, ValueType::Pubkey, &format!("{kind} exceptKeys"))?;
-            excepts.push(value);
-        }
-        let floor = matches
-            .iter()
-            .map(|(offset, value)| *offset as usize + fixed_value_length(value.ty))
-            .max()
-            .unwrap_or(0);
-        let min_data_length = filter
-            .min_data_length
-            .map_or(floor, |length| length as usize);
-        if min_data_length < floor {
-            return Err(error(format!(
-                "{kind}: minDataLength {min_data_length} is shorter than the matches, which read to byte {floor}"
-            )));
-        }
-        let segment_start = self.data_segments.len();
-        for (offset, value) in &matches {
-            let mut record = seed_segment(value);
-            record[2..4].copy_from_slice(&offset.to_le_bytes());
-            self.data_segments.push(record);
-        }
-        for value in &excepts {
-            self.data_segments.push(seed_segment(value));
-        }
-        let first = self.add_pubkey(filter.programs[0])?;
-        let second = match filter.programs.get(1) {
-            Some(program) => self.add_pubkey(*program)?,
-            None => NO_INDEX,
-        };
-        let immediate = segment_start as u64
-            | (matches.len() as u64) << 16
-            | (excepts.len() as u64) << 24
-            | (min_data_length as u64) << 32;
-        let (operation, ty) = if count {
-            (OP_GROUP_COUNT, ValueType::U64)
-        } else {
-            (OP_GROUP_ANY, ValueType::Bool)
-        };
-        self.emit(operation, ty, 0, group, first, second, immediate, 0)
     }
 
     fn compile_binary(
         &mut self,
         op: BinaryOp,
-        left: Value,
-        right: Value,
-    ) -> Result<Value, CompileError> {
-        let operation = match op {
-            BinaryOp::Add => OP_ADD,
-            BinaryOp::Subtract => OP_SUB,
-            BinaryOp::Multiply => OP_MUL,
-            BinaryOp::Divide => OP_DIV,
-            BinaryOp::Min => OP_MIN,
-            BinaryOp::Max => OP_MAX,
-            BinaryOp::Equal => OP_EQ,
-            BinaryOp::NotEqual => OP_NE,
-            BinaryOp::LessThan => OP_LT,
-            BinaryOp::LessThanOrEqual => OP_LTE,
-            BinaryOp::GreaterThan => OP_GT,
-            BinaryOp::GreaterThanOrEqual => OP_GTE,
-            BinaryOp::And => OP_AND,
-            BinaryOp::Or => OP_OR,
-            BinaryOp::Remainder => OP_REM,
-            BinaryOp::ShiftLeft => OP_SHL,
-            BinaryOp::ShiftRight => OP_SHR,
-            BinaryOp::BitAnd => OP_BIT_AND,
-            BinaryOp::BitOr => OP_BIT_OR,
-            BinaryOp::BitXor => OP_BIT_XOR,
-        };
-        let name = op.name();
-        let (a, b) = (left.register as u8, right.register as u8);
-        match op {
-            BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
-                if !is_unsigned(left.ty) {
-                    return Err(error(format!("{name} requires a u64 or u128 value")));
-                }
-                require_type(&right, ValueType::U64, &format!("{name} amount"))?;
-                self.emit(operation, left.ty, 0, a, b, NO_INDEX, 0, 0)
-            }
-            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
-                if left.ty != right.ty || !is_unsigned(left.ty) {
-                    return Err(error(format!(
-                        "{name} requires matching u64 or u128 operands"
-                    )));
-                }
-                self.emit(operation, left.ty, 0, a, b, NO_INDEX, 0, 0)
-            }
-            BinaryOp::Add
-            | BinaryOp::Subtract
-            | BinaryOp::Multiply
-            | BinaryOp::Divide
-            | BinaryOp::Min
-            | BinaryOp::Max
-            | BinaryOp::Remainder => {
-                if left.ty != right.ty || !is_numeric(left.ty) {
-                    return Err(error(format!("{name} requires matching numeric types")));
-                }
-                self.emit(operation, left.ty, 0, a, b, NO_INDEX, 0, 0)
-            }
-            BinaryOp::And | BinaryOp::Or => {
-                require_type(&left, ValueType::Bool, name)?;
-                require_type(&right, ValueType::Bool, name)?;
-                self.emit(operation, ValueType::Bool, 0, a, b, NO_INDEX, 0, 0)
-            }
-            BinaryOp::Equal
-            | BinaryOp::NotEqual
-            | BinaryOp::LessThan
-            | BinaryOp::LessThanOrEqual
-            | BinaryOp::GreaterThan
-            | BinaryOp::GreaterThanOrEqual => {
-                if left.ty != right.ty {
-                    return Err(error(format!("{name} requires matching types")));
-                }
-                if !matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) && !is_numeric(left.ty) {
-                    return Err(error(format!("{name} requires numeric operands")));
-                }
-                self.emit(operation, ValueType::Bool, 0, a, b, NO_INDEX, 0, 0)
-            }
-        }
-    }
-
-    /// Introspection reads the Instructions sysvar through a fixed account pinned to its address.
-    fn encode_sysvar(&mut self, reference: &AccountRef) -> Result<u8, CompileError> {
-        let pinned = match reference {
-            AccountRef::Fixed(_) => {
-                self.constraint_for(reference, None)?.address == Some(INSTRUCTIONS_SYSVAR_ID)
-            }
-            AccountRef::Iteration(_) => false,
-        };
-        if !pinned {
-            return Err(error(format!(
-                "Account {} must be a fixed account pinned to the Instructions sysvar (INSTRUCTIONS_SYSVAR_ID)",
-                reference.name()
-            )));
-        }
-        self.encode_account_reference(reference, None)
-    }
-
-    fn raise_data_floor(&mut self, reference: &AccountRef, end: usize) {
-        let key = match reference {
-            AccountRef::Fixed(name) => (false, name.clone()),
-            AccountRef::Iteration(name) => (true, name.clone()),
-        };
-        let floor = self.required_data_length.entry(key).or_insert(0);
-        *floor = (*floor).max(end);
-    }
-
-    fn push_instruction(&mut self, record: Record) -> usize {
-        let pc = self.instructions.len();
-        self.instructions.push(record);
-        self.source_map.push(SourceMapEntry {
-            pc,
-            path: self.location.path.clone(),
-            label: self.location.label.clone(),
+        left_expr: &Expr,
+        right_expr: &Expr,
+        loop_kind: Option<LoopKind>,
+        bindings: &HashMap<String, ExprResult>,
+    ) -> Result<ExprResult, CompileError> {
+        let left = self.compile_expression(left_expr, loop_kind, bindings)?;
+        let imm_candidate = imm_rhs_literal(op, right_expr);
+        let imm_unhoisted = imm_candidate.and_then(|(imm, lit)| {
+            (!self.hoisted_constants.contains_key(&literal_key(lit))).then_some(imm)
         });
-        pc
-    }
 
-    /// Renumbers the registers of a template whose values need more than 64, as the TypeScript
-    /// compiler's `reuseRegisters`, and returns how many it needs after reuse.
-    fn reuse_registers(&mut self) -> Result<usize, CompileError> {
-        let original = reuse::Program {
-            instructions: self.instructions.clone(),
-            cpis: self.cpis.clone(),
-            segments: self.data_segments.clone(),
-            loops: reuse::loop_spans(&self.instructions, &self.loop_carries),
-        };
-        let (first, last) = reuse::live_ranges(&original, self.next_register);
-        let assigned = reuse::assign_registers(&first, &last);
-        let count = assigned.iter().copied().max().map_or(0, |max| max + 1);
-        if count > MAX_REGISTERS {
-            let busiest = reuse::busiest_instruction(&first, &last, &self.source_map);
-            let entry = &self.source_map[busiest];
-            let label = entry
-                .label
-                .as_ref()
-                .map(|label| format!(" ({label})"))
-                .unwrap_or_default();
-            return Err(error(format!(
-                "Template uses more than 64 registers: {count} values are in use at once at {}{label}",
-                entry.path
-            )));
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let right = self.compile_expression(right_expr, loop_kind, bindings)?;
+            require_type(left, ValueType::Bool, op.name())?;
+            require_type(right, ValueType::Bool, op.name())?;
+            let sub = if op == BinaryOp::And {
+                ALU64_BOOL_AND
+            } else {
+                ALU64_BOOL_OR
+            };
+            let dst = self.alloc_vreg(ValueType::Bool);
+            self.push_ir(
+                1,
+                Some(dst),
+                vec![
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: left.vreg,
+                    },
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: right.vreg,
+                    },
+                ],
+                None,
+                IrOp::R3Reg {
+                    op: OP_ALU_64,
+                    dst,
+                    a: VRegRef {
+                        bank: BANK_W64,
+                        vreg: left.vreg,
+                    },
+                    b: Some(VRegRef {
+                        bank: BANK_W64,
+                        vreg: right.vreg,
+                    }),
+                    sub,
+                },
+            );
+            return Ok(ExprResult {
+                bank: BANK_W64,
+                vreg: dst.vreg,
+                ty: ValueType::Bool,
+                max_length: 0,
+            });
         }
-        let renamed = reuse::rename_registers(&original, &assigned)?;
-        for runs in 0..(1usize << original.loops.len()) {
-            if reuse::values_read(&original, runs) != reuse::values_read(&renamed, runs) {
-                return Err(error(
-                    "Register reuse changed what a read sees. This is a compiler bug: please report the template.",
+
+        if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight) {
+            if !is_unsigned(left.ty) {
+                return fail(format!("{} requires a u64 or u128 value", op.name()));
+            }
+            let is_128 = left.ty == ValueType::U128;
+            let op_code = if is_128 { OP_ALU_128 } else { OP_ALU_64 };
+            let sub = match (is_128, op) {
+                (true, BinaryOp::ShiftLeft) => ALU128_SHL_U128,
+                (true, BinaryOp::ShiftRight) => ALU128_SHR_U128,
+                (false, BinaryOp::ShiftLeft) => ALU64_SHL_U64,
+                (false, BinaryOp::ShiftRight) => ALU64_SHR_U64,
+                _ => unreachable!(),
+            };
+            let dst = self.alloc_vreg(left.ty);
+            if let Some(imm) = imm_unhoisted.filter(|i| i.ty == ValueType::U64) {
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![VRegRef {
+                        bank: left.bank,
+                        vreg: left.vreg,
+                    }],
+                    None,
+                    IrOp::R3Imm {
+                        op: op_code,
+                        dst,
+                        a: VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        sub: sub | ALU_FLAG_IMM_RHS,
+                        imm: imm.word,
+                    },
+                );
+            } else {
+                let right = self.compile_expression(right_expr, loop_kind, bindings)?;
+                require_type(right, ValueType::U64, &format!("{} amount", op.name()))?;
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    vec![
+                        VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        VRegRef {
+                            bank: BANK_W64,
+                            vreg: right.vreg,
+                        },
+                    ],
+                    None,
+                    IrOp::R3Reg {
+                        op: op_code,
+                        dst,
+                        a: VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        b: Some(VRegRef {
+                            bank: BANK_W64,
+                            vreg: right.vreg,
+                        }),
+                        sub,
+                    },
+                );
+            }
+            return Ok(ExprResult {
+                bank: dst.bank,
+                vreg: dst.vreg,
+                ty: left.ty,
+                max_length: 0,
+            });
+        }
+
+        if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+            if !is_unsigned(left.ty) {
+                return fail(format!(
+                    "{} requires matching u64 or u128 operands",
+                    op.name()
                 ));
             }
+            let is_128 = left.ty == ValueType::U128;
+            let op_code = if is_128 { OP_ALU_128 } else { OP_ALU_64 };
+            let sub = match (is_128, op) {
+                (true, BinaryOp::BitAnd) => ALU128_BIT_AND_U128,
+                (true, BinaryOp::BitOr) => ALU128_BIT_OR_U128,
+                (true, BinaryOp::BitXor) => ALU128_BIT_XOR_U128,
+                (false, BinaryOp::BitAnd) => ALU64_BIT_AND_U64,
+                (false, BinaryOp::BitOr) => ALU64_BIT_OR_U64,
+                (false, BinaryOp::BitXor) => ALU64_BIT_XOR_U64,
+                _ => unreachable!(),
+            };
+            let dst = self.alloc_vreg(left.ty);
+            if let Some(imm) = imm_unhoisted.filter(|i| i.ty == left.ty) {
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![VRegRef {
+                        bank: left.bank,
+                        vreg: left.vreg,
+                    }],
+                    None,
+                    IrOp::R3Imm {
+                        op: op_code,
+                        dst,
+                        a: VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        sub: sub | ALU_FLAG_IMM_RHS,
+                        imm: imm.word,
+                    },
+                );
+            } else {
+                let right = self.compile_expression(right_expr, loop_kind, bindings)?;
+                if left.ty != right.ty {
+                    return fail(format!(
+                        "{} requires matching u64 or u128 operands",
+                        op.name()
+                    ));
+                }
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    vec![
+                        VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        VRegRef {
+                            bank: right.bank,
+                            vreg: right.vreg,
+                        },
+                    ],
+                    None,
+                    IrOp::R3Reg {
+                        op: op_code,
+                        dst,
+                        a: VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        b: Some(VRegRef {
+                            bank: right.bank,
+                            vreg: right.vreg,
+                        }),
+                        sub,
+                    },
+                );
+            }
+            return Ok(ExprResult {
+                bank: dst.bank,
+                vreg: dst.vreg,
+                ty: left.ty,
+                max_length: 0,
+            });
         }
-        self.instructions = renamed.instructions;
-        self.data_segments = renamed.segments;
-        Ok(count)
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit(
-        &mut self,
-        operation: u8,
-        ty: ValueType,
-        max_length: usize,
-        a: u8,
-        b: u8,
-        c: u8,
-        immediate: u64,
-        flags: u8,
-    ) -> Result<Value, CompileError> {
-        let register = self.next_register;
-        self.next_register += 1;
-        if register >= MAX_VM_INSTRUCTIONS {
-            return Err(error("Template uses more than 128 VM instructions"));
+        if let Some(base_index) = match op {
+            BinaryOp::Add => Some(0u8),
+            BinaryOp::Subtract => Some(1),
+            BinaryOp::Multiply => Some(2),
+            BinaryOp::Divide => Some(3),
+            BinaryOp::Remainder => Some(4),
+            BinaryOp::Min => Some(5),
+            BinaryOp::Max => Some(6),
+            _ => None,
+        } {
+            if !is_numeric(left.ty) {
+                return fail(format!("{} requires matching numeric types", op.name()));
+            }
+            let is_128 = matches!(left.ty, ValueType::U128 | ValueType::I128);
+            let is_signed = matches!(left.ty, ValueType::I64 | ValueType::I128);
+            let op_code = if is_128 { OP_ALU_128 } else { OP_ALU_64 };
+            let sub = (if is_signed { 12 } else { 0 }) + base_index;
+            let dst = self.alloc_vreg(left.ty);
+            if let Some(imm) = imm_unhoisted.filter(|i| i.ty == left.ty) {
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    vec![VRegRef {
+                        bank: left.bank,
+                        vreg: left.vreg,
+                    }],
+                    None,
+                    IrOp::R3Imm {
+                        op: op_code,
+                        dst,
+                        a: VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        sub: sub | ALU_FLAG_IMM_RHS,
+                        imm: imm.word,
+                    },
+                );
+            } else {
+                let right = self.compile_expression(right_expr, loop_kind, bindings)?;
+                if left.ty != right.ty {
+                    return fail(format!("{} requires matching numeric types", op.name()));
+                }
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    vec![
+                        VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        VRegRef {
+                            bank: right.bank,
+                            vreg: right.vreg,
+                        },
+                    ],
+                    None,
+                    IrOp::R3Reg {
+                        op: op_code,
+                        dst,
+                        a: VRegRef {
+                            bank: left.bank,
+                            vreg: left.vreg,
+                        },
+                        b: Some(VRegRef {
+                            bank: right.bank,
+                            vreg: right.vreg,
+                        }),
+                        sub,
+                    },
+                );
+            }
+            return Ok(ExprResult {
+                bank: dst.bank,
+                vreg: dst.vreg,
+                ty: left.ty,
+                max_length: 0,
+            });
         }
-        self.push_instruction(instruction_record(
-            operation,
-            register as u8,
-            a,
-            b,
-            c,
-            immediate,
-            flags,
-        ));
-        Ok(Value {
-            register,
-            ty,
-            max_length,
+
+        // Comparison ops: equal, notEqual, lessThan, lessThanOrEqual, greaterThan, greaterThanOrEqual.
+        let cc = match op {
+            BinaryOp::Equal => CMP_EQ,
+            BinaryOp::NotEqual => CMP_NE,
+            BinaryOp::LessThan => CMP_LT,
+            BinaryOp::LessThanOrEqual => CMP_LTE,
+            BinaryOp::GreaterThan => CMP_GT,
+            BinaryOp::GreaterThanOrEqual => CMP_GTE,
+            _ => unreachable!(),
+        };
+        let is_equality = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
+
+        if matches!(left.ty, ValueType::Pubkey | ValueType::Bytes) {
+            let right = self.compile_expression(right_expr, loop_kind, bindings)?;
+            if left.ty != right.ty {
+                return fail(format!("{} requires matching types", op.name()));
+            }
+            if !is_equality {
+                return fail(format!("{} requires numeric operands", op.name()));
+            }
+            let sub = (if left.ty == ValueType::Bytes {
+                EQ_FIXED_FLAG_BYTES
+            } else {
+                0
+            }) | (if op == BinaryOp::NotEqual {
+                EQ_FIXED_FLAG_NE
+            } else {
+                0
+            });
+            let dst = self.alloc_vreg(ValueType::Bool);
+            self.push_ir(
+                1,
+                Some(dst),
+                vec![
+                    VRegRef {
+                        bank: left.bank,
+                        vreg: left.vreg,
+                    },
+                    VRegRef {
+                        bank: right.bank,
+                        vreg: right.vreg,
+                    },
+                ],
+                None,
+                IrOp::R3Reg {
+                    op: OP_EQ_FIXED,
+                    dst,
+                    a: VRegRef {
+                        bank: left.bank,
+                        vreg: left.vreg,
+                    },
+                    b: Some(VRegRef {
+                        bank: right.bank,
+                        vreg: right.vreg,
+                    }),
+                    sub,
+                },
+            );
+            return Ok(ExprResult {
+                bank: BANK_W64,
+                vreg: dst.vreg,
+                ty: ValueType::Bool,
+                max_length: 0,
+            });
+        }
+
+        if left.ty == ValueType::Bool {
+            let right = self.compile_expression(right_expr, loop_kind, bindings)?;
+            if right.ty != ValueType::Bool {
+                return fail(format!("{} requires matching types", op.name()));
+            }
+            if !is_equality {
+                return fail(format!("{} requires numeric operands", op.name()));
+            }
+            let sub = cc | CMP_FLAG_BOOL;
+            let dst = self.alloc_vreg(ValueType::Bool);
+            self.push_ir(
+                1,
+                Some(dst),
+                vec![
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: left.vreg,
+                    },
+                    VRegRef {
+                        bank: BANK_W64,
+                        vreg: right.vreg,
+                    },
+                ],
+                None,
+                IrOp::R3Reg {
+                    op: OP_CMP_64,
+                    dst,
+                    a: VRegRef {
+                        bank: BANK_W64,
+                        vreg: left.vreg,
+                    },
+                    b: Some(VRegRef {
+                        bank: BANK_W64,
+                        vreg: right.vreg,
+                    }),
+                    sub,
+                },
+            );
+            return Ok(ExprResult {
+                bank: BANK_W64,
+                vreg: dst.vreg,
+                ty: ValueType::Bool,
+                max_length: 0,
+            });
+        }
+
+        // Numeric comparisons.
+        let is_128 = matches!(left.ty, ValueType::U128 | ValueType::I128);
+        let is_signed = matches!(left.ty, ValueType::I64 | ValueType::I128);
+        let op_code = if is_128 { OP_CMP_128 } else { OP_CMP_64 };
+        let sub = cc | (if is_signed { CMP_FLAG_SIGNED } else { 0 });
+        let dst = self.alloc_vreg(ValueType::Bool);
+        if let Some(imm) = imm_unhoisted.filter(|i| i.ty == left.ty) {
+            self.push_ir(
+                2,
+                Some(dst),
+                vec![VRegRef {
+                    bank: left.bank,
+                    vreg: left.vreg,
+                }],
+                None,
+                IrOp::R3Imm {
+                    op: op_code,
+                    dst,
+                    a: VRegRef {
+                        bank: left.bank,
+                        vreg: left.vreg,
+                    },
+                    sub: sub | CMP_FLAG_IMM_RHS,
+                    imm: imm.word,
+                },
+            );
+        } else {
+            let right = self.compile_expression(right_expr, loop_kind, bindings)?;
+            if left.ty != right.ty {
+                return fail(format!("{} requires matching types", op.name()));
+            }
+            self.push_ir(
+                1,
+                Some(dst),
+                vec![
+                    VRegRef {
+                        bank: left.bank,
+                        vreg: left.vreg,
+                    },
+                    VRegRef {
+                        bank: right.bank,
+                        vreg: right.vreg,
+                    },
+                ],
+                None,
+                IrOp::R3Reg {
+                    op: op_code,
+                    dst,
+                    a: VRegRef {
+                        bank: left.bank,
+                        vreg: left.vreg,
+                    },
+                    b: Some(VRegRef {
+                        bank: right.bank,
+                        vreg: right.vreg,
+                    }),
+                    sub,
+                },
+            );
+        }
+        Ok(ExprResult {
+            bank: BANK_W64,
+            vreg: dst.vreg,
+            ty: ValueType::Bool,
+            max_length: 0,
         })
     }
 
-    fn emit_literal(&mut self, literal: &Literal) -> Result<Value, CompileError> {
-        match literal {
-            Literal::Bool(value) => self.emit(
-                OP_CONST_BOOL,
-                ValueType::Bool,
-                0,
-                u8::from(*value),
-                NO_INDEX,
-                NO_INDEX,
-                0,
-                0,
-            ),
-            Literal::U64(value) => self.emit(
-                OP_CONST_U64,
-                ValueType::U64,
-                0,
-                NO_INDEX,
-                NO_INDEX,
-                NO_INDEX,
-                *value,
-                0,
-            ),
-            Literal::I64(value) => self.emit(
-                OP_CONST_I64,
-                ValueType::I64,
-                0,
-                NO_INDEX,
-                NO_INDEX,
-                NO_INDEX,
-                *value as u64,
-                0,
-            ),
-            Literal::U128(value) => {
-                let offset = self.add_blob(&value.to_le_bytes())?;
-                self.emit(
-                    OP_CONST_U128,
-                    ValueType::U128,
-                    0,
-                    NO_INDEX,
-                    NO_INDEX,
-                    NO_INDEX,
-                    range_immediate(offset, 16),
-                    0,
-                )
+    fn emit_literal(&mut self, value: &Literal) -> Result<ExprResult, CompileError> {
+        match value {
+            Literal::Bool(b) => {
+                let dst = self.alloc_vreg(ValueType::Bool);
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::ConstB4 {
+                        kind: CONST_BOOL,
+                        dst,
+                        arg: u8::from(*b),
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::Bool,
+                    max_length: 0,
+                })
             }
-            Literal::Pubkey(value) => {
-                let index = self.add_pubkey(*value)?;
-                self.emit(
-                    OP_CONST_PUBKEY,
-                    ValueType::Pubkey,
-                    0,
-                    index,
-                    NO_INDEX,
-                    NO_INDEX,
-                    0,
-                    0,
-                )
+            Literal::U64(v) => {
+                let dst = self.alloc_vreg(ValueType::U64);
+                let pool_idx = self.add_const_u64(*v)?;
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::ConstB4 {
+                        kind: CONST_U64,
+                        dst,
+                        arg: pool_idx,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::U64,
+                    max_length: 0,
+                })
             }
-            Literal::Bytes(value) => {
-                let offset = self.add_blob(value)?;
-                self.emit(
-                    OP_CONST_BYTES,
-                    ValueType::Bytes,
-                    value.len(),
-                    NO_INDEX,
-                    NO_INDEX,
-                    NO_INDEX,
-                    range_immediate(offset, value.len()),
-                    0,
-                )
+            Literal::I64(v) => {
+                let dst = self.alloc_vreg(ValueType::I64);
+                let pool_idx = self.add_const_u64(*v as u64)?;
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::ConstB4 {
+                        kind: CONST_I64,
+                        dst,
+                        arg: pool_idx,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W64,
+                    vreg: dst.vreg,
+                    ty: ValueType::I64,
+                    max_length: 0,
+                })
+            }
+            Literal::Pubkey(pk) => {
+                let dst = self.alloc_vreg(ValueType::Pubkey);
+                let pk_idx = self.add_pubkey(*pk)?;
+                self.push_ir(
+                    1,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::ConstB4 {
+                        kind: CONST_PUBKEY,
+                        dst,
+                        arg: pk_idx,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_PK,
+                    vreg: dst.vreg,
+                    ty: ValueType::Pubkey,
+                    max_length: 0,
+                })
+            }
+            Literal::U128(v) => {
+                let dst = self.alloc_vreg(ValueType::U128);
+                let offset = self.add_blob(&v.to_le_bytes())?;
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::ConstBlob {
+                        kind: CONST_U128,
+                        dst,
+                        offset,
+                        len: 16,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W128,
+                    vreg: dst.vreg,
+                    ty: ValueType::U128,
+                    max_length: 0,
+                })
+            }
+            Literal::I128(v) => {
+                let dst = self.alloc_vreg(ValueType::I128);
+                let offset = self.add_blob(&v.to_le_bytes())?;
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::ConstBlob {
+                        kind: CONST_I128,
+                        dst,
+                        offset,
+                        len: 16,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_W128,
+                    vreg: dst.vreg,
+                    ty: ValueType::I128,
+                    max_length: 0,
+                })
+            }
+            Literal::Bytes(bytes) => {
+                let dst = self.alloc_vreg(ValueType::Bytes);
+                let offset = self.add_blob(bytes)?;
+                let len = bytes.len();
+                self.push_ir(
+                    2,
+                    Some(dst),
+                    Vec::new(),
+                    None,
+                    IrOp::ConstBlob {
+                        kind: CONST_BYTES,
+                        dst,
+                        offset,
+                        len: len as u16,
+                    },
+                );
+                Ok(ExprResult {
+                    bank: BANK_BYTES,
+                    vreg: dst.vreg,
+                    ty: ValueType::Bytes,
+                    max_length: len,
+                })
             }
         }
     }
 
-    fn encode_account_reference(
+    /// Two-zone per-bank linear-scan register allocator matching `clients/js/src/compiler.ts`.
+    fn allocate_registers(&self) -> Result<Allocation, CompileError> {
+        let mut counts = [0u8; 4];
+        let mut carry_limits = [0u8; 4];
+        let mut assigned: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+
+        for bank in [BANK_W64, BANK_W128, BANK_PK, BANK_BYTES] {
+            let vcount = self.next_vreg[bank as usize];
+            if vcount == 0 {
+                continue;
+            }
+
+            let mut first = vec![usize::MAX; vcount];
+            let mut last = vec![-1isize; vcount];
+            let touch = |vreg: usize, pc: usize, first: &mut [usize], last: &mut [isize]| {
+                if pc < first[vreg] {
+                    first[vreg] = pc;
+                }
+                if (pc as isize) > last[vreg] {
+                    last[vreg] = pc as isize;
+                }
+            };
+
+            for inst in &self.ir {
+                for r in &inst.reads {
+                    if r.bank == bank {
+                        touch(r.vreg, inst.pc, &mut first, &mut last);
+                    }
+                }
+                if let Some((start, len)) = inst.seg_range {
+                    for seg in &self.segments[start..start + len] {
+                        if seg.bank == Some(bank) {
+                            touch(seg.vreg, inst.pc, &mut first, &mut last);
+                        }
+                    }
+                }
+                if let Some(w) = inst.write {
+                    if w.bank == bank {
+                        touch(w.vreg, inst.pc, &mut first, &mut last);
+                    }
+                }
+            }
+
+            for span in &self.if_assign_spans {
+                for r in &span.assigned {
+                    if r.bank == bank {
+                        touch(r.vreg, span.endif_pc, &mut first, &mut last);
+                    }
+                }
+            }
+
+            let mut is_zone0 = vec![false; vcount];
+            for lp in &self.loop_spans {
+                for r in &lp.carried {
+                    if r.bank == bank {
+                        is_zone0[r.vreg] = true;
+                        touch(r.vreg, lp.start_pc, &mut first, &mut last);
+                        touch(r.vreg, lp.end_pc, &mut first, &mut last);
+                    }
+                }
+                for v in 0..vcount {
+                    if first[v] < lp.start_pc && last[v] >= lp.body_start_pc as isize {
+                        is_zone0[v] = true;
+                        if last[v] < lp.end_pc as isize {
+                            last[v] = lp.end_pc as isize;
+                        }
+                    }
+                }
+            }
+
+            // Re-scan loops in case extending one loop's range caused a vreg to cross a later loop.
+            for lp in &self.loop_spans {
+                for v in 0..vcount {
+                    if first[v] < lp.start_pc && last[v] >= lp.body_start_pc as isize {
+                        is_zone0[v] = true;
+                        if last[v] < lp.end_pc as isize {
+                            last[v] = lp.end_pc as isize;
+                        }
+                    }
+                }
+            }
+
+            let mut map = vec![NO_INDEX; vcount];
+            let linear_scan = |vregs: &mut Vec<usize>, offset: usize, map: &mut [u8]| -> usize {
+                vregs.sort_by(|&x, &y| first[x].cmp(&first[y]).then_with(|| x.cmp(&y)));
+                let mut busy_until: Vec<isize> = Vec::new();
+                for &v in vregs.iter() {
+                    let slot = match busy_until.iter().position(|&end| end < first[v] as isize) {
+                        Some(s) => {
+                            busy_until[s] = last[v];
+                            s
+                        }
+                        None => {
+                            let s = busy_until.len();
+                            busy_until.push(last[v]);
+                            s
+                        }
+                    };
+                    map[v] = (offset + slot) as u8;
+                }
+                busy_until.len()
+            };
+
+            let mut zone0_vregs = Vec::new();
+            let mut zone1_vregs = Vec::new();
+            for v in 0..vcount {
+                if last[v] < 0 {
+                    continue;
+                }
+                if is_zone0[v] {
+                    zone0_vregs.push(v);
+                } else {
+                    zone1_vregs.push(v);
+                }
+            }
+
+            let zone0_count = linear_scan(&mut zone0_vregs, 0, &mut map);
+            let zone1_count = linear_scan(&mut zone1_vregs, zone0_count, &mut map);
+            let total = zone0_count + zone1_count;
+            let limit = bank_limit(bank);
+            if total > limit {
+                let busiest = self.busiest_source_entry(&first, &last);
+                let label_suffix = match &busiest.label {
+                    Some(l) => format!(" ({l})"),
+                    None => String::new(),
+                };
+                return fail(format!(
+                    "Template uses more than {limit} {} registers: {total} values are live at once at {}{label_suffix}",
+                    bank_name(bank),
+                    busiest.path
+                ));
+            }
+            carry_limits[bank as usize] = if self.loop_spans.is_empty() {
+                0
+            } else {
+                zone0_count as u8
+            };
+            counts[bank as usize] = total as u8;
+            assigned[bank as usize] = map;
+        }
+
+        Ok(Allocation {
+            counts,
+            carry_limits,
+            assigned,
+        })
+    }
+
+    fn busiest_source_entry(&self, first: &[usize], last: &[isize]) -> SourceMapEntry {
+        let mut best = self.source_map.first().cloned().unwrap_or(SourceMapEntry {
+            pc: 0,
+            path: "template".into(),
+            label: None,
+        });
+        let mut best_count = -1isize;
+        for entry in &self.source_map {
+            let mut live = 0isize;
+            for v in 0..first.len() {
+                if first[v] <= entry.pc && (entry.pc as isize) <= last[v] {
+                    live += 1;
+                }
+            }
+            if live > best_count
+                || (live == best_count
+                    && !best.path.starts_with("steps")
+                    && entry.path.starts_with("steps"))
+            {
+                best_count = live;
+                best = entry.clone();
+            }
+        }
+        best
+    }
+
+    fn group_index(&self, group: &str) -> Result<u8, CompileError> {
+        self.account_group_indices
+            .get(group)
+            .map(|&i| i as u8)
+            .ok_or_else(|| CompileError::new(format!("Unknown account group: {group}")))
+    }
+
+    fn encode_sysvar(&self, reference: &AccountRef) -> Result<u8, CompileError> {
+        let valid = match reference {
+            AccountRef::Fixed(_) => self
+                .constraint_for(reference, None)
+                .ok()
+                .and_then(|c| c.address)
+                .is_some_and(|addr| addr == INSTRUCTIONS_SYSVAR_ID),
+            AccountRef::Iteration(_) => false,
+        };
+        if !valid {
+            return fail(format!(
+                "Account {} must be a fixed account pinned to the Instructions sysvar (INSTRUCTIONS_SYSVAR_ID)",
+                reference.name()
+            ));
+        }
+        self.encode_account_ref(reference, None)
+    }
+
+    fn raise_data_floor(&mut self, reference: &AccountRef, end: u32) {
+        let key = match reference {
+            AccountRef::Fixed(name) => fixed_key(name),
+            AccountRef::Iteration(name) => row_key(name),
+        };
+        let slot = self.required_data_length.entry(key).or_insert(0);
+        if end > *slot {
+            *slot = end;
+        }
+    }
+
+    fn encode_account_ref(
         &self,
         reference: &AccountRef,
         loop_kind: Option<LoopKind>,
@@ -2303,17 +4597,17 @@ impl<'t> Compiler<'t> {
         match reference {
             AccountRef::Fixed(name) => self
                 .fixed_indices
-                .get(name.as_str())
-                .map(|&index| index as u8)
-                .ok_or_else(|| error(format!("Unknown fixed account: {name}"))),
+                .get(name)
+                .map(|&i| i as u8)
+                .ok_or_else(|| CompileError::new(format!("Unknown fixed account: {name}"))),
             AccountRef::Iteration(name) => {
                 if loop_kind != Some(LoopKind::Rows) {
-                    return Err(error("Iteration accounts are only valid inside forEach"));
+                    return fail("Iteration accounts are only valid inside forEach");
                 }
                 self.batch_indices
-                    .get(name.as_str())
-                    .map(|&index| ITERATION_ACCOUNT_BIT | index as u8)
-                    .ok_or_else(|| error(format!("Unknown batch account: {name}")))
+                    .get(name)
+                    .map(|&i| ITERATION_ACCOUNT_BIT | (i as u8))
+                    .ok_or_else(|| CompileError::new(format!("Unknown batch account: {name}")))
             }
         }
     }
@@ -2322,98 +4616,137 @@ impl<'t> Compiler<'t> {
         &self,
         reference: &AccountRef,
         loop_kind: Option<LoopKind>,
-    ) -> Result<&'t Account, CompileError> {
+    ) -> Result<&Account, CompileError> {
         match reference {
             AccountRef::Fixed(name) => self
-                .fixed_account(name)
-                .ok_or_else(|| error(format!("Unknown fixed account: {name}"))),
+                .fixed_indices
+                .get(name)
+                .map(|&i| &self.template.accounts[i].1)
+                .ok_or_else(|| CompileError::new(format!("Unknown fixed account: {name}"))),
             AccountRef::Iteration(name) => {
                 if loop_kind != Some(LoopKind::Rows) {
-                    return Err(error("Iteration accounts are only valid inside forEach"));
+                    return fail("Iteration accounts are only valid inside forEach");
                 }
                 self.batch_indices
-                    .get(name.as_str())
-                    .map(|&index| &self.row()[index].1)
-                    .ok_or_else(|| error(format!("Unknown batch account: {name}")))
+                    .get(name)
+                    .map(|&i| &self.template.batch.as_ref().unwrap().row[i].1)
+                    .ok_or_else(|| CompileError::new(format!("Unknown batch account: {name}")))
             }
         }
     }
 
-    fn add_pubkey(&mut self, value: [u8; 32]) -> Result<u8, CompileError> {
-        if let Some(index) = self.pubkeys.iter().position(|pubkey| *pubkey == value) {
-            return Ok(index as u8);
+    fn add_const_u64(&mut self, value: u64) -> Result<u8, CompileError> {
+        if let Some(&idx) = self.const_u64_indices.get(&value) {
+            return Ok(idx);
         }
-        let index = self.pubkeys.len();
-        if index >= NO_INDEX as usize {
-            return Err(error("Template contains too many pubkey constants"));
+        let idx = self.consts_u64.len();
+        if idx >= MAX_CONSTS_U64 {
+            return fail(format!(
+                "Template uses more than {MAX_CONSTS_U64} u64 constants"
+            ));
         }
-        self.pubkeys.push(value);
-        Ok(index as u8)
+        self.consts_u64.push(value);
+        self.const_u64_indices.insert(value, idx as u8);
+        Ok(idx as u8)
     }
 
-    fn add_blob(&mut self, value: &[u8]) -> Result<usize, CompileError> {
+    fn add_pubkey(&mut self, value: [u8; 32]) -> Result<u8, CompileError> {
+        if let Some(&idx) = self.pubkey_indices.get(&value) {
+            return Ok(idx);
+        }
+        let idx = self.pubkeys.len();
+        if idx >= MAX_PUBKEYS {
+            return fail(format!(
+                "Template contains more than {MAX_PUBKEYS} pubkey constants"
+            ));
+        }
+        self.pubkeys.push(value);
+        self.pubkey_indices.insert(value, idx as u8);
+        Ok(idx as u8)
+    }
+
+    fn add_blob(&mut self, value: &[u8]) -> Result<u16, CompileError> {
         let offset = self.blob.len();
         self.blob.extend_from_slice(value);
-        if self.blob.len() > 0xffff {
-            return Err(error("Template blob exceeds 65535 bytes"));
+        if self.blob.len() > usize::from(u16::MAX) {
+            return fail("Template blob exceeds 65535 bytes");
         }
-        Ok(offset)
+        Ok(offset as u16)
     }
 }
 
-fn seed_segment(value: &Value) -> [u8; 8] {
+fn compile_input(ty: Type) -> [u8; 4] {
+    let max_len = match ty {
+        Type::Bytes(len) => len,
+        _ => 0,
+    };
+    let [lo, hi] = max_len.to_le_bytes();
+    [input_type_code(ty), 0, lo, hi]
+}
+
+fn seed_segment(value: ExprResult) -> IrSegment {
     let kind = match value.ty {
         ValueType::Bool => DATA_REG_BOOL,
         ValueType::U64 => DATA_REG_U64,
         ValueType::I64 => DATA_REG_I64,
         ValueType::U128 => DATA_REG_U128,
+        ValueType::I128 => DATA_REG_I128,
         ValueType::Pubkey => DATA_REG_PUBKEY,
         ValueType::Bytes => DATA_REG_BYTES,
     };
-    segment_record(kind, value.register as u8, 0, 0)
+    IrSegment {
+        kind,
+        bank: Some(value.bank),
+        vreg: value.vreg,
+        offset: 0,
+        len: 0,
+    }
 }
 
-/// Programs that are invoked or derive PDAs must be pinned unless the author opts out.
+fn require_type(value: ExprResult, expected: ValueType, context: &str) -> Result<(), CompileError> {
+    if value.ty != expected {
+        return fail(format!(
+            "{context} requires {}; received {}",
+            expected.name(),
+            value.ty.name()
+        ));
+    }
+    Ok(())
+}
+
 fn require_pinned_program(
     reference: &AccountRef,
     constraint: &Account,
     role: &str,
 ) -> Result<(), CompileError> {
     if !constraint.executable {
-        return Err(error(format!(
-            "{role} account must require executable=true"
-        )));
+        return fail(format!("{role} account must require executable=true"));
     }
     if constraint.address.is_none() && !constraint.unsafe_unpinned {
-        return Err(error(format!(
-            "{role} account {} must pin an address; call .unsafe_unpinned() on its declaration to accept any program",
+        return fail(format!(
+            "{role} account {} must pin an address; set unsafe_unpinned() to accept any program",
             reference.name()
-        )));
+        ));
     }
     Ok(())
 }
 
-/// A registry entry's data is read only through its fields.
-fn refuse_registry_data(reference: &AccountRef, constraint: &Account) -> Result<(), CompileError> {
-    if constraint.registry.is_some() {
-        let name = reference.name();
-        return Err(error(format!(
-            "{name} is a registry entry: read its fields with expr::registry(\"{name}\", field)"
-        )));
+fn require_pinned_for_read(reference: &AccountRef, constraint: &Account) -> Result<(), CompileError> {
+    let has_owner =
+        constraint.owner.is_some() || constraint.owners.as_ref().is_some_and(|o| !o.is_empty());
+    if !has_owner && constraint.address.is_none() && !constraint.unsafe_unpinned {
+        return fail(format!(
+            "Account {} is read as data but pins neither owner nor address; set unsafe_unpinned() to read untrusted data",
+            reference.name()
+        ));
     }
     Ok(())
 }
 
-/// Data reads only mean something when the account's layout is known, which needs a pin.
-fn require_pinned_for_read(
-    reference: &AccountRef,
-    constraint: &Account,
-) -> Result<(), CompileError> {
-    if constraint.owner.is_none() && constraint.address.is_none() && !constraint.unsafe_unpinned {
-        return Err(error(format!(
-            "Account {} is read as data but pins neither owner nor address; call .unsafe_unpinned() on its declaration to read untrusted data",
-            reference.name()
-        )));
-    }
-    Ok(())
+fn fixed_key(name: &str) -> String {
+    format!("account:{name}")
+}
+
+fn row_key(name: &str) -> String {
+    format!("row:{name}")
 }

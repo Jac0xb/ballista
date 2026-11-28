@@ -8,13 +8,10 @@ import { TOKEN_PROGRAM, at, pinned } from './programs.js';
 export function buildTokenSweepRun(input: {
   templateAddress: Address;
   seller: Address;
-  /** The seller's own token accounts: what is sold, and where the proceeds land. */
   sourceAta: Address;
   destinationAta: Address;
-  /** The Swap API's `route` data, quoted for any amount; the template rescales it. */
   routeData: Uint8Array;
   dustFloor: bigint;
-  /** The route's account list from the fifth account on. */
   routeAccounts: readonly KitAccountBinding[];
 }): Instruction {
   const route = splitJupiterRoute(input.routeData);
@@ -22,11 +19,7 @@ export function buildTokenSweepRun(input: {
     compiled,
     templateAddress: input.templateAddress,
     inputs: {
-      routePlan: route.routePlan,
-      quotedInAmount: route.inAmount,
-      quotedOutAmount: route.quotedOutAmount,
-      slippageBps: route.slippageBps,
-      platformFeeBps: route.platformFeeBps,
+      routeArgs: route.args,
       dustFloor: input.dustFloor,
     },
     accounts: {

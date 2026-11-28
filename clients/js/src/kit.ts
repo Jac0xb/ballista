@@ -16,12 +16,17 @@ import {
   type TransactionSigner,
 } from '@solana/kit';
 
-import { type CompiledTemplate } from './compiler.js';
-import { MAX_REGISTRIES } from './schema.js';
+import type { CompiledTemplate } from './compiler.js';
 import {
   BALLISTA_PROGRAM_ADDRESS,
+  buildRunCheckedInstruction,
+  buildRunInlineInstruction,
   buildRunInstruction,
+  encodeBeginTemplate,
   encodeCancelTemplate,
+  encodeCloseTemplate,
+  encodeCreateTemplate,
+  encodeFinalizeTemplate,
   encodeWriteTemplateChunk,
   planTemplateUpload,
   resumeTemplateUpload,
@@ -32,18 +37,17 @@ import {
   type TemplateUploadPlan,
   type UploadInstruction,
 } from './instructions.js';
+import type { PostCondition } from './trailer.js';
 
 export const BALLISTA_ADDRESS = address(BALLISTA_PROGRAM_ADDRESS);
 export const SYSTEM_PROGRAM_ADDRESS = address('11111111111111111111111111111111');
 
 export interface KitAccountBinding {
   address: Address;
-  /** Account group members only: pass the account as writable. */
+  /** Used for account-group members and `dynamicWritable: true` accounts. */
   writable?: boolean;
   /**
-   * The account's Kit signer, for an account the template declares `signer: true`. The
-   * instruction carries it, so `signTransactionMessageWithSigners` signs with it as well as with
-   * the fee payer. Its address must be `address`.
+   * The account's Kit signer, for an account the template declares `signer: true`.
    */
   signer?: TransactionSigner;
 }
@@ -58,6 +62,7 @@ export interface KitTemplateUploadPlan {
   mode: TemplateUploadPlan['mode'];
   templateAddress: Address;
   bump: number;
+  immutable: boolean;
   instructions: readonly KitUploadInstruction[];
   payloadLength: number;
   payloadHash: Uint8Array;
@@ -131,10 +136,6 @@ export function getComputeUnitLimitWithMargin(
   };
 }
 
-/**
- * Simulates transaction messages with Solana Kit's resource estimator and applies a buffered CU
- * limit. Version-1 loaded-account data limits are preserved from the same simulation.
- */
 export function createComputeUnitProvider(input: {
   rpc: ComputeUnitRpc;
 } & ComputeUnitMarginConfig): ComputeUnitProvider {
@@ -186,7 +187,6 @@ export function createComputeUnitProvider(input: {
   };
 }
 
-/** Rounds a simulation result to the next 32 KiB cost-model page for v1 headroom. */
 export function getLoadedAccountsDataSizeLimitWithHeadroom(simulatedBytes: number): number {
   if (
     !Number.isInteger(simulatedBytes) ||
@@ -203,7 +203,6 @@ export function getLoadedAccountsDataSizeLimitWithHeadroom(simulatedBytes: numbe
   );
 }
 
-/** Reads the authoritative CU count returned in confirmed transaction metadata. */
 export function getComputeUnitsConsumed(
   transaction: { meta?: { computeUnitsConsumed?: bigint | number | null } | null } | null,
 ): number | undefined {
@@ -233,37 +232,6 @@ export async function getTemplateAddress(
   return [templateAddress, bump];
 }
 
-/**
- * A registry entry's address and bump: `["registry", template, [registryIndex], key]` under
- * Ballista, where the entry's open creates it. `registryIndex` is the registry's position among
- * those the template declares; `registryIndex(compiled, name)` finds it by name. `key` is the 32
- * bytes the template computes for the entry: an address such as the caller's for a per-caller
- * entry, or all zeros for one template-wide entry.
- */
-export async function findRegistryEntryAddress(
-  template: Address,
-  registryIndex: number,
-  key: Address | Uint8Array,
-  programAddress: Address = BALLISTA_ADDRESS,
-): Promise<readonly [Address, number]> {
-  if (!Number.isInteger(registryIndex) || registryIndex < 0 || registryIndex >= MAX_REGISTRIES) {
-    throw new RangeError(`Registry index must be 0 to ${MAX_REGISTRIES - 1}`);
-  }
-  const keyBytes = typeof key === 'string' ? getAddressEncoder().encode(key) : key;
-  if (keyBytes.length !== 32) throw new RangeError('A registry key is 32 bytes');
-  const [entryAddress, bump] = await getProgramDerivedAddress({
-    programAddress,
-    seeds: [
-      new TextEncoder().encode('registry'),
-      getAddressEncoder().encode(template),
-      Uint8Array.of(registryIndex),
-      keyBytes,
-    ],
-  });
-  return [entryAddress, bump];
-}
-
-/** The subset of a Kit RPC client `findFreeTemplateId` needs. */
 export interface TemplateProbeRpc {
   getMultipleAccounts(addresses: Address[]): { send(): Promise<{ value: readonly (unknown | null)[] }> };
 }
@@ -274,11 +242,6 @@ export interface FreeTemplateId {
   bump: number;
 }
 
-/**
- * Finds the lowest template ID at or above `start` whose address holds no account. Anyone can
- * dust a predictable template address, and creation tolerates that, but an address that already
- * holds a finalized or uploading template cannot be reused, so callers probe before uploading.
- */
 export async function findFreeTemplateId(input: {
   rpc: TemplateProbeRpc;
   creator: Address;
@@ -298,7 +261,7 @@ export async function findFreeTemplateId(input: {
     const candidates = await Promise.all(
       Array.from({ length: count }, (_, offset) => getTemplateAddress(input.creator, templateId + offset, programAddress)),
     );
-    const { value } = await input.rpc.getMultipleAccounts(candidates.map(([address]) => address)).send();
+    const { value } = await input.rpc.getMultipleAccounts(candidates.map(([addr]) => addr)).send();
     const free = value.findIndex((account) => account === null);
     if (free !== -1) {
       const [templateAddress, bump] = candidates[free]!;
@@ -321,43 +284,48 @@ export function toKitInstruction(descriptor: InstructionDescriptor): Instruction
   };
 }
 
-export function buildKitRunInstruction(input: {
+function encodeKitBindings(input: {
+  accounts: Readonly<Record<string, KitAccountBinding>>;
+  batchRows?: readonly Readonly<Record<string, KitAccountBinding>>[];
+  accountGroups?: Readonly<Record<string, readonly KitAccountBinding[]>>;
+}) {
+  const encoder = getAddressEncoder();
+  const encodeOne = (binding: KitAccountBinding): AccountBinding => ({
+    address: Uint8Array.from(encoder.encode(binding.address)),
+    ...(binding.writable !== undefined ? { writable: binding.writable } : {}),
+  });
+  const accountGroups = input.accountGroups
+    ? (Object.fromEntries(
+        Object.entries(input.accountGroups).map(([name, members]) => [name, members.map(encodeOne)]),
+      ) as Readonly<Record<string, readonly AccountBinding[]>>)
+    : undefined;
+  const accounts = Object.fromEntries(
+    Object.entries(input.accounts).map(([name, binding]) => [name, encodeOne(binding)]),
+  ) as Readonly<Record<string, AccountBinding>>;
+  const batchRows = input.batchRows?.map(
+    (row) =>
+      Object.fromEntries(
+        Object.entries(row).map(([name, binding]) => [name, encodeOne(binding)]),
+      ) as Readonly<Record<string, AccountBinding>>,
+  );
+  return { encoder, accounts, batchRows, accountGroups };
+}
+
+export interface KitRunBaseInput {
   compiled: CompiledTemplate;
-  templateAddress: Address;
   programAddress?: Address;
   inputs?: Readonly<Record<string, RunInputValue>>;
   accounts: Readonly<Record<string, KitAccountBinding>>;
   batchRows?: readonly Readonly<Record<string, KitAccountBinding>>[];
   batchInputs?: readonly Readonly<Record<string, RunInputValue>>[];
   accountGroups?: Readonly<Record<string, readonly KitAccountBinding[]>>;
-}): Instruction & InstructionWithSigners {
-  const encoder = getAddressEncoder();
-  const accountGroups = input.accountGroups
-    ? (Object.fromEntries(
-        Object.entries(input.accountGroups).map(([name, members]) => [
-          name,
-          members.map((member) => ({
-            address: Uint8Array.from(encoder.encode(member.address)),
-            ...(member.writable !== undefined ? { writable: member.writable } : {}),
-          })),
-        ]),
-      ) as Readonly<Record<string, readonly AccountBinding[]>>)
-    : undefined;
-  const accounts = Object.fromEntries(
-    Object.entries(input.accounts).map(([name, binding]) => [
-      name,
-      { address: Uint8Array.from(encoder.encode(binding.address)) },
-    ]),
-  ) as Readonly<Record<string, AccountBinding>>;
-  const batchRows = input.batchRows?.map(
-    (row) =>
-      Object.fromEntries(
-        Object.entries(row).map(([name, binding]) => [
-          name,
-          { address: Uint8Array.from(encoder.encode(binding.address)) },
-        ]),
-      ) as Readonly<Record<string, AccountBinding>>,
-  );
+  postConditions?: readonly PostCondition[];
+}
+
+export function buildKitRunInstruction(
+  input: KitRunBaseInput & { templateAddress: Address },
+): Instruction & InstructionWithSigners {
+  const { encoder, accounts, batchRows, accountGroups } = encodeKitBindings(input);
   const instruction = toKitInstruction(
     buildRunInstruction({
       compiled: input.compiled,
@@ -368,12 +336,57 @@ export function buildKitRunInstruction(input: {
       batchRows,
       ...(input.batchInputs ? { batchInputs: input.batchInputs } : {}),
       ...(accountGroups ? { accountGroups } : {}),
+      ...(input.postConditions ? { postConditions: input.postConditions } : {}),
     }),
   );
-  return { ...instruction, accounts: withSigners(instruction, runBindings(input)) };
+  return { ...instruction, accounts: withSigners(instruction, runBindings(input), 1) };
 }
 
-/** Each run account's binding and name, in the instruction's order, after the template account. */
+export function buildKitRunCheckedInstruction(
+  input: KitRunBaseInput & {
+    templateAddress: Address;
+    expectedPayloadHash?: Uint8Array;
+    requiredCapFlags?: number;
+  },
+): Instruction & InstructionWithSigners {
+  const { encoder, accounts, batchRows, accountGroups } = encodeKitBindings(input);
+  const instruction = toKitInstruction(
+    buildRunCheckedInstruction({
+      compiled: input.compiled,
+      programAddress: Uint8Array.from(encoder.encode(input.programAddress ?? BALLISTA_ADDRESS)),
+      templateAddress: Uint8Array.from(encoder.encode(input.templateAddress)),
+      expectedPayloadHash: input.expectedPayloadHash,
+      requiredCapFlags: input.requiredCapFlags,
+      inputs: input.inputs,
+      accounts,
+      batchRows,
+      ...(input.batchInputs ? { batchInputs: input.batchInputs } : {}),
+      ...(accountGroups ? { accountGroups } : {}),
+      ...(input.postConditions ? { postConditions: input.postConditions } : {}),
+    }),
+  );
+  return { ...instruction, accounts: withSigners(instruction, runBindings(input), 1) };
+}
+
+export function buildKitRunInlineInstruction(
+  input: KitRunBaseInput,
+): Instruction & InstructionWithSigners {
+  const { encoder, accounts, batchRows, accountGroups } = encodeKitBindings(input);
+  const instruction = toKitInstruction(
+    buildRunInlineInstruction({
+      compiled: input.compiled,
+      programAddress: Uint8Array.from(encoder.encode(input.programAddress ?? BALLISTA_ADDRESS)),
+      inputs: input.inputs,
+      accounts,
+      batchRows,
+      ...(input.batchInputs ? { batchInputs: input.batchInputs } : {}),
+      ...(accountGroups ? { accountGroups } : {}),
+      ...(input.postConditions ? { postConditions: input.postConditions } : {}),
+    }),
+  );
+  return { ...instruction, accounts: withSigners(instruction, runBindings(input), 0) };
+}
+
 function runBindings(input: {
   compiled: CompiledTemplate;
   accounts: Readonly<Record<string, KitAccountBinding>>;
@@ -392,13 +405,13 @@ function runBindings(input: {
   ];
 }
 
-/** Attaches each binding's signer to its account, where the template declares it a signer. */
 function withSigners(
   instruction: Instruction,
   bindings: readonly { name: string; binding: KitAccountBinding }[],
+  accountOffset: number,
 ): NonNullable<(Instruction & InstructionWithSigners)['accounts']> {
   return (instruction.accounts ?? []).map((meta, index) => {
-    const bound = index === 0 ? undefined : bindings[index - 1];
+    const bound = index < accountOffset ? undefined : bindings[index - accountOffset];
     const signer = bound?.binding.signer;
     if (!bound || !signer) return meta;
     if (signer.address !== bound.binding.address) {
@@ -407,26 +420,139 @@ function withSigners(
     if (meta.role !== AccountRole.READONLY_SIGNER && meta.role !== AccountRole.WRITABLE_SIGNER) {
       throw new TypeError(`The template does not declare ${bound.name} a signer, so it cannot carry one`);
     }
-    // `role` is restated so its narrowing to a signer role carries into the result.
     return { ...meta, role: meta.role, signer };
   });
+}
+
+export async function buildKitCreateTemplateInstruction(input: {
+  compiled: CompiledTemplate;
+  creator: Address;
+  templateId: number;
+  immutable?: boolean;
+  programAddress?: Address;
+}): Promise<Instruction> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  return {
+    programAddress,
+    accounts: [
+      { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
+      { address: templateAddress, role: AccountRole.WRITABLE },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
+    ],
+    data: encodeCreateTemplate(input.compiled, input.templateId, { immutable: input.immutable }),
+  };
+}
+
+export async function buildKitBeginTemplateInstruction(input: {
+  compiled: CompiledTemplate;
+  creator: Address;
+  templateId: number;
+  immutable?: boolean;
+  programAddress?: Address;
+}): Promise<Instruction> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  return {
+    programAddress,
+    accounts: [
+      { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
+      { address: templateAddress, role: AccountRole.WRITABLE },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
+    ],
+    data: encodeBeginTemplate(input.compiled, input.templateId, { immutable: input.immutable }),
+  };
+}
+
+export async function buildKitWriteTemplateChunkInstruction(input: {
+  creator: Address;
+  templateId: number;
+  offset: number;
+  bytes: Uint8Array;
+  programAddress?: Address;
+}): Promise<Instruction> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  return {
+    programAddress,
+    accounts: [
+      { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
+      { address: templateAddress, role: AccountRole.WRITABLE },
+    ],
+    data: encodeWriteTemplateChunk(input.offset, input.bytes),
+  };
+}
+
+export async function buildKitFinalizeTemplateInstruction(input: {
+  creator: Address;
+  templateId: number;
+  programAddress?: Address;
+}): Promise<Instruction> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  return {
+    programAddress,
+    accounts: [
+      { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
+      { address: templateAddress, role: AccountRole.WRITABLE },
+    ],
+    data: encodeFinalizeTemplate(),
+  };
+}
+
+export async function buildKitCancelTemplateInstruction(input: {
+  creator: Address;
+  templateId: number;
+  programAddress?: Address;
+}): Promise<Instruction> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  return {
+    programAddress,
+    accounts: [
+      { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
+      { address: templateAddress, role: AccountRole.WRITABLE },
+    ],
+    data: encodeCancelTemplate(),
+  };
+}
+
+export async function buildKitCloseTemplateInstruction(input: {
+  creator: Address;
+  templateId: number;
+  programAddress?: Address;
+}): Promise<Instruction> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  return {
+    programAddress,
+    accounts: [
+      { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
+      { address: templateAddress, role: AccountRole.WRITABLE },
+    ],
+    data: encodeCloseTemplate(),
+  };
 }
 
 export async function buildKitTemplateUploadPlan(input: {
   compiled: CompiledTemplate;
   creator: Address;
   templateId: number;
+  immutable?: boolean;
   programAddress?: Address;
   maxInstructionDataBytes?: number;
   transactionMessage?: SizeableTransactionMessage;
 }): Promise<KitTemplateUploadPlan> {
   const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
   const [templateAddress, bump] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  const immutable = input.immutable ?? false;
   let plan: TemplateUploadPlan;
 
   if (input.transactionMessage) {
+    // 1B disc + 2B template_id + 1B flags + 32B payload_hash = 36B header.
     const oneShot = planTemplateUpload(input.compiled, input.templateId, {
-      maxInstructionDataBytes: input.compiled.bytes.length + 35,
+      maxInstructionDataBytes: input.compiled.bytes.length + 36,
+      immutable,
     });
     const createInstruction = buildUploadInstruction(
       oneShot.instructions[0]!,
@@ -443,11 +569,12 @@ export async function buildKitTemplateUploadPlan(input: {
         input.creator,
         templateAddress,
       );
-      plan = planTemplateUpload(input.compiled, input.templateId, { maxInstructionDataBytes });
+      plan = planTemplateUpload(input.compiled, input.templateId, { maxInstructionDataBytes, immutable });
     }
   } else {
     plan = planTemplateUpload(input.compiled, input.templateId, {
       maxInstructionDataBytes: input.maxInstructionDataBytes,
+      immutable,
     });
   }
 
@@ -475,23 +602,6 @@ export async function buildKitResumeTemplateUploadPlan(input: {
     : input.maxInstructionDataBytes;
   const plan = resumeTemplateUpload(input.compiled, input.account, { maxInstructionDataBytes });
   return mapUploadPlan(plan, programAddress, input.creator, templateAddress, bump);
-}
-
-export async function buildKitCancelTemplateInstruction(input: {
-  creator: Address;
-  templateId: number;
-  programAddress?: Address;
-}): Promise<Instruction> {
-  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
-  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
-  return {
-    programAddress,
-    accounts: [
-      { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
-      { address: templateAddress, role: AccountRole.WRITABLE },
-    ],
-    data: encodeCancelTemplate(),
-  };
 }
 
 export function measureTransactionMessage(transactionMessage: SizeableTransactionMessage): {
@@ -522,6 +632,7 @@ function mapUploadPlan(
     mode: plan.mode,
     templateAddress,
     bump,
+    immutable: plan.immutable,
     instructions: plan.instructions.map((upload) => ({
       kind: upload.kind,
       offset: upload.offset,

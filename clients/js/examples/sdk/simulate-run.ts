@@ -52,23 +52,26 @@ function customCode(error: TransactionError): number | bigint | undefined {
 // #endregion simulate
 
 // #region events
-import { BALLISTA_PROGRAM_ADDRESS, decodeRunEvent, parseProgramData, type RunEvent } from '@jac0xb/ballista';
+import {
+  BALLISTA_PROGRAM_ADDRESS,
+  decodeBallistaProgramData,
+  parseProgramData,
+  type EmitEvent,
+  type RunEvent,
+} from '@jac0xb/ballista';
 
-/** The run events and `emit` outputs Ballista logged. */
-export function runOutputs(simulation: Simulation): { events: RunEvent[]; emits: Uint8Array[] } {
+/** The run events and template-attributed `emit` outputs Ballista logged. */
+export function runOutputs(simulation: Simulation): { events: RunEvent[]; emits: EmitEvent[] } {
   const events: RunEvent[] = [];
-  const emits: Uint8Array[] = [];
+  const emits: EmitEvent[] = [];
   // A failed transaction keeps the lines logged before it failed, so read them only on success.
   if (simulation.err) return { events, emits };
   // A `Program data:` line does not name its program; parseProgramData follows the invoke stack.
   for (const line of parseProgramData(simulation.logs ?? [])) {
     if (line.program !== BALLISTA_PROGRAM_ADDRESS) continue;
-    for (const field of line.fields) {
-      // The run event starts with BEV1, and no template's emit tag can start with BEV.
-      const event = decodeRunEvent(field);
-      if (event) events.push(event);
-      else emits.push(field);
-    }
+    const decoded = decodeBallistaProgramData(line.fields);
+    if (decoded?.kind === 'runEvent') events.push(decoded.event);
+    else if (decoded?.kind === 'emit') emits.push(decoded.emit);
   }
   return { events, emits };
 }

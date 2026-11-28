@@ -1,80 +1,477 @@
+//! `BVM2` wire format constants, zero-copy record types, `ProgramView`, and error tables.
+
 use core::{fmt, mem::size_of};
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-pub const TEMPLATE_PROGRAM_MAGIC: [u8; 4] = *b"BVM1";
-pub const TEMPLATE_PROGRAM_VERSION: u8 = 1;
+pub const TEMPLATE_SEED: &[u8] = b"template";
+pub const TEMPLATE_PROGRAM_MAGIC: [u8; 4] = *b"BVM2";
+pub const TEMPLATE_PROGRAM_VERSION: u8 = 2;
 
 pub const MAX_TEMPLATE_PAYLOAD_LEN: usize = 10_240;
-pub const MAX_RUNTIME_ACCOUNTS: usize = 120;
+pub const MAX_INLINE_PAYLOAD_LEN: usize = 4_096;
+pub const MAX_RUNTIME_ACCOUNTS: usize = 64;
+pub const MAX_BATCH_STRIDE: usize = 16;
 pub const MAX_INPUTS: usize = 32;
-pub const MAX_INPUT_BYTES: usize = 1_024;
-pub const MAX_REGISTERS: usize = 64;
-pub const MAX_VM_INSTRUCTIONS: usize = 128;
-pub const MAX_EXPANDED_CPIS: usize = 64;
-pub const MAX_CPI_DATA_LEN: usize = 4_096;
-/// Upper bound on accounts passed to one CPI; matches the executor's stack-bounded invoke.
-pub const MAX_CPI_ACCOUNTS: usize = 64;
-pub const MAX_BATCH_STRIDE: usize = 8;
-/// Row inputs a batch may declare; each is carried once per iteration in the run data.
 pub const MAX_ROW_INPUTS: usize = 8;
-/// Parsed input values per run: the fixed inputs plus `iterations × row inputs`.
 pub const MAX_INPUT_VALUES: usize = 256;
-/// Caller-sized account groups a template may declare and forward to CPIs.
+pub const MAX_INPUT_BYTES: usize = 1_024;
 pub const MAX_ACCOUNT_GROUPS: usize = 8;
-/// Top-level loops a template may hold. They run one after another and never nest.
+
+pub const MAX_REGS_W64: usize = 64;
+pub const MAX_REGS_W128: usize = 32;
+pub const MAX_REGS_PK: usize = 32;
+pub const MAX_REGS_BYTES: usize = 32;
+
+pub const MAX_CONSTS_U64: usize = 128;
+pub const MAX_PUBKEYS: usize = 128;
+pub const MAX_CODE_WORDS: usize = 1_024;
+pub const MAX_VM_INSTRUCTIONS: usize = 512;
+pub const MAX_CPI_DESCRIPTORS: usize = 64;
+pub const MAX_EXPANDED_CPIS: usize = 64;
+pub const MAX_CPI_ACCOUNTS: usize = 64;
+pub const MAX_CPI_DATA_LEN: usize = 4_096;
 pub const MAX_LOOPS: usize = 8;
+pub const MAX_IF_DEPTH: usize = 4;
+pub const MAX_WORST_CASE_VM_CU: u32 = 400_000;
 pub const MAX_PDA_SEEDS: usize = 15;
 pub const MAX_PDA_SEED_LEN: usize = 32;
-/// Maximum bytes of CPI return data the runtime exposes.
 pub const MAX_RETURN_DATA_LEN: usize = 1_024;
+pub const MAX_MERKLE_DEPTH: usize = 32;
+pub const MAX_DISC_LEN: usize = 8;
+pub const MAX_POST_CONDITIONS: usize = 16;
+pub const MAX_TRAILER_BYTES: usize = 512;
+pub const MAX_SHA256_SEGMENTS: usize = 32;
+pub const MAX_OUTPUT_SEGMENTS: usize = 64;
 
-/// `Sysvar1nstructions1111111111111111111111111`. Introspection opcodes read the transaction's
-/// instructions from this sysvar, which a template declares as a fixed account pinned to it.
+pub const NO_INDEX: u8 = 0xFF;
+pub const ITERATION_ACCOUNT_BIT: u8 = 0x80;
+pub const ITERATION_INPUT_BIT: u8 = ITERATION_ACCOUNT_BIT;
+
+/// Program header flag: emit a 48-byte `BEV2` `sol_log_data` event after a successful run.
+pub const PROGRAM_FLAG_EMIT_EVENT: u8 = 1 << 0;
+pub const PROGRAM_FLAGS_MASK: u8 = PROGRAM_FLAG_EMIT_EVENT;
+
+/// Shortest literal tag an `OP_EMIT` may start with.
+pub const MIN_EMIT_TAG_LEN: usize = 4;
+/// Forbidden prefix for `OP_EMIT` literal tags.
+pub const RUN_EVENT_TAG_FAMILY: [u8; 3] = *b"BEV";
+/// 48-byte run event magic.
+pub const RUN_EVENT_MAGIC: [u8; 4] = *b"BEV2";
+pub const RUN_EVENT_VERSION: u8 = 2;
+pub const RUN_EVENT_LEN: usize = 48;
+/// Slice 0 of `OP_EMIT` under `RunInline`.
+pub const INLINE_EMIT_ORIGIN: [u8; 6] = *b"INLINE";
+
+/// `BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`.
+pub const BALLISTA_PROGRAM_ADDRESS: [u8; 32] = [
+    0x99, 0x8f, 0xae, 0xb0, 0x31, 0x14, 0x66, 0x3e, 0x24, 0x08, 0x58, 0x32, 0x69, 0x84, 0x5f, 0x2c,
+    0xfa, 0xb6, 0x0d, 0xd9, 0x1f, 0xd8, 0xc1, 0x3b, 0x17, 0x8f, 0x86, 0x0f, 0xf5, 0x23, 0x79, 0x92,
+];
+/// `11111111111111111111111111111111`.
+pub const SYSTEM_PROGRAM_ADDRESS: [u8; 32] = [0u8; 32];
+/// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`.
+pub const TOKEN_PROGRAM_ADDRESS: [u8; 32] = [
+    0x06, 0xdd, 0xf6, 0xe1, 0xd7, 0x65, 0xa1, 0x93, 0xd9, 0xcb, 0xe1, 0x46, 0xce, 0xeb, 0x79, 0xac,
+    0x1c, 0xb4, 0x85, 0xed, 0x5f, 0x5b, 0x37, 0x91, 0x3a, 0x8c, 0xf5, 0x85, 0x7e, 0xff, 0x00, 0xa9,
+];
+/// `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`.
+pub const TOKEN_2022_PROGRAM_ADDRESS: [u8; 32] = [
+    0x06, 0xdd, 0xf6, 0xe1, 0xee, 0x75, 0x8f, 0xde, 0x18, 0x42, 0x5d, 0xbc, 0xe4, 0x6c, 0xcd, 0xda,
+    0xb6, 0x1a, 0xfc, 0x4d, 0x83, 0xb9, 0x0d, 0x27, 0xfe, 0xbd, 0xf9, 0x28, 0xd8, 0xa1, 0x8b, 0xfc,
+];
+/// `Sysvar1nstructions1111111111111111111111111`.
 pub const INSTRUCTIONS_SYSVAR_ID: [u8; 32] = [
     0x06, 0xa7, 0xd5, 0x17, 0x18, 0x7b, 0xd1, 0x66, 0x35, 0xda, 0xd4, 0x04, 0x55, 0xfd, 0xc2, 0xc0,
     0xc1, 0x24, 0xc6, 0x8f, 0x21, 0x56, 0x75, 0xa5, 0xdb, 0xba, 0xcb, 0x5f, 0x08, 0x00, 0x00, 0x00,
 ];
 
-pub const NO_INDEX: u8 = u8::MAX;
-pub const ITERATION_ACCOUNT_BIT: u8 = 0x80;
-/// `LOAD_INPUT` operand bit selecting a row input of the current iteration; the low seven bits
-/// are the offset within the row.
-pub const ITERATION_INPUT_BIT: u8 = ITERATION_ACCOUNT_BIT;
+// Account constraint & CPI account flags.
+pub const ACCOUNT_SIGNER: u8 = 1 << 0;
+pub const ACCOUNT_WRITABLE: u8 = 1 << 1;
+pub const ACCOUNT_EXECUTABLE: u8 = 1 << 2;
+pub const ACCOUNT_DYNAMIC_WRITABLE: u8 = 1 << 3;
+pub const ACCOUNT_STRICT_READONLY: u8 = 1 << 4;
+pub const ACCOUNT_FLAGS_MASK: u8 = ACCOUNT_SIGNER
+    | ACCOUNT_WRITABLE
+    | ACCOUNT_EXECUTABLE
+    | ACCOUNT_DYNAMIC_WRITABLE
+    | ACCOUNT_STRICT_READONLY;
+pub const ACCOUNT_WRITABILITY_MASK: u8 =
+    ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE | ACCOUNT_STRICT_READONLY;
+pub const CPI_ACCOUNT_FLAGS_MASK: u8 = ACCOUNT_SIGNER | ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE;
 
-/// Program header flag: emit a `sol_log_data` event after a successful run.
-pub const PROGRAM_FLAG_EMIT_EVENT: u8 = 1 << 0;
-pub const PROGRAM_FLAGS_MASK: u8 = PROGRAM_FLAG_EMIT_EVENT;
-/// The run event's tag family: the first three bytes of its magic, `BEV1`, which every version of
-/// the event keeps. No [`OP_EMIT`] may start its log line with them.
-pub const RUN_EVENT_TAG_FAMILY: [u8; 3] = *b"BEV";
-/// The shortest literal tag an [`OP_EMIT`] may start with.
-pub const MIN_EMIT_TAG_LEN: usize = 4;
+// Typed register bank tags.
+pub const BANK_W64: u8 = 0;
+pub const BANK_W128: u8 = 1;
+pub const BANK_PK: u8 = 2;
+pub const BANK_BYTES: u8 = 3;
 
-/// Instruction flag (read opcodes only): the data offset comes from register `b` instead of the immediate.
-pub const INSTRUCTION_FLAG_DYNAMIC_OFFSET: u8 = 1 << 0;
+/// Static register type tracked by the `BVM2` verifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegType {
+    Bool,
+    U64,
+    I64,
+    U128,
+    I128,
+    Pubkey,
+    Bytes,
+}
 
-/// Base of the on-chain custom error codes for runtime failures.
+impl RegType {
+    pub const fn bank(self) -> u8 {
+        match self {
+            Self::Bool | Self::U64 | Self::I64 => BANK_W64,
+            Self::U128 | Self::I128 => BANK_W128,
+            Self::Pubkey => BANK_PK,
+            Self::Bytes => BANK_BYTES,
+        }
+    }
+}
+
+// InputDescriptor wire types (`1..=10`).
+pub const INPUT_BOOL: u8 = 1;
+pub const INPUT_U8: u8 = 2;
+pub const INPUT_U16: u8 = 3;
+pub const INPUT_U32: u8 = 4;
+pub const INPUT_I32: u8 = 5;
+pub const INPUT_U64: u8 = 6;
+pub const INPUT_I64: u8 = 7;
+pub const INPUT_U128: u8 = 8;
+pub const INPUT_PUBKEY: u8 = 9;
+pub const INPUT_BYTES: u8 = 10;
+
+pub const fn input_type_reg_type(input_type: u8) -> Option<RegType> {
+    match input_type {
+        INPUT_BOOL => Some(RegType::Bool),
+        INPUT_U8 | INPUT_U16 | INPUT_U32 | INPUT_U64 => Some(RegType::U64),
+        INPUT_I32 | INPUT_I64 => Some(RegType::I64),
+        INPUT_U128 => Some(RegType::U128),
+        INPUT_PUBKEY => Some(RegType::Pubkey),
+        INPUT_BYTES => Some(RegType::Bytes),
+        _ => None,
+    }
+}
+
+/// Fixed wire width in bytes for non-`INPUT_BYTES` input types; `None` for `INPUT_BYTES` or invalid.
+pub const fn input_fixed_wire_width(input_type: u8) -> Option<usize> {
+    match input_type {
+        INPUT_BOOL | INPUT_U8 => Some(1),
+        INPUT_U16 => Some(2),
+        INPUT_U32 | INPUT_I32 => Some(4),
+        INPUT_U64 | INPUT_I64 => Some(8),
+        INPUT_U128 => Some(16),
+        INPUT_PUBKEY => Some(32),
+        _ => None,
+    }
+}
+
+// DataSegment kinds (`0..=11`).
+pub const DATA_LITERAL: u8 = 0;
+pub const DATA_REG_U8: u8 = 1;
+pub const DATA_REG_U16: u8 = 2;
+pub const DATA_REG_U32: u8 = 3;
+pub const DATA_REG_I32: u8 = 4;
+pub const DATA_REG_U64: u8 = 5;
+pub const DATA_REG_I64: u8 = 6;
+pub const DATA_REG_U128: u8 = 7;
+pub const DATA_REG_I128: u8 = 8;
+pub const DATA_REG_PUBKEY: u8 = 9;
+pub const DATA_REG_BOOL: u8 = 10;
+pub const DATA_REG_BYTES: u8 = 11;
+
+/// Returns `(expected_reg_type, fixed_byte_width)` for `DATA_REG_*` kinds (`fixed_byte_width == 0`
+/// for `DATA_REG_BYTES`).
+pub const fn data_segment_reg_spec(kind: u8) -> Option<(RegType, usize)> {
+    match kind {
+        DATA_REG_U8 => Some((RegType::U64, 1)),
+        DATA_REG_U16 => Some((RegType::U64, 2)),
+        DATA_REG_U32 => Some((RegType::U64, 4)),
+        DATA_REG_I32 => Some((RegType::I64, 4)),
+        DATA_REG_U64 => Some((RegType::U64, 8)),
+        DATA_REG_I64 => Some((RegType::I64, 8)),
+        DATA_REG_U128 => Some((RegType::U128, 16)),
+        DATA_REG_I128 => Some((RegType::I128, 16)),
+        DATA_REG_PUBKEY => Some((RegType::Pubkey, 32)),
+        DATA_REG_BOOL => Some((RegType::Bool, 1)),
+        DATA_REG_BYTES => Some((RegType::Bytes, 0)),
+        _ => None,
+    }
+}
+
+// 37 orthogonal BVM2 opcodes (`1..=37`).
+pub const OP_LOAD_INPUT: u8 = 1;
+pub const OP_CONST: u8 = 2;
+pub const OP_MOVE: u8 = 3;
+pub const OP_ALU_64: u8 = 4;
+pub const OP_ALU_128: u8 = 5;
+pub const OP_MUL_DIV: u8 = 6;
+pub const OP_POW10: u8 = 7;
+pub const OP_SIGNED_DELTA: u8 = 8;
+pub const OP_CMP_64: u8 = 9;
+pub const OP_CMP_128: u8 = 10;
+pub const OP_EQ_FIXED: u8 = 11;
+pub const OP_SELECT: u8 = 12;
+pub const OP_REQUIRE: u8 = 13;
+pub const OP_IF: u8 = 14;
+pub const OP_ELSE: u8 = 15;
+pub const OP_ENDIF: u8 = 16;
+pub const OP_FOREACH: u8 = 17;
+pub const OP_REPEAT: u8 = 18;
+pub const OP_BREAK_IF: u8 = 19;
+pub const OP_ACCOUNT_META: u8 = 20;
+pub const OP_READ_ACCOUNT: u8 = 21;
+pub const OP_REVALIDATE_ACCOUNT: u8 = 22;
+pub const OP_READ_BYTES: u8 = 23;
+pub const OP_SLICE_BYTES: u8 = 24;
+pub const OP_BYTES_LEN: u8 = 25;
+pub const OP_CAPTURE_RETURN_DATA: u8 = 26;
+pub const OP_SHA256: u8 = 27;
+pub const OP_VERIFY_MERKLE: u8 = 28;
+pub const OP_DERIVE_PDA: u8 = 29;
+pub const OP_CREATE_PDA: u8 = 30;
+pub const OP_CLOCK: u8 = 31;
+pub const OP_IX_META: u8 = 32;
+pub const OP_IX_READ: u8 = 33;
+pub const OP_INVOKE: u8 = 34;
+pub const OP_GUARD_SIGNER_GROUP: u8 = 35;
+pub const OP_EMIT: u8 = 36;
+pub const OP_SET_RETURN_DATA: u8 = 37;
+
+// OP_CONST kinds (`0..=6`).
+pub const CONST_BOOL: u8 = 0;
+pub const CONST_U64: u8 = 1;
+pub const CONST_I64: u8 = 2;
+pub const CONST_PUBKEY: u8 = 3;
+pub const CONST_U128: u8 = 4;
+pub const CONST_I128: u8 = 5;
+pub const CONST_BYTES: u8 = 6;
+
+// R3 immediate RHS flag (bit 5 of 6-bit `sub`).
+pub const ALU_FLAG_IMM_RHS: u8 = 0x20;
+pub const ALU_SUB_MASK: u8 = 0x1F;
+
+// OP_ALU_64 sub-ops (`0..=25`).
+pub const ALU64_ADD_U64: u8 = 0;
+pub const ALU64_SUB_U64: u8 = 1;
+pub const ALU64_MUL_U64: u8 = 2;
+pub const ALU64_DIV_U64: u8 = 3;
+pub const ALU64_REM_U64: u8 = 4;
+pub const ALU64_MIN_U64: u8 = 5;
+pub const ALU64_MAX_U64: u8 = 6;
+pub const ALU64_SHL_U64: u8 = 7;
+pub const ALU64_SHR_U64: u8 = 8;
+pub const ALU64_BIT_AND_U64: u8 = 9;
+pub const ALU64_BIT_OR_U64: u8 = 10;
+pub const ALU64_BIT_XOR_U64: u8 = 11;
+pub const ALU64_ADD_I64: u8 = 12;
+pub const ALU64_SUB_I64: u8 = 13;
+pub const ALU64_MUL_I64: u8 = 14;
+pub const ALU64_DIV_I64: u8 = 15;
+pub const ALU64_REM_I64: u8 = 16;
+pub const ALU64_MIN_I64: u8 = 17;
+pub const ALU64_MAX_I64: u8 = 18;
+pub const ALU64_BOOL_AND: u8 = 19;
+pub const ALU64_BOOL_OR: u8 = 20;
+pub const ALU64_BOOL_NOT: u8 = 21;
+pub const ALU64_CAST_U64_TO_I64: u8 = 22;
+pub const ALU64_CAST_I64_TO_U64: u8 = 23;
+pub const ALU64_NEG_I64: u8 = 24;
+pub const ALU64_ABS_I64: u8 = 25;
+
+// OP_ALU_128 sub-ops (`0..=30`).
+pub const ALU128_ADD_U128: u8 = 0;
+pub const ALU128_SUB_U128: u8 = 1;
+pub const ALU128_MUL_U128: u8 = 2;
+pub const ALU128_DIV_U128: u8 = 3;
+pub const ALU128_REM_U128: u8 = 4;
+pub const ALU128_MIN_U128: u8 = 5;
+pub const ALU128_MAX_U128: u8 = 6;
+pub const ALU128_SHL_U128: u8 = 7;
+pub const ALU128_SHR_U128: u8 = 8;
+pub const ALU128_BIT_AND_U128: u8 = 9;
+pub const ALU128_BIT_OR_U128: u8 = 10;
+pub const ALU128_BIT_XOR_U128: u8 = 11;
+pub const ALU128_ADD_I128: u8 = 12;
+pub const ALU128_SUB_I128: u8 = 13;
+pub const ALU128_MUL_I128: u8 = 14;
+pub const ALU128_DIV_I128: u8 = 15;
+pub const ALU128_REM_I128: u8 = 16;
+pub const ALU128_MIN_I128: u8 = 17;
+pub const ALU128_MAX_I128: u8 = 18;
+pub const ALU128_CAST_U64_TO_U128: u8 = 19;
+pub const ALU128_CAST_I64_TO_U128: u8 = 20;
+pub const ALU128_CAST_U64_TO_I128: u8 = 21;
+pub const ALU128_CAST_I64_TO_I128: u8 = 22;
+pub const ALU128_CAST_U128_TO_U64: u8 = 23;
+pub const ALU128_CAST_U128_TO_I64: u8 = 24;
+pub const ALU128_CAST_I128_TO_I64: u8 = 25;
+pub const ALU128_CAST_I128_TO_U64: u8 = 26;
+pub const ALU128_CAST_U128_TO_I128: u8 = 27;
+pub const ALU128_CAST_I128_TO_U128: u8 = 28;
+pub const ALU128_NEG_I128: u8 = 29;
+pub const ALU128_ABS_I128: u8 = 30;
+
+// OP_MUL_DIV flags.
+pub const MUL_DIV_FLAG_ROUND_UP: u8 = 1 << 0;
+pub const MUL_DIV_FLAG_IS_U128: u8 = 1 << 1;
+pub const MUL_DIV_FLAGS_MASK: u8 = MUL_DIV_FLAG_ROUND_UP | MUL_DIV_FLAG_IS_U128;
+
+// OP_POW10 flags.
+pub const POW10_FLAG_U128: u8 = 0;
+pub const POW10_FLAG_U64: u8 = 1;
+
+// OP_SIGNED_DELTA modes (`0..=3`).
+pub const DELTA_U64_TO_I64: u8 = 0;
+pub const DELTA_U64_TO_I128: u8 = 1;
+pub const DELTA_I64_TO_I128: u8 = 2;
+pub const DELTA_U128_TO_I128: u8 = 3;
+
+// OP_CMP_64 / OP_CMP_128 condition codes & flags.
+pub const CMP_EQ: u8 = 0;
+pub const CMP_NE: u8 = 1;
+pub const CMP_LT: u8 = 2;
+pub const CMP_LTE: u8 = 3;
+pub const CMP_GT: u8 = 4;
+pub const CMP_GTE: u8 = 5;
+pub const CMP_CC_MASK: u8 = 0x07;
+pub const CMP_FLAG_SIGNED: u8 = 0x08;
+pub const CMP_FLAG_BOOL: u8 = 0x10;
+pub const CMP_FLAG_IMM_RHS: u8 = 0x20;
+
+// OP_EQ_FIXED sub bits.
+pub const EQ_FIXED_FLAG_BYTES: u8 = 0x01;
+pub const EQ_FIXED_FLAG_NE: u8 = 0x02;
+
+// OP_ACCOUNT_META sub-ops (`0..=7`).
+pub const META_KEY: u8 = 0;
+pub const META_OWNER: u8 = 1;
+pub const META_LAMPORTS: u8 = 2;
+pub const META_DATA_LEN: u8 = 3;
+pub const META_IS_EMPTY: u8 = 4;
+pub const META_IS_WRITABLE: u8 = 5;
+pub const META_LOOP_INDEX: u8 = 6;
+pub const META_GROUP_LEN: u8 = 7;
+
+// Unified ReadKind (`0..=10`) and read sub_flags bits.
+pub const READ_BOOL: u8 = 0;
+pub const READ_U8: u8 = 1;
+pub const READ_U16: u8 = 2;
+pub const READ_U32: u8 = 3;
+pub const READ_I32: u8 = 4;
+pub const READ_U64: u8 = 5;
+pub const READ_I64: u8 = 6;
+pub const READ_U128: u8 = 7;
+pub const READ_I128: u8 = 8;
+pub const READ_PUBKEY: u8 = 9;
+pub const READ_BYTES: u8 = 10;
+
+pub const READ_KIND_MASK: u8 = 0x0F;
+pub const READ_FLAG_DYN_LEN: u8 = 0x40;
+pub const READ_FLAG_DYN_OFFSET: u8 = 0x80;
+
+/// Returns `(RegType, scalar_byte_width)` for `ReadKind` `0..=9` (`None` for `READ_BYTES` or invalid).
+pub const fn read_scalar_spec(kind: u8) -> Option<(RegType, usize)> {
+    match kind {
+        READ_BOOL => Some((RegType::Bool, 1)),
+        READ_U8 => Some((RegType::U64, 1)),
+        READ_U16 => Some((RegType::U64, 2)),
+        READ_U32 => Some((RegType::U64, 4)),
+        READ_I32 => Some((RegType::I64, 4)),
+        READ_U64 => Some((RegType::U64, 8)),
+        READ_I64 => Some((RegType::I64, 8)),
+        READ_U128 => Some((RegType::U128, 16)),
+        READ_I128 => Some((RegType::I128, 16)),
+        READ_PUBKEY => Some((RegType::Pubkey, 32)),
+        _ => None,
+    }
+}
+
+// OP_SLICE_BYTES flags.
+pub const SLICE_FLAG_DYN_OFFSET: u8 = 1 << 0;
+pub const SLICE_FLAG_DYN_LEN: u8 = 1 << 1;
+pub const SLICE_FLAGS_MASK: u8 = SLICE_FLAG_DYN_OFFSET | SLICE_FLAG_DYN_LEN;
+
+// OP_VERIFY_MERKLE flags.
+pub const MERKLE_FLAG_POSITIONAL: u8 = 1 << 0;
+pub const MERKLE_FLAGS_MASK: u8 = MERKLE_FLAG_POSITIONAL;
+
+// OP_CLOCK sub-ops (`0..=2`).
+pub const CLOCK_SLOT: u8 = 0;
+pub const CLOCK_UNIX_TIMESTAMP: u8 = 1;
+pub const CLOCK_EPOCH: u8 = 2;
+
+// OP_IX_META sub-ops (`0..=6`).
+pub const IX_META_COUNT: u8 = 0;
+pub const IX_META_CURRENT_IDX: u8 = 1;
+pub const IX_META_PROGRAM: u8 = 2;
+pub const IX_META_ACCT_COUNT: u8 = 3;
+pub const IX_META_ACCT_KEY: u8 = 4;
+pub const IX_META_ACCT_FLAGS: u8 = 5;
+pub const IX_META_DATA_LEN: u8 = 6;
+
+// OP_GUARD_SIGNER_GROUP flags.
+pub const GUARD_FLAG_REQUIRE_SORTED_UNIQUE: u8 = 1 << 0;
+pub const GUARD_FLAG_ALLOW_SIGNER_WRITABLE: u8 = 1 << 1;
+pub const GUARD_FLAGS_MASK: u8 =
+    GUARD_FLAG_REQUIRE_SORTED_UNIQUE | GUARD_FLAG_ALLOW_SIGNER_WRITABLE;
+
+// Word packing / unpacking helpers (`B4` and `R3`).
+#[inline(always)]
+pub const fn pack_b4(op: u8, f1: u8, f2: u8, f3: u8) -> u32 {
+    u32::from_le_bytes([op, f1, f2, f3])
+}
+
+#[inline(always)]
+pub const fn unpack_b4(w: u32) -> (u8, u8, u8, u8) {
+    let [b0, b1, b2, b3] = w.to_le_bytes();
+    (b0, b1, b2, b3)
+}
+
+#[inline(always)]
+pub const fn pack_r3(op: u8, dst: u8, a: u8, b: u8, sub: u8) -> u32 {
+    (op as u32)
+        | (((dst & 0x3F) as u32) << 8)
+        | (((a & 0x3F) as u32) << 14)
+        | (((b & 0x3F) as u32) << 20)
+        | (((sub & 0x3F) as u32) << 26)
+}
+
+#[inline(always)]
+pub const fn unpack_r3(w: u32) -> (u8, u8, u8, u8, u8) {
+    (
+        (w & 0xFF) as u8,
+        ((w >> 8) & 0x3F) as u8,
+        ((w >> 14) & 0x3F) as u8,
+        ((w >> 20) & 0x3F) as u8,
+        ((w >> 26) & 0x3F) as u8,
+    )
+}
+
+/// Base of the on-chain custom error codes for runtime failures (`6000..=6033`).
 pub const RUNTIME_ERROR_BASE: u32 = 6_000;
-/// Base of the on-chain custom error codes reserved for verifier failures.
+/// Base of the on-chain custom error codes reserved for verifier failures (`6100..=6137`).
 pub const VERIFIER_ERROR_BASE: u32 = 6_100;
 
-/// Runtime error names in code order, starting at [`RUNTIME_ERROR_BASE`]. The program's error
-/// enum and the SDKs are checked against this table.
-pub const RUNTIME_ERROR_NAMES: [&str; 27] = [
+/// Runtime error names in exact code order (`6000..=6033`), matching `fixtures/runtime-error-names.txt`.
+pub const RUNTIME_ERROR_NAMES: [&str; 34] = [
     "InvalidInstructionData",
     "InvalidTemplateAccount",
     "InvalidTemplateProgram",
     "TemplateNotUploading",
     "TemplateNotFinalized",
+    "TemplateImmutable",
     "InvalidCreator",
     "InvalidChunkOffset",
     "HashMismatch",
+    "CapabilityMismatch",
     "InvalidRunInputs",
     "InvalidRuntimeAccount",
     "InvalidAccountRange",
     "InvalidRegister",
     "TypeMismatch",
+    "InvalidBoolData",
     "ArithmeticOverflow",
     "DivisionByZero",
     "RequirementFailed",
@@ -86,301 +483,59 @@ pub const RUNTIME_ERROR_NAMES: [&str; 27] = [
     "CpiAccountLimitExceeded",
     "LoopCountExceeded",
     "InstructionOutOfRange",
+    "BytesOutOfRange",
     "WritableAccountBytesRead",
-    "InvalidRegistryEntry",
-    "RegistryReentry",
+    "StrictReadonlyViolation",
+    "SignerGroupViolation",
+    "InvalidPostCondition",
+    "PostConditionFailed",
+    "AccountNotWritable",
 ];
 
-pub const ACCOUNT_SIGNER: u8 = 1 << 0;
-pub const ACCOUNT_WRITABLE: u8 = 1 << 1;
-pub const ACCOUNT_EXECUTABLE: u8 = 1 << 2;
-pub const ACCOUNT_FLAGS_MASK: u8 = ACCOUNT_SIGNER | ACCOUNT_WRITABLE | ACCOUNT_EXECUTABLE;
+/// Verifier error names in exact code order (`6100..=6137`), matching `fixtures/verifier-error-names.txt`.
+pub const VERIFIER_ERROR_NAMES: [&str; 38] = [
+    "Truncated",
+    "PayloadTooLarge",
+    "InvalidMagic",
+    "UnsupportedVersion",
+    "InvalidReservedBytes",
+    "SectionLengthMismatch",
+    "CountOverflow",
+    "TooManyAccounts",
+    "TooManyInputs",
+    "TooManyRegisters",
+    "TooManyInstructions",
+    "InvalidBatch",
+    "InvalidAccountConstraint",
+    "InvalidInput",
+    "InvalidInstruction",
+    "InvalidCpi",
+    "InvalidCpiAccount",
+    "InvalidDataSegment",
+    "InvalidConst",
+    "InvalidPubkey",
+    "InvalidRegister",
+    "RegisterNotInitialized",
+    "TypeMismatch",
+    "InvalidBlobRange",
+    "ExcessiveCpiExpansion",
+    "ExcessiveComputeUnits",
+    "InvalidFlags",
+    "InvalidCarry",
+    "ReadOutOfBounds",
+    "TooManyCpiAccounts",
+    "InvalidReturnData",
+    "InvalidMinIterations",
+    "TooManyAccountGroups",
+    "InvalidLoop",
+    "InvalidBranch",
+    "InvalidOutput",
+    "InvalidIntrospection",
+    "InvalidAccountGroup",
+];
 
-pub const VALUE_BOOL: u8 = 1;
-pub const VALUE_U64: u8 = 2;
-pub const VALUE_I64: u8 = 3;
-pub const VALUE_U128: u8 = 4;
-pub const VALUE_PUBKEY: u8 = 5;
-pub const VALUE_BYTES: u8 = 6;
-
-pub const OP_LOAD_INPUT: u8 = 1;
-pub const OP_CONST_BOOL: u8 = 2;
-pub const OP_CONST_U64: u8 = 3;
-pub const OP_CONST_I64: u8 = 4;
-pub const OP_CONST_U128: u8 = 5;
-pub const OP_CONST_PUBKEY: u8 = 6;
-pub const OP_CONST_BYTES: u8 = 7;
-pub const OP_ACCOUNT_KEY: u8 = 8;
-pub const OP_ACCOUNT_OWNER: u8 = 9;
-pub const OP_ACCOUNT_LAMPORTS: u8 = 10;
-pub const OP_ACCOUNT_DATA_LEN: u8 = 11;
-pub const OP_ACCOUNT_IS_EMPTY: u8 = 12;
-pub const OP_READ_U64: u8 = 13;
-pub const OP_READ_I64: u8 = 14;
-pub const OP_READ_U128: u8 = 15;
-pub const OP_READ_PUBKEY: u8 = 16;
-pub const OP_CLOCK_SLOT: u8 = 17;
-pub const OP_CLOCK_TIMESTAMP: u8 = 18;
-pub const OP_ADD: u8 = 19;
-pub const OP_SUB: u8 = 20;
-pub const OP_MUL: u8 = 21;
-pub const OP_DIV: u8 = 22;
-pub const OP_EQ: u8 = 23;
-pub const OP_NE: u8 = 24;
-pub const OP_LT: u8 = 25;
-pub const OP_LTE: u8 = 26;
-pub const OP_GT: u8 = 27;
-pub const OP_GTE: u8 = 28;
-pub const OP_AND: u8 = 29;
-pub const OP_OR: u8 = 30;
-pub const OP_NOT: u8 = 31;
-pub const OP_MIN: u8 = 32;
-pub const OP_MAX: u8 = 33;
-pub const OP_SELECT: u8 = 34;
-pub const OP_CAST_U64: u8 = 35;
-pub const OP_CAST_I64: u8 = 36;
-pub const OP_CAST_U128: u8 = 37;
-pub const OP_LOOP_INDEX: u8 = 38;
-pub const OP_REQUIRE: u8 = 40;
-pub const OP_INVOKE: u8 = 41;
-pub const OP_FOREACH: u8 = 42;
-pub const OP_READ_U8: u8 = 43;
-pub const OP_READ_U16: u8 = 44;
-pub const OP_READ_U32: u8 = 45;
-pub const OP_READ_BOOL: u8 = 46;
-pub const OP_DERIVE_PDA: u8 = 47;
-/// Reads a typed value from the return data of the immediately preceding unconditional invoke.
-pub const OP_RETURN_DATA: u8 = 48;
-/// Copies register `a` into `dst`; used to assign loop-carried registers.
-pub const OP_MOVE: u8 = 49;
-/// Derives a PDA from the seeds in the immediate range plus the bump held in register `b`. Unlike
-/// [`OP_DERIVE_PDA`] this performs a single derivation instead of searching for the canonical bump.
-pub const OP_CREATE_PDA: u8 = 50;
-/// `a × b ÷ c` for three `u64`s or three `u128`s, rounded down, with the product computed exactly.
-pub const OP_MUL_DIV: u8 = 51;
-/// As [`OP_MUL_DIV`], rounded up.
-pub const OP_MUL_DIV_CEIL: u8 = 52;
-/// `a mod b` for matching `u64`, `i64` or `u128`; the result takes the dividend's sign.
-pub const OP_REM: u8 = 53;
-/// `a << b` for a `u64` or `u128` `a` and a `u64` `b`; fails rather than drop a set bit.
-pub const OP_SHL: u8 = 54;
-/// `a >> b`, rounding down; a shift of the full width or more gives zero.
-pub const OP_SHR: u8 = 55;
-/// `a & b` for two matching `u64` or `u128` registers.
-pub const OP_BIT_AND: u8 = 56;
-/// `a | b`, as [`OP_BIT_AND`].
-pub const OP_BIT_OR: u8 = 57;
-/// `a ^ b`, as [`OP_BIT_AND`].
-pub const OP_BIT_XOR: u8 = 58;
-/// `10^a` for a `u64` `a` of at most 38, as a `u128`.
-pub const OP_POW10: u8 = 59;
-/// A four-byte signed read, sign-extended into an `i64` register.
-pub const OP_READ_I32: u8 = 60;
-/// A loop that runs its body a counted number of times: `a` is the body length, `b` the `u64`
-/// register holding the count, read once when the loop starts, `c` the static maximum, and the
-/// immediate the carry mask, as for [`OP_FOREACH`]. It writes no register, so `dst` is
-/// [`NO_INDEX`]. A count above `c` fails the run.
-pub const OP_REPEAT: u8 = 61;
-/// Encodes the data segments the immediate names, as CPI data is encoded, and logs the bytes with
-/// `sol_log_data` as one field. Writes no register.
-///
-/// The first segment must be a literal tag of at least [`MIN_EMIT_TAG_LEN`] bytes that does not
-/// start with [`RUN_EVENT_TAG_FAMILY`]. A `Program data:` line names nothing: the `invoke` lines
-/// around it show that Ballista logged it, but no line names the template, so without a tag a
-/// template could log a byte-exact copy of the run event for any template address, and indexers
-/// could not tell the copy from the real one.
-pub const OP_EMIT: u8 = 62;
-/// Encodes the data segments the immediate names and sets the bytes as the run's return data.
-/// Allowed once, outside every loop, after the last invoke. Writes no register.
-pub const OP_SET_RETURN_DATA: u8 = 63;
-/// The number of instructions in the transaction. `a` is the Instructions sysvar account, as for
-/// every opcode up to `OP_READ_INSTRUCTION_BYTES`.
-pub const OP_INSTRUCTION_COUNT: u8 = 64;
-/// The index of the transaction instruction running this template, from the Instructions sysvar,
-/// which counts only the transaction's own instructions: under a CPI, such as a nested run, it is
-/// the outer instruction's.
-pub const OP_INSTRUCTION_INDEX: u8 = 65;
-/// The program of the instruction whose `u64` index is in register `b`.
-pub const OP_INSTRUCTION_PROGRAM: u8 = 66;
-/// How many accounts instruction `b` names.
-pub const OP_INSTRUCTION_ACCOUNT_COUNT: u8 = 67;
-/// The key of account `c` of instruction `b`, both `u64` registers.
-pub const OP_INSTRUCTION_ACCOUNT: u8 = 68;
-/// The flags of account `c` of instruction `b`: bit 0 signer, bit 1 writable.
-pub const OP_INSTRUCTION_ACCOUNT_FLAGS: u8 = 69;
-/// The data length of instruction `b`.
-pub const OP_INSTRUCTION_DATA_LEN: u8 = 70;
-/// A typed read from instruction `b`'s data at the `u64` offset in register `c`. The immediate is
-/// the `OP_READ_*` opcode whose width and result type the read takes.
-pub const OP_READ_INSTRUCTION_DATA: u8 = 71;
-/// Exactly `immediate` bytes of instruction `b`'s data from the offset in register `c`, borrowed
-/// from the sysvar rather than copied.
-pub const OP_READ_INSTRUCTION_BYTES: u8 = 72;
-/// Exactly `immediate` bytes of account `a`'s data from the `u64` offset in register `b`. The
-/// account must be read-only in this instruction, which is enough to borrow the bytes for the
-/// whole run even when the transaction can write the account: programs Ballista calls cannot gain
-/// a privilege it lacks, the program that called Ballista is paused and cannot be re-entered, and
-/// after a CPI the runtime copies data back only into accounts that were writable in that CPI.
-pub const OP_READ_ACCOUNT_BYTES: u8 = 73;
-/// The length of the `bytes` value in register `a`, as a `u64`.
-pub const OP_BYTES_LEN: u8 = 74;
-/// Checks the registry entry in fixed account `a`, or creates it, and keeps it open for the rest
-/// of the run. `b` is the `pubkey` register holding its key, or [`NO_INDEX`] for the zero key; `c`
-/// is the account that pays for an entry this creates. The immediate is a [`RegistryOpen`].
-/// Writes no register. Once per entry account, at the root, never after `SET_RETURN_DATA`. An
-/// entry the run has open already, in another account slot, fails the run.
-pub const OP_OPEN_REGISTRY: u8 = 75;
-/// Reads a field of the entry open in account `a` into `dst`, typed as the read opcode the
-/// immediate's [`RegistryField`] names.
-pub const OP_READ_REGISTRY: u8 = 76;
-/// Writes register `a` into a field of the entry open in account `b`. The immediate is a
-/// [`RegistryField`]; the value has the type of its read opcode, one of the five whose width holds
-/// every value of that type.
-pub const OP_WRITE_REGISTRY: u8 = 77;
-/// The number of members the caller supplied in account group `a`, as a `u64`. `b` and `c` are
-/// [`NO_INDEX`] and the immediate is zero.
-pub const OP_GROUP_LENGTH: u8 = 78;
-/// Whether any member of account group `a` matches a filter, as a `bool`. `b` is the pubkey-table
-/// index of a program the member's owner must be, `c` a second one or [`NO_INDEX`], and the
-/// immediate a [`GroupScan`] naming the match and except segments and the data-length floor.
-/// Reads each member's data in place, for the length of the opcode only.
-pub const OP_GROUP_ANY: u8 = 79;
-/// As [`OP_GROUP_ANY`], but the number of members that match, as a `u64`.
-pub const OP_GROUP_COUNT: u8 = 80;
-
-/// Match entries a group filter holds at most.
-pub const MAX_GROUP_MATCHES: usize = 4;
-/// Except keys a group filter holds at most.
-pub const MAX_GROUP_EXCEPTS: usize = 4;
-
-/// What `OP_GROUP_ANY`'s and `OP_GROUP_COUNT`'s immediates pack: the first of the filter's data
-/// segments in bytes 0 and 1, the match count in byte 2, the except count in byte 3, and the
-/// data-length floor in bytes 4 to 7.
-///
-/// The segments run contiguously from `segment_start`: `matches` match segments, then `excepts`
-/// except segments. A match segment's kind is the `DATA_REG_*` kind of its value's type, its
-/// register holds the value, and its offset field is the account-data offset the value must
-/// appear at, encoded as invocation data is; its length field is zero. An except segment is a
-/// `DATA_REG_PUBKEY` naming a `pubkey` register, offset and length zero.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct GroupScan {
-    pub segment_start: u16,
-    pub matches: u8,
-    pub excepts: u8,
-    pub min_data_len: u32,
-}
-
-impl GroupScan {
-    pub const fn encode(self) -> u64 {
-        self.segment_start as u64
-            | (self.matches as u64) << 16
-            | (self.excepts as u64) << 24
-            | (self.min_data_len as u64) << 32
-    }
-
-    /// Every bit of the immediate is a field, so any value decodes.
-    pub const fn decode(immediate: u64) -> Self {
-        Self {
-            segment_start: immediate as u16,
-            matches: (immediate >> 16) as u8,
-            excepts: (immediate >> 24) as u8,
-            min_data_len: (immediate >> 32) as u32,
-        }
-    }
-
-    /// The segments the filter names, `[start, end)`: its matches, then its excepts.
-    pub const fn segment_range(self) -> (usize, usize) {
-        let start = self.segment_start as usize;
-        (start, start + self.matches as usize + self.excepts as usize)
-    }
-}
-
-/// The first seed of a registry entry's address: `["registry", template, [index], key]`.
-pub const REGISTRY_SEED: &[u8] = b"registry";
-/// The first four bytes of every registry entry.
-pub const REGISTRY_ENTRY_MAGIC: [u8; 4] = *b"BREG";
-pub const REGISTRY_ENTRY_VERSION: u8 = 1;
-/// Magic, version, registry index, two zero bytes, the template's address and the key. The
-/// registry's fields follow.
-pub const REGISTRY_ENTRY_HEADER_LEN: usize = 72;
-/// Registries a template can declare: an entry's registry index is below this.
-pub const MAX_REGISTRIES: usize = 8;
-/// Entries one template can open.
-pub const MAX_REGISTRY_OPENS: usize = 8;
-/// The most field bytes one registry holds, after the header.
-pub const MAX_REGISTRY_SIZE: usize = 512;
-/// The CPIs an open makes at most, creating a pre-funded entry: a transfer, an allocate and an
-/// assign. The verifier counts each open as this many toward [`MAX_EXPANDED_CPIS`].
-pub const REGISTRY_OPEN_CPIS: usize = 3;
-/// The System program's address. Not `SYSTEM_PROGRAM_ID`: the Rust SDK exports a `Pubkey` of
-/// that name, and files that glob-import this module beside it would see two.
-pub const SYSTEM_PROGRAM_ADDRESS: [u8; 32] = [0; 32];
-
-/// What `OP_OPEN_REGISTRY`'s immediate packs: the registry index in byte 0, the registry's field
-/// size in bytes 1 and 2, and in byte 3 the fixed account pinned to the System program, which a
-/// creation calls. The other bytes are zero.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RegistryOpen {
-    pub index: u8,
-    pub size: u16,
-    pub system_program: u8,
-}
-
-impl RegistryOpen {
-    pub const fn encode(self) -> u64 {
-        self.index as u64 | (self.size as u64) << 8 | (self.system_program as u64) << 24
-    }
-
-    /// `None` when any byte past the three fields is set.
-    pub const fn decode(immediate: u64) -> Option<Self> {
-        if immediate >> 32 != 0 {
-            return None;
-        }
-        Some(Self {
-            index: immediate as u8,
-            size: (immediate >> 8) as u16,
-            system_program: (immediate >> 24) as u8,
-        })
-    }
-}
-
-/// What `OP_READ_REGISTRY`'s and `OP_WRITE_REGISTRY`'s immediates pack: the field's offset past
-/// the entry header in bytes 0 and 1, and in byte 2 the `OP_READ_*` opcode whose width and type
-/// the field has. The other bytes are zero.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RegistryField {
-    pub offset: u16,
-    pub selector: u8,
-}
-
-impl RegistryField {
-    pub const fn encode(self) -> u64 {
-        self.offset as u64 | (self.selector as u64) << 16
-    }
-
-    /// `None` when any byte past the two fields is set.
-    pub const fn decode(immediate: u64) -> Option<Self> {
-        if immediate >> 24 != 0 {
-            return None;
-        }
-        Some(Self {
-            offset: immediate as u16,
-            selector: (immediate >> 16) as u8,
-        })
-    }
-}
-
-pub const DATA_LITERAL: u8 = 0;
-pub const DATA_REG_U8: u8 = 1;
-pub const DATA_REG_U16: u8 = 2;
-pub const DATA_REG_U32: u8 = 3;
-pub const DATA_REG_U64: u8 = 4;
-pub const DATA_REG_I64: u8 = 5;
-pub const DATA_REG_U128: u8 = 6;
-pub const DATA_REG_PUBKEY: u8 = 7;
-pub const DATA_REG_BOOL: u8 = 8;
-pub const DATA_REG_BYTES: u8 = 9;
-
+/// 48-byte `BVM2` program header with typed register bank counts, loop carry partitions, and
+/// precomputed `u16` section offsets.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
@@ -388,65 +543,140 @@ pub const DATA_REG_BYTES: u8 = 9;
 pub struct ProgramHeader {
     magic: [u8; 4],
     version: u8,
+    flags: u8,
     fixed_account_count: u8,
     batch_stride: u8,
-    batch_max_iterations: u8,
-    input_count: u8,
-    register_count: u8,
-    instruction_count: u8,
-    cpi_count: u8,
-    cpi_account_count_le: [u8; 2],
-    data_segment_count_le: [u8; 2],
-    pubkey_count: u8,
-    flags: u8,
-    blob_len_le: [u8; 2],
     batch_min_iterations: u8,
+    batch_max_iterations: u8,
+    fixed_input_count: u8,
     row_input_count: u8,
     account_group_count: u8,
-    reserved: [u8; 1],
+    regs_w64: u8,
+    regs_w128: u8,
+    regs_pk: u8,
+    regs_bytes: u8,
+    carry_limit_w64: u8,
+    carry_limit_w128: u8,
+    carry_limit_pk: u8,
+    carry_limit_bytes: u8,
+    const_u64_count: u8,
+    cpi_count: u8,
+    pubkey_count: u8,
+    code_word_count_le: [u8; 2],
+    cpi_account_count_le: [u8; 2],
+    data_segment_count_le: [u8; 2],
+    blob_len_le: [u8; 2],
+    off_inputs_le: [u8; 2],
+    off_consts_le: [u8; 2],
+    off_code_le: [u8; 2],
+    off_cpis_le: [u8; 2],
+    off_cpi_accounts_le: [u8; 2],
+    off_segments_le: [u8; 2],
+    off_pubkeys_le: [u8; 2],
+    off_blob_le: [u8; 2],
 }
 
 pub const PROGRAM_HEADER_LEN: usize = size_of::<ProgramHeader>();
+const _: () = assert!(PROGRAM_HEADER_LEN == 48);
 
 impl ProgramHeader {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        flags: u8,
         fixed_account_count: u8,
         batch_stride: u8,
-        batch_max_iterations: u8,
         batch_min_iterations: u8,
-        input_count: u8,
-        register_count: u8,
-        instruction_count: u8,
-        cpi_count: u8,
-        cpi_account_count: u16,
-        data_segment_count: u16,
-        pubkey_count: u8,
-        flags: u8,
-        blob_len: u16,
+        batch_max_iterations: u8,
+        fixed_input_count: u8,
         row_input_count: u8,
         account_group_count: u8,
-    ) -> Self {
-        Self {
+        regs_w64: u8,
+        regs_w128: u8,
+        regs_pk: u8,
+        regs_bytes: u8,
+        carry_limit_w64: u8,
+        carry_limit_w128: u8,
+        carry_limit_pk: u8,
+        carry_limit_bytes: u8,
+        const_u64_count: u8,
+        cpi_count: u8,
+        pubkey_count: u8,
+        code_word_count: u16,
+        cpi_account_count: u16,
+        data_segment_count: u16,
+        blob_len: u16,
+    ) -> Result<Self, TemplateError> {
+        let acct_count = (fixed_account_count as usize) + (batch_stride as usize);
+        let input_count = (fixed_input_count as usize) + (row_input_count as usize);
+
+        let off_inputs = PROGRAM_HEADER_LEN
+            .checked_add(acct_count * size_of::<AccountConstraint>())
+            .ok_or(TemplateError::CountOverflow)?;
+        let off_consts = off_inputs
+            .checked_add(input_count * size_of::<InputDescriptor>())
+            .ok_or(TemplateError::CountOverflow)?;
+        let off_code = off_consts
+            .checked_add((const_u64_count as usize) * size_of::<ConstU64>())
+            .ok_or(TemplateError::CountOverflow)?;
+        let off_cpis = off_code
+            .checked_add((code_word_count as usize) * 4)
+            .ok_or(TemplateError::CountOverflow)?;
+        let off_cpi_accounts = off_cpis
+            .checked_add((cpi_count as usize) * size_of::<CpiDescriptor>())
+            .ok_or(TemplateError::CountOverflow)?;
+        let off_segments = off_cpi_accounts
+            .checked_add((cpi_account_count as usize) * size_of::<CpiAccountRecord>())
+            .ok_or(TemplateError::CountOverflow)?;
+        let off_pubkeys = off_segments
+            .checked_add((data_segment_count as usize) * size_of::<DataSegment>())
+            .ok_or(TemplateError::CountOverflow)?;
+        let off_blob = off_pubkeys
+            .checked_add((pubkey_count as usize) * size_of::<PubkeyRecord>())
+            .ok_or(TemplateError::CountOverflow)?;
+        let total = off_blob
+            .checked_add(blob_len as usize)
+            .ok_or(TemplateError::CountOverflow)?;
+
+        if total > MAX_TEMPLATE_PAYLOAD_LEN {
+            return Err(TemplateError::PayloadTooLarge(total));
+        }
+
+        let to_u16 = |v: usize| u16::try_from(v).map_err(|_| TemplateError::CountOverflow);
+        Ok(Self {
             magic: TEMPLATE_PROGRAM_MAGIC,
             version: TEMPLATE_PROGRAM_VERSION,
+            flags,
             fixed_account_count,
             batch_stride,
-            batch_max_iterations,
-            input_count,
-            register_count,
-            instruction_count,
-            cpi_count,
-            cpi_account_count_le: cpi_account_count.to_le_bytes(),
-            data_segment_count_le: data_segment_count.to_le_bytes(),
-            pubkey_count,
-            flags,
-            blob_len_le: blob_len.to_le_bytes(),
             batch_min_iterations,
+            batch_max_iterations,
+            fixed_input_count,
             row_input_count,
             account_group_count,
-            reserved: [0; 1],
-        }
+            regs_w64,
+            regs_w128,
+            regs_pk,
+            regs_bytes,
+            carry_limit_w64,
+            carry_limit_w128,
+            carry_limit_pk,
+            carry_limit_bytes,
+            const_u64_count,
+            cpi_count,
+            pubkey_count,
+            code_word_count_le: code_word_count.to_le_bytes(),
+            cpi_account_count_le: cpi_account_count.to_le_bytes(),
+            data_segment_count_le: data_segment_count.to_le_bytes(),
+            blob_len_le: blob_len.to_le_bytes(),
+            off_inputs_le: to_u16(off_inputs)?.to_le_bytes(),
+            off_consts_le: to_u16(off_consts)?.to_le_bytes(),
+            off_code_le: to_u16(off_code)?.to_le_bytes(),
+            off_cpis_le: to_u16(off_cpis)?.to_le_bytes(),
+            off_cpi_accounts_le: to_u16(off_cpi_accounts)?.to_le_bytes(),
+            off_segments_le: to_u16(off_segments)?.to_le_bytes(),
+            off_pubkeys_le: to_u16(off_pubkeys)?.to_le_bytes(),
+            off_blob_le: to_u16(off_blob)?.to_le_bytes(),
+        })
     }
 
     pub const fn magic(&self) -> &[u8; 4] {
@@ -455,65 +685,127 @@ impl ProgramHeader {
     pub const fn version(&self) -> u8 {
         self.version
     }
+    pub const fn flags(&self) -> u8 {
+        self.flags
+    }
     pub const fn fixed_account_count(&self) -> usize {
         self.fixed_account_count as usize
     }
     pub const fn batch_stride(&self) -> usize {
         self.batch_stride as usize
     }
-    pub const fn batch_max_iterations(&self) -> usize {
-        self.batch_max_iterations as usize
-    }
     pub const fn batch_min_iterations(&self) -> usize {
         self.batch_min_iterations as usize
     }
-    pub const fn input_count(&self) -> usize {
-        self.input_count as usize
+    pub const fn batch_max_iterations(&self) -> usize {
+        self.batch_max_iterations as usize
     }
-    /// Inputs carried once per batch iteration, declared after the fixed inputs.
+    pub const fn fixed_input_count(&self) -> usize {
+        self.fixed_input_count as usize
+    }
     pub const fn row_input_count(&self) -> usize {
         self.row_input_count as usize
     }
-    /// Fixed plus row input descriptors: the length of the inputs table.
     pub const fn total_input_count(&self) -> usize {
-        self.input_count as usize + self.row_input_count as usize
+        self.fixed_input_count as usize + self.row_input_count as usize
     }
-    /// Caller-sized account groups that follow the batch rows in the runtime accounts.
     pub const fn account_group_count(&self) -> usize {
         self.account_group_count as usize
     }
-    pub const fn register_count(&self) -> usize {
-        self.register_count as usize
+    pub const fn regs_w64(&self) -> usize {
+        self.regs_w64 as usize
     }
-    pub const fn instruction_count(&self) -> usize {
-        self.instruction_count as usize
+    pub const fn regs_w128(&self) -> usize {
+        self.regs_w128 as usize
+    }
+    pub const fn regs_pk(&self) -> usize {
+        self.regs_pk as usize
+    }
+    pub const fn regs_bytes(&self) -> usize {
+        self.regs_bytes as usize
+    }
+    pub const fn regs_for_bank(&self, bank: u8) -> usize {
+        match bank {
+            BANK_W64 => self.regs_w64(),
+            BANK_W128 => self.regs_w128(),
+            BANK_PK => self.regs_pk(),
+            BANK_BYTES => self.regs_bytes(),
+            _ => 0,
+        }
+    }
+    pub const fn carry_limit_w64(&self) -> usize {
+        self.carry_limit_w64 as usize
+    }
+    pub const fn carry_limit_w128(&self) -> usize {
+        self.carry_limit_w128 as usize
+    }
+    pub const fn carry_limit_pk(&self) -> usize {
+        self.carry_limit_pk as usize
+    }
+    pub const fn carry_limit_bytes(&self) -> usize {
+        self.carry_limit_bytes as usize
+    }
+    pub const fn carry_limit_for_bank(&self, bank: u8) -> usize {
+        match bank {
+            BANK_W64 => self.carry_limit_w64(),
+            BANK_W128 => self.carry_limit_w128(),
+            BANK_PK => self.carry_limit_pk(),
+            BANK_BYTES => self.carry_limit_bytes(),
+            _ => 0,
+        }
+    }
+    pub const fn const_u64_count(&self) -> usize {
+        self.const_u64_count as usize
     }
     pub const fn cpi_count(&self) -> usize {
         self.cpi_count as usize
     }
-    pub fn cpi_account_count(&self) -> usize {
-        u16::from_le_bytes(self.cpi_account_count_le) as usize
-    }
-    pub fn data_segment_count(&self) -> usize {
-        u16::from_le_bytes(self.data_segment_count_le) as usize
-    }
     pub const fn pubkey_count(&self) -> usize {
         self.pubkey_count as usize
     }
-    pub fn blob_len(&self) -> usize {
+    pub const fn code_word_count(&self) -> usize {
+        u16::from_le_bytes(self.code_word_count_le) as usize
+    }
+    pub const fn cpi_account_count(&self) -> usize {
+        u16::from_le_bytes(self.cpi_account_count_le) as usize
+    }
+    pub const fn data_segment_count(&self) -> usize {
+        u16::from_le_bytes(self.data_segment_count_le) as usize
+    }
+    pub const fn blob_len(&self) -> usize {
         u16::from_le_bytes(self.blob_len_le) as usize
     }
-    pub const fn flags(&self) -> u8 {
-        self.flags
+    pub const fn off_inputs(&self) -> usize {
+        u16::from_le_bytes(self.off_inputs_le) as usize
     }
-    pub const fn reserved(&self) -> &[u8; 1] {
-        &self.reserved
+    pub const fn off_consts(&self) -> usize {
+        u16::from_le_bytes(self.off_consts_le) as usize
+    }
+    pub const fn off_code(&self) -> usize {
+        u16::from_le_bytes(self.off_code_le) as usize
+    }
+    pub const fn off_cpis(&self) -> usize {
+        u16::from_le_bytes(self.off_cpis_le) as usize
+    }
+    pub const fn off_cpi_accounts(&self) -> usize {
+        u16::from_le_bytes(self.off_cpi_accounts_le) as usize
+    }
+    pub const fn off_segments(&self) -> usize {
+        u16::from_le_bytes(self.off_segments_le) as usize
+    }
+    pub const fn off_pubkeys(&self) -> usize {
+        u16::from_le_bytes(self.off_pubkeys_le) as usize
+    }
+    pub const fn off_blob(&self) -> usize {
+        u16::from_le_bytes(self.off_blob_le) as usize
     }
     pub fn as_bytes(&self) -> &[u8] {
         IntoBytes::as_bytes(self)
     }
 }
 
+/// 16-byte `AccountConstraint` v2 supporting 2 owner pins, 1..=8B discriminator pin,
+/// `DYNAMIC_WRITABLE`, and `STRICT_READONLY`.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
@@ -521,90 +813,111 @@ impl ProgramHeader {
 pub struct AccountConstraint {
     pub flags: u8,
     pub address_index: u8,
-    pub owner_index: u8,
-    pub reserved: u8,
+    pub owner_a_index: u8,
+    pub owner_b_index: u8,
     pub min_data_len_le: [u8; 4],
+    pub disc_offset_le: [u8; 2],
+    pub disc_blob_offset_le: [u8; 2],
+    pub disc_len: u8,
+    pub reserved: [u8; 3],
 }
 
+const _: () = assert!(size_of::<AccountConstraint>() == 16);
+
 impl AccountConstraint {
-    pub fn min_data_len(&self) -> usize {
+    pub const fn min_data_len(&self) -> usize {
         u32::from_le_bytes(self.min_data_len_le) as usize
+    }
+    pub const fn disc_offset(&self) -> usize {
+        u16::from_le_bytes(self.disc_offset_le) as usize
+    }
+    pub const fn disc_blob_offset(&self) -> usize {
+        u16::from_le_bytes(self.disc_blob_offset_le) as usize
+    }
+    pub const fn disc_len(&self) -> usize {
+        self.disc_len as usize
     }
 }
 
+/// 4-byte `InputDescriptor` v2.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
 )]
 pub struct InputDescriptor {
-    pub value_type: u8,
+    pub input_type: u8,
     pub reserved: u8,
     pub max_len_le: [u8; 2],
 }
 
+const _: () = assert!(size_of::<InputDescriptor>() == 4);
+
 impl InputDescriptor {
-    pub fn max_len(&self) -> usize {
+    pub const fn max_len(&self) -> usize {
         u16::from_le_bytes(self.max_len_le) as usize
     }
 }
 
+/// 8-byte `ConstU64` pool entry.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
 )]
-pub struct InstructionRecord {
-    pub opcode: u8,
-    pub dst: u8,
-    pub a: u8,
-    pub b: u8,
-    pub c: u8,
-    pub flags: u8,
-    pub immediate_le: [u8; 8],
-    pub reserved: [u8; 2],
+pub struct ConstU64 {
+    pub bytes_le: [u8; 8],
 }
 
-impl InstructionRecord {
-    pub fn immediate(&self) -> u64 {
-        u64::from_le_bytes(self.immediate_le)
+const _: () = assert!(size_of::<ConstU64>() == 8);
+
+impl ConstU64 {
+    pub const fn new(value: u64) -> Self {
+        Self {
+            bytes_le: value.to_le_bytes(),
+        }
     }
-    pub fn blob_range(&self) -> (usize, usize) {
-        let value = self.immediate();
-        (value as u32 as usize, (value >> 32) as u32 as usize)
+    pub const fn value(&self) -> u64 {
+        u64::from_le_bytes(self.bytes_le)
     }
 }
 
+/// 12-byte `CpiDescriptor`.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
 )]
 pub struct CpiDescriptor {
     pub program_account: u8,
-    /// Account group forwarded after the declared accounts, or `NO_INDEX` for none.
     pub account_group: u8,
     pub account_start_le: [u8; 2],
     pub account_len: u8,
     pub segment_len: u8,
     pub segment_start_le: [u8; 2],
     pub max_data_len_le: [u8; 2],
-    pub reserved1: [u8; 2],
+    pub reserved: [u8; 2],
 }
 
+const _: () = assert!(size_of::<CpiDescriptor>() == 12);
+
 impl CpiDescriptor {
-    /// The account group this CPI forwards, if any.
-    pub fn account_group(&self) -> Option<usize> {
-        (self.account_group != NO_INDEX).then_some(self.account_group as usize)
+    pub const fn account_group(&self) -> Option<usize> {
+        if self.account_group == NO_INDEX {
+            None
+        } else {
+            Some(self.account_group as usize)
+        }
     }
-    pub fn account_start(&self) -> usize {
+    pub const fn account_start(&self) -> usize {
         u16::from_le_bytes(self.account_start_le) as usize
     }
-    pub fn segment_start(&self) -> usize {
+    pub const fn segment_start(&self) -> usize {
         u16::from_le_bytes(self.segment_start_le) as usize
     }
-    pub fn max_data_len(&self) -> usize {
+    pub const fn max_data_len(&self) -> usize {
         u16::from_le_bytes(self.max_data_len_le) as usize
     }
 }
 
+/// 2-byte `CpiAccountRecord`.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
@@ -614,6 +927,9 @@ pub struct CpiAccountRecord {
     pub flags: u8,
 }
 
+const _: () = assert!(size_of::<CpiAccountRecord>() == 2);
+
+/// 6-byte `DataSegment`.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
@@ -623,18 +939,23 @@ pub struct DataSegment {
     pub register: u8,
     pub offset_le: [u8; 2],
     pub len_le: [u8; 2],
-    pub reserved: [u8; 2],
 }
+
+const _: () = assert!(size_of::<DataSegment>() == 6);
 
 impl DataSegment {
-    pub fn offset(&self) -> usize {
+    pub const fn offset(&self) -> usize {
         u16::from_le_bytes(self.offset_le) as usize
     }
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         u16::from_le_bytes(self.len_le) as usize
+    }
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
+/// 32-byte `PubkeyRecord`.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
@@ -643,12 +964,16 @@ pub struct PubkeyRecord {
     pub bytes: [u8; 32],
 }
 
+const _: () = assert!(size_of::<PubkeyRecord>() == 32);
+
+/// Zero-copy view over a `BVM2` bytecode payload.
 #[derive(Clone, Copy, Debug)]
 pub struct ProgramView<'data> {
     pub header: &'data ProgramHeader,
     pub accounts: &'data [AccountConstraint],
     pub inputs: &'data [InputDescriptor],
-    pub instructions: &'data [InstructionRecord],
+    pub consts_u64: &'data [ConstU64],
+    pub code: &'data [[u8; 4]],
     pub cpis: &'data [CpiDescriptor],
     pub cpi_accounts: &'data [CpiAccountRecord],
     pub data_segments: &'data [DataSegment],
@@ -657,11 +982,13 @@ pub struct ProgramView<'data> {
 }
 
 impl<'data> ProgramView<'data> {
+    /// Parses a `BVM2` payload strictly, validating header magic, version, flags, exact section
+    /// offsets computed from header counts, and total payload length.
     pub fn parse(data: &'data [u8]) -> Result<Self, TemplateError> {
         if data.len() > MAX_TEMPLATE_PAYLOAD_LEN {
             return Err(TemplateError::PayloadTooLarge(data.len()));
         }
-        let (header, mut remaining) =
+        let (header, _) =
             ProgramHeader::ref_from_prefix(data).map_err(|_| TemplateError::Truncated)?;
         if header.magic() != &TEMPLATE_PROGRAM_MAGIC {
             return Err(TemplateError::InvalidMagic);
@@ -669,7 +996,7 @@ impl<'data> ProgramView<'data> {
         if header.version() != TEMPLATE_PROGRAM_VERSION {
             return Err(TemplateError::UnsupportedVersion(header.version()));
         }
-        if header.flags() & !PROGRAM_FLAGS_MASK != 0 || header.reserved() != &[0; 1] {
+        if header.flags() & !PROGRAM_FLAGS_MASK != 0 {
             return Err(TemplateError::InvalidReservedBytes);
         }
 
@@ -677,152 +1004,238 @@ impl<'data> ProgramView<'data> {
             .fixed_account_count()
             .checked_add(header.batch_stride())
             .ok_or(TemplateError::CountOverflow)?;
-        let (accounts, suffix) = take_records::<AccountConstraint>(remaining, account_count)?;
-        remaining = suffix;
-        let (inputs, suffix) =
-            take_records::<InputDescriptor>(remaining, header.total_input_count())?;
-        remaining = suffix;
-        let (instructions, suffix) =
-            take_records::<InstructionRecord>(remaining, header.instruction_count())?;
-        remaining = suffix;
-        let (cpis, suffix) = take_records::<CpiDescriptor>(remaining, header.cpi_count())?;
-        remaining = suffix;
-        let (cpi_accounts, suffix) =
-            take_records::<CpiAccountRecord>(remaining, header.cpi_account_count())?;
-        remaining = suffix;
-        let (data_segments, suffix) =
-            take_records::<DataSegment>(remaining, header.data_segment_count())?;
-        remaining = suffix;
-        let (pubkeys, suffix) = take_records::<PubkeyRecord>(remaining, header.pubkey_count())?;
-        remaining = suffix;
+        let input_count = header
+            .fixed_input_count()
+            .checked_add(header.row_input_count())
+            .ok_or(TemplateError::CountOverflow)?;
 
-        if remaining.len() != header.blob_len() {
+        let exp_off_inputs = PROGRAM_HEADER_LEN
+            .checked_add(
+                account_count
+                    .checked_mul(size_of::<AccountConstraint>())
+                    .ok_or(TemplateError::CountOverflow)?,
+            )
+            .ok_or(TemplateError::CountOverflow)?;
+        let exp_off_consts = exp_off_inputs
+            .checked_add(
+                input_count
+                    .checked_mul(size_of::<InputDescriptor>())
+                    .ok_or(TemplateError::CountOverflow)?,
+            )
+            .ok_or(TemplateError::CountOverflow)?;
+        let exp_off_code = exp_off_consts
+            .checked_add(
+                header
+                    .const_u64_count()
+                    .checked_mul(size_of::<ConstU64>())
+                    .ok_or(TemplateError::CountOverflow)?,
+            )
+            .ok_or(TemplateError::CountOverflow)?;
+        let exp_off_cpis = exp_off_code
+            .checked_add(
+                header
+                    .code_word_count()
+                    .checked_mul(4)
+                    .ok_or(TemplateError::CountOverflow)?,
+            )
+            .ok_or(TemplateError::CountOverflow)?;
+        let exp_off_cpi_accounts = exp_off_cpis
+            .checked_add(
+                header
+                    .cpi_count()
+                    .checked_mul(size_of::<CpiDescriptor>())
+                    .ok_or(TemplateError::CountOverflow)?,
+            )
+            .ok_or(TemplateError::CountOverflow)?;
+        let exp_off_segments = exp_off_cpi_accounts
+            .checked_add(
+                header
+                    .cpi_account_count()
+                    .checked_mul(size_of::<CpiAccountRecord>())
+                    .ok_or(TemplateError::CountOverflow)?,
+            )
+            .ok_or(TemplateError::CountOverflow)?;
+        let exp_off_pubkeys = exp_off_segments
+            .checked_add(
+                header
+                    .data_segment_count()
+                    .checked_mul(size_of::<DataSegment>())
+                    .ok_or(TemplateError::CountOverflow)?,
+            )
+            .ok_or(TemplateError::CountOverflow)?;
+        let exp_off_blob = exp_off_pubkeys
+            .checked_add(
+                header
+                    .pubkey_count()
+                    .checked_mul(size_of::<PubkeyRecord>())
+                    .ok_or(TemplateError::CountOverflow)?,
+            )
+            .ok_or(TemplateError::CountOverflow)?;
+        let exp_total = exp_off_blob
+            .checked_add(header.blob_len())
+            .ok_or(TemplateError::CountOverflow)?;
+
+        if header.off_inputs() != exp_off_inputs
+            || header.off_consts() != exp_off_consts
+            || header.off_code() != exp_off_code
+            || header.off_cpis() != exp_off_cpis
+            || header.off_cpi_accounts() != exp_off_cpi_accounts
+            || header.off_segments() != exp_off_segments
+            || header.off_pubkeys() != exp_off_pubkeys
+            || header.off_blob() != exp_off_blob
+        {
             return Err(TemplateError::SectionLengthMismatch);
         }
+
+        if data.len() < exp_total {
+            return Err(TemplateError::Truncated);
+        }
+        if data.len() > exp_total {
+            return Err(TemplateError::SectionLengthMismatch);
+        }
+
+        let accounts = slice_records::<AccountConstraint>(&data[PROGRAM_HEADER_LEN..exp_off_inputs])?;
+        let inputs = slice_records::<InputDescriptor>(&data[exp_off_inputs..exp_off_consts])?;
+        let consts_u64 = slice_records::<ConstU64>(&data[exp_off_consts..exp_off_code])?;
+        let code = slice_records::<[u8; 4]>(&data[exp_off_code..exp_off_cpis])?;
+        let cpis = slice_records::<CpiDescriptor>(&data[exp_off_cpis..exp_off_cpi_accounts])?;
+        let cpi_accounts =
+            slice_records::<CpiAccountRecord>(&data[exp_off_cpi_accounts..exp_off_segments])?;
+        let data_segments =
+            slice_records::<DataSegment>(&data[exp_off_segments..exp_off_pubkeys])?;
+        let pubkeys = slice_records::<PubkeyRecord>(&data[exp_off_pubkeys..exp_off_blob])?;
+        let blob = &data[exp_off_blob..exp_total];
 
         Ok(Self {
             header,
             accounts,
             inputs,
-            instructions,
+            consts_u64,
+            code,
             cpis,
             cpi_accounts,
             data_segments,
             pubkeys,
-            blob: remaining,
+            blob,
         })
     }
 
-    /// Splits a payload that [`ProgramView::parse`] and [`ProgramView::verify`] already accepted,
-    /// as they did for every finalized template.
-    ///
-    /// It checks the magic and version, so a payload of another layout is never read as this
-    /// one, and that the sections the header declares fill the payload exactly, which keeps every
-    /// slice in bounds. It skips the checks on reserved bytes, flags and the size cap, which
-    /// verification settled when the template was finalized. Returns `None` where `parse` would
-    /// fail on the structure.
+    /// Fast O(1) offset-based parser for finalized program-owned templates. Checks magic, version,
+    /// monotonic section offsets, and exact `off_blob + blob_len == data.len()`, then casts each
+    /// section slice directly without re-multiplying counts.
     #[inline(always)]
     pub fn parse_finalized(data: &'data [u8]) -> Option<Self> {
-        let (header, mut remaining) = ProgramHeader::ref_from_prefix(data).ok()?;
+        let (header, _) = ProgramHeader::ref_from_prefix(data).ok()?;
         if header.magic != TEMPLATE_PROGRAM_MAGIC || header.version != TEMPLATE_PROGRAM_VERSION {
             return None;
         }
-        let accounts = take_prefix::<AccountConstraint>(
-            &mut remaining,
-            header.fixed_account_count() + header.batch_stride(),
-        )?;
-        let inputs = take_prefix::<InputDescriptor>(&mut remaining, header.total_input_count())?;
-        let instructions =
-            take_prefix::<InstructionRecord>(&mut remaining, header.instruction_count())?;
-        let cpis = take_prefix::<CpiDescriptor>(&mut remaining, header.cpi_count())?;
-        let cpi_accounts =
-            take_prefix::<CpiAccountRecord>(&mut remaining, header.cpi_account_count())?;
-        let data_segments =
-            take_prefix::<DataSegment>(&mut remaining, header.data_segment_count())?;
-        let pubkeys = take_prefix::<PubkeyRecord>(&mut remaining, header.pubkey_count())?;
-        if remaining.len() != header.blob_len() {
+        let off_inputs = header.off_inputs();
+        let off_consts = header.off_consts();
+        let off_code = header.off_code();
+        let off_cpis = header.off_cpis();
+        let off_cpi_accounts = header.off_cpi_accounts();
+        let off_segments = header.off_segments();
+        let off_pubkeys = header.off_pubkeys();
+        let off_blob = header.off_blob();
+        let blob_len = header.blob_len();
+
+        if PROGRAM_HEADER_LEN > off_inputs
+            || off_inputs > off_consts
+            || off_consts > off_code
+            || off_code > off_cpis
+            || off_cpis > off_cpi_accounts
+            || off_cpi_accounts > off_segments
+            || off_segments > off_pubkeys
+            || off_pubkeys > off_blob
+            || off_blob.checked_add(blob_len)? != data.len()
+        {
             return None;
         }
+
+        let accounts = <[AccountConstraint]>::ref_from_bytes(&data[PROGRAM_HEADER_LEN..off_inputs]).ok()?;
+        let inputs = <[InputDescriptor]>::ref_from_bytes(&data[off_inputs..off_consts]).ok()?;
+        let consts_u64 = <[ConstU64]>::ref_from_bytes(&data[off_consts..off_code]).ok()?;
+        let code = <[[u8; 4]]>::ref_from_bytes(&data[off_code..off_cpis]).ok()?;
+        let cpis = <[CpiDescriptor]>::ref_from_bytes(&data[off_cpis..off_cpi_accounts]).ok()?;
+        let cpi_accounts =
+            <[CpiAccountRecord]>::ref_from_bytes(&data[off_cpi_accounts..off_segments]).ok()?;
+        let data_segments =
+            <[DataSegment]>::ref_from_bytes(&data[off_segments..off_pubkeys]).ok()?;
+        let pubkeys = <[PubkeyRecord]>::ref_from_bytes(&data[off_pubkeys..off_blob]).ok()?;
+        let blob = &data[off_blob..];
+
         Some(Self {
             header,
             accounts,
             inputs,
-            instructions,
+            consts_u64,
+            code,
             cpis,
             cpi_accounts,
             data_segments,
             pubkeys,
-            blob: remaining,
+            blob,
         })
     }
 
-    /// The constraint an account reference names: a fixed account, or inside a loop over the batch
-    /// rows a row account.
+    /// Reads the `u32` instruction word at word cursor `pc`.
+    #[inline(always)]
+    pub fn word(&self, pc: usize) -> Option<u32> {
+        self.code.get(pc).copied().map(u32::from_le_bytes)
+    }
+
+    /// Resolves an account reference (fixed or row when `in_row_loop == true`) to its constraint.
     pub fn account_constraint(&self, reference: u8, in_row_loop: bool) -> Option<&AccountConstraint> {
         if reference & ITERATION_ACCOUNT_BIT == 0 {
-            return self
-                .accounts
-                .get(reference as usize)
-                .filter(|_| (reference as usize) < self.header.fixed_account_count());
+            let idx = reference as usize;
+            if idx < self.header.fixed_account_count() {
+                self.accounts.get(idx)
+            } else {
+                None
+            }
+        } else if !in_row_loop {
+            None
+        } else {
+            let offset = (reference & !ITERATION_ACCOUNT_BIT) as usize;
+            if offset >= self.header.batch_stride() {
+                None
+            } else {
+                self.accounts.get(self.header.fixed_account_count() + offset)
+            }
         }
-        if !in_row_loop {
-            return None;
-        }
-        let offset = (reference & !ITERATION_ACCOUNT_BIT) as usize;
-        if offset >= self.header.batch_stride() {
-            return None;
-        }
-        self.accounts
-            .get(self.header.fixed_account_count() + offset)
     }
 
-    /// The descriptor a `LOAD_INPUT` operand names: a fixed input, or inside a loop over the batch
-    /// rows a row input.
+    /// Resolves an `OP_LOAD_INPUT` reference (fixed or row when `in_row_loop == true`) to its
+    /// descriptor.
     pub fn input_descriptor(&self, reference: u8, in_row_loop: bool) -> Option<&InputDescriptor> {
         if reference & ITERATION_INPUT_BIT == 0 {
-            return self
-                .inputs
-                .get(reference as usize)
-                .filter(|_| (reference as usize) < self.header.input_count());
+            let idx = reference as usize;
+            if idx < self.header.fixed_input_count() {
+                self.inputs.get(idx)
+            } else {
+                None
+            }
+        } else if !in_row_loop {
+            None
+        } else {
+            let offset = (reference & !ITERATION_INPUT_BIT) as usize;
+            if offset >= self.header.row_input_count() {
+                None
+            } else {
+                self.inputs.get(self.header.fixed_input_count() + offset)
+            }
         }
-        if !in_row_loop {
-            return None;
-        }
-        let offset = (reference & !ITERATION_INPUT_BIT) as usize;
-        if offset >= self.header.row_input_count() {
-            return None;
-        }
-        self.inputs.get(self.header.input_count() + offset)
     }
 }
 
-/// Splits `count` records off the front of `data`. Every count a header holds fits in 16 bits and
-/// every record in 32 bytes, so the byte length cannot overflow.
-#[inline(always)]
-fn take_prefix<'data, T>(data: &mut &'data [u8], count: usize) -> Option<&'data [T]>
+fn slice_records<T>(bytes: &[u8]) -> Result<&[T], TemplateError>
 where
     T: FromBytes + KnownLayout + Immutable,
 {
-    let (records, suffix) = <[T]>::ref_from_prefix_with_elems(*data, count).ok()?;
-    *data = suffix;
-    Some(records)
+    <[T]>::ref_from_bytes(bytes).map_err(|_| TemplateError::SectionLengthMismatch)
 }
 
-fn take_records<T>(data: &[u8], count: usize) -> Result<(&[T], &[u8]), TemplateError>
-where
-    T: FromBytes + KnownLayout + Immutable,
-{
-    let byte_len = size_of::<T>()
-        .checked_mul(count)
-        .ok_or(TemplateError::CountOverflow)?;
-    let (section, suffix) = data
-        .split_at_checked(byte_len)
-        .ok_or(TemplateError::Truncated)?;
-    let records =
-        <[T]>::ref_from_bytes_with_elems(section, count).map_err(|_| TemplateError::Truncated)?;
-    Ok((records, suffix))
-}
-
+/// All 38 verifier error variants (`6100..=6137`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TemplateError {
     Truncated,
@@ -841,158 +1254,102 @@ pub enum TemplateError {
     InvalidInput(usize),
     InvalidInstruction(usize),
     InvalidCpi(usize),
+    InvalidCpiAccount(usize),
     InvalidDataSegment(usize),
+    InvalidConst(usize),
+    InvalidPubkey(usize),
     InvalidRegister(u8),
     RegisterNotInitialized(u8),
     TypeMismatch,
     InvalidBlobRange,
     ExcessiveCpiExpansion,
-    /// An instruction record carries flag bits its opcode does not accept.
+    ExcessiveComputeUnits,
     InvalidFlags(usize),
-    /// A loop-carried register is not initialized before the loop or changes type inside it.
     InvalidCarry(u8),
-    /// A fixed-offset read extends past the account's declared minimum data length.
     ReadOutOfBounds(usize),
-    /// A CPI descriptor lists more than `MAX_CPI_ACCOUNTS` accounts.
     TooManyCpiAccounts(usize),
-    /// A return-data read does not directly follow an unconditional invoke, or its range is invalid.
     InvalidReturnData(usize),
-    /// Minimum iterations exceed the maximum, or are set without a batch.
     InvalidMinIterations,
-    /// The header declares more than `MAX_ACCOUNT_GROUPS` account groups.
     TooManyAccountGroups,
-    /// A `REPEAT` with an empty body, a zero maximum or a destination register, or inside another
-    /// loop; a loop past `MAX_LOOPS`; or a row account or row input named inside a `REPEAT` body.
     InvalidLoop(usize),
-    /// An `EMIT` or `SET_RETURN_DATA` can encode more than `MAX_RETURN_DATA_LEN` bytes; an `EMIT`
-    /// does not start with a literal tag of at least `MIN_EMIT_TAG_LEN` bytes outside
-    /// `RUN_EVENT_TAG_FAMILY`; or a `SET_RETURN_DATA` repeats, sits in a loop, or precedes an
-    /// invoke.
+    InvalidBranch(usize),
     InvalidOutput(usize),
-    /// An introspection opcode's account is not a fixed account pinned to the Instructions sysvar.
     InvalidIntrospection(usize),
-    /// A registry opcode breaks a registry rule: an open outside the root, repeated, past the
-    /// eighth, after `SET_RETURN_DATA` or an `INVOKE`, with a bad index, size, key or account; or a
-    /// field read or write with no open of its account before it, outside the registry, or of the
-    /// wrong type.
-    InvalidRegistry(usize),
-    /// A group opcode names an account group the header does not declare, or its filter breaks a
-    /// rule: no program or an unknown one, 1 to `MAX_GROUP_MATCHES` matches and at most
-    /// `MAX_GROUP_EXCEPTS` excepts, segments in range, each match a fixed-width value whose bytes
-    /// fit inside the data-length floor, and each except a `pubkey`.
     InvalidAccountGroup(usize),
 }
 
 impl TemplateError {
-    /// Stable on-chain custom error code and 16-bit context for this verifier failure.
-    ///
-    /// Codes start at [`VERIFIER_ERROR_BASE`] and follow the variant order below. The context
-    /// carries the offending index, register, or version where the variant has one.
+    /// Stable on-chain custom error code (`6100..=6137`) and 16-bit context.
     pub fn code(&self) -> (u32, u16) {
         let clamp = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
         let (index, context) = match *self {
-            TemplateError::Truncated => (0, 0),
-            TemplateError::PayloadTooLarge(len) => (1, clamp(len)),
-            TemplateError::InvalidMagic => (2, 0),
-            TemplateError::UnsupportedVersion(version) => (3, version as u16),
-            TemplateError::InvalidReservedBytes => (4, 0),
-            TemplateError::SectionLengthMismatch => (5, 0),
-            TemplateError::CountOverflow => (6, 0),
-            TemplateError::TooManyAccounts => (7, 0),
-            TemplateError::TooManyInputs => (8, 0),
-            TemplateError::TooManyRegisters => (9, 0),
-            TemplateError::TooManyInstructions => (10, 0),
-            TemplateError::InvalidBatch => (11, 0),
-            TemplateError::InvalidAccountConstraint(index) => (12, clamp(index)),
-            TemplateError::InvalidInput(index) => (13, clamp(index)),
-            TemplateError::InvalidInstruction(index) => (14, clamp(index)),
-            TemplateError::InvalidCpi(index) => (15, clamp(index)),
-            TemplateError::InvalidDataSegment(index) => (16, clamp(index)),
-            TemplateError::InvalidRegister(register) => (17, register as u16),
-            TemplateError::RegisterNotInitialized(register) => (18, register as u16),
-            TemplateError::TypeMismatch => (19, 0),
-            TemplateError::InvalidBlobRange => (20, 0),
-            TemplateError::ExcessiveCpiExpansion => (21, 0),
-            TemplateError::InvalidFlags(index) => (22, clamp(index)),
-            TemplateError::InvalidCarry(register) => (23, register as u16),
-            TemplateError::ReadOutOfBounds(index) => (24, clamp(index)),
-            TemplateError::TooManyCpiAccounts(index) => (25, clamp(index)),
-            TemplateError::InvalidReturnData(index) => (26, clamp(index)),
-            TemplateError::InvalidMinIterations => (27, 0),
-            TemplateError::TooManyAccountGroups => (28, 0),
-            TemplateError::InvalidLoop(index) => (29, clamp(index)),
-            TemplateError::InvalidOutput(index) => (30, clamp(index)),
-            TemplateError::InvalidIntrospection(index) => (31, clamp(index)),
-            TemplateError::InvalidRegistry(index) => (32, clamp(index)),
-            TemplateError::InvalidAccountGroup(index) => (33, clamp(index)),
+            Self::Truncated => (0, 0),
+            Self::PayloadTooLarge(len) => (1, clamp(len)),
+            Self::InvalidMagic => (2, 0),
+            Self::UnsupportedVersion(version) => (3, version as u16),
+            Self::InvalidReservedBytes => (4, 0),
+            Self::SectionLengthMismatch => (5, 0),
+            Self::CountOverflow => (6, 0),
+            Self::TooManyAccounts => (7, 0),
+            Self::TooManyInputs => (8, 0),
+            Self::TooManyRegisters => (9, 0),
+            Self::TooManyInstructions => (10, 0),
+            Self::InvalidBatch => (11, 0),
+            Self::InvalidAccountConstraint(index) => (12, clamp(index)),
+            Self::InvalidInput(index) => (13, clamp(index)),
+            Self::InvalidInstruction(index) => (14, clamp(index)),
+            Self::InvalidCpi(index) => (15, clamp(index)),
+            Self::InvalidCpiAccount(index) => (16, clamp(index)),
+            Self::InvalidDataSegment(index) => (17, clamp(index)),
+            Self::InvalidConst(index) => (18, clamp(index)),
+            Self::InvalidPubkey(index) => (19, clamp(index)),
+            Self::InvalidRegister(register) => (20, register as u16),
+            Self::RegisterNotInitialized(register) => (21, register as u16),
+            Self::TypeMismatch => (22, 0),
+            Self::InvalidBlobRange => (23, 0),
+            Self::ExcessiveCpiExpansion => (24, 0),
+            Self::ExcessiveComputeUnits => (25, 0),
+            Self::InvalidFlags(index) => (26, clamp(index)),
+            Self::InvalidCarry(register) => (27, register as u16),
+            Self::ReadOutOfBounds(index) => (28, clamp(index)),
+            Self::TooManyCpiAccounts(index) => (29, clamp(index)),
+            Self::InvalidReturnData(index) => (30, clamp(index)),
+            Self::InvalidMinIterations => (31, 0),
+            Self::TooManyAccountGroups => (32, 0),
+            Self::InvalidLoop(index) => (33, clamp(index)),
+            Self::InvalidBranch(index) => (34, clamp(index)),
+            Self::InvalidOutput(index) => (35, clamp(index)),
+            Self::InvalidIntrospection(index) => (36, clamp(index)),
+            Self::InvalidAccountGroup(index) => (37, clamp(index)),
         };
         (VERIFIER_ERROR_BASE + index, context)
     }
 }
 
-/// Verifier error names in code order, shared with the SDK through
-/// `fixtures/verifier-error-names.txt`.
-pub const VERIFIER_ERROR_NAMES: [&str; 34] = [
-    "Truncated",
-    "PayloadTooLarge",
-    "InvalidMagic",
-    "UnsupportedVersion",
-    "InvalidReservedBytes",
-    "SectionLengthMismatch",
-    "CountOverflow",
-    "TooManyAccounts",
-    "TooManyInputs",
-    "TooManyRegisters",
-    "TooManyInstructions",
-    "InvalidBatch",
-    "InvalidAccountConstraint",
-    "InvalidInput",
-    "InvalidInstruction",
-    "InvalidCpi",
-    "InvalidDataSegment",
-    "InvalidRegister",
-    "RegisterNotInitialized",
-    "TypeMismatch",
-    "InvalidBlobRange",
-    "ExcessiveCpiExpansion",
-    "InvalidFlags",
-    "InvalidCarry",
-    "ReadOutOfBounds",
-    "TooManyCpiAccounts",
-    "InvalidReturnData",
-    "InvalidMinIterations",
-    "TooManyAccountGroups",
-    "InvalidLoop",
-    "InvalidOutput",
-    "InvalidIntrospection",
-    "InvalidRegistry",
-    "InvalidAccountGroup",
-];
+impl fmt::Display for TemplateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
 
-/// Packs an error kind and a 16-bit context into one custom program error code.
-///
-/// The low 16 bits hold the kind (runtime kinds start at 6000, verifier kinds at
-/// [`VERIFIER_ERROR_BASE`]); the high 16 bits hold the program counter, account index, or other
-/// context that identifies where the failure happened.
+impl core::error::Error for TemplateError {}
+
+/// Packs an error kind (`6000..=6033` or `6100..=6137`) and 16-bit context into one custom error code.
 pub const fn encode_error(kind: u32, context: u16) -> u32 {
     kind | ((context as u32) << 16)
 }
 
-/// Splits a code produced by [`encode_error`] back into its kind and context.
+/// Splits a code produced by [`encode_error`] back into `(kind, context)`.
 pub const fn decode_error(code: u32) -> (u32, u16) {
     (code & 0xffff, (code >> 16) as u16)
 }
 
-/// Where a decoded Ballista error came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorSource {
-    /// Raised while running a template; the context is usually a program counter.
     Runtime,
-    /// Raised while verifying a template at create or finalize.
     Verifier,
 }
 
-/// A Ballista custom error code split into its parts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodedError {
     pub code: u32,
@@ -1002,8 +1359,7 @@ pub struct DecodedError {
     pub source: ErrorSource,
 }
 
-/// Decodes a custom program error code. Returns `None` for codes outside Ballista's ranges, which
-/// belong to an invoked program and pass through `Run` unchanged.
+/// Decodes a Ballista custom program error code, returning `None` for codes outside Ballista's ranges.
 pub fn decode_ballista_error(code: u32) -> Option<DecodedError> {
     let (kind, context) = decode_error(code);
     let (names, base, source) = if kind >= VERIFIER_ERROR_BASE {
@@ -1021,34 +1377,56 @@ pub fn decode_ballista_error(code: u32) -> Option<DecodedError> {
     })
 }
 
-impl fmt::Display for TemplateError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-impl std::error::Error for TemplateError {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::template::encode_base58;
 
     #[test]
-    fn header_round_trips_min_iterations_and_flags() {
-        let header = ProgramHeader::new(1, 1, 4, 2, 0, 0, 1, 0, 0, 0, 0, PROGRAM_FLAG_EMIT_EVENT, 0, 0, 0);
-        assert_eq!(header.version(), 1);
-        assert_eq!(header.batch_min_iterations(), 2);
-        assert_eq!(header.flags(), PROGRAM_FLAG_EMIT_EVENT);
-        assert_eq!(PROGRAM_HEADER_LEN, 24);
+    fn well_known_addresses_match_base58() {
+        assert_eq!(
+            encode_base58(&BALLISTA_PROGRAM_ADDRESS),
+            "BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR"
+        );
+        assert_eq!(
+            encode_base58(&SYSTEM_PROGRAM_ADDRESS),
+            "11111111111111111111111111111111"
+        );
+        assert_eq!(
+            encode_base58(&TOKEN_PROGRAM_ADDRESS),
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        );
+        assert_eq!(
+            encode_base58(&TOKEN_2022_PROGRAM_ADDRESS),
+            "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+        );
+        assert_eq!(
+            encode_base58(&INSTRUCTIONS_SYSVAR_ID),
+            "Sysvar1nstructions1111111111111111111111111"
+        );
     }
 
     #[test]
-    fn error_codes_are_unique_and_round_trip_context() {
+    fn error_name_tables_match_fixtures_and_enum_codes() {
+        let runtime_fixture: alloc::vec::Vec<&str> =
+            include_str!("../../../fixtures/runtime-error-names.txt")
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect();
+        assert_eq!(runtime_fixture, RUNTIME_ERROR_NAMES.to_vec());
+
+        let verifier_fixture: alloc::vec::Vec<&str> =
+            include_str!("../../../fixtures/verifier-error-names.txt")
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect();
+        assert_eq!(verifier_fixture, VERIFIER_ERROR_NAMES.to_vec());
+
         let variants = [
             TemplateError::Truncated,
             TemplateError::PayloadTooLarge(70_000),
             TemplateError::InvalidMagic,
-            TemplateError::UnsupportedVersion(2),
+            TemplateError::UnsupportedVersion(1),
             TemplateError::InvalidReservedBytes,
             TemplateError::SectionLengthMismatch,
             TemplateError::CountOverflow,
@@ -1057,80 +1435,55 @@ mod tests {
             TemplateError::TooManyRegisters,
             TemplateError::TooManyInstructions,
             TemplateError::InvalidBatch,
-            TemplateError::InvalidAccountConstraint(3),
-            TemplateError::InvalidInput(4),
-            TemplateError::InvalidInstruction(5),
-            TemplateError::InvalidCpi(6),
-            TemplateError::InvalidDataSegment(7),
-            TemplateError::InvalidRegister(8),
-            TemplateError::RegisterNotInitialized(9),
+            TemplateError::InvalidAccountConstraint(1),
+            TemplateError::InvalidInput(2),
+            TemplateError::InvalidInstruction(3),
+            TemplateError::InvalidCpi(4),
+            TemplateError::InvalidCpiAccount(5),
+            TemplateError::InvalidDataSegment(6),
+            TemplateError::InvalidConst(7),
+            TemplateError::InvalidPubkey(8),
+            TemplateError::InvalidRegister(9),
+            TemplateError::RegisterNotInitialized(10),
             TemplateError::TypeMismatch,
             TemplateError::InvalidBlobRange,
             TemplateError::ExcessiveCpiExpansion,
-            TemplateError::InvalidFlags(10),
-            TemplateError::InvalidCarry(11),
-            TemplateError::ReadOutOfBounds(12),
-            TemplateError::TooManyCpiAccounts(13),
-            TemplateError::InvalidReturnData(14),
+            TemplateError::ExcessiveComputeUnits,
+            TemplateError::InvalidFlags(11),
+            TemplateError::InvalidCarry(12),
+            TemplateError::ReadOutOfBounds(13),
+            TemplateError::TooManyCpiAccounts(14),
+            TemplateError::InvalidReturnData(15),
             TemplateError::InvalidMinIterations,
             TemplateError::TooManyAccountGroups,
-            TemplateError::InvalidLoop(15),
-            TemplateError::InvalidOutput(15),
-            TemplateError::InvalidIntrospection(15),
-            TemplateError::InvalidRegistry(15),
-            TemplateError::InvalidAccountGroup(15),
+            TemplateError::InvalidLoop(16),
+            TemplateError::InvalidBranch(17),
+            TemplateError::InvalidOutput(18),
+            TemplateError::InvalidIntrospection(19),
+            TemplateError::InvalidAccountGroup(20),
         ];
-        let mut codes: Vec<u32> = variants.iter().map(|error| error.code().0).collect();
-        codes.sort_unstable();
-        codes.dedup();
-        assert_eq!(codes.len(), variants.len());
-        assert_eq!(codes[0], VERIFIER_ERROR_BASE);
-        assert_eq!(*codes.last().unwrap(), VERIFIER_ERROR_BASE + 33);
-        for variant in &variants {
+        assert_eq!(variants.len(), 38);
+        for (idx, variant) in variants.iter().enumerate() {
             let (code, _) = variant.code();
-            let name = format!("{variant:?}");
+            assert_eq!(code, VERIFIER_ERROR_BASE + idx as u32);
+            let name = alloc::format!("{variant:?}");
             let bare = name.split('(').next().unwrap();
-            assert_eq!(
-                VERIFIER_ERROR_NAMES[(code - VERIFIER_ERROR_BASE) as usize],
-                bare,
-                "names must follow code order"
-            );
+            assert_eq!(VERIFIER_ERROR_NAMES[idx], bare);
         }
-
-        let (kind, context) = TemplateError::PayloadTooLarge(70_000).code();
-        assert_eq!(context, u16::MAX, "oversized contexts clamp");
-        assert_eq!(decode_error(encode_error(kind, context)), (kind, context));
-        assert_eq!(TemplateError::InvalidCpi(6).code(), (VERIFIER_ERROR_BASE + 15, 6));
-        assert_eq!(TemplateError::InvalidLoop(4).code(), (VERIFIER_ERROR_BASE + 29, 4));
-        assert_eq!(TemplateError::InvalidOutput(9).code(), (VERIFIER_ERROR_BASE + 30, 9));
-        let decoded = decode_ballista_error(encode_error(VERIFIER_ERROR_BASE + 30, 9));
-        assert_eq!(decoded.map(|error| error.name), Some("InvalidOutput"));
-        assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 34), None);
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 33).unwrap().name, "AccountNotWritable");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 34), None);
+        assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 37).unwrap().name, "InvalidAccountGroup");
+        assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 38), None);
     }
 
     #[test]
-    fn registry_immediates_round_trip_and_refuse_spare_bytes() {
-        let open = RegistryOpen { index: 7, size: 512, system_program: 3 };
-        assert_eq!(open.encode(), 0x0302_0007);
-        assert_eq!(RegistryOpen::decode(open.encode()), Some(open));
-        assert_eq!(RegistryOpen::decode(open.encode() | 1 << 32), None);
-        assert_eq!(RegistryOpen::decode(open.encode() | 1 << 63), None);
-
-        let field = RegistryField { offset: 0x01ff, selector: OP_READ_U128 };
-        assert_eq!(field.encode(), 0x0f_01ff);
-        assert_eq!(RegistryField::decode(field.encode()), Some(field));
-        assert_eq!(RegistryField::decode(field.encode() | 1 << 24), None);
-
-        assert_eq!(REGISTRY_ENTRY_HEADER_LEN, 4 + 1 + 1 + 2 + 32 + 32);
-        assert_eq!(REGISTRY_ENTRY_HEADER_LEN + MAX_REGISTRY_SIZE, 584);
-    }
-
-    #[test]
-    fn group_filter_immediates_round_trip() {
-        let filter = GroupScan { segment_start: 0x0102, matches: 3, excepts: 4, min_data_len: 165 };
-        assert_eq!(filter.encode(), 0x0000_00a5_0403_0102);
-        assert_eq!(GroupScan::decode(filter.encode()), filter);
-        assert_eq!(filter.segment_range(), (0x0102, 0x0102 + 7));
-        assert_eq!(GroupScan::decode(u64::MAX).min_data_len, u32::MAX);
+    fn r3_and_b4_word_packers_round_trip() {
+        let w = pack_r3(OP_ALU_64, 63, 42, 17, ALU64_ADD_U64 | ALU_FLAG_IMM_RHS);
+        assert_eq!(
+            unpack_r3(w),
+            (OP_ALU_64, 63, 42, 17, ALU64_ADD_U64 | ALU_FLAG_IMM_RHS)
+        );
+        let b = pack_b4(OP_IF, 12, 0x34, 0x12);
+        assert_eq!(unpack_b4(b), (OP_IF, 12, 0x34, 0x12));
     }
 }

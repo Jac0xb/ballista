@@ -35,8 +35,6 @@ pub const ALL: &[Example] = &[
     ("sweep-above-a-reserve", sweep_above_a_reserve),
     ("budgeted-payroll", budgeted_payroll),
     ("row-amounts", row_amounts),
-    ("count-runs", count_runs),
-    ("daily-limit-per-caller", daily_limit_per_caller),
     ("listed-callers-only", listed_callers_only),
     ("assert-create-then-transfer", assert_create_then_transfer),
     ("assert-recipient-ata", assert_recipient_ata),
@@ -84,7 +82,6 @@ pub const ALL: &[Example] = &[
     ("named-inputs", named_inputs),
     ("nested-swap-then-deposit", nested_swap_then_deposit),
     ("oracle-price-band", oracle_price_band),
-    ("payment-agent", payment_agent),
     ("pinned-program-and-owner", pinned_program_and_owner),
     ("primary-or-fallback-route", primary_or_fallback_route),
     ("rebalance-three-swaps", rebalance_three_swaps),
@@ -174,124 +171,27 @@ pub fn row_amounts() -> Template {
 }
 // #endregion row-amounts
 
-// #region count-runs
-/// Count each caller's runs, in an entry of their own.
-pub fn count_runs() -> Template {
-    Template::new()
-        // Each registry and its fields: `runs`, with one u64 field, `count`.
-        .registry("runs", [("count", Type::U64)])
-        .account("caller", account::signer().writable())
-        // The account holding the caller's entry in `runs`. Before the first step, every run checks
-        // it, or creates it. `"caller"` pays the rent when a run creates the entry, and nothing
-        // after that.
-        .account(
-            "callerRuns",
-            account::registry("runs", "caller")
-                // Keyed by the caller, who must sign, so a caller opens only their own entry.
-                // Leave `.key` out for one entry that every run shares.
-                .key(account_key("caller")),
-        )
-        // Creating an entry calls the System program.
-        .account("systemProgram", account::system_program())
-        // Read and write name the entry's account, not the registry, so a template can open two
-        // entries of one registry. The write lands at once; if the run fails, Solana undoes it.
-        .step(step::set_registry(
-            "callerRuns",
-            "count",
-            registry("callerRuns", "count") + u64(1),
-        ))
-}
-// #endregion count-runs
-
-// #region daily-limit-per-caller
-/// Send SOL, at most 1 SOL at once per caller, refilling over about a day.
-pub fn daily_limit_per_caller() -> Template {
-    Template::new()
-        .input("amount", Type::U64)
-        // The two fields rate_limit uses: `spent`, and `lastSpend`, a Unix time.
-        .registry("limits", [("spent", Type::U64), ("lastSpend", Type::I64)])
-        .account("caller", account::signer().writable())
-        .account("recipient", account::writable())
-        // Each caller's own entry, keyed by their address.
-        .account(
-            "callerLimit",
-            account::registry("limits", "caller").key(account_key("caller")),
-        )
-        .account("systemProgram", account::system_program())
-        // Each run refills `spent` by the seconds since `lastSpend` times the refill rate (not below
-        // zero), adds `amount`, requires the total to be at most the cap, then writes both fields
-        // back. Over the limit, the run fails with RequirementFailed (6015) at `withinRateLimit`,
-        // and nothing moves.
-        .steps(rate_limit(
-            "callerLimit",      // the entry's account, not the registry
-            u64(1_000_000_000), // cap: 1 SOL
-            // 1 SOL refills in 86,401 seconds. The limit refills continuously, so over any 24 hours
-            // a caller can send up to about 2 SOL: the full 1 SOL plus what refills.
-            u64(11_574),
-            input("amount"),
-        ))
-        .step(system_transfer(
-            "systemProgram",
-            "caller",
-            "recipient",
-            input("amount"),
-        ))
-}
-// #endregion daily-limit-per-caller
-
 // #region listed-callers-only
-/// Only listed callers make the call. The author's runs add or remove a member instead.
+/// Only allowlisted callers make the call (zero-rent stateless Merkle proof).
 pub fn listed_callers_only() -> Template {
-    // Stand-ins so the example runs as written: replace AUTHOR with the author's address, and the
-    // program and data with the call the list guards.
-    const AUTHOR: [u8; 32] = [7; 32];
     const PROTOCOL_PROGRAM: Pubkey = SYSTEM_PROGRAM_ID;
     const CALL_DATA: [u8; 12] = [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
-
-    // True only in the author's runs: `caller` must sign, so only the author can match AUTHOR. A
-    // template has no `if` step; it branches with `select(condition, a, b)`, which gives `a` when
-    // the condition is true and `b` otherwise.
-    let is_author = account_key("caller").eq(pubkey(AUTHOR));
+    const ALLOWLIST_ROOT: [u8; 32] = [7; 32];
 
     Template::new()
-        // Every run passes both inputs, but only the author's runs read them.
-        .input("member", Type::Pubkey) // author's runs: whose entry to set
-        .input("allow", Type::Bool) // author's runs: the flag to set
-        .registry("allowed", [("ok", Type::Bool)])
+        .input("proof", Type::Bytes(256))
         .account("caller", account::signer().writable())
-        // One entry per run: the member's in the author's runs, the caller's own in everyone
-        // else's, so only the author picks the key. The author pays the rent for each new member's
-        // entry.
-        .account(
-            "entry",
-            account::registry("allowed", "caller").key(select(
-                &is_author,
-                input("member"),
-                account_key("caller"),
-            )),
-        )
-        .account("systemProgram", account::system_program())
         .account("protocolProgram", account::program(PROTOCOL_PROGRAM))
         .account("pool", account::writable())
-        // The author's runs write `allow` into the member's entry; `false` removes them, and the
-        // entry stays, since entries are never closed. A write can't be skipped, so everyone else's
-        // runs write back the flag already there, which changes nothing.
-        .step(step::set_registry(
-            "entry",
-            "ok",
-            select(&is_author, input("allow"), registry("entry", "ok")),
-        ))
-        // Everyone but the author must be listed. Anyone else fails at `listed` with
-        // RequirementFailed (6015), and the entry their run created is undone too, so they pay no
-        // rent.
-        .step(step::require(is_author.clone().or(registry("entry", "ok"))).label("listed"))
-        // The call the list guards. The author's runs skip it, so they only set flags.
+        .step(
+            merkle_allowlist(account_key("caller"), ALLOWLIST_ROOT, input("proof"))
+                .label("listed"),
+        )
         .step(
             step::invoke("protocolProgram")
                 .writable_signer("caller")
                 .writable("pool")
-                .data(data::literal(CALL_DATA))
-                .when(is_author.not()),
+                .data(data::literal(CALL_DATA)),
         )
 }
 // #endregion listed-callers-only
@@ -1122,11 +1022,15 @@ pub fn nested_swap_then_deposit() -> Template {
                 .writable_signer("payer")
                 .writable("pool")
                 .writable("receivedTokens")
-                .data(data::literal([IX_RUN]))
+                .data(data::literal([IX_RUN, 0]))
                 .data(data::bytes(input("innerRun"))),
         )
-        // Straight after the call.
-        .step(step::let_("received", return_data(ReadType::U64)))
+        // Capture Ballista's return data and decode the u64 amount.
+        .step(step::capture_return_data_from("innerReturn", "ballista"))
+        .step(step::let_(
+            "received",
+            read_bytes(var("innerReturn"), 0u32, ReadType::U64),
+        ))
         .step(
             step::invoke("vaultProgram")
                 .writable_signer("payer")
@@ -1177,45 +1081,6 @@ pub fn oracle_price_band() -> Template {
         )
 }
 // #endregion oracle-price-band
-
-// #region payment-agent
-/// An agent pays at most 0.1 SOL at once and 1 SOL a day, and keeps 0.05 SOL in its wallet.
-pub fn payment_agent() -> Template {
-    Template::new()
-        .input("amount", Type::U64)
-        .registry("limits", [("spent", Type::U64), ("lastSpend", Type::I64)])
-        .account("agent", account::signer().writable())
-        .account("recipient", account::writable())
-        .account(
-            "agentLimit",
-            account::registry("limits", "agent").key(account_key("agent")),
-        )
-        .account("systemProgram", account::system_program())
-        .step(
-            step::require(input("amount").lte(u64(100_000_000))) // 0.1 SOL
-                .label("perPaymentCap"),
-        )
-        .steps(
-            rate_limit(
-                "agentLimit",       // the entry's account, not the registry
-                u64(1_000_000_000), // cap: 1 SOL
-                u64(11_574),        // refill per second: 1 SOL over 86,400 seconds, rounded down
-                input("amount"),
-            )
-            .name("dailyCap"), // labels the check `withinDailyCap`
-        )
-        .step(system_transfer(
-            "systemProgram",
-            "agent",
-            "recipient",
-            input("amount"),
-        ))
-        .step(
-            step::require(lamports("agent").gte(u64(50_000_000))) // 0.05 SOL
-                .label("keepsReserve"),
-        )
-}
-// #endregion payment-agent
 
 // #region pinned-program-and-owner
 /// Call one program, with the program address and the position's owner pinned in the schema.
@@ -1372,22 +1237,11 @@ pub fn swap_through_a_checked_route() -> Template {
         .account("destination", account::writable())
         .account_group("amm")
         .step(
-            step::require(
-                group_any(
-                    "amm",
-                    // A Token or Token-2022 account whose owner, the pubkey at byte 32, is the
-                    // user...
-                    GroupFilter::new()
-                        .program(TOKEN_PROGRAM_ID)
-                        .program(TOKEN_2022_PROGRAM_ID)
-                        .equals(32, key("user"))
-                        // ...other than the two this swap is meant to touch.
-                        .except_key(key("source"))
-                        .except_key(key("destination")),
-                )
-                .not(),
-            )
-            .label("noOtherUserTokenAccount"),
+            step::guard_signer_group("amm", "user")
+                .allow("source")
+                .allow("destination")
+                .allow_signer_writable()
+                .label("noOtherUserTokenAccount"),
         )
         .step(
             step::invoke("jupiter")

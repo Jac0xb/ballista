@@ -5,9 +5,9 @@ import TemplateGallery from './TemplateGallery.vue';
 
 // Each step is the SDK call that does it.
 const steps = [
-  { call: 'defineTemplate()', text: 'Describe the accounts, inputs, checks and calls.' },
-  { call: 'planTemplateUpload()', text: 'Store it on chain once. The program checks it, then locks it.' },
-  { call: 'buildRunInstruction()', text: 'Anyone runs it with new inputs, all or nothing.' },
+  { call: 'defineTemplate()', text: 'Describe accounts, inputs, checks, branches, and calls.' },
+  { call: 'planTemplateUpload() / RunInline', text: 'Store once (closable or immutable) with a verified CapabilityManifest—or run inline at zero rent.' },
+  { call: 'buildRunCheckedInstruction()', text: 'Pin payload hash and safety flags, attach optional Lighthouse post-conditions, and run atomically.' },
 ];
 </script>
 
@@ -17,16 +17,17 @@ const steps = [
       <h1 id="cover-title">Execution, <em>composed.</em></h1>
       <div class="cover-copy">
         <p class="cover-description">
-          Write a multi-step Solana transaction once, store it on chain, and let anyone run it again
-          with new inputs.
+          Zero-deploy, zero-audit trust compression for Solana. Compile bounded <code>BVM2</code> workflows,
+          verify their safety manifest on chain, and bound outcomes with Lighthouse v2 post-conditions.
         </p>
         <div class="cover-links">
           <a class="start-link" :href="withBase('/guide/getting-started')">Get started <span aria-hidden="true">↗</span></a>
+          <a class="plain-link" :href="withBase('/guide/studio')">Ballista Studio</a>
           <a class="plain-link" :href="withBase('/guide/mental-model')">How it works</a>
         </div>
         <p class="cover-status">
-          <strong>Not audited.</strong> Ballista is on mainnet, but no third party has audited the
-          program or the SDKs. <AuditFund />
+          <strong>Pre-release &amp; unaudited.</strong> <code>BVM2</code> is a pre-release devnet and localnet build,
+          not yet deployed to mainnet. No third party has audited the program or SDKs. <AuditFund />
           <a :href="withBase('/guide/security#audit-status')">Details</a>
         </p>
       </div>

@@ -1,11 +1,10 @@
 /**
- * Compiler fixtures shared with the Rust suites.
+ * Compiler fixtures shared with the Rust suites (`common/tests/compiler_corpus.rs` and `tests/ballista`).
  *
  * Each fixture compiles to `fixtures/<name>.hex` at the repository root, with stats, hash, and
- * source map recorded in `fixtures/manifest.json`. The Rust verifier tests and the Mollusk suite
- * load the same files, so any compiler change that alters output shows up here first.
+ * source map recorded in `fixtures/manifest.json`.
  *
- * Regenerate with `pnpm fixtures` (sets `UPDATE_FIXTURES=1`).
+ * Regenerate with `UPDATE_FIXTURES=1 vitest run src/fixtures.test.ts`.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -24,11 +23,11 @@ import {
   compileTemplate,
   data,
   defineTemplate,
-  inspectTemplate,
   ensureAssociatedTokenAccount,
   expression,
+  inspectTemplate,
+  merkleAllowlist,
   step,
-  rateLimit,
   systemTransfer,
   type Template,
 } from './index.js';
@@ -294,42 +293,167 @@ export const fixtures: Record<string, () => Template> = {
       ],
     }),
 
-  // Run by the Mollusk suite, which sets the route's members up to match, miss, or sit in the except
-  // list, and reads the five results back from the return data. The Rust compiler's test compiles
-  // the same template and expects these bytes.
-  'group-filter': () => {
-    const userTokenAccounts = {
-      programs: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
-      match: [
-        { offset: 0, equals: expression.input('mint') },
-        { offset: 32, equals: expression.accountKey('user') },
-      ],
-    };
-    return defineTemplate({
-      inputs: { mint: { type: 'pubkey' } },
-      accounts: { user: { signer: true }, destination: {} },
+  'guard-signer-group': () =>
+    defineTemplate({
+      inputs: { amount: { type: 'u64' } },
+      accounts: {
+        ...systemPrograms,
+        source: { signer: true, writable: true },
+        destination: { writable: true },
+      },
       accountGroups: ['route'],
       steps: [
-        step.setReturnData([
-          data.encode('u64', expression.groupLength('route')),
-          data.encode('u64', expression.groupCount('route', userTokenAccounts)),
-          data.encode('bool', expression.groupAny('route', userTokenAccounts)),
-          data.encode(
-            'u64',
-            expression.groupCount('route', { ...userTokenAccounts, exceptKeys: [expression.accountKey('destination')] }),
-          ),
-          data.encode(
-            'u64',
-            expression.groupCount('route', {
-              programs: [TOKEN_PROGRAM_ADDRESS_BYTES],
-              minDataLength: 165,
-              match: [{ offset: 64, equals: expression.u64(1_000) }],
-            }),
-          ),
-        ]),
+        step.guardSignerGroup({
+          group: 'route',
+          signer: account.fixed('source'),
+          allowed: [account.fixed('destination')],
+          requireSortedUnique: true,
+          label: 'guardRoute',
+        }),
+        step.require(expression.lessThanOrEqual(expression.accountGroupLength('route'), expression.u64(16)), 'routeBounded'),
+        step.invoke({
+          program: account.fixed('systemProgram'),
+          programAddress: SYSTEM_PROGRAM_ADDRESS_BYTES,
+          accounts: [
+            { account: account.fixed('source'), signer: true, writable: true },
+            { account: account.fixed('destination'), signer: false, writable: true },
+          ],
+          accountGroup: 'route',
+          data: [data.literal(Uint8Array.of(2, 0, 0, 0)), data.encode('u64', expression.input('amount'))],
+        }),
       ],
-    });
-  },
+    }),
+
+  'if-else-branch': () =>
+    defineTemplate({
+      inputs: { takeFirst: { type: 'bool' }, amount: { type: 'u64' } },
+      accounts: {
+        ...systemPrograms,
+        payer: { signer: true, writable: true },
+        first: { writable: true },
+        second: { writable: true },
+      },
+      steps: [
+        step.let('paid', expression.u64(0)),
+        step.if(
+          expression.input('takeFirst'),
+          [
+            systemTransfer({
+              systemProgram: account.fixed('systemProgram'),
+              from: account.fixed('payer'),
+              to: account.fixed('first'),
+              lamports: expression.input('amount'),
+              label: 'payFirst',
+            }),
+            step.assign('paid', expression.input('amount')),
+          ],
+          [
+            systemTransfer({
+              systemProgram: account.fixed('systemProgram'),
+              from: account.fixed('payer'),
+              to: account.fixed('second'),
+              lamports: expression.multiply(expression.input('amount'), expression.u64(2)),
+              label: 'paySecond',
+            }),
+            step.assign('paid', expression.multiply(expression.input('amount'), expression.u64(2))),
+          ],
+          'branchPayout',
+        ),
+        step.setReturnData([data.encode('u64', expression.variable('paid'))]),
+      ],
+    }),
+
+  'merkle-allowlist': () =>
+    defineTemplate({
+      inputs: { proof: { type: 'bytes', maxLength: 256 }, amount: { type: 'u64' } },
+      accounts: {
+        ...systemPrograms,
+        caller: { signer: true, writable: true },
+        recipient: { writable: true },
+      },
+      steps: [
+        merkleAllowlist({
+          member: expression.accountKey('caller'),
+          root: fill(0xaa),
+          proof: expression.input('proof'),
+          label: 'callerAllowed',
+        }),
+        systemTransfer({
+          systemProgram: account.fixed('systemProgram'),
+          from: account.fixed('caller'),
+          to: account.fixed('recipient'),
+          lamports: expression.input('amount'),
+        }),
+      ],
+    }),
+
+  'capture-return-data': () =>
+    defineTemplate({
+      accounts: {
+        tokenProgram: { executable: true, address: TOKEN_PROGRAM_ADDRESS_BYTES },
+        mint: { owner: TOKEN_PROGRAM_ADDRESS_BYTES, minDataLength: 82 },
+      },
+      steps: [
+        step.invoke({
+          program: account.fixed('tokenProgram'),
+          programAddress: TOKEN_PROGRAM_ADDRESS_BYTES,
+          accounts: [{ account: account.fixed('mint'), signer: false, writable: false }],
+          data: [{ kind: 'literal', bytes: Uint8Array.of(21) }],
+          label: 'getAccountDataSize',
+        }),
+        step.captureReturnData('raw', { expectedProgram: account.fixed('tokenProgram'), label: 'captureSize' }),
+        step.require(expression.equal(expression.bytesLength(expression.variable('raw')), expression.u64(8)), 'eightBytes'),
+        step.require(expression.equal(expression.readBytes(expression.variable('raw'), 0, 'u64'), expression.u64(165)), 'sizeIs165'),
+      ],
+    }),
+
+  'signed-delta': () =>
+    defineTemplate({
+      inputs: { maxDrop: { type: 'i64' } },
+      accounts: {
+        ...systemPrograms,
+        source: { signer: true, writable: true },
+        destination: { writable: true },
+      },
+      steps: [
+        step.let('before', expression.accountField(account.fixed('source'), 'lamports')),
+        systemTransfer({
+          systemProgram: account.fixed('systemProgram'),
+          from: account.fixed('source'),
+          to: account.fixed('destination'),
+          lamports: expression.u64(5_000),
+        }),
+        step.let(
+          'delta',
+          expression.signedDelta(
+            expression.accountField(account.fixed('source'), 'lamports'),
+            expression.variable('before'),
+            'i64',
+          ),
+        ),
+        step.require(expression.greaterThanOrEqual(expression.variable('delta'), expression.input('maxDrop')), 'withinDrop'),
+        step.setReturnData([data.encode('i64', expression.variable('delta'))]),
+      ],
+    }),
+
+  'revalidate-account': () =>
+    defineTemplate({
+      inputs: { amount: { type: 'u64' } },
+      accounts: {
+        ...systemPrograms,
+        source: { signer: true, writable: true },
+        destination: { writable: true, owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES] },
+      },
+      steps: [
+        systemTransfer({
+          systemProgram: account.fixed('systemProgram'),
+          from: account.fixed('source'),
+          to: account.fixed('destination'),
+          lamports: expression.input('amount'),
+        }),
+        step.revalidateAccount(account.fixed('destination'), 'recheckDestination'),
+      ],
+    }),
 
   'dynamic-read': () =>
     defineTemplate({
@@ -357,7 +481,6 @@ export const fixtures: Record<string, () => Template> = {
       },
       accounts: { feed: { owner: TOKEN_PROGRAM_ADDRESS_BYTES } },
       steps: [
-        // 1,000,003 × 7 = 7,000,021, and ÷ 3 is 2,333,340⅓.
         step.require(
           expression.equal(
             expression.multiplyDivide(expression.input('amount'), expression.input('price'), expression.input('divisor')),
@@ -372,7 +495,6 @@ export const fixtures: Record<string, () => Template> = {
           ),
           'ceiling',
         ),
-        // (2^100 + 1)^2 ÷ 2^90 needs the 256-bit path.
         step.require(
           expression.equal(
             expression.multiplyDivide(
@@ -410,7 +532,6 @@ export const fixtures: Record<string, () => Template> = {
           expression.equal(expression.powerOfTen(expression.input('exponent')), expression.u128(10n ** 18n)),
           'powerOfTen',
         ),
-        // The feed's amount is 0xfffffff8, whose low four bytes are the i32 −8.
         step.require(
           expression.equal(expression.accountData(account.fixed('feed'), 64, 'i32'), expression.i64(-8)),
           'signedRead',
@@ -428,7 +549,6 @@ export const fixtures: Record<string, () => Template> = {
       },
       batch: { maxIterations: 3, minIterations: 1, row: { holder: {} } },
       steps: [
-        // A count loop pays `amount` once per round and adds up the round indexes.
         step.let('indexSum', expression.u64(0)),
         step.repeat(
           expression.input('rounds'),
@@ -443,7 +563,6 @@ export const fixtures: Record<string, () => Template> = {
           ],
           { max: 4, carry: ['indexSum'], label: 'payEachRound' },
         ),
-        // 2 × (0 + 1 + … + (rounds − 1)) + rounds = rounds².
         step.require(
           expression.equal(
             expression.add(expression.multiply(expression.variable('indexSum'), expression.u64(2)), expression.input('rounds')),
@@ -451,8 +570,6 @@ export const fixtures: Record<string, () => Template> = {
           ),
           'indexesAddUp',
         ),
-        // Two row loops over the same rows: the first totals their lamports, and the second
-        // checks that no row holds more than half of that total.
         step.let('total', expression.u64(0)),
         step.forEach(
           [
@@ -512,8 +629,6 @@ export const fixtures: Record<string, () => Template> = {
               to: account.iteration('recipient'),
               lamports: expression.input('amount'),
             }),
-            // The next row sends the transfer's data again without encoding it, so this log
-            // must leave the invocation's buffer alone.
             step.emit(
               [
                 data.literal(Uint8Array.of(0x50, 0x41, 0x49, 0x44)),
@@ -526,7 +641,6 @@ export const fixtures: Record<string, () => Template> = {
           ],
           { carry: ['paid'] },
         ),
-        // Every log starts with a tag of four bytes or more, here ASCII `MEMO`.
         step.emit(
           [data.literal(Uint8Array.of(0x4d, 0x45, 0x4d, 0x4f)), data.encode('bytes', expression.input('memo'))],
           'logMemo',
@@ -560,8 +674,6 @@ export const fixtures: Record<string, () => Template> = {
       ],
     }),
 
-  // Run by the Mollusk suite as the second of three instructions, between two memos: "before",
-  // signed by `memoSigner`, and "after", with no accounts. The inputs point it at the first memo.
   introspection: () => {
     const sysvar = account.fixed('instructions');
     const neighbour = expression.input('neighbour');
@@ -591,7 +703,6 @@ export const fixtures: Record<string, () => Template> = {
         step.require(expression.instructionAccountIsSigner(sysvar, neighbour, position), 'memoIsSigned'),
         step.require(expression.not(expression.instructionAccountIsWritable(sysvar, neighbour, position)), 'signerIsReadOnly'),
         step.require(expression.equal(expression.instructionDataLength(sysvar, neighbour), expression.u64(6)), 'memoIsSixBytes'),
-        // "before" starts 62 65 66 6f: "befo" as a little-endian u32.
         step.require(
           expression.equal(expression.instructionData(sysvar, neighbour, 0, 'u32'), expression.u64(0x6f66_6562)),
           'memoSaysBefore',
@@ -612,36 +723,6 @@ export const fixtures: Record<string, () => Template> = {
       ],
     });
   },
-  /**
-   * A transfer of `amount` lamports from the caller, capped per caller at 1,000,000 lamports that
-   * refill at 10 a second. The Mollusk suite runs it as the clock moves on and steps back.
-   */
-  'rate-limited-transfer': () =>
-    defineTemplate({
-      inputs: { amount: { type: 'u64' } },
-      registries: { limits: { spent: 'u64', lastSpend: 'i64' } },
-      accounts: {
-        caller: { signer: true, writable: true },
-        recipient: { writable: true },
-        limits: account.registry('limits', { key: expression.accountKey('caller'), payer: 'caller' }),
-        systemProgram: account.systemProgram(),
-      },
-      steps: [
-        ...rateLimit({
-          registry: 'limits',
-          cap: expression.u64(1_000_000),
-          refillPerSecond: expression.u64(10),
-          amount: expression.input('amount'),
-        }),
-        systemTransfer({
-          systemProgram: account.fixed('systemProgram'),
-          from: account.fixed('caller'),
-          to: account.fixed('recipient'),
-          lamports: expression.input('amount'),
-          label: 'pay',
-        }),
-      ],
-    }),
 
   'signed-quote-settlement': () => signedQuoteSettlement,
 
@@ -657,42 +738,30 @@ export const fixtures: Record<string, () => Template> = {
     }),
 
   /**
-   * The signed-quote settlement with a `rateLimit` on what each taker takes: more values than 64
-   * registers hold one each, so the compiler reuses registers. The Mollusk suite settles quotes up
-   * to the cap, past it, and as it refills.
+   * The signed-quote settlement gated by a zero-rent Merkle allowlist on the taker — exercises
+   * heavy typed-bank register reuse across introspection, arithmetic, SHA-256/Merkle, and dual CPIs.
    */
   'register-reuse-signed-quote': () => {
-    const { accounts, steps, ...settlement } = signedQuoteSettlement;
+    const { inputs, accounts, steps, ...settlement } = signedQuoteSettlement;
     return defineTemplate({
       ...settlement,
-      registries: { fills: { spent: 'u64', lastSpend: 'i64' } },
-      accounts: {
-        ...accounts,
-        // The taker pays for its entry the first time it settles.
-        taker: { signer: true, writable: true },
-        takerFills: account.registry('fills', { key: expression.accountKey('taker'), payer: 'taker' }),
-        systemProgram: account.systemProgram(),
+      inputs: {
+        ...inputs,
+        takerProof: { type: 'bytes', maxLength: 256 },
       },
+      accounts,
       steps: [
-        ...steps,
-        ...rateLimit({
-          registry: 'takerFills',
-          cap: expression.u64(5_000_000),
-          refillPerSecond: expression.u64(100),
-          amount: expression.input('amount'),
-          name: 'takerCap',
+        merkleAllowlist({
+          member: expression.accountKey('taker'),
+          root: fill(0x55),
+          proof: expression.input('takerProof'),
+          label: 'takerAllowlisted',
         }),
+        ...steps,
       ],
     });
   },
 
-  /**
-   * A count loop over `passes` terms of `index × stride + 1` lamports. It carries their total and
-   * the largest, pays the terms of even passes, and returns the total and the largest. The balance
-   * checks around it stand in for a real template's assertions; with them, its values need more
-   * than 64 registers, one each, so the compiler reuses registers across the loop. The Mollusk
-   * suite checks the payments and the returned values.
-   */
   'register-reuse-loop': () => {
     const lamports = (name: string) => expression.accountField(account.fixed(name), 'lamports');
     const balancesInOrder = (label: string) =>
@@ -713,7 +782,6 @@ export const fixtures: Record<string, () => Template> = {
             step.let('term', expression.add(expression.multiply(expression.loopIndex(), stride), expression.u64(1))),
             step.assign('total', expression.add(expression.variable('total'), term)),
             step.assign('largest', expression.select(expression.greaterThan(term, largest), term, largest)),
-            // The guard's values are computed after the amount and before the invoke reads both.
             systemTransfer({
               systemProgram: account.fixed('systemProgram'),
               from: account.fixed('payer'),
@@ -749,7 +817,6 @@ describe('shared compiler fixtures', () => {
   for (const [name, define] of Object.entries(fixtures)) {
     test(name, () => {
       const compiled = compileTemplate(define());
-      // Read back out of the bytes, as a client inspects a template it did not compile.
       expect(inspectTemplate(compiled.bytes)).toEqual(compiled.stats);
       const entry = { hash: hex(compiled.hash), stats: compiled.stats, sourceMap: compiled.sourceMap };
       const hexPath = `${FIXTURE_DIR}${name}.hex`;
@@ -759,13 +826,14 @@ describe('shared compiler fixtures', () => {
         manifest[name] = entry;
         return;
       }
-      expect(existsSync(hexPath), `missing ${hexPath}; run pnpm fixtures`).toBe(true);
+      expect(existsSync(hexPath), `missing ${hexPath}; run with UPDATE_FIXTURES=1`).toBe(true);
       expect(hex(compiled.bytes)).toBe(readFileSync(hexPath, 'utf8').trim());
       const recorded = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8')) as Record<string, typeof entry>;
       expect(recorded[name]).toEqual(entry);
     });
   }
 
+  // Read-only parity check against `common-builder`'s authoritative error name fixtures.
   for (const [file, names] of [
     ['runtime-error-names.txt', RUNTIME_ERROR_NAMES],
     ['verifier-error-names.txt', VERIFIER_ERROR_NAMES],
@@ -773,10 +841,6 @@ describe('shared compiler fixtures', () => {
     test(file, () => {
       const path = `${FIXTURE_DIR}${file}`;
       const content = `${names.join('\n')}\n`;
-      if (UPDATE) {
-        writeFileSync(path, content);
-        return;
-      }
       expect(readFileSync(path, 'utf8')).toBe(content);
     });
   }

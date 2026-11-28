@@ -4,9 +4,9 @@ mod execute;
 pub mod execute;
 
 #[cfg(not(feature = "spec-api"))]
-mod group;
+mod guard;
 #[cfg(feature = "spec-api")]
-pub mod group;
+pub mod guard;
 
 #[cfg(not(feature = "spec-api"))]
 mod introspect;
@@ -19,8 +19,10 @@ mod math;
 pub mod math;
 
 #[cfg(not(feature = "spec-api"))]
-mod registry;
+mod trailer;
 #[cfg(feature = "spec-api")]
-pub mod registry;
+pub mod trailer;
 
-pub use execute::run;
+#[cfg(test)]
+pub(crate) use execute::tests_support;
+pub use execute::{run, RunOrigin};

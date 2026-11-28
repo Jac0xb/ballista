@@ -1,6 +1,6 @@
-//! The live-protocol templates, written with the declarative API in `ballista_sdk::template`: one
-//! function per template, each the Rust twin of the TypeScript file in
-//! `clients/js/examples/protocols/`.
+//! The live-protocol templates, written with the declarative `BVM2` API in
+//! `ballista_sdk::template`: one function per template, each the Rust twin of the TypeScript file
+//! in `clients/js/examples/protocols/`.
 //!
 //! `tests/protocol_templates.rs` compiles every one and checks the bytes against
 //! `fixtures/protocol-examples.json`. The runs are in `protocol_templates_run.rs`.
@@ -15,8 +15,8 @@
 
 #![allow(dead_code)]
 
-use ballista_sdk::anchor_discriminator;
 use ballista_sdk::template::prelude::*;
+use ballista_sdk::{anchor_account_discriminator, anchor_discriminator};
 
 fn main() {
     for (name, build) in ALL {
@@ -24,8 +24,8 @@ fn main() {
             .compile()
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         println!(
-            "{name:32} {:4} bytes  {:3} instructions  {:2} registers",
-            compiled.stats.payload_bytes, compiled.stats.instructions, compiled.stats.registers
+            "{name:32} {:4} bytes  {:3} words  {:2} regs",
+            compiled.stats.payload_bytes, compiled.stats.code_words, compiled.stats.registers
         );
     }
 }
@@ -72,9 +72,11 @@ const WRAPPED_SOL_MINT: Pubkey = pubkey!("So111111111111111111111111111111111111
 /// Circle's USDC mint.
 const USDC_MINT: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
 
+const TOKEN_PROGRAMS: [Pubkey; 2] = [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID];
+
 // -------------------------------------------------------------------------------- layouts
 
-/// SPL Token account: the mint, then the owner, then the `u64` amount, in 165 bytes.
+/// SPL Token / Token-2022 account: the mint, then the owner, then the `u64` amount, in 165 bytes.
 const TOKEN_ACCOUNT_MINT_OFFSET: u32 = 0;
 const TOKEN_ACCOUNT_OWNER_OFFSET: u32 = 32;
 const TOKEN_ACCOUNT_AMOUNT_OFFSET: u32 = 64;
@@ -84,8 +86,7 @@ const TOKEN_ACCOUNT_LENGTH: u32 = 165;
 const SPL_MINT_LENGTH: u32 = 82;
 const SPL_MINT_DECIMALS: u32 = 44;
 
-/// Pyth `PriceUpdateV2`, at the offsets of a `Full`-verification account. Read
-/// `verificationLevel` first: a `Partial` account shifts every later field by one byte.
+/// Pyth `PriceUpdateV2`, at the offsets of a `Full`-verification account.
 const PYTH_LENGTH: u32 = 134;
 const PYTH_VERIFICATION_LEVEL: u32 = 40;
 const PYTH_VERIFICATION_LEVEL_FULL: u64 = 1;
@@ -101,76 +102,65 @@ const ORCA_POSITION_LIQUIDITY: u32 = 72;
 const ORCA_POSITION_FEE_OWED_A: u32 = 112;
 const ORCA_POSITION_FEE_OWED_B: u32 = 136;
 
-/// pump.fun `BondingCurve`: `complete` follows the discriminator and five `u64`s. A curve holds
-/// at least the bytes through it; later upgrades appended fields.
+/// pump.fun `BondingCurve`: `complete` follows the discriminator and five `u64`s.
 const PUMP_CURVE_MIN_LENGTH: u32 = 49;
 const PUMP_CURVE_COMPLETE: u32 = 48;
 
+/// Jupiter `route` tail: `in_amount(8) + quoted_out_amount(8) + slippage_bps(2) + platform_fee_bps(1)`.
+const JUPITER_ROUTE_TAIL_LENGTH: u64 = 19;
+/// Minimum valid length of `routeArgs`: 4-byte Borsh vec length prefix + 19-byte tail.
+const JUPITER_ROUTE_MIN_ARGS_LENGTH: u64 = 4 + JUPITER_ROUTE_TAIL_LENGTH;
+/// Max `routeArgs` byte length (512B plan + 19B tail).
+const JUPITER_ROUTE_MAX_ARGS_LENGTH: u16 = 531;
+
 // --------------------------------------------------------------------------- instructions
 
-/// Jupiter v6 `route(route_plan, in_amount, quoted_out_amount, slippage_bps, platform_fee_bps)`.
 fn jupiter_route() -> [u8; 8] {
     anchor_discriminator("route")
 }
 
-/// Kamino `deposit_reserve_liquidity_and_obligation_collateral_v2(liquidity_amount: u64)`.
 fn kamino_deposit() -> [u8; 8] {
     anchor_discriminator("deposit_reserve_liquidity_and_obligation_collateral_v2")
 }
 
-/// Kamino `repay_obligation_liquidity_v2(liquidity_amount: u64)`.
 fn kamino_repay() -> [u8; 8] {
     anchor_discriminator("repay_obligation_liquidity_v2")
 }
 
-/// Kamino `liquidate_obligation_and_redeem_reserve_collateral_v2(liquidity_amount,
-/// min_acceptable_received_liquidity_amount, max_allowed_ltv_override_percent)`.
 fn kamino_liquidate() -> [u8; 8] {
     anchor_discriminator("liquidate_obligation_and_redeem_reserve_collateral_v2")
 }
 
-/// Orca `collect_fees()`.
 fn orca_collect_fees() -> [u8; 8] {
     anchor_discriminator("collect_fees")
 }
 
-/// Orca `update_fees_and_rewards()`: folds the pool's fee growth into a position's fees owed.
 fn orca_update_fees_and_rewards() -> [u8; 8] {
     anchor_discriminator("update_fees_and_rewards")
 }
 
-/// Orca `increase_liquidity_by_token_amounts_v2(method, remaining_accounts_info)`.
 fn orca_increase_liquidity_by_token_amounts_v2() -> [u8; 8] {
     anchor_discriminator("increase_liquidity_by_token_amounts_v2")
 }
 
-/// `IncreaseLiquidityMethod::ByTokenAmounts`, the enum's only variant, as its Borsh tag.
 const ORCA_BY_TOKEN_AMOUNTS: [u8; 1] = [0];
-
-/// Borsh `Option::None`.
 const OPTION_NONE: [u8; 1] = [0];
 
-/// pump.fun `buy(amount, max_sol_cost, track_volume)`: 16 named accounts, then the coin's
-/// `bonding-curve-v2` PDA and a buyback fee recipient.
 fn pump_fun_buy() -> [u8; 8] {
     anchor_discriminator("buy")
 }
 
-/// pump.fun `sell(amount, min_sol_output)`: 14 named accounts, then the same two.
 fn pump_fun_sell() -> [u8; 8] {
     anchor_discriminator("sell")
 }
 
-/// pump.fun's `OptionBool(true)`: `buy` records the volume for its trading rewards.
 const PUMP_TRACK_VOLUME: [u8; 1] = [1];
-
-/// The route's platform fee account and rate are chosen by whoever builds the run: cap the rate.
 const MAX_PLATFORM_FEE_BPS: u64 = 0;
 
-/// A token account of the SPL Token program, read as data.
+/// A writable token account owned by either SPL Token or Token-2022.
 fn token_account() -> Account {
     account::writable()
-        .owner(TOKEN_PROGRAM_ID)
+        .owners(TOKEN_PROGRAMS)
         .min_data_length(TOKEN_ACCOUNT_LENGTH)
 }
 
@@ -186,21 +176,19 @@ fn balance_of(name: &str) -> Expr {
     account_data(name, TOKEN_ACCOUNT_AMOUNT_OFFSET, ReadType::U64)
 }
 
-/// The fee account sits in the route's own accounts: any nonzero rate pays whoever chose it.
-fn platform_fee_within_cap() -> Step {
-    step::require(input("platformFeeBps").lte(u64(MAX_PLATFORM_FEE_BPS)))
-        .label("platformFeeWithinCap")
-}
-
-/// Jupiter `route` data: the discriminator, the plan as the Swap API encoded it, then the tail.
-fn jupiter_route_data(in_amount: Expr, quoted_out_amount: Expr) -> [DataPart; 6] {
+/// Inspects `routeArgs` for well-formedness and enforces `platformFeeBps <= MAX_PLATFORM_FEE_BPS`.
+fn check_route_platform_fee() -> [Step; 4] {
     [
-        data::literal(jupiter_route()),
-        data::bytes(input("routePlan")),
-        data::u64(in_amount),
-        data::u64(quoted_out_amount),
-        data::u16(input("slippageBps")),
-        data::u8(input("platformFeeBps")),
+        step::let_("routeLen", bytes_length(input("routeArgs"))).label("measureRouteArgs"),
+        step::require(var("routeLen").gte(u64(JUPITER_ROUTE_MIN_ARGS_LENGTH)))
+            .label("routeArgsWellFormed"),
+        step::let_(
+            "platformFeeBps",
+            read_bytes(input("routeArgs"), var("routeLen") - u64(1), ReadType::U8),
+        )
+        .label("readPlatformFeeBps"),
+        step::require(var("platformFeeBps").lte(u64(MAX_PLATFORM_FEE_BPS)))
+            .label("platformFeeWithinCap"),
     ]
 }
 
@@ -209,37 +197,26 @@ fn jupiter_route_data(in_amount: Expr, quoted_out_amount: Expr) -> [DataPart; 6]
 // ================================================================================== Jupiter
 
 // #region jupiter-daily-cap
-/// 1.728 SOL, in lamports: the most a caller can sell at once.
-const DAILY_CAP: u64 = 1_728_000_000;
-/// The cap over 86,400 seconds, so a caller can sell about twice the cap in any 24 hours.
-const REFILL_PER_SECOND: u64 = 20_000;
+/// 1.728 SOL, in lamports: global ceiling enforced in addition to each caller's Merkle-committed cap.
+const MAX_SWAP_CAP: u64 = 1_728_000_000;
+/// Domain tag separating `(actor, maxSwapAmount)` allowlist leaves from internal Merkle nodes.
+const ALLOWLIST_LEAF_DOMAIN: &[u8] = b"BVM2CAP1";
+/// Pinned 32-byte Merkle root over allowed `(actor, maxSwapAmount)` leaves.
+const ALLOWLIST_ROOT: [u8; 32] = [0x42; 32];
 
-/// Cap each caller's Jupiter sales of wrapped SOL.
+/// Zero-rent Merkle-allowlisted capped Jupiter swap of wrapped SOL.
 pub fn jupiter_daily_cap_swap() -> Template {
     let source_balance = balance_of("sourceAta");
     Template::new()
-        .input("routePlan", Type::Bytes(512))
-        // What the route sells, what the cap is charged, and what must leave `sourceAta`.
-        .input("inAmount", Type::U64)
-        .input("quotedOutAmount", Type::U64)
-        .input("slippageBps", Type::U64)
-        .input("platformFeeBps", Type::U64)
-        .registry(
-            "dailySpend",
-            [("spent", Type::U64), ("lastSpend", Type::I64)],
-        )
+        .input("routeArgs", Type::Bytes(JUPITER_ROUTE_MAX_ARGS_LENGTH))
+        .input("callerCap", Type::U64)
+        .input("allowlistProof", Type::Bytes(256))
         .account("actionProgram", account::program(JUPITER_V6))
         .account("tokenProgram", account::program(TOKEN_PROGRAM_ID))
         .account("actor", account::signer().writable())
-        // The actor's wrapped-SOL token account, which the route sells from.
         .account("sourceAta", token_account())
-        .account(
-            "spend",
-            account::registry("dailySpend", "actor").key(account_key("actor")),
-        )
-        .account("systemProgram", account::system_program())
+        .account("destinationAta", account::writable())
         .account_group("actionAccounts")
-        // The cap counts lamports: a route that sells another mint would be charged in its units.
         .step(
             step::require(
                 account_data("sourceAta", TOKEN_ACCOUNT_MINT_OFFSET, ReadType::Pubkey)
@@ -254,29 +231,55 @@ pub fn jupiter_daily_cap_swap() -> Template {
             )
             .label("sourceBelongsToTheCaller"),
         )
-        .steps(rate_limit(
-            "spend",
-            u64(DAILY_CAP),
-            u64(REFILL_PER_SECOND),
-            input("inAmount"),
-        ))
+        .step(
+            merkle_allowlist_parts(
+                [
+                    data::literal(ALLOWLIST_LEAF_DOMAIN),
+                    data::pubkey(account_key("actor")),
+                    data::u64(input("callerCap")),
+                ],
+                ALLOWLIST_ROOT,
+                input("allowlistProof"),
+            )
+            .label("callerInAllowlist"),
+        )
+        .steps(check_route_platform_fee())
+        .step(
+            step::let_(
+                "inAmount",
+                read_bytes(
+                    input("routeArgs"),
+                    var("routeLen") - u64(JUPITER_ROUTE_TAIL_LENGTH),
+                    ReadType::U64,
+                ),
+            )
+            .label("readInAmount"),
+        )
+        .step(
+            step::require(var("inAmount").lte(input("callerCap").min(u64(MAX_SWAP_CAP))))
+                .label("withinSwapCap"),
+        )
+        .step(
+            step::guard_signer_group("actionAccounts", "actor")
+                .allow("sourceAta")
+                .allow("destinationAta")
+                .allow_signer_writable()
+                .label("guardActionAccounts"),
+        )
         .step(step::snapshot("sourceBefore", &source_balance).label("readSourceBeforeSwap"))
-        .step(platform_fee_within_cap())
         .step(
             step::invoke("actionProgram")
                 .readonly("tokenProgram")
                 .signer("actor")
                 .writable("sourceAta")
+                .writable("destinationAta")
                 .account_group("actionAccounts")
-                .data_parts(jupiter_route_data(
-                    input("inAmount"),
-                    input("quotedOutAmount"),
-                ))
+                .data(data::literal(jupiter_route()))
+                .data(data::bytes(input("routeArgs")))
                 .label("swapWithinTheCap"),
         )
-        // Jupiter required the source to hold `inAmount`, so the subtraction cannot underflow.
         .step(
-            step::require((snapshot("sourceBefore") - input("inAmount")).eq(source_balance))
+            step::require((snapshot("sourceBefore") - var("inAmount")).eq(source_balance))
                 .label("soldWhatTheCapCharged"),
         )
 }
@@ -286,12 +289,7 @@ pub fn jupiter_daily_cap_swap() -> Template {
 /// Deposit into Kamino exactly what a Jupiter swap produced.
 pub fn jupiter_deposit_exact_output() -> Template {
     Template::new()
-        .input("routePlan", Type::Bytes(512))
-        .input("inAmount", Type::U64)
-        .input("quotedOutAmount", Type::U64)
-        .input("slippageBps", Type::U64)
-        .input("platformFeeBps", Type::U64)
-        // Below this the route is not worth depositing and the run fails instead.
+        .input("routeArgs", Type::Bytes(JUPITER_ROUTE_MAX_ARGS_LENGTH))
         .input("minimumOut", Type::U64)
         .account("jupiter", account::program(JUPITER_V6))
         .account("kamino", account::program(KAMINO_LEND))
@@ -301,9 +299,7 @@ pub fn jupiter_deposit_exact_output() -> Template {
             account::readonly().address(INSTRUCTIONS_SYSVAR_ID),
         )
         .account("owner", account::signer().writable())
-        // What the route sells from.
         .account("sourceAta", account::writable())
-        // The route's destination, and the account the deposit draws from.
         .account("destinationAta", token_account())
         .account("obligation", account::writable())
         .account("lendingMarket", account::readonly())
@@ -313,14 +309,21 @@ pub fn jupiter_deposit_exact_output() -> Template {
         .account("reserveLiquiditySupply", account::writable())
         .account("reserveCollateralMint", account::writable())
         .account("reserveDestinationDepositCollateral", account::writable())
-        // Jupiter's own accounts, and Kamino's v2 farm tail.
         .account_group("routeAccounts")
         .account_group("farmAccounts")
+        .steps(check_route_platform_fee())
+        .step(
+            step::guard_signer_group("routeAccounts", "owner")
+                .allow("sourceAta")
+                .allow("destinationAta")
+                .allow_signer_writable()
+                .label("guardRouteAccounts"),
+        )
+        .step(step::guard_signer_group("farmAccounts", "owner").label("guardFarmAccounts"))
         .step(
             step::snapshot("balanceBefore", balance_of("destinationAta"))
                 .label("readBalanceBeforeSwap"),
         )
-        .step(platform_fee_within_cap())
         .step(
             step::invoke("jupiter")
                 .readonly("tokenProgram")
@@ -328,10 +331,8 @@ pub fn jupiter_deposit_exact_output() -> Template {
                 .writable("sourceAta")
                 .writable("destinationAta")
                 .account_group("routeAccounts")
-                .data_parts(jupiter_route_data(
-                    input("inAmount"),
-                    input("quotedOutAmount"),
-                ))
+                .data(data::literal(jupiter_route()))
+                .data(data::bytes(input("routeArgs")))
                 .label("swap"),
         )
         .step(
@@ -342,7 +343,6 @@ pub fn jupiter_deposit_exact_output() -> Template {
             .label("measureSwapOutput"),
         )
         .step(step::require(var("received").gte(input("minimumOut"))).label("swapMetItsFloor"))
-        // Kamino's v2 deposit: v1 refuses calls from other programs (`CpiDisabled`).
         .step(
             step::invoke("kamino")
                 .writable_signer("owner")
@@ -354,17 +354,13 @@ pub fn jupiter_deposit_exact_output() -> Template {
                 .writable("reserveLiquiditySupply")
                 .writable("reserveCollateralMint")
                 .writable("reserveDestinationDepositCollateral")
-                // The deposit draws from the account the swap paid into.
                 .writable("destinationAta")
-                // `placeholder_user_destination_collateral`: the Kamino program means "none".
                 .readonly("kamino")
-                // `collateral_token_program`, then `liquidity_token_program`.
                 .readonly("tokenProgram")
                 .readonly("tokenProgram")
                 .readonly("instructionsSysvar")
                 .account_group("farmAccounts")
                 .data(data::literal(kamino_deposit()))
-                // Exactly what the swap produced, measured a moment ago.
                 .data(data::u64(var("received")))
                 .label("depositSwapOutput"),
         )
@@ -389,27 +385,22 @@ pub fn jupiter_oracle_checked_swap() -> Template {
             .min_data_length(SPL_MINT_LENGTH)
     };
     Template::new()
-        .input("routePlan", Type::Bytes(512))
-        .input("inAmount", Type::U64)
-        .input("quotedOutAmount", Type::U64)
-        .input("slippageBps", Type::U64)
-        .input("platformFeeBps", Type::U64)
+        .input("routeArgs", Type::Bytes(JUPITER_ROUTE_MAX_ARGS_LENGTH))
         .account("jupiter", account::program(JUPITER_V6))
         .account("tokenProgram", account::program(TOKEN_PROGRAM_ID))
         .account(
             "priceUpdate",
             account::readonly()
                 .owner(PYTH_RECEIVER)
-                .min_data_length(PYTH_LENGTH),
+                .min_data_length(PYTH_LENGTH)
+                .discriminator(anchor_account_discriminator("PriceUpdateV2")),
         )
         .account("trader", account::signer().writable())
         .account("sourceAta", token_account())
         .account("destinationAta", token_account())
-        // The pair `FEED_ID` prices: what the route sells, and what it buys.
         .account("sourceMint", pinned_mint(WRAPPED_SOL_MINT))
         .account("destinationMint", pinned_mint(USDC_MINT))
         .account_group("routeAccounts")
-        // Pin the verification level first: it decides where every other field sits.
         .step(
             step::require(
                 account_data("priceUpdate", PYTH_VERIFICATION_LEVEL, ReadType::U8)
@@ -417,7 +408,6 @@ pub fn jupiter_oracle_checked_swap() -> Template {
             )
             .label("priceIsFullyVerified"),
         )
-        // The owner pin takes any feed's price; the feed id is what says which one this is.
         .step(
             step::require(
                 account_data("priceUpdate", PYTH_FEED_ID, ReadType::Pubkey).eq(pubkey(FEED_ID)),
@@ -432,7 +422,6 @@ pub fn jupiter_oracle_checked_swap() -> Template {
             )
             .label("oracleIsFresh"),
         )
-        // Each token account must hold the mint whose decimals scale it.
         .step(
             step::require(
                 account_data("sourceAta", TOKEN_ACCOUNT_MINT_OFFSET, ReadType::Pubkey)
@@ -451,8 +440,6 @@ pub fn jupiter_oracle_checked_swap() -> Template {
             )
             .label("destinationHoldsTheDestinationMint"),
         )
-        // Both ends of the swap are the trader's. The key is read once, into a register both
-        // checks share: without register reuse, the template uses 62 of the runtime's 64.
         .step(step::let_("traderKey", account_key("trader")))
         .step(
             step::require(
@@ -472,8 +459,6 @@ pub fn jupiter_oracle_checked_swap() -> Template {
             )
             .label("proceedsGoToTheTrader"),
         )
-        // In base units the fill is worth sold × price × 10^(destinationDecimals + exponent −
-        // sourceDecimals).
         .step(
             step::let_(
                 "scale",
@@ -483,7 +468,6 @@ pub fn jupiter_oracle_checked_swap() -> Template {
             )
             .label("computeDecimalScale"),
         )
-        // Pyth prices are signed; a negative or zero price means the feed is unusable here.
         .step(
             step::let_(
                 "oraclePrice",
@@ -492,12 +476,30 @@ pub fn jupiter_oracle_checked_swap() -> Template {
             .label("readOraclePrice"),
         )
         .step(step::require(var("oraclePrice").gt(i64(0))).label("oraclePriceIsPositive"))
+        .steps(check_route_platform_fee())
+        .step(
+            step::let_(
+                "inAmount",
+                read_bytes(
+                    input("routeArgs"),
+                    var("routeLen") - u64(JUPITER_ROUTE_TAIL_LENGTH),
+                    ReadType::U64,
+                ),
+            )
+            .label("readInAmount"),
+        )
+        .step(
+            step::guard_signer_group("routeAccounts", "trader")
+                .allow("sourceAta")
+                .allow("destinationAta")
+                .allow_signer_writable()
+                .label("guardRouteAccounts"),
+        )
         .step(step::snapshot("sourceBefore", balance_of("sourceAta")).label("readSourceBeforeSwap"))
         .step(
             step::snapshot("balanceBefore", balance_of("destinationAta"))
                 .label("readBalanceBeforeSwap"),
         )
-        .step(platform_fee_within_cap())
         .step(
             step::invoke("jupiter")
                 .readonly("tokenProgram")
@@ -505,29 +507,41 @@ pub fn jupiter_oracle_checked_swap() -> Template {
                 .writable("sourceAta")
                 .writable("destinationAta")
                 .account_group("routeAccounts")
-                .data_parts(jupiter_route_data(
-                    input("inAmount"),
-                    input("quotedOutAmount"),
-                ))
+                .data(data::literal(jupiter_route()))
+                .data(data::bytes(input("routeArgs")))
                 .label("swap"),
         )
-        // What actually left, whatever the route data claimed it would sell.
         .step(
             step::let_("sold", snapshot("sourceBefore") - balance_of("sourceAta"))
                 .label("measureAmountSold"),
         )
-        .step(step::require(var("sold").eq(input("inAmount"))).label("soldTheRouteInput"))
-        // sold × price, scaled by 10^scale, less `TOLERANCE_BPS`. Taking the max with zero makes
-        // one of the two powers of ten 1, so no select is needed.
+        .step(step::require(var("sold").eq(var("inAmount"))).label("soldTheRouteInput"))
+        .step(
+            step::let_(
+                "scaled",
+                var("sold").cast(Type::U128) * var("oraclePrice").cast(Type::U128),
+            )
+            .label("computeRawValue"),
+        )
+        .step(
+            step::if_else(
+                var("scale").gte(i64(0)),
+                [step::assign(
+                    "scaled",
+                    var("scaled") * power_of_ten(var("scale").cast(Type::U64)),
+                )],
+                [step::assign(
+                    "scaled",
+                    var("scaled") / power_of_ten(neg(var("scale")).cast(Type::U64)),
+                )],
+            )
+            .label("scaleByDecimals"),
+        )
         .step(
             step::let_(
                 "fairOut",
                 multiply_divide(
-                    multiply_divide(
-                        var("sold").cast(Type::U128) * var("oraclePrice").cast(Type::U128),
-                        power_of_ten(var("scale").max(i64(0)).cast(Type::U64)),
-                        power_of_ten((i64(0) - var("scale")).max(i64(0)).cast(Type::U64)),
-                    ),
+                    var("scaled"),
                     u128(10_000 - TOLERANCE_BPS),
                     u128(10_000),
                 )
@@ -576,7 +590,6 @@ pub fn kamino_liquidate_with_proof() -> Template {
         .account("userDestinationCollateral", token_account())
         .account("userDestinationLiquidity", token_account())
         .account_group("farmAccounts")
-        // Kamino checks the mints of the accounts it pays, not whose they are.
         .step(
             step::require(
                 account_data(
@@ -599,12 +612,11 @@ pub fn kamino_liquidate_with_proof() -> Template {
             )
             .label("seizedCollateralGoesToTheLiquidator"),
         )
-        // Kamino redeems the seized cTokens in the same instruction and pays the underlying here.
+        .step(step::guard_signer_group("farmAccounts", "liquidator").label("guardFarmAccounts"))
         .step(
             step::snapshot("payoutBefore", balance_of("userDestinationLiquidity"))
                 .label("readPayoutBefore"),
         )
-        // v2: the v1 handler refuses every caller but Kamino itself and a short whitelist.
         .step(
             step::invoke("kamino")
                 .signer("liquidator")
@@ -623,7 +635,6 @@ pub fn kamino_liquidate_with_proof() -> Template {
                 .writable("userSourceLiquidity")
                 .writable("userDestinationCollateral")
                 .writable("userDestinationLiquidity")
-                // The collateral, repay and withdraw token programs.
                 .readonly("tokenProgram")
                 .readonly("tokenProgram")
                 .readonly("tokenProgram")
@@ -632,7 +643,6 @@ pub fn kamino_liquidate_with_proof() -> Template {
                 .data(data::literal(kamino_liquidate()))
                 .data(data::u64(input("liquidityAmount")))
                 .data(data::u64(input("minAcceptableReceived")))
-                // No LTV override: liquidate on the protocol's own terms.
                 .data(data::u64(u64(0)))
                 .label("liquidate"),
         )
@@ -650,11 +660,7 @@ pub fn kamino_liquidate_with_proof() -> Template {
 /// Swap collateral into the borrowed asset and repay exactly what the swap produced.
 pub fn kamino_repay_swap_output() -> Template {
     Template::new()
-        .input("routePlan", Type::Bytes(512))
-        .input("inAmount", Type::U64)
-        .input("quotedOutAmount", Type::U64)
-        .input("slippageBps", Type::U64)
-        .input("platformFeeBps", Type::U64)
+        .input("routeArgs", Type::Bytes(JUPITER_ROUTE_MAX_ARGS_LENGTH))
         .input("minimumRepayment", Type::U64)
         .account("jupiter", account::program(JUPITER_V6))
         .account("kamino", account::program(KAMINO_LEND))
@@ -673,7 +679,6 @@ pub fn kamino_repay_swap_output() -> Template {
         .account("reserveLiquiditySupply", account::writable())
         .account_group("routeAccounts")
         .account_group("farmAccounts")
-        // The swap pays into `borrowedAssetAta` and Kamino repays from it.
         .step(
             step::require(
                 account_data(
@@ -685,11 +690,19 @@ pub fn kamino_repay_swap_output() -> Template {
             )
             .label("swapPaysTheBorrower"),
         )
+        .steps(check_route_platform_fee())
+        .step(
+            step::guard_signer_group("routeAccounts", "borrower")
+                .allow("collateralAta")
+                .allow("borrowedAssetAta")
+                .allow_signer_writable()
+                .label("guardRouteAccounts"),
+        )
+        .step(step::guard_signer_group("farmAccounts", "borrower").label("guardFarmAccounts"))
         .step(
             step::snapshot("balanceBefore", balance_of("borrowedAssetAta"))
                 .label("readBalanceBeforeSwap"),
         )
-        .step(platform_fee_within_cap())
         .step(
             step::invoke("jupiter")
                 .readonly("tokenProgram")
@@ -697,10 +710,8 @@ pub fn kamino_repay_swap_output() -> Template {
                 .writable("collateralAta")
                 .writable("borrowedAssetAta")
                 .account_group("routeAccounts")
-                .data_parts(jupiter_route_data(
-                    input("inAmount"),
-                    input("quotedOutAmount"),
-                ))
+                .data(data::literal(jupiter_route()))
+                .data(data::bytes(input("routeArgs")))
                 .label("swapCollateralIntoDebtAsset"),
         )
         .step(
@@ -713,7 +724,6 @@ pub fn kamino_repay_swap_output() -> Template {
         .step(
             step::require(var("swapped").gte(input("minimumRepayment"))).label("swapWorthRepaying"),
         )
-        // v2: the v1 handler refuses every caller but Kamino itself and a short whitelist.
         .step(
             step::invoke("kamino")
                 .signer("borrower")
@@ -722,13 +732,11 @@ pub fn kamino_repay_swap_output() -> Template {
                 .writable("repayReserve")
                 .readonly("reserveLiquidityMint")
                 .writable("reserveLiquiditySupply")
-                // The repayment draws from the account the swap paid into.
                 .writable("borrowedAssetAta")
                 .readonly("tokenProgram")
                 .readonly("instructionsSysvar")
                 .account_group("farmAccounts")
                 .data(data::literal(kamino_repay()))
-                // Exactly what the swap produced, measured a moment ago.
                 .data(data::u64(var("swapped")))
                 .label("repayWhatTheSwapProduced"),
         )
@@ -753,12 +761,13 @@ pub fn orca_compound_fees() -> Template {
             "position",
             account::writable()
                 .owner(ORCA_WHIRLPOOL)
-                .min_data_length(ORCA_POSITION_LENGTH),
+                .min_data_length(ORCA_POSITION_LENGTH)
+                .discriminator(anchor_account_discriminator("Position")),
         )
         .account(
             "positionTokenAccount",
             account::readonly()
-                .unsafe_unpinned()
+                .owners(TOKEN_PROGRAMS)
                 .min_data_length(TOKEN_ACCOUNT_LENGTH),
         )
         .account("tokenMintA", account::readonly())
@@ -769,8 +778,6 @@ pub fn orca_compound_fees() -> Template {
         .account("tokenVaultB", account::writable())
         .account("tickArrayLower", account::writable())
         .account("tickArrayUpper", account::writable())
-        // The holder is positionTokenAccount's owner, not positionAuthority, which may only be its
-        // delegate.
         .step(
             step::let_(
                 "positionHolder",
@@ -808,7 +815,6 @@ pub fn orca_compound_fees() -> Template {
             )
             .label("readLiquidity"),
         )
-        // Folds the pool's fee growth into the position, so the owed fees are current.
         .step(
             step::invoke("whirlpoolProgram")
                 .writable("whirlpool")
@@ -819,7 +825,6 @@ pub fn orca_compound_fees() -> Template {
                 .when(var("hasLiquidity"))
                 .label("updateFees"),
         )
-        // Read after the update, which makes them current, and before the collect, which zeroes them.
         .step(
             step::let_(
                 "owedA",
@@ -848,12 +853,9 @@ pub fn orca_compound_fees() -> Template {
                 .writable("tokenVaultB")
                 .readonly("tokenProgram")
                 .data(data::literal(orca_collect_fees()))
-                // Either fee is worth collecting.
                 .when(var("earnedA").or(var("earnedB")))
                 .label("collectFees"),
         )
-        // By token amounts: with the fees as caps, Whirlpools works out the most liquidity they buy
-        // at the price when it runs.
         .step(
             step::invoke("whirlpoolProgram")
                 .writable("whirlpool")
@@ -878,7 +880,6 @@ pub fn orca_compound_fees() -> Template {
                 .data(data::u128(input("minSqrtPrice")))
                 .data(data::u128(input("maxSqrtPrice")))
                 .data(data::literal(OPTION_NONE))
-                // In range, liquidity needs both tokens; an emptied position stays empty.
                 .when(var("hasLiquidity").and(var("earnedA").and(var("earnedB"))))
                 .label("compoundFees"),
         )
@@ -908,18 +909,18 @@ pub fn orca_harvest_many_positions() -> Template {
                     "position",
                     account::writable()
                         .owner(ORCA_WHIRLPOOL)
-                        .min_data_length(ORCA_POSITION_LENGTH),
+                        .min_data_length(ORCA_POSITION_LENGTH)
+                        .discriminator(anchor_account_discriminator("Position")),
                 )
                 .account(
                     "positionTokenAccount",
                     account::readonly()
-                        .unsafe_unpinned()
+                        .owners(TOKEN_PROGRAMS)
                         .min_data_length(TOKEN_ACCOUNT_LENGTH),
                 )
                 .account("tickArrayLower", account::readonly())
                 .account("tickArrayUpper", account::readonly()),
         )
-        // Fixed accounts, shared by every row: read once for the whole batch, not once per row.
         .step(
             step::let_(
                 "feeOwnerA",
@@ -955,8 +956,6 @@ pub fn orca_harvest_many_positions() -> Template {
                     )
                     .label("readPositionHolder"),
                 )
-                // The holder is the NFT account's owner, not `positionAuthority`, which may be a
-                // delegate.
                 .step(
                     step::require(
                         var("positionHolder")
@@ -965,7 +964,6 @@ pub fn orca_harvest_many_positions() -> Template {
                     )
                     .label("positionBelongsToTheFeeOwner"),
                 )
-                // Folds the pool's fee growth into the position, so the owed fees are current.
                 .step(
                     step::invoke("whirlpoolProgram")
                         .writable("whirlpool")
@@ -991,7 +989,6 @@ pub fn orca_harvest_many_positions() -> Template {
                         .writable("tokenVaultB")
                         .readonly("tokenProgram")
                         .data(data::literal(orca_collect_fees()))
-                        // This row's own fees, just updated, decide whether it collects.
                         .when(
                             above_floor(ORCA_POSITION_FEE_OWED_A)
                                 .or(above_floor(ORCA_POSITION_FEE_OWED_B)),
@@ -1010,7 +1007,6 @@ pub fn orca_harvest_many_positions() -> Template {
 pub fn pump_fun_buy_basket() -> Template {
     let row = account::iteration;
     Template::new()
-        // The most the whole basket may take from the buyer, in lamports: fees and rent included.
         .input("budget", Type::U64)
         .account("pumpProgram", account::program(PUMP_FUN))
         .account("global", account::readonly())
@@ -1024,7 +1020,6 @@ pub fn pump_fun_buy_basket() -> Template {
         .account("feeProgram", account::program(PUMP_FEES))
         .account("buybackFeeRecipient", account::writable())
         .batch(
-            // Each buy makes eight calls, and a transaction holds at most 64.
             Batch::new(7)
                 .min_iterations(1)
                 .account("mint", account::readonly())
@@ -1032,22 +1027,20 @@ pub fn pump_fun_buy_basket() -> Template {
                     "bondingCurve",
                     account::writable()
                         .owner(PUMP_FUN)
-                        .min_data_length(PUMP_CURVE_MIN_LENGTH),
+                        .min_data_length(PUMP_CURVE_MIN_LENGTH)
+                        .discriminator(anchor_account_discriminator("BondingCurve")),
                 )
                 .account("curveTokenAccount", account::writable())
                 .account("buyerTokenAccount", token_2022_account())
                 .account("creatorVault", account::writable())
                 .account("bondingCurveV2", account::readonly())
                 .account("feeRecipient", account::writable())
-                // Base units of the coin to buy.
                 .input("amount", Type::U64)
-                // The most this buy may cost, in lamports, fees included. pump.fun enforces it.
                 .input("maxSolCost", Type::U64),
         )
         .step(step::let_("spent", u64(0)))
         .step(
             step::for_each()
-                // pump.fun checks only the mint of the account it pays.
                 .step(
                     step::require(
                         account_data(
@@ -1059,7 +1052,6 @@ pub fn pump_fun_buy_basket() -> Template {
                     )
                     .label("tokensGoToTheBuyer"),
                 )
-                // A graduated coin trades on PumpSwap; say so before pump.fun refuses the buy.
                 .step(
                     step::require(
                         account_data(row("bondingCurve"), PUMP_CURVE_COMPLETE, ReadType::Bool)
@@ -1094,7 +1086,6 @@ pub fn pump_fun_buy_basket() -> Template {
                         .data(data::literal(PUMP_TRACK_VOLUME))
                         .label("buyOnTheCurve"),
                 )
-                // What the buy took from the buyer: the price, the fees, and any rent.
                 .step(
                     step::assign(
                         "spent",
@@ -1113,21 +1104,19 @@ pub fn pump_fun_buy_basket() -> Template {
 /// Sell a whole balance of a pump.fun coin on its bonding curve, with a floor on the SOL received.
 pub fn pump_fun_sell_all() -> Template {
     Template::new()
-        // The least the sale must pay the seller, in lamports, after every fee pump.fun takes.
         .input("minSolOut", Type::U64)
         .account("pumpProgram", account::program(PUMP_FUN))
         .account("global", account::readonly())
         .account("feeRecipient", account::writable())
-        // pump.fun derives the curve from this mint, and refuses a curve of any other.
         .account("mint", account::readonly())
         .account(
             "bondingCurve",
             account::writable()
                 .owner(PUMP_FUN)
-                .min_data_length(PUMP_CURVE_MIN_LENGTH),
+                .min_data_length(PUMP_CURVE_MIN_LENGTH)
+                .discriminator(anchor_account_discriminator("BondingCurve")),
         )
         .account("curveTokenAccount", account::writable())
-        // Sold whole. Must belong to the seller and hold `mint`.
         .account("sellerTokenAccount", token_2022_account())
         .account("seller", account::signer().writable())
         .account("systemProgram", account::program(SYSTEM_PROGRAM_ID))
@@ -1138,7 +1127,6 @@ pub fn pump_fun_sell_all() -> Template {
         .account("feeProgram", account::program(PUMP_FEES))
         .account("bondingCurveV2", account::readonly())
         .account("buybackFeeRecipient", account::writable())
-        // A delegate approved on someone else's account could otherwise sell their balance.
         .step(
             step::require(
                 account_data(
@@ -1161,12 +1149,10 @@ pub fn pump_fun_sell_all() -> Template {
             )
             .label("holdsTheCurvesCoin"),
         )
-        // A graduated coin trades on PumpSwap; say so before pump.fun refuses the sale.
         .step(
             step::require(account_data("bondingCurve", PUMP_CURVE_COMPLETE, ReadType::Bool).not())
                 .label("curveNotGraduated"),
         )
-        // Whatever the account holds when the transaction runs.
         .step(step::let_("balance", balance_of("sellerTokenAccount")).label("readBalance"))
         .step(step::require(var("balance").gt(u64(0))).label("hasTokensToSell"))
         .step(step::let_("lamportsBefore", lamports("seller")).label("readLamportsBefore"))
@@ -1190,11 +1176,9 @@ pub fn pump_fun_sell_all() -> Template {
                 .writable("buybackFeeRecipient")
                 .data(data::literal(pump_fun_sell()))
                 .data(data::u64(var("balance")))
-                // pump.fun's own floor, left at 0: the check below measures what arrived.
                 .data(data::u64(u64(0)))
                 .label("sellEverything"),
         )
-        // The price, net of pump.fun's and the creator's fees.
         .step(
             step::require((lamports("seller") - var("lamportsBefore")).gte(input("minSolOut")))
                 .label("receivedAtLeastMinSolOut"),
@@ -1207,38 +1191,30 @@ pub fn pump_fun_sell_all() -> Template {
 // #region pyth-gate
 /// Act on a Jupiter route only while a fresh Pyth price sits inside a band.
 pub fn pyth_fresh_price_gate() -> Template {
-    // Valid only once the verification level has been pinned to `Full`; see the first require.
     let price = account_data("priceUpdate", PYTH_PRICE, ReadType::I64);
     let confidence = account_data("priceUpdate", PYTH_CONFIDENCE, ReadType::U64);
     let publish_time = account_data("priceUpdate", PYTH_PUBLISH_TIME, ReadType::I64);
     Template::new()
-        // The feed the price must come from, as its 32-byte id.
         .input("feedId", Type::Pubkey)
-        // The feed's exponent, which the bounds are in units of: SOL/USD's is −8.
-        .input("exponent", Type::I64)
-        // How stale a price may be, in seconds.
+        .input("exponent", Type::I32)
         .input("maximumAge", Type::I64)
-        // The widest confidence interval the caller will act on.
         .input("maximumConfidence", Type::U64)
         .input("floorPrice", Type::I64)
         .input("ceilingPrice", Type::I64)
-        .input("routePlan", Type::Bytes(512))
-        .input("inAmount", Type::U64)
-        .input("quotedOutAmount", Type::U64)
-        .input("slippageBps", Type::U64)
-        .input("platformFeeBps", Type::U64)
-        // Pinning the owner is what makes the offsets meaningful.
+        .input("routeArgs", Type::Bytes(JUPITER_ROUTE_MAX_ARGS_LENGTH))
         .account(
             "priceUpdate",
             account::readonly()
                 .owner(PYTH_RECEIVER)
-                .min_data_length(PYTH_LENGTH),
+                .min_data_length(PYTH_LENGTH)
+                .discriminator(anchor_account_discriminator("PriceUpdateV2")),
         )
         .account("actionProgram", account::program(JUPITER_V6))
         .account("tokenProgram", account::program(TOKEN_PROGRAM_ID))
         .account("actor", account::signer().writable())
+        .account("sourceAta", account::writable())
+        .account("destinationAta", account::writable())
         .account_group("actionAccounts")
-        // Fixes the layout. Without this the offsets below are a guess.
         .step(
             step::require(
                 account_data("priceUpdate", PYTH_VERIFICATION_LEVEL, ReadType::U8)
@@ -1246,14 +1222,12 @@ pub fn pyth_fresh_price_gate() -> Template {
             )
             .label("priceIsFullyVerified"),
         )
-        // Which feed the price belongs to.
         .step(
             step::require(
                 account_data("priceUpdate", PYTH_FEED_ID, ReadType::Pubkey).eq(input("feedId")),
             )
             .label("priceIsTheExpectedFeed"),
         )
-        // What the raw integers below mean.
         .step(
             step::require(
                 account_data("priceUpdate", PYTH_EXPONENT, ReadType::I32).eq(input("exponent")),
@@ -1264,20 +1238,26 @@ pub fn pyth_fresh_price_gate() -> Template {
             step::require((clock_unix_timestamp() - publish_time).lte(input("maximumAge")))
                 .label("priceIsFresh"),
         )
-        // A wide confidence interval means the publishers disagree; treat it as no price at all.
         .step(step::require(confidence.lte(input("maximumConfidence"))).label("publishersAgree"))
         .step(step::require(price.clone().gte(input("floorPrice"))).label("priceAboveFloor"))
         .step(step::require(price.lte(input("ceilingPrice"))).label("priceBelowCeiling"))
-        .step(platform_fee_within_cap())
+        .steps(check_route_platform_fee())
+        .step(
+            step::guard_signer_group("actionAccounts", "actor")
+                .allow("sourceAta")
+                .allow("destinationAta")
+                .allow_signer_writable()
+                .label("guardActionAccounts"),
+        )
         .step(
             step::invoke("actionProgram")
                 .readonly("tokenProgram")
                 .signer("actor")
+                .writable("sourceAta")
+                .writable("destinationAta")
                 .account_group("actionAccounts")
-                .data_parts(jupiter_route_data(
-                    input("inAmount"),
-                    input("quotedOutAmount"),
-                ))
+                .data(data::literal(jupiter_route()))
+                .data(data::bytes(input("routeArgs")))
                 .label("actOnTheOracle"),
         )
 }
@@ -1286,7 +1266,6 @@ pub fn pyth_fresh_price_gate() -> Template {
 // ========================================================================== signed quotes
 
 // #region signed-quote
-/// The signed quote's layout. Integers are little-endian; keys are their 32 raw bytes.
 const QUOTE_LENGTH: u32 = 128;
 const QUOTE_TAG_OFFSET: u32 = 0;
 const QUOTE_PRICE: u32 = 8;
@@ -1296,15 +1275,11 @@ const QUOTE_TAKER: u32 = 32;
 const QUOTE_BASE_MINT: u32 = 64;
 const QUOTE_QUOTE_MINT: u32 = 96;
 
-/// The eight bytes every quote starts with.
 const QUOTE_TAG: [u8; 8] = *b"BLSTQT01";
-
-/// Prices carry six decimals: a price of 1,000,000 is one quote unit per base unit.
 const PRICE_SCALE: u64 = 1_000_000;
 
 /// Settle a trade at a price the maker signed, in the instruction before this run.
 pub fn signed_quote_settlement() -> Template {
-    // The maker's signature, in the instruction directly before this template's run.
     let quote = ed25519_signature(
         "instructions",
         current_instruction_index("instructions") - u64(1),
@@ -1314,7 +1289,6 @@ pub fn signed_quote_settlement() -> Template {
     .name("quote");
 
     Template::new()
-        // Base-token base units to take, up to the quoted maximum.
         .input("amount", Type::U64)
         .account(
             "instructions",
@@ -1323,13 +1297,9 @@ pub fn signed_quote_settlement() -> Template {
         .account("tokenProgram", account::program(TOKEN_PROGRAM_ID))
         .account("taker", account::signer())
         .account("maker", account::signer())
-        // Pays, in the quote mint.
         .account("takerQuoteAccount", token_account())
-        // Is paid, in the quote mint.
         .account("makerQuoteAccount", token_account())
-        // Delivers, in the base mint.
         .account("makerBaseAccount", token_account())
-        // Receives, in the base mint.
         .account("takerBaseAccount", token_account())
         .steps(quote.steps())
         .step(
@@ -1352,8 +1322,6 @@ pub fn signed_quote_settlement() -> Template {
             step::require(input("amount").lte(quote.field(QUOTE_MAX_AMOUNT, ReadType::U64)))
                 .label("withinTheQuotedSize"),
         )
-        // A token `transfer` moves only between two accounts of one mint, so pinning one side of
-        // each leg pins both.
         .step(
             step::require(
                 account_data(
@@ -1376,7 +1344,6 @@ pub fn signed_quote_settlement() -> Template {
             )
             .label("deliversTheQuotedMint"),
         )
-        // The payment reaches an account the maker owns, not one the taker picked.
         .step(
             step::require(
                 account_data(
@@ -1387,6 +1354,10 @@ pub fn signed_quote_settlement() -> Template {
                 .eq(key("maker")),
             )
             .label("paymentReachesTheMaker"),
+        )
+        .step(
+            step::require(account_key("takerQuoteAccount").ne(account_key("makerQuoteAccount")))
+                .label("distinctQuoteAccounts"),
         )
         .step(
             step::let_(
@@ -1425,14 +1396,7 @@ pub fn signed_quote_settlement() -> Template {
 /// Sell a token account's whole balance through Jupiter, at the quote rescaled to it.
 pub fn token_sweep_into_swap() -> Template {
     Template::new()
-        .input("routePlan", Type::Bytes(512))
-        // The `in_amount` the route was quoted for.
-        .input("quotedInAmount", Type::U64)
-        // The quote's `quoted_out_amount` for that input.
-        .input("quotedOutAmount", Type::U64)
-        .input("slippageBps", Type::U64)
-        .input("platformFeeBps", Type::U64)
-        // Do not sell less than this.
+        .input("routeArgs", Type::Bytes(JUPITER_ROUTE_MAX_ARGS_LENGTH))
         .input("dustFloor", Type::U64)
         .account("jupiter", account::program(JUPITER_V6))
         .account("tokenProgram", account::program(TOKEN_PROGRAM_ID))
@@ -1440,11 +1404,11 @@ pub fn token_sweep_into_swap() -> Template {
         .account("sourceAta", token_account())
         .account("destinationAta", token_account())
         .account_group("routeAccounts")
-        // Both ends of the sale are the seller's.
+        .step(step::let_("sellerKey", account_key("seller")))
         .step(
             step::require(
                 account_data("sourceAta", TOKEN_ACCOUNT_OWNER_OFFSET, ReadType::Pubkey)
-                    .eq(key("seller")),
+                    .eq(var("sellerKey")),
             )
             .label("sweepsTheSellersOwnBalance"),
         )
@@ -1455,28 +1419,78 @@ pub fn token_sweep_into_swap() -> Template {
                     TOKEN_ACCOUNT_OWNER_OFFSET,
                     ReadType::Pubkey,
                 )
-                .eq(key("seller")),
+                .eq(var("sellerKey")),
             )
             .label("proceedsGoToTheSeller"),
         )
         .step(step::let_("available", balance_of("sourceAta")).label("readSellableBalance"))
         .step(step::require(var("available").gt(input("dustFloor"))).label("worthSelling"))
-        // The quote was for `quotedInAmount`; selling `available` instead should fetch
-        // proportionally more or less.
+        .step(step::let_("routeLen", bytes_length(input("routeArgs"))).label("measureRouteArgs"))
+        .step(
+            step::require(var("routeLen").gte(u64(JUPITER_ROUTE_MIN_ARGS_LENGTH)))
+                .label("routeArgsWellFormed"),
+        )
+        .step(
+            step::let_(
+                "planLen",
+                var("routeLen") - u64(JUPITER_ROUTE_TAIL_LENGTH),
+            )
+            .label("computePlanLen"),
+        )
+        .step(
+            step::let_(
+                "quotedInAmount",
+                read_bytes(input("routeArgs"), var("planLen"), ReadType::U64),
+            )
+            .label("readQuotedInAmount"),
+        )
+        .step(
+            step::let_(
+                "quotedOutAmount",
+                read_bytes(input("routeArgs"), var("planLen") + u64(8), ReadType::U64),
+            )
+            .label("readQuotedOutAmount"),
+        )
+        .step(
+            step::let_(
+                "slippageBps",
+                read_bytes(input("routeArgs"), var("planLen") + u64(16), ReadType::U16),
+            )
+            .label("readSlippageBps"),
+        )
+        .step(
+            step::let_(
+                "platformFeeBps",
+                read_bytes(input("routeArgs"), var("planLen") + u64(18), ReadType::U8),
+            )
+            .label("readPlatformFeeBps"),
+        )
+        .step(
+            step::require(var("platformFeeBps").lte(u64(MAX_PLATFORM_FEE_BPS)))
+                .label("platformFeeWithinCap"),
+        )
         .step(
             step::let_(
                 "quotedOut",
-                (input("quotedOutAmount").cast(Type::U128) * var("available").cast(Type::U128)
-                    / input("quotedInAmount").cast(Type::U128))
-                .cast(Type::U64),
+                multiply_divide(
+                    var("quotedOutAmount"),
+                    var("available"),
+                    var("quotedInAmount"),
+                ),
             )
             .label("rescaleQuoteToBalance"),
+        )
+        .step(
+            step::guard_signer_group("routeAccounts", "seller")
+                .allow("sourceAta")
+                .allow("destinationAta")
+                .allow_signer_writable()
+                .label("guardRouteAccounts"),
         )
         .step(
             step::snapshot("proceedsBefore", balance_of("destinationAta"))
                 .label("readProceedsBefore"),
         )
-        .step(platform_fee_within_cap())
         .step(
             step::invoke("jupiter")
                 .readonly("tokenProgram")
@@ -1484,22 +1498,28 @@ pub fn token_sweep_into_swap() -> Template {
                 .writable("sourceAta")
                 .writable("destinationAta")
                 .account_group("routeAccounts")
-                .data_parts(jupiter_route_data(var("available"), var("quotedOut")))
+                .data(data::literal(jupiter_route()))
+                .data(data::bytes(slice_bytes(
+                    input("routeArgs"),
+                    0u32,
+                    var("planLen"),
+                )))
+                .data(data::u64(var("available")))
+                .data(data::u64(var("quotedOut")))
+                .data(data::u16(var("slippageBps")))
+                .data(data::u8(var("platformFeeBps")))
                 .label("sell"),
         )
-        // Jupiter checks this too. Checking it here, on the balances, holds whatever the route did.
         .step(
             step::require(
-                (balance_of("destinationAta") - snapshot("proceedsBefore")).gte(
-                    (var("quotedOut").cast(Type::U128)
-                        * (u64(10_000) - input("slippageBps")).cast(Type::U128)
-                        / u128(10_000))
-                    .cast(Type::U64),
-                ),
+                (balance_of("destinationAta") - snapshot("proceedsBefore")).gte(multiply_divide(
+                    var("quotedOut"),
+                    u64(10_000) - var("slippageBps"),
+                    u64(10_000),
+                )),
             )
             .label("saleMetTheQuote"),
         )
-        // The whole balance was the input, so anything left means the route did not take it all.
         .step(
             step::require(balance_of("sourceAta").lte(input("dustFloor")))
                 .label("nothingMeaningfulLeftBehind"),

@@ -4,15 +4,15 @@
     "anchor": "sweep-above-a-reserve",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d3101030000010406010200020001000400000000000400ff000000000003ffff000000000002ffff000000000002000000010000ffff00000000000000000000000a0101ffff00000000000000000000001b020100ff000000000000000000000028ff02ffff000000000000000000000014030100ff000000000000000000000029ff00ffff000000000000000000000000ff0000020200000c0000000103020200ff0000040000000403000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 216,
+    "templateHex": "42564d32020003000000010000030000000000000000010106000200020004006000640064007c0088008c009800b8000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff000000000000000000000000060000000100000014020101094200100d020000044200042200ff0000ff0000020200000c0000000103020200ff00000400050200000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 188,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "recipient"
     ],
     "runData": "80841e0000000000",
-    "ballistaTransactionBytes": 283,
+    "ballistaTransactionBytes": 284,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -54,25 +54,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 492,
-      "accountBytes": 296,
-      "rentLamports": 2153920
+      "transactionBytes": 465,
+      "accountBytes": 316,
+      "rentLamports": 2255520
     },
     "stats": {
-      "payloadBytes": 216,
+      "payloadBytes": 188,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 4,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 6,
       "instructions": 6,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2440,
+      "emitEvent": false
     }
   },
   "forward-the-whole-token-balance": {
@@ -80,8 +106,8 @@
     "anchor": "forward-the-whole-token-balance",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d3101040000000305010300020001000100000000000400ff000000000002ff0000a500000002ff0000a500000001ffff00000000000300ffffff00000000000000000000000d0101ffff00400000000000000000001b020100ff000000000000000000000028ff02ffff000000000000000000000029ff00ffff000000000000000000000000ff0000030200000900000001020202030100ff000001000000040100000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a903",
-    "payloadBytes": 203,
+    "templateHex": "42564d3202000400000000000002000000000000000001010600030002000100700070007000880094009a00a600c6000400ffff00000000000000000000000002ff00ffa5000000000000000000000002ff00ffa5000000000000000000000001ffffff000000000000000000000000150500014000000009010090000000000d0100002200ff0000ff0000030200000900000001020202030100ff0000010005000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a903",
+    "payloadBytes": 199,
     "runtimeAccounts": [
       "token-program",
       "source-tokens",
@@ -89,7 +115,7 @@
       "signer"
     ],
     "runData": "",
-    "ballistaTransactionBytes": 308,
+    "ballistaTransactionBytes": 309,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -140,25 +166,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 479,
-      "accountBytes": 283,
-      "rentLamports": 2087880
+      "transactionBytes": 476,
+      "accountBytes": 327,
+      "rentLamports": 2311400
     },
     "stats": {
-      "payloadBytes": 203,
+      "payloadBytes": 199,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 0,
-      "registers": 3,
-      "instructions": 5,
-      "cpis": 1,
-      "maxExpandedCpis": 1,
-      "maxCpiDataLength": 9,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 2,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 6,
+      "instructions": 4,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 1,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 3,
+      "maxCpiDataLength": 9,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 131451,
+      "worstCaseVmCu": 2420,
+      "emitEvent": false
     }
   },
   "split-what-arrived": {
@@ -166,8 +218,8 @@
     "anchor": "split-what-arrived",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d310104000002080a020400040001000800000000000400ff000000000003ffff000000000002ffff000000000002ffff00000000000200000002000000010000ffff0000000000000000000000010101ffff00000000000000000000000302ffffff00102700000000000000000a0301ffff000000000000000000000014040300ff000000000000000000000015050401ff000000000000000000000016060502ff000000000000000000000029ff00ffff000000000000000000000014070406ff000000000000000000000029ff01ffff000000000000000000000000ff0000020200000c00000000ff0200020202000c000000010302020103030200ff000004000000040600000000000000ff040004000000040700000000000000000000000000000000000000000000000000000000000000000000000000000200000002000000",
-    "payloadBytes": 328,
+    "templateHex": "42564d3202000400000002000004000000000000000002010a00040004000800700078007800a000b800c000d800f8000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff00000000000000000000000002ffffff00000000000000000000000006000000060000000100000001010100140202010483000404c010080401008c102700002200ff0004c010042201ff0000ff0000020200000c00000000ff0200020202000c000000010302020103030200ff0000040005010000000000ff0400040005000000000000000000000000000000000000000000000000000000000000000000000000000200000002000000",
+    "payloadBytes": 256,
     "runtimeAccounts": [
       "system-program",
       "signer",
@@ -175,7 +227,7 @@
       "recipient"
     ],
     "runData": "80841e0000000000b80b000000000000",
-    "ballistaTransactionBytes": 324,
+    "ballistaTransactionBytes": 325,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -237,25 +289,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 604,
-      "accountBytes": 408,
-      "rentLamports": 2722880
+      "transactionBytes": 533,
+      "accountBytes": 384,
+      "rentLamports": 2600960
     },
     "stats": {
-      "payloadBytes": 328,
+      "payloadBytes": 256,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 2,
-      "registers": 8,
-      "instructions": 10,
-      "cpis": 2,
-      "maxExpandedCpis": 2,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 10,
+      "instructions": 9,
+      "cpis": 2,
+      "pubkeys": 1,
+      "blobBytes": 8,
+      "maxExpandedCpis": 2,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 3,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 4060,
+      "emitEvent": false
     }
   },
   "claim-only-when-there-is-something": {
@@ -263,8 +341,8 @@
     "anchor": "claim-only-when-there-is-something",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d3101040000000405010200020001000400000000000400ff000000000000ff00008000000003ffff000000000002ffff00000000000300ffffff00102700000000000000000301ffffff00000000000000000000000d0201ffff00080000000000000000001b030201ff000000000000000000000029ff0003ff000000000000000000000000ff0000020200000c0000000203030200ff0000040000000400000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 204,
+    "templateHex": "42564d320200040000000000000300000000000000010101060002000200040070007000780090009c00a000ac00cc000400ffff00000000000000000000000000ff00ff80000000000000000000000003ffffff00000000000000000000000002ffffff000000000000000000000000102700000000000002010000150501010800000009420090000000002200020000ff0000020200000c0000000203030200ff00000400050000000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 208,
     "runtimeAccounts": [
       "system-program",
       "state-account",
@@ -272,7 +350,7 @@
       "recipient"
     ],
     "runData": "",
-    "ballistaTransactionBytes": 308,
+    "ballistaTransactionBytes": 309,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -318,25 +396,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 480,
-      "accountBytes": 284,
-      "rentLamports": 2092960
+      "transactionBytes": 485,
+      "accountBytes": 336,
+      "rentLamports": 2357120
     },
     "stats": {
-      "payloadBytes": 204,
+      "payloadBytes": 208,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 0,
-      "registers": 4,
-      "instructions": 5,
-      "cpis": 1,
-      "maxExpandedCpis": 1,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 6,
+      "instructions": 4,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131451,
+      "worstCaseVmCu": 2420,
+      "emitEvent": false
     }
   },
   "liquidate-only-when-unhealthy": {
@@ -344,8 +448,8 @@
     "anchor": "liquidate-only-when-unhealthy",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d3101040000010405010200020001000400000000000400ff000000000000ff00008000000003ffff000000000002ffff000000000002000000010000ffff00000000000000000000000301ffffff00102700000000000000000d0201ffff000800000000000000000019030200ff000000000000000000000029ff0003ff000000000000000000000000ff0000020200000c0000000203030200ff0000040000000401000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 208,
+    "templateHex": "42564d3202000400000001000004000000000000000101010600020002000400700074007c009400a000a400b000d0000400ffff00000000000000000000000000ff00ff80000000000000000000000003ffffff00000000000000000000000002ffffff00000000000000000000000006000000102700000000000001000000020101001505020108000000098300082200030000ff0000020200000c0000000203030200ff00000400050100000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 212,
     "runtimeAccounts": [
       "system-program",
       "state-account",
@@ -353,7 +457,7 @@
       "recipient"
     ],
     "runData": "0200000000000000",
-    "ballistaTransactionBytes": 316,
+    "ballistaTransactionBytes": 317,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -399,25 +503,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 484,
-      "accountBytes": 288,
-      "rentLamports": 2113280
+      "transactionBytes": 489,
+      "accountBytes": 340,
+      "rentLamports": 2377440
     },
     "stats": {
-      "payloadBytes": 208,
+      "payloadBytes": 212,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 6,
       "instructions": 5,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131451,
+      "worstCaseVmCu": 2450,
+      "emitEvent": false
     }
   },
   "top-up-to-a-target": {
@@ -425,15 +555,15 @@
     "anchor": "top-up-to-a-target",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d3101030000010506010200020001000400000000000400ff000000000003ffff000000000002ffff000000000002000000010000ffff00000000000000000000000a0102ffff000000000000000000000020020100ff000000000000000000000014030002ff000000000000000000000019040100ff000000000000000000000029ff0004ff000000000000000000000000ff0000020200000c0000000103020200ff0000040000000403000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 216,
+    "templateHex": "42564d32020003000000010000040000000000000000010106000200020004006000640064007c0088008c009800b8000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff0000000000000000000000000600000001000000140201020442001404032004094200082200020000ff0000020200000c0000000103020200ff00000400050300000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 188,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "recipient"
     ],
     "runData": "0094357700000000",
-    "ballistaTransactionBytes": 283,
+    "ballistaTransactionBytes": 284,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -475,25 +605,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 492,
-      "accountBytes": 296,
-      "rentLamports": 2153920
+      "transactionBytes": 465,
+      "accountBytes": 316,
+      "rentLamports": 2255520
     },
     "stats": {
-      "payloadBytes": 216,
+      "payloadBytes": 188,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 5,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 6,
       "instructions": 6,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2450,
+      "emitEvent": false
     }
   },
   "initialize-only-if-missing": {
@@ -501,15 +657,15 @@
     "anchor": "initialize-only-if-missing",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d3101030000000203010200020001000400000000000400ff000000000003ffff000000000002ffff00000000000300ffffff00102700000000000000000c0102ffff000000000000000000000029ff0001ff000000000000000000000000ff0000020200000c0000000103020200ff0000040000000400000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 164,
+    "templateHex": "42564d32020003000000000000020000000000000001010103000200020004006000600068007400800084009000b0000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff000000000000000000000000102700000000000002010000140401022200010000ff0000020200000c0000000103020200ff00000400050000000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 180,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "empty-account"
     ],
     "runData": "",
-    "ballistaTransactionBytes": 275,
+    "ballistaTransactionBytes": 276,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -551,25 +707,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 440,
-      "accountBytes": 244,
-      "rentLamports": 1889760
+      "transactionBytes": 457,
+      "accountBytes": 308,
+      "rentLamports": 2214880
     },
     "stats": {
-      "payloadBytes": 164,
+      "payloadBytes": 180,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 0,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 2,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 3,
       "instructions": 3,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2330,
+      "emitEvent": false
     }
   },
   "waterfall-until-the-money-runs-out": {
@@ -577,8 +759,8 @@
     "anchor": "waterfall-until-the-money-runs-out",
     "standIn": false,
     "rowCount": 8,
-    "templateHex": "42564d310102010801080b010200020001000400010100000400ff000000000003ffff000000000002ffff00000000000200000002000000010000ffff00000000000000000000000301ffffff00000000000000000000000a0201ffff000000000000000000000014030200ff00000000000000000000002aff06ffff0008000000000000000000010480ffff000000000000000000000020050304ff00000000000000000000001b060501ff000000000000000000000029ff0006ff000000000000000000000014070305ff0000000000000000000000310307ffff000000000000000000000000ff0000020200000c0000000103800200ff0000040000000405000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 300,
+    "templateHex": "42564d3202000201010801010003000000010000000001010b000200020004006000680068009400a000a400b000d0000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff0000000000000000000000000600000006000000010100001402020104801004110007000101800004021014098100900000000022000100040120040300000100ff0000020200000c0000000103800200ff00000400050200000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 212,
     "runtimeAccounts": [
       "system-program",
       "signer",
@@ -592,7 +774,7 @@
       "recipient"
     ],
     "runData": "80841e0000000000e803000000000000e803000000000000e803000000000000e803000000000000e803000000000000e803000000000000e803000000000000e803000000000000",
-    "ballistaTransactionBytes": 578,
+    "ballistaTransactionBytes": 579,
     "ballistaAccountKeys": 12,
     "runtimeAccountFlags": [
       {
@@ -774,25 +956,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 576,
-      "accountBytes": 380,
-      "rentLamports": 2580640
+      "transactionBytes": 489,
+      "accountBytes": 340,
+      "rentLamports": 2377440
     },
     "stats": {
-      "payloadBytes": 300,
+      "payloadBytes": 212,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 8,
       "batchMinIterations": 1,
       "inputs": 1,
-      "registers": 8,
-      "instructions": 11,
-      "cpis": 1,
-      "maxExpandedCpis": 8,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 1,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 11,
+      "instructions": 10,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 8,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 9,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 14890,
+      "emitEvent": false
     }
   },
   "consolidate-only-the-funded-accounts": {
@@ -800,8 +1008,8 @@
     "anchor": "consolidate-only-the-funded-accounts",
     "standIn": false,
     "rowCount": 8,
-    "templateHex": "42564d3101030108000305010300020001000100010000000400ff000000000002ff0000a500000001ffff000000000002ff0000a50000000300ffffff00000000000000000000002aff03ffff00000000000000000000000d0180ffff00400000000000000000001b020100ff000000000000000000000029ff0002ff000000000000000000000000ff0000030200000900000080020102020100ff000001000000040100000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a903",
-    "payloadBytes": 203,
+    "templateHex": "42564d3202000301010800000002000000000000000001010600030002000100700070007000880094009a00a600c6000400ffff00000000000000000000000002ff00ffa5000000000000000000000001ffffff00000000000000000000000002ff00ffa5000000000000000000000011000500150500804000000009010090000000002200010000ff0000030200000900000080020102020100ff0000010005000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a903",
+    "payloadBytes": 199,
     "runtimeAccounts": [
       "token-program",
       "recipient-tokens",
@@ -816,7 +1024,7 @@
       "source-tokens"
     ],
     "runData": "",
-    "ballistaTransactionBytes": 539,
+    "ballistaTransactionBytes": 540,
     "ballistaAccountKeys": 13,
     "runtimeAccountFlags": [
       {
@@ -1042,25 +1250,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 479,
-      "accountBytes": 283,
-      "rentLamports": 2087880
+      "transactionBytes": 476,
+      "accountBytes": 327,
+      "rentLamports": 2311400
     },
     "stats": {
-      "payloadBytes": 203,
+      "payloadBytes": 199,
       "fixedAccounts": 3,
       "batchStride": 1,
       "batchMaxIterations": 8,
       "batchMinIterations": 1,
       "inputs": 0,
-      "registers": 3,
-      "instructions": 5,
-      "cpis": 1,
-      "maxExpandedCpis": 8,
-      "maxCpiDataLength": 9,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 2,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 6,
+      "instructions": 4,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 1,
+      "maxExpandedCpis": 8,
+      "maxCpiAccounts": 3,
+      "maxCpiDataLength": 9,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 9,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 4325755,
+      "worstCaseVmCu": 14380,
+      "emitEvent": false
     }
   },
   "crank-only-the-ripe-entries": {
@@ -1068,8 +1302,8 @@
     "anchor": "crank-only-the-ripe-entries",
     "standIn": true,
     "rowCount": 8,
-    "templateHex": "42564d3101020108000406010200020001000400010000000400ff000000000003ffff000000000002ff0000800000000300ffffff00102700000000000000002aff04ffff00000000000000000000000e0180ffff00080000000000000000001202ffffff00000000000000000000001a030102ff000000000000000000000029ff0003ff000000000000000000000000ff0000020200000c0000000103800200ff0000040000000400000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 212,
+    "templateHex": "42564d3202000201010800000004000000010000000101010700020002000400600060006800840090009400a000c0000400ffff00000000000000000000000003ffffff00000000000000000000000002ff00ff8000000000000000000000001027000000000000020100001100050015060180080000001f0102000943202c2200030000ff0000020200000c0000000103800200ff00000400050000000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 196,
     "runtimeAccounts": [
       "system-program",
       "signer",
@@ -1083,7 +1317,7 @@
       "state-account"
     ],
     "runData": "",
-    "ballistaTransactionBytes": 506,
+    "ballistaTransactionBytes": 507,
     "ballistaAccountKeys": 12,
     "runtimeAccountFlags": [
       {
@@ -1265,25 +1499,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 488,
-      "accountBytes": 292,
-      "rentLamports": 2133600
+      "transactionBytes": 473,
+      "accountBytes": 324,
+      "rentLamports": 2296160
     },
     "stats": {
-      "payloadBytes": 212,
+      "payloadBytes": 196,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 8,
       "batchMinIterations": 1,
       "inputs": 0,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 7,
       "instructions": 6,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 8,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 9,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4849995,
+      "worstCaseVmCu": 15010,
+      "emitEvent": false
     }
   },
   "distribute-a-runtime-pot-pro-rata": {
@@ -1291,8 +1551,8 @@
     "anchor": "distribute-a-runtime-pot-pro-rata",
     "standIn": false,
     "rowCount": 8,
-    "templateHex": "42564d3101020108010709010200020001000400010100000400ff000000000003ffff000000000002ffff00000000000200000002000000010000ffff00000000000000000000000301ffffff00102700000000000000000a0201ffff000000000000000000000014030200ff00000000000000000000002aff04ffff0000000000000000000000010480ffff000000000000000000000015050304ff000000000000000000000016060501ff000000000000000000000029ff00ffff000000000000000000000000ff0000020200000c0000000103800200ff0000040000000406000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 268,
+    "templateHex": "42564d32020002010108010100030000000100000000010109000200020004006000680068008c0098009c00a800c8000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff00000000000000000000000006000000060000000101000014020201048010041100050001018000040210080481008c102700002200ff0000ff0000020200000c0000000103800200ff00000400050100000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 204,
     "runtimeAccounts": [
       "system-program",
       "signer",
@@ -1306,7 +1566,7 @@
       "recipient"
     ],
     "runData": "80841e000000000064000000000000006400000000000000640000000000000064000000000000006400000000000000640000000000000064000000000000006400000000000000",
-    "ballistaTransactionBytes": 578,
+    "ballistaTransactionBytes": 579,
     "ballistaAccountKeys": 12,
     "runtimeAccountFlags": [
       {
@@ -1488,25 +1748,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 544,
-      "accountBytes": 348,
-      "rentLamports": 2418080
+      "transactionBytes": 481,
+      "accountBytes": 332,
+      "rentLamports": 2336800
     },
     "stats": {
-      "payloadBytes": 268,
+      "payloadBytes": 204,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 8,
       "batchMinIterations": 1,
       "inputs": 1,
-      "registers": 7,
-      "instructions": 9,
-      "cpis": 1,
-      "maxExpandedCpis": 8,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 1,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 9,
+      "instructions": 8,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 8,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 9,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 14330,
+      "emitEvent": false
     }
   },
   "bounded-sol-payroll": {
@@ -1514,8 +1800,8 @@
     "anchor": "bounded-sol-payroll",
     "standIn": false,
     "rowCount": 30,
-    "templateHex": "42564d310102011e010103010200020001000400010000000400ff000000000003ffff000000000002ffff000000000002000000010000ffff00000000000000000000002aff01ffff000000000000000000000029ff00ffff000000000000000000000000ff0000020200000c0000000103800200ff0000040000000400000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 168,
+    "templateHex": "42564d3202000201011e0100000100000001000000000101030002000200040060006400640070007c0080008c00ac000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff0000000000000000000000000600000001000000110001002200ff0000ff0000020200000c0000000103800200ff00000400050000000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 176,
     "runtimeAccounts": [
       "system-program",
       "signer",
@@ -1551,7 +1837,7 @@
       "recipient"
     ],
     "runData": "1027000000000000",
-    "ballistaTransactionBytes": 1240,
+    "ballistaTransactionBytes": 1241,
     "ballistaAccountKeys": 34,
     "runtimeAccountFlags": [
       {
@@ -2173,25 +2459,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 444,
-      "accountBytes": 248,
-      "rentLamports": 1910080
+      "transactionBytes": 453,
+      "accountBytes": 304,
+      "rentLamports": 2194560
     },
     "stats": {
-      "payloadBytes": 168,
+      "payloadBytes": 176,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 30,
       "batchMinIterations": 1,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 3,
       "instructions": 3,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 30,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 31,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 47870,
+      "emitEvent": false
     }
   },
   "basis-point-revenue-split": {
@@ -2199,8 +2511,8 @@
     "anchor": "basis-point-revenue-split",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d310104000002070a020400040001000800000000000400ff000000000003ffff000000000002ffff000000000002ffff00000000000200000002000000010000ffff0000000000000000000000010101ffff00000000000000000000000302ffffff00102700000000000000001a030102ff000000000000000000000028ff03ffff000000000000000000000015040001ff000000000000000000000016050402ff000000000000000000000029ff00ffff000000000000000000000014060005ff000000000000000000000029ff01ffff000000000000000000000000ff0000020200000c00000000ff0200020202000c000000010302020103030200ff000004000000040500000000000000ff040004000000040600000000000000000000000000000000000000000000000000000000000000000000000000000200000002000000",
-    "payloadBytes": 328,
+    "templateHex": "42564d3202000400000002000003000000000000000002010b00040004000800700078007800a400bc00c400dc00fc000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff00000000000000000000000002ffffff000000000000000000000000060000000600000001000000010101000942008c102700000d020000040210080481008c102700002200ff00040210042201ff0000ff0000020200000c00000000ff0200020202000c000000010302020103030200ff0000040005010000000000ff0400040005020000000000000000000000000000000000000000000000000000000000000000000000000200000002000000",
+    "payloadBytes": 260,
     "runtimeAccounts": [
       "system-program",
       "signer",
@@ -2208,7 +2520,7 @@
       "recipient"
     ],
     "runData": "40420f0000000000fa00000000000000",
-    "ballistaTransactionBytes": 324,
+    "ballistaTransactionBytes": 325,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -2270,25 +2582,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 604,
-      "accountBytes": 408,
-      "rentLamports": 2722880
+      "transactionBytes": 537,
+      "accountBytes": 388,
+      "rentLamports": 2621280
     },
     "stats": {
-      "payloadBytes": 328,
+      "payloadBytes": 260,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 2,
-      "registers": 7,
-      "instructions": 10,
-      "cpis": 2,
-      "maxExpandedCpis": 2,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 11,
+      "instructions": 9,
+      "cpis": 2,
+      "pubkeys": 1,
+      "blobBytes": 8,
+      "maxExpandedCpis": 2,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 3,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 4010,
+      "emitEvent": false
     }
   },
   "index-weighted-rewards": {
@@ -2296,8 +2634,8 @@
     "anchor": "index-weighted-rewards",
     "standIn": false,
     "rowCount": 30,
-    "templateHex": "42564d310102011e010507010200020001000400010000000400ff000000000003ffff000000000002ffff000000000002000000010000ffff00000000000000000000000301ffffff00010000000000000000002aff04ffff00000000000000000000002602ffffff000000000000000000000013030201ff000000000000000000000015040300ff000000000000000000000029ff00ffff000000000000000000000000ff0000020200000c0000000103800200ff0000040000000404000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 232,
+    "templateHex": "42564d3202000201011e0100000300000001000000000101070002000200040060006400640080008c0090009c00bc000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff000000000000000000000000060000000100000011000500140601000442008001000000048100082200ff0000ff0000020200000c0000000103800200ff00000400050100000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 192,
     "runtimeAccounts": [
       "system-program",
       "signer",
@@ -2333,7 +2671,7 @@
       "recipient"
     ],
     "runData": "e803000000000000",
-    "ballistaTransactionBytes": 1240,
+    "ballistaTransactionBytes": 1241,
     "ballistaAccountKeys": 34,
     "runtimeAccountFlags": [
       {
@@ -2955,25 +3293,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 508,
-      "accountBytes": 312,
-      "rentLamports": 2235200
+      "transactionBytes": 469,
+      "accountBytes": 320,
+      "rentLamports": 2275840
     },
     "stats": {
-      "payloadBytes": 232,
+      "payloadBytes": 192,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 30,
       "batchMinIterations": 1,
       "inputs": 1,
-      "registers": 5,
-      "instructions": 7,
-      "cpis": 1,
-      "maxExpandedCpis": 30,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 7,
+      "instructions": 6,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 30,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 31,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 52670,
+      "emitEvent": false
     }
   },
   "deadline-refund": {
@@ -2981,15 +3345,15 @@
     "anchor": "deadline-refund",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d3101030000020405010200020001000400000000000400ff000000000003ffff000000000002ffff00000000000200000003000000010000ffff0000000000000000000000010101ffff00000000000000000000001202ffffff00000000000000000000001a030201ff000000000000000000000029ff0003ff000000000000000000000000ff0000020200000c0000000103020200ff0000040000000400000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 204,
+    "templateHex": "42564d32020003000000020000040000000000000000010105000200020004006000680068007c0088008c009800b8000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff000000000000000000000000060000000700000001000000010101001f0102000983102c2200030000ff0000020200000c0000000103020200ff00000400050000000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 188,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "recipient"
     ],
     "runData": "1027000000000000001a711802000000",
-    "ballistaTransactionBytes": 291,
+    "ballistaTransactionBytes": 292,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -3031,25 +3395,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 480,
-      "accountBytes": 284,
-      "rentLamports": 2092960
+      "transactionBytes": 465,
+      "accountBytes": 316,
+      "rentLamports": 2255520
     },
     "stats": {
-      "payloadBytes": 204,
+      "payloadBytes": 188,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 2,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 5,
       "instructions": 5,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 655695,
+      "worstCaseVmCu": 2400,
+      "emitEvent": false
     }
   },
   "reserve-preserving-sweep": {
@@ -3057,15 +3447,15 @@
     "anchor": "reserve-preserving-sweep",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d310103000002080b010200020001000400000000000400ff000000000003ffff000000000002ffff00000000000200000002000000010000ffff0000000000000000000000010101ffff00000000000000000000000a0201ffff00000000000000000000001c030200ff000000000000000000000028ff03ffff000000000000000000000014040200ff000000000000000000000020050401ff000000000000000000000029ff00ffff00000000000000000000000a0601ffff00000000000000000000001c070600ff000000000000000000000028ff07ffff000000000000000000000000ff0000020200000c0000000103020200ff0000040000000405000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 300,
+    "templateHex": "42564d3202000300000002000004000000000000000001010b000200020004006000680068009400a000a400b000d0000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff0000000000000000000000000600000006000000010000000101010014020201098300140d0300000483000404c210142200ff0014020101094200140d02000000ff0000020200000c0000000103020200ff00000400050200000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 212,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "recipient"
     ],
     "runData": "00ca9a3b0000000050c3000000000000",
-    "ballistaTransactionBytes": 291,
+    "ballistaTransactionBytes": 292,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -3107,25 +3497,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 576,
-      "accountBytes": 380,
-      "rentLamports": 2580640
+      "transactionBytes": 489,
+      "accountBytes": 340,
+      "rentLamports": 2377440
     },
     "stats": {
-      "payloadBytes": 300,
+      "payloadBytes": 212,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 2,
-      "registers": 8,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 11,
       "instructions": 11,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2660,
+      "emitEvent": false
     }
   },
   "assert-create-then-transfer": {
@@ -3133,8 +3549,8 @@
     "anchor": "assert-create-then-transfer",
     "standIn": false,
     "rowCount": 8,
-    "templateHex": "42564d310107020801080c020900050003000100010000000400ff00000000000401ff00000000000402ff000000000000ff01005200000003ffff000000000001ffff000000000002ff0100a500000000ffff000000000002ffff000000000002000000010000ffff00000000000000000000002aff0affff0000000000000000000000080181ffff0000000000000000000000080280ffff0000000000000000000000080301ffff0000000000000000000000080403ffff00000000000000000000002f0500ffff000000000003000000000017060105ff000000000000000000000028ff06ffff00000000000000000000000c0781ffff000000000000000000000029ff0007ff000000000000000000000029ff01ffff000000000000000000000000ff0000060003000000000001ff0600030203000900000004038102800003000200010006028102050107020000000000000703000000000000070400000000000000ff00000100000004000000000000008c97258f4e2489f1bb3d1029148e0d830b5a1399daff1084048e7bd8dbe9f85906ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a9000000000000000000000000000000000000000000000000000000000000000003",
-    "payloadBytes": 471,
+    "templateHex": "42564d3202000702010801000002000500010000000002030d00090005000100c000c400c400f800100122014001a0010400ffff0000000000000000000000000401ffff0000000000000000000000000402ffff00000000000000000000000000ff01ff52000000000000000000000003ffffff00000000000000000000000001ffffff00000000000000000000000002ff01ffa5000000000000000000000000ffffff00000000000000000000000002ffffff000000000000000000000000060000000100000011000b00140000811400018014000201140003031d000400000003000b0140000d01000014040181220001002201ff0000ff0000060003000000000001ff0600030203000900000004038102800003000200010006028102050109010000000009020000000009030000000000ff000001000500000000008c97258f4e2489f1bb3d1029148e0d830b5a1399daff1084048e7bd8dbe9f85906ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a9000000000000000000000000000000000000000000000000000000000000000003",
+    "payloadBytes": 417,
     "runtimeAccounts": [
       "ata-program",
       "token-program",
@@ -3161,7 +3577,7 @@
       "recipient-ata"
     ],
     "runData": "e803000000000000",
-    "ballistaTransactionBytes": 1007,
+    "ballistaTransactionBytes": 1008,
     "ballistaAccountKeys": 25,
     "runtimeAccountFlags": [
       {
@@ -3723,25 +4139,52 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 747,
-      "accountBytes": 551,
-      "rentLamports": 3449320
+      "transactionBytes": 694,
+      "accountBytes": 545,
+      "rentLamports": 3418840
     },
     "stats": {
-      "payloadBytes": 471,
+      "payloadBytes": 417,
       "fixedAccounts": 7,
       "batchStride": 2,
       "batchMaxIterations": 8,
       "batchMinIterations": 1,
       "inputs": 1,
-      "registers": 8,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 7,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 5,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 13,
       "instructions": 12,
       "cpis": 2,
+      "pubkeys": 3,
+      "blobBytes": 1,
       "maxExpandedCpis": 16,
+      "maxCpiAccounts": 6,
       "maxCpiDataLength": 9,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 2,
+      "maxWritableSlots": 10,
+      "pinnedCalleeCount": 2,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+      ],
+      "calleeSetHash": "4d49abc164cf3f4632e6e36038b583673a8778a663dc157ea078a497f3aee59c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 69610,
+      "emitEvent": false
     }
   },
   "existing-account-token-payroll": {
@@ -3749,8 +4192,8 @@
     "anchor": "existing-account-token-payroll",
     "standIn": false,
     "rowCount": 32,
-    "templateHex": "42564d3101030120010103010300020001000100010000000400ff000000000002ff0000a500000001ffff000000000002ff0000a500000002000000010000ffff00000000000000000000002aff01ffff000000000000000000000029ff00ffff000000000000000000000000ff0000030200000900000001028002020100ff000001000000040000000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a903",
-    "payloadBytes": 175,
+    "templateHex": "42564d320200030101200100000100000001000000000101030003000200010070007400740080008c0092009e00be000400ffff00000000000000000000000002ff00ffa5000000000000000000000001ffffff00000000000000000000000002ff00ffa500000000000000000000000600000001000000110001002200ff0000ff0000030200000900000001028002020100ff0000010005000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a903",
+    "payloadBytes": 191,
     "runtimeAccounts": [
       "token-program",
       "source-tokens",
@@ -3789,7 +4232,7 @@
       "recipient-tokens"
     ],
     "runData": "e803000000000000",
-    "ballistaTransactionBytes": 1339,
+    "ballistaTransactionBytes": 1340,
     "ballistaAccountKeys": 37,
     "runtimeAccountFlags": [
       {
@@ -4615,25 +5058,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 451,
-      "accountBytes": 255,
-      "rentLamports": 1945640
+      "transactionBytes": 468,
+      "accountBytes": 319,
+      "rentLamports": 2270760
     },
     "stats": {
-      "payloadBytes": 175,
+      "payloadBytes": 191,
       "fixedAccounts": 3,
       "batchStride": 1,
       "batchMaxIterations": 32,
       "batchMinIterations": 1,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 3,
       "instructions": 3,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 1,
       "maxExpandedCpis": 32,
+      "maxCpiAccounts": 3,
       "maxCpiDataLength": 9,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 33,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 51050,
+      "emitEvent": false
     }
   },
   "conditional-ata-setup": {
@@ -4641,8 +5110,8 @@
     "anchor": "conditional-ata-setup",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d3101070000000102010600000003000000000000000400ff00000000000401ff00000000000402ff000000000000ff01005200000003ffff000000000000ffff000000000002ffff00000000000c0006ffff000000000000000000000029ff0000ff000000000000000000000000ff000006000000000000000403060205000300020001008c97258f4e2489f1bb3d1029148e0d830b5a1399daff1084048e7bd8dbe9f85906ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a90000000000000000000000000000000000000000000000000000000000000000",
-    "payloadBytes": 232,
+    "templateHex": "42564d3202000700000000000001000000000000000001030200060000000000a000a000a000a800b400c000c00020010400ffff0000000000000000000000000401ffff0000000000000000000000000402ffff00000000000000000000000000ff01ff52000000000000000000000003ffffff00000000000000000000000000ffffff00000000000000000000000002ffffff000000000000000000000000140400062200000000ff000006000000000000000403060205000300020001008c97258f4e2489f1bb3d1029148e0d830b5a1399daff1084048e7bd8dbe9f85906ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a90000000000000000000000000000000000000000000000000000000000000000",
+    "payloadBytes": 288,
     "runtimeAccounts": [
       "ata-program",
       "token-program",
@@ -4653,7 +5122,7 @@
       "recipient-ata"
     ],
     "runData": "",
-    "ballistaTransactionBytes": 407,
+    "ballistaTransactionBytes": 408,
     "ballistaAccountKeys": 9,
     "runtimeAccountFlags": [
       {
@@ -4731,25 +5200,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 508,
-      "accountBytes": 312,
-      "rentLamports": 2235200
+      "transactionBytes": 565,
+      "accountBytes": 416,
+      "rentLamports": 2763520
     },
     "stats": {
-      "payloadBytes": 232,
+      "payloadBytes": 288,
       "fixedAccounts": 7,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 0,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 2,
       "instructions": 2,
       "cpis": 1,
+      "pubkeys": 3,
+      "blobBytes": 0,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 6,
       "maxCpiDataLength": 0,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+      ],
+      "calleeSetHash": "7d3c72e36b9b1723207aeb40e2ab6a792fe90b6dc74db737dc3ea097b12868a0",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2460,
+      "emitEvent": false
     }
   },
   "close-empty-token-accounts": {
@@ -4757,8 +5252,8 @@
     "anchor": "close-empty-token-accounts",
     "standIn": false,
     "rowCount": 16,
-    "templateHex": "42564d3101030110000305010300010001000100010000000400ff000000000002ffff000000000001ffff000000000002ff0000a50000000300ffffff00000000000000000000002aff03ffff00000000000000000000000d0180ffff004000000000000000000017020100ff000000000000000000000029ff0002ff000000000000000000000000ff0000030100000100000080020102020100ff00000100000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a909",
-    "payloadBytes": 195,
+    "templateHex": "42564d3202000301011000000002000000000000000001010600030001000100700070007000880094009a00a000c0000400ffff00000000000000000000000002ffffff00000000000000000000000001ffffff00000000000000000000000002ff00ffa5000000000000000000000011000500150500804000000009010080000000002200010000ff0000030100000100000080020102020100ff0000010006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a909",
+    "payloadBytes": 193,
     "runtimeAccounts": [
       "token-program",
       "recipient",
@@ -4781,7 +5276,7 @@
       "empty-tokens"
     ],
     "runData": "",
-    "ballistaTransactionBytes": 803,
+    "ballistaTransactionBytes": 804,
     "ballistaAccountKeys": 21,
     "runtimeAccountFlags": [
       {
@@ -5207,25 +5702,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 471,
-      "accountBytes": 275,
-      "rentLamports": 2047240
+      "transactionBytes": 470,
+      "accountBytes": 321,
+      "rentLamports": 2280920
     },
     "stats": {
-      "payloadBytes": 195,
+      "payloadBytes": 193,
       "fixedAccounts": 3,
       "batchStride": 1,
       "batchMaxIterations": 16,
       "batchMinIterations": 1,
       "inputs": 0,
-      "registers": 3,
-      "instructions": 5,
-      "cpis": 1,
-      "maxExpandedCpis": 16,
-      "maxCpiDataLength": 1,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 2,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 6,
+      "instructions": 4,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 1,
+      "maxExpandedCpis": 16,
+      "maxCpiAccounts": 3,
+      "maxCpiDataLength": 1,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 17,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 4325755,
+      "worstCaseVmCu": 27980,
+      "emitEvent": false
     }
   },
   "exact-token-debit": {
@@ -5233,8 +5754,8 @@
     "anchor": "exact-token-debit",
     "standIn": false,
     "rowCount": 0,
-    "templateHex": "42564d3101040000010507010300020001000100000000000400ff000000000002ff0000a500000002ff0000a500000001ffff000000000002000000010000ffff00000000000000000000000d0101ffff004000000000000000000029ff00ffff00000000000000000000000d0201ffff004000000000000000000014030100ff000000000000000000000017040203ff000000000000000000000028ff04ffff000000000000000000000000ff0000030200000900000001020202030100ff000001000000040000000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a903",
-    "payloadBytes": 239,
+    "templateHex": "42564d32020004000000010000040000000000000000010109000300020001007000740074009800a400aa00b600d6000400ffff00000000000000000000000002ff00ffa5000000000000000000000002ff00ffa5000000000000000000000001ffffff000000000000000000000000060000000100000015050101400000002200ff00150502014000000004430004098030000d00000000ff0000030200000900000001020202030100ff0000010005000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a903",
+    "payloadBytes": 215,
     "runtimeAccounts": [
       "token-program",
       "source-tokens",
@@ -5242,7 +5763,7 @@
       "signer"
     ],
     "runData": "e803000000000000",
-    "ballistaTransactionBytes": 316,
+    "ballistaTransactionBytes": 317,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -5293,25 +5814,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 515,
-      "accountBytes": 319,
-      "rentLamports": 2270760
+      "transactionBytes": 492,
+      "accountBytes": 343,
+      "rentLamports": 2392680
     },
     "stats": {
-      "payloadBytes": 239,
+      "payloadBytes": 215,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 5,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 9,
       "instructions": 7,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 1,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 3,
       "maxCpiDataLength": 9,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 131451,
+      "worstCaseVmCu": 2580,
+      "emitEvent": false
     }
   },
   "deadline-and-minimum-output": {
@@ -5319,15 +5866,15 @@
     "anchor": "deadline-and-minimum-output",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d310103000004070a010200010001000000000000000400ff000000000003ffff000000000002ffff000000000003000000020000000200000006000001010000ffff0000000000000000000000010101ffff0000000000000000000000010202ffff0000000000000000000000010303ffff00000000000000000000001204ffffff00000000000000000000001a050400ff000000000000000000000028ff05ffff00000000000000000000001c060102ff000000000000000000000028ff06ffff000000000000000000000029ff00ffff000000000000000000000000ff000002010000000100000103020209030000000000000000000000000000000000000000000000000000000000000000000000000000",
-    "payloadBytes": 280,
+    "templateHex": "42564d3202000300000004000005000001000000000001010a000200010000006000700070009800a400a800ae00ce000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff0000000000000000000000000700000006000000060000000a000001010000000101010001020200010003001f01030009c4002c0d040000094020140d0000002200ff0000ff00000201000000010000010302020b00000000000000000000000000000000000000000000000000000000000000000000000000",
+    "payloadBytes": 206,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "recipient"
     ],
     "runData": "001a711802000000e803000000000000840300000000000020000200000010270000000000000000000000000000000000000000000000000000",
-    "ballistaTransactionBytes": 333,
+    "ballistaTransactionBytes": 334,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -5369,25 +5916,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 556,
-      "accountBytes": 360,
-      "rentLamports": 2479040
+      "transactionBytes": 483,
+      "accountBytes": 334,
+      "rentLamports": 2346960
     },
     "stats": {
-      "payloadBytes": 280,
+      "payloadBytes": 206,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 4,
-      "registers": 7,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 6,
+      "banks": {
+        "w64": 5,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 1
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 10,
       "instructions": 10,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 0,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 256,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 655711,
+      "worstCaseVmCu": 2560,
+      "emitEvent": false
     }
   },
   "pinned-program-and-owner": {
@@ -5395,15 +5968,15 @@
     "anchor": "pinned-program-and-owner",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d3101030000010102010200020001000400000000000400ff000000000003ffff000000000002ff00008000000002000000010000ffff000000000000000000000029ff00ffff000000000000000000000000ff0000020200000c0000000103020200ff0000040000000400000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 152,
+    "templateHex": "42564d32020003000000010000010000000000000000010102000200020004006000640064006c0078007c008800a8000400ffff00000000000000000000000003ffffff00000000000000000000000002ff00ff80000000000000000000000006000000010000002200ff0000ff0000020200000c0000000103020200ff00000400050000000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 172,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "state-account"
     ],
     "runData": "1027000000000000",
-    "ballistaTransactionBytes": 283,
+    "ballistaTransactionBytes": 284,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -5445,25 +6018,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 428,
-      "accountBytes": 232,
-      "rentLamports": 1828800
+      "transactionBytes": 449,
+      "accountBytes": 300,
+      "rentLamports": 2174240
     },
     "stats": {
-      "payloadBytes": 152,
+      "payloadBytes": 172,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 2,
       "instructions": 2,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2250,
+      "emitEvent": false
     }
   },
   "oracle-price-band": {
@@ -5471,8 +6070,8 @@
     "anchor": "oracle-price-band",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d310104000002070a0102000200010004000000000000ff0000800000000400ff000000000003ffff000000000002ffff00000000000300000003000000010000ffff0000000000000000000000010101ffff00000000000000000000000302ffffff00102700000000000000000e0300ffff00080000000000000000001c040300ff000000000000000000000028ff04ffff00000000000000000000000e0500ffff00080000000000000000001a060501ff000000000000000000000028ff06ffff000000000000000000000029ff00ffff000000000000000000000001ff0000020200000c0000000203030200ff0000040000000402000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 292,
+    "templateHex": "42564d3202000400000002000005000000000000000101010c00020002000400700078008000b000bc00c000cc00ec0000ff00ff8000000000000000000000000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff00000000000000000000000007000000070000001027000000000000010000000101010002010200150603000800000009c400340d04000015060000080000000903102c0d0300002200ff0001ff0000020200000c0000000203030200ff00000400050200000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 240,
     "runtimeAccounts": [
       "state-account",
       "system-program",
@@ -5480,7 +6079,7 @@
       "recipient"
     ],
     "runData": "010000000000000040420f0000000000",
-    "ballistaTransactionBytes": 324,
+    "ballistaTransactionBytes": 325,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -5526,25 +6125,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 568,
-      "accountBytes": 372,
-      "rentLamports": 2540000
+      "transactionBytes": 517,
+      "accountBytes": 368,
+      "rentLamports": 2519680
     },
     "stats": {
-      "payloadBytes": 292,
+      "payloadBytes": 240,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 2,
-      "registers": 7,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 5,
+      "banks": {
+        "w64": 5,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 12,
       "instructions": 10,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131451,
+      "worstCaseVmCu": 2670,
+      "emitEvent": false
     }
   },
   "maximum-lamport-spend": {
@@ -5552,15 +6177,15 @@
     "anchor": "maximum-lamport-spend",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d3101030000010608010200020001000400000000000400ff000000000003ffff000000000002ffff000000000002000000010000ffff00000000000000000000000301ffffff00102700000000000000000a0201ffff000000000000000000000029ff00ffff00000000000000000000000a0301ffff000000000000000000000014040203ff00000000000000000000001a050400ff000000000000000000000028ff05ffff000000000000000000000000ff0000020200000c0000000103020200ff0000040000000401000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 248,
+    "templateHex": "42564d3202000300000001000004000000000000000101010800020002000400600064006c008c0098009c00a800c8000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff0000000000000000000000000600000010270000000000000100000002010100140202012200ff00140201010483100409c1000c0d01000000ff0000020200000c0000000103020200ff00000400050100000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 204,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "recipient"
     ],
     "runData": "40420f0000000000",
-    "ballistaTransactionBytes": 283,
+    "ballistaTransactionBytes": 284,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -5602,25 +6227,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 524,
-      "accountBytes": 328,
-      "rentLamports": 2316480
+      "transactionBytes": 481,
+      "accountBytes": 332,
+      "rentLamports": 2336800
     },
     "stats": {
-      "payloadBytes": 248,
+      "payloadBytes": 204,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 6,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 8,
       "instructions": 8,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2550,
+      "emitEvent": false
     }
   },
   "canonical-position-account": {
@@ -5628,15 +6279,15 @@
     "anchor": "canonical-position-account",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d3101030000010709010200050001000c00000000000400ff000000000003ffff000000000002ff00008000000006000800010000ffff00000000000000000000000701ffffff00000000000800000000000302ffffff0010270000000000000000080302ffff0000000000000000000000080401ffff00000000000000000000002f0500ffff000000000003000000000017060305ff000000000000000000000028ff06ffff000000000000000000000029ff00ffff000000000000000000000000ff0000020203000c0000000103020209010000000000000704000000000000090000000000000000ff08000400000004020000000000000000000000000000000000000000000000000000000000000000000000000000706f736974696f6e02000000",
-    "payloadBytes": 296,
+    "templateHex": "42564d3202000300000001000002000302000000000101010b00020005000c00600064006c009800a400a800c600e6000400ffff00000000000000000000000003ffffff00000000000000000000000002ff00ff8000000000000000000000000a00080010270000000000000100000002060100000008000201000014000002140001011d000200000003000b0120000d0100002200ff0000ff0000020203000c000000010302020b01000000000901000000000b000000000000ff080004000500000000000000000000000000000000000000000000000000000000000000000000000000706f736974696f6e02000000",
+    "payloadBytes": 242,
     "runtimeAccounts": [
       "system-program",
       "signer",
       "position-pda"
     ],
     "runData": "08000700000000000000",
-    "ballistaTransactionBytes": 285,
+    "ballistaTransactionBytes": 286,
     "ballistaAccountKeys": 5,
     "runtimeAccountFlags": [
       {
@@ -5678,25 +6329,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 572,
-      "accountBytes": 376,
-      "rentLamports": 2560320
+      "transactionBytes": 519,
+      "accountBytes": 370,
+      "rentLamports": 2529840
     },
     "stats": {
-      "payloadBytes": 296,
+      "payloadBytes": 242,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 7,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 3,
+        "bytes": 2
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 11,
       "instructions": 9,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 12,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 7540,
+      "emitEvent": false
     }
   },
   "swap-then-deposit": {
@@ -5704,8 +6381,8 @@
     "anchor": "swap-then-deposit",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d310105000003070a020400020002000000000000000400ff00000000000400ff000000000003ffff000000000002ffff000000000002ff0100a5000000020000000600000106000001010000ffff0000000000000000000000010101ffff0000000000000000000000010202ffff00000000000000000000000d0304ffff004000000000000000000029ff00ffff00000000000000000000000d0404ffff004000000000000000000014050403ff00000000000000000000001c060500ff000000000000000000000028ff06ffff000000000000000000000029ff01ffff000000000000000000000000ff0000020100000001000001ff02000201010000010000020303020203030209010000000000000902000000000000000000000000000000000000000000000000000000000000000000000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a9",
-    "payloadBytes": 348,
+    "templateHex": "42564d3202000500000003000004000002000000000002020c0004000200000080008c008c00bc00d400dc00e80028010400ffff0000000000000000000000000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff00000000000000000000000002ff01ffa50000000000000000000000060000000a0000010a00000101000000010001000101020015050104400000002200ff0015050204400000000483100409c100140d0100002201ff0000ff0000020100000001000001ff0200020101000001000002030302020303020b00000000000b0100000000000000000000000000000000000000000000000000000000000000000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a9",
+    "payloadBytes": 296,
     "runtimeAccounts": [
       "system-program",
       "system-program",
@@ -5714,7 +6391,7 @@
       "source-tokens"
     ],
     "runData": "00000000000000002000020000001027000000000000000000000000000000000000000000000000000020000200000010270000000000000000000000000000000000000000000000000000",
-    "ballistaTransactionBytes": 385,
+    "ballistaTransactionBytes": 386,
     "ballistaAccountKeys": 7,
     "runtimeAccountFlags": [
       {
@@ -5780,25 +6457,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 624,
-      "accountBytes": 428,
-      "rentLamports": 2824480
+      "transactionBytes": 573,
+      "accountBytes": 424,
+      "rentLamports": 2804160
     },
     "stats": {
-      "payloadBytes": 348,
+      "payloadBytes": 296,
       "fixedAccounts": 5,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 3,
-      "registers": 7,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 6,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 2
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 12,
       "instructions": 10,
       "cpis": 2,
+      "pubkeys": 2,
+      "blobBytes": 0,
       "maxExpandedCpis": 2,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 256,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 3,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131451,
+      "worstCaseVmCu": 4180,
+      "emitEvent": false
     }
   },
   "claim-then-distribute": {
@@ -5806,8 +6509,8 @@
     "anchor": "claim-then-distribute",
     "standIn": true,
     "rowCount": 16,
-    "templateHex": "42564d3101060110010205020500040002000500010000000400ff00000000000401ff000000000003ffff000000000002ffff000000000002ff0100a500000001ffff000000000002ff0100a500000002000000010000ffff00000000000000000000000301ffffff001027000000000000000029ff00ffff00000000000000000000002aff01ffff000000000000000000000029ff01ffff000000000000000000000000ff0000020200000c00000001ff020003020200090000000203030204028002050100ff000004000000040100000000000000ff0400010000000400000000000000000000000000000000000000000000000000000000000000000000000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a90200000003",
-    "payloadBytes": 299,
+    "templateHex": "42564d3202000601011001000002000000010000000102020500050004000500a000a400ac00c000d800e200fa003a010400ffff0000000000000000000000000401ffff00000000000000000000000003ffffff00000000000000000000000002ffffff00000000000000000000000002ff01ffa5000000000000000000000001ffffff00000000000000000000000002ff01ffa5000000000000000000000006000000102700000000000001000000020101002200ff00110001002201ff0000ff0000020200000c00000001ff020003020200090000000203030204028002050100ff0000040005010000000000ff04000100050000000000000000000000000000000000000000000000000000000000000000000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a90200000003",
+    "payloadBytes": 319,
     "runtimeAccounts": [
       "system-program",
       "token-program",
@@ -5833,7 +6536,7 @@
       "recipient-tokens"
     ],
     "runData": "e803000000000000",
-    "ballistaTransactionBytes": 974,
+    "ballistaTransactionBytes": 975,
     "ballistaAccountKeys": 24,
     "runtimeAccountFlags": [
       {
@@ -6287,25 +6990,52 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 575,
-      "accountBytes": 379,
-      "rentLamports": 2575560
+      "transactionBytes": 596,
+      "accountBytes": 447,
+      "rentLamports": 2921000
     },
     "stats": {
-      "payloadBytes": 299,
+      "payloadBytes": 319,
       "fixedAccounts": 6,
       "batchStride": 1,
       "batchMaxIterations": 16,
       "batchMinIterations": 1,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 2,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 5,
       "instructions": 5,
       "cpis": 2,
+      "pubkeys": 2,
+      "blobBytes": 5,
       "maxExpandedCpis": 17,
+      "maxCpiAccounts": 3,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 2,
+      "maxWritableSlots": 19,
+      "pinnedCalleeCount": 2,
+      "pinnedCallees": [
+        "11111111111111111111111111111111",
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "086c8e32956883b023ec797d980bcc5f41a69a30cff9a1b2f3143056574cd0eb",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 27580,
+      "emitEvent": false
     }
   },
   "primary-or-fallback-route": {
@@ -6313,8 +7043,8 @@
     "anchor": "primary-or-fallback-route",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d3101040000030406020400020001000000000000000400ff00000000000400ff000000000003ffff000000000002ffff0000000000010000000600000106000001010000ffff0000000000000000000000010101ffff0000000000000000000000010202ffff000000000000000000000029ff0000ff00000000000000000000001f0300ffff000000000000000000000029ff0103ff000000000000000000000000ff0000020100000001000001ff020002010100000100000203030202030302090100000000000009020000000000000000000000000000000000000000000000000000000000000000000000000000",
-    "payloadBytes": 244,
+    "templateHex": "42564d320200040000000300000200000200000000000201060004000200000070007c007c009400ac00b400c000e0000400ffff0000000000000000000000000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff000000000000000000000000010000000a0000010a00000101000000010001000101020022000000040100542201010000ff0000020100000001000001ff0200020101000001000002030302020303020b00000000000b01000000000000000000000000000000000000000000000000000000000000000000000000",
+    "payloadBytes": 224,
     "runtimeAccounts": [
       "system-program",
       "system-program",
@@ -6322,7 +7052,7 @@
       "recipient"
     ],
     "runData": "012000020000001027000000000000000000000000000000000000000000000000000020000200000010270000000000000000000000000000000000000000000000000000",
-    "ballistaTransactionBytes": 345,
+    "ballistaTransactionBytes": 346,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -6368,25 +7098,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 520,
-      "accountBytes": 324,
-      "rentLamports": 2296160
+      "transactionBytes": 501,
+      "accountBytes": 352,
+      "rentLamports": 2438400
     },
     "stats": {
-      "payloadBytes": 244,
+      "payloadBytes": 224,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 3,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 4,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 2
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 6,
       "instructions": 6,
       "cpis": 2,
+      "pubkeys": 1,
+      "blobBytes": 0,
       "maxExpandedCpis": 2,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 256,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 3890,
+      "emitEvent": false
     }
   },
   "time-gated-governance-execution": {
@@ -6394,8 +7150,8 @@
     "anchor": "time-gated-governance-execution",
     "standIn": true,
     "rowCount": 0,
-    "templateHex": "42564d3101040000010508010200010001000000000000000400ff000000000000ff00008000000003ffff000000000002ffff000000000006000001010000ffff00000000000000000000002e0101ffff000000000000000000000028ff01ffff00000000000000000000001202ffffff00000000000000000000000e0301ffff00080000000000000000001c040203ff000000000000000000000028ff04ffff000000000000000000000029ff00ffff000000000000000000000000ff000002010000000100000203030209000000000000000000000000000000000000000000000000000000000000000000000000000000",
-    "payloadBytes": 244,
+    "templateHex": "42564d3202000400000001000003000001000000000001010a000200010000007000740074009c00a800ac00b200d2000400ffff00000000000000000000000000ff00ff80000000000000000000000003ffffff00000000000000000000000002ffffff0000000000000000000000000a0000010100000015000001000000000d0000001f0100001506010108000000090210340d0200002200ff0000ff00000201000000010000020303020b00000000000000000000000000000000000000000000000000000000000000000000000000",
+    "payloadBytes": 210,
     "runtimeAccounts": [
       "system-program",
       "state-account",
@@ -6403,7 +7159,7 @@
       "recipient"
     ],
     "runData": "20000200000010270000000000000000000000000000000000000000000000000000",
-    "ballistaTransactionBytes": 342,
+    "ballistaTransactionBytes": 343,
     "ballistaAccountKeys": 6,
     "runtimeAccountFlags": [
       {
@@ -6449,25 +7205,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 520,
-      "accountBytes": 324,
-      "rentLamports": 2296160
+      "transactionBytes": 487,
+      "accountBytes": 338,
+      "rentLamports": 2367280
     },
     "stats": {
-      "payloadBytes": 244,
+      "payloadBytes": 210,
       "fixedAccounts": 4,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 5,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 1
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 10,
       "instructions": 8,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 0,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 256,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 655707,
+      "worstCaseVmCu": 2650,
+      "emitEvent": false
     }
   },
   "bounded-keeper-crank": {
@@ -6475,8 +7257,8 @@
     "anchor": "bounded-keeper-crank",
     "standIn": true,
     "rowCount": 24,
-    "templateHex": "42564d3101020218000103010300020001000400010000000400ff000000000003ffff000000000002ffff000000000002ffff00000000000300ffffff00e80300000000000000002aff01ffff000000000000000000000029ff00ffff000000000000000000000000ff0000030200000c00000001038002810200ff0000040000000400000000000000000000000000000000000000000000000000000000000000000000000000000002000000",
-    "payloadBytes": 174,
+    "templateHex": "42564d3202000202011800000001000000010000000101010300030002000400700070007800840090009600a200c2000400ffff00000000000000000000000003ffffff00000000000000000000000002ffffff00000000000000000000000002ffffff000000000000000000000000e80300000000000002010000110001002200ff0000ff0000030200000c00000001038002810200ff00000400050000000000000000000000000000000000000000000000000000000000000000000000000002000000",
+    "payloadBytes": 198,
     "runtimeAccounts": [
       "system-program",
       "signer",
@@ -6530,7 +7312,7 @@
       "recipient"
     ],
     "runData": "",
-    "ballistaTransactionBytes": 1826,
+    "ballistaTransactionBytes": 1827,
     "ballistaAccountKeys": 52,
     "runtimeAccountFlags": [
       {
@@ -7248,25 +8030,51 @@
     },
     "upload": {
       "transactionCount": 1,
-      "transactionBytes": 450,
-      "accountBytes": 254,
-      "rentLamports": 1940560
+      "transactionBytes": 475,
+      "accountBytes": 326,
+      "rentLamports": 2306320
     },
     "stats": {
-      "payloadBytes": 174,
+      "payloadBytes": 198,
       "fixedAccounts": 2,
       "batchStride": 2,
       "batchMaxIterations": 24,
       "batchMinIterations": 1,
       "inputs": 0,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 3,
       "instructions": 3,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 24,
+      "maxCpiAccounts": 3,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 49,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 39410,
+      "emitEvent": false
     }
   }
 }

@@ -20,12 +20,9 @@ export function buildJupiterDepositRun(input: {
   reserveLiquiditySupply: Address;
   reserveCollateralMint: Address;
   reserveDestinationDepositCollateral: Address;
-  /** The reserve's collateral farm, if it has one. */
   collateralFarm?: KaminoFarm;
-  /** The Swap API's `route` data. */
   routeData: Uint8Array;
   minimumOut: bigint;
-  /** The route's account list from the fifth account on; the template passes the first four. */
   routeAccounts: readonly KitAccountBinding[];
 }): Instruction {
   const route = splitJupiterRoute(input.routeData);
@@ -33,11 +30,7 @@ export function buildJupiterDepositRun(input: {
     compiled,
     templateAddress: input.templateAddress,
     inputs: {
-      routePlan: route.routePlan,
-      inAmount: route.inAmount,
-      quotedOutAmount: route.quotedOutAmount,
-      slippageBps: route.slippageBps,
-      platformFeeBps: route.platformFeeBps,
+      routeArgs: route.args,
       minimumOut: input.minimumOut,
     },
     accounts: {
@@ -59,7 +52,6 @@ export function buildJupiterDepositRun(input: {
     },
     accountGroups: {
       routeAccounts: input.routeAccounts,
-      // Kamino's v2 deposit ends in the farm pair and the Farms program.
       farmAccounts: [...kaminoFarmPair(input.collateralFarm), KAMINO_FARMS_PROGRAM],
     },
   });

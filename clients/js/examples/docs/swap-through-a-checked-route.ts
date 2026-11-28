@@ -1,6 +1,5 @@
 // #region template
 import {
-  TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   data,
@@ -10,7 +9,12 @@ import {
 } from '@jac0xb/ballista';
 import { JUPITER_V6, addressBytes } from '../protocols/shared.js';
 
-/** One swap over a caller-supplied route that may hold none of the user's other token accounts. */
+/**
+ * One swap over a caller-supplied route guarded by `OP_GUARD_SIGNER_GROUP` so no other writable
+ * token account, delegate, close authority, or mint authority of `user` can be drained, while
+ * permitting `user`'s own wallet key when inner DEX venues (e.g. Meteora DLMM, Raydium CLMM)
+ * repeat it inside the route group and fee-payer promotion marks it writable.
+ */
 export const swapThroughACheckedRoute = defineTemplate({
   inputs: { route: { type: 'bytes', maxLength: 256 } },
   accounts: {
@@ -22,18 +26,13 @@ export const swapThroughACheckedRoute = defineTemplate({
   },
   accountGroups: ['amm'],
   steps: [
-    step.require(
-      expression.not(
-        expression.groupAny('amm', {
-          // A Token or Token-2022 account whose owner, the pubkey at byte 32, is the user...
-          programs: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
-          match: [{ offset: 32, equals: expression.accountKey('user') }],
-          // ...other than the two this swap is meant to touch.
-          exceptKeys: [expression.accountKey('source'), expression.accountKey('destination')],
-        }),
-      ),
-      'noOtherUserTokenAccount',
-    ),
+    step.guardSignerGroup({
+      group: 'amm',
+      signer: account.fixed('user'),
+      allowed: [account.fixed('source'), account.fixed('destination')],
+      allowSignerWritable: true,
+      label: 'noOtherUserTokenAccount',
+    }),
     step.invoke({
       program: account.fixed('jupiter'),
       accounts: [
@@ -62,7 +61,6 @@ export function runSwapThroughACheckedRoute(run: {
   user: Address;
   source: Address;
   destination: Address;
-  /** The quote's route data and its pool accounts, `{ address, writable }` as the quote lists them. */
   route: Uint8Array;
   pools: readonly KitAccountBinding[];
 }) {

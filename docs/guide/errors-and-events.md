@@ -1,15 +1,13 @@
 # Errors and events
 
-How to read a failed run's error code and find the step that failed, and how to read what a run
-hands out: the run event, logs of the template's own, and return data.
-[Error codes](/reference/errors) lists every code.
+How to decode `BVM2` error codes, distinguish outer vs nested Ballista failures, and parse `BEV2` run events and template-attributed 2-slice `OP_EMIT` logs. [Error codes](/reference/errors) lists all 72 codes (`6000..=6033` runtime, `6100..=6137` verifier).
 
-## Decoding
+## Decoding errors
 
-A failed run returns a custom error code. Its low 16 bits are the error kind, and its high 16 bits
-are a context that locates the failure: for most kinds, the program counter, which is the index of
-the failing bytecode instruction. [Error codes](/reference/errors) lists the kinds, and the four
-whose context is something else.
+Every Ballista custom error packs `kind | (context << 16)`:
+
+- Low 16 bits: error kind (`6000..=6033` runtime, `6100..=6137` verifier).
+- High 16 bits: context — for VM execution errors, the **word program counter (`pc`)** in the 4-byte-aligned code stream; for six runtime errors, an account index, fixed/row input index, CPI account total, or post-condition index (`0..15` or `0xFFFF`).
 
 ::: code-group
 
@@ -19,34 +17,26 @@ whose context is something else.
 
 :::
 
-`explainRunError` names the step that failed. It uses the compiled template's source map, which
-records the step and optional label that produced each compiled instruction. For
-`AccountConstraintFailed` it names the account instead, and for `InvalidRunInputs` the input. Give a
-step a label when its position alone would not make a failure clear, as the
-[budgeted payroll](/guide/batching#carry-a-total-across-rows) labels its `withinBudget` check.
+`explainRunError` (TypeScript) and `compiled.explain_error` / `explain_run_error` (Rust) map word `pc` through `compiled.sourceMap` to the exact step path and label, and decode fixed/row inputs (`InvalidRunInputs`), runtime accounts (`AccountConstraintFailed`), CPI totals (`CpiAccountLimitExceeded`), and Lighthouse trailer indices (`InvalidPostCondition` / `PostConditionFailed`). Both TypeScript decoders accept `number` or `bigint`.
 
-Both TypeScript decoders take a `bigint` as well as a `number`. Kit's RPC returns a simulation's
-custom code as a `bigint`, though its type says `number`.
+## Which program (and stack height) failed {#which-program-failed}
 
-## Which program failed
+Called programs pass their custom errors through unchanged, and Anchor programs also start at `6000`. Worse, in a nested Ballista CPI (`height > 1`), the inner template has its own `sourceMap`!
 
-A called program's error code passes through unchanged, and Anchor programs also count from 6000,
-so read the logs to tell who failed: the first `Program <address> failed:` line names it.
-`failedProgram(logs)` returns that program, and `decodeBallistaFailure` and `explainRunError` decode
-the code only when it is Ballista's. This simulates a run and says why it would fail:
+`failedInvocation(logs)` tracks the full invoke stack and returns `{ program, height, invocation }`. Passing `{ logs, expectedHeight }` (default `expectedHeight = 1`) to `explainRunError` ensures:
+
+1. A non-Ballista error returns `undefined` instead of misdecoding an Anchor error.
+2. A deeper nested Ballista failure (`height > expectedHeight`) is reported as a nested failure instead of being misattributed to the outer template's `sourceMap`.
 
 <<< @/../clients/js/examples/sdk/simulate-run.ts#simulate [TypeScript]
 
-A failed run also writes one log line of five numbers: the program counter, the opcode, its two
-operands and its destination register. That finds the failing instruction in a simulation's logs
-without decoding the code.
+## Run events (`BEV2`) and template-attributed `OP_EMIT` {#run-events}
 
-## Run events and output {#run-events}
+`BVM2` gives indexers and clients three ways to read outputs:
 
-Set `emitEvent: true` and every successful run logs one run event: the template, the rows it
-processed, and which calls ran (a call skipped by `when` shows as not run). For values the template
-computes, use `step.emit`, which logs a tagged `Program data:` line, or `step.setReturnData`. Read
-them back with `parseProgramData` and `decodeRunEvent`, or from the simulation's return data:
+1. **`BEV2` run event (48 bytes, single slice):** Enabled with `emitEvent: true`. Logs `BEV2`, version `2`, `origin` (`0` = stored template, `1` = `RunInline`), batch `iterations`, `expanded` invokes reached, `executed` 64-bit bitmask, and 32-byte `origin_id` (template address or zeros for inline).
+2. **Template-attributed `OP_EMIT` (2 slices: `[origin, payload]`):** `step.emit` calls `sol_log_data(&[origin, bytes])`, where slice 0 is the **32-byte template address** (on `Run`/`RunChecked`) or 6-byte ASCII **`"INLINE"`** (on `RunInline`), and slice 1 is your tagged payload (starting with a 4+ byte literal tag outside `"BEV"`). Because every `OP_EMIT` carries its own origin slice, indexers can still attribute events accurately even if Solana's 10 KiB log cap truncates the trailing `BEV2` line.
+3. **Return data (`step.setReturnData`):** Sets up to 1,024 bytes of program return data at the end of a run (at most once, outside loops, with no later CPI).
 
 ::: code-group
 
@@ -58,5 +48,6 @@ them back with `parseProgramData` and `decodeRunEvent`, or from the simulation's
 
 :::
 
-[Output](/reference/language#output) and [Wire format](/reference/wire-format#run-event) have the
-details.
+In TypeScript, `decodeBallistaProgramData(line.fields)` dispatches 1-slice `BEV2` events (`decodeRunEvent`) and 2-slice `OP_EMIT` records (`decodeEmitEvent`). In Rust, `line.ballista_output(&ballista_sdk::ID)` returns `BallistaOutput::RunEvent(RunEvent)` or `BallistaOutput::Emit(EmitEvent)`.
+
+See [Output](/reference/language#output) and [Wire format](/reference/wire-format#run-event) for exact byte layouts.

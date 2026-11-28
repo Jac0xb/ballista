@@ -117,6 +117,26 @@ pub struct RouteArgs {
     pub platform_fee_bps: u8,
 }
 
+impl RouteArgs {
+    /// A copy of [`Self::args`] with `slippage_bps` and `platform_fee_bps` written into its final
+    /// three bytes (`slippage_bps: u16` LE, `platform_fee_bps: u8`).
+    pub fn with_fees(&self, slippage_bps: u16, platform_fee_bps: u8) -> Vec<u8> {
+        let mut args = self.args.clone();
+        let at = args.len() - 3;
+        args[at..at + 2].copy_from_slice(&slippage_bps.to_le_bytes());
+        args[at + 2] = platform_fee_bps;
+        args
+    }
+
+    /// A copy of [`Self::args`] with `in_amount` written into its 19-byte tail.
+    pub fn with_in_amount(&self, in_amount: u64) -> Vec<u8> {
+        let mut args = self.args.clone();
+        let at = args.len() - 19;
+        args[at..at + 8].copy_from_slice(&in_amount.to_le_bytes());
+        args
+    }
+}
+
 impl Snapshot {
     /// Reads a snapshot directory and checks it: every program file against its `elfSha256`, and
     /// every account, rebuilt from its data, its ELF and its zero padding, against its `sha256`.
@@ -258,14 +278,15 @@ impl Snapshot {
     /// - Accounts are written with ProgramData before Program: writing a Program account compiles
     ///   its ELF from its ProgramData, and without one it is cached as "not deployed". Mainnet's
     ///   Token program (p-token) replaces the build LiteSVM bundles.
-    /// - Logs are not truncated, so a failure deep in a route is still in them.
+    /// - Mainnet's default 10 KiB log cap is kept (`P93`), so any flow that reads `Program data:`
+    ///   logs is verified under real mainnet log limits.
     ///
     /// # Panics
     ///
     /// If a program fails to load or is left cached as not deployed, or `ballista.so` has not been
     /// built.
     pub fn into_svm(self) -> LiteSVM {
-        let mut svm = LiteSVM::new().with_log_bytes_limit(None);
+        let mut svm = LiteSVM::new();
         // Before the programs: each is deployed as of the current slot.
         svm.set_sysvar(&self.clock);
         svm.set_sysvar(&EpochSchedule::without_warmup());
@@ -1005,9 +1026,10 @@ mod tests {
         assert!(replayed > 1, "only {replayed} legs to replay");
     }
 
-    /// LiteSVM keeps 10 KB of logs by default; a failure deep in a route can come after that.
+    /// Mainnet enforces a 10 KiB log cap (`P93`); `into_svm()` keeps LiteSVM's default limit so
+    /// scenarios that read logs are tested under real mainnet truncation rules.
     #[test]
-    fn long_logs_are_kept_whole() {
+    fn mainnet_log_cap_is_enforced() {
         let snapshot = Snapshot::load(SNAPSHOT_DIR);
         let usdc = snapshot.named("usdcMint");
         let mut svm = snapshot.into_svm();
@@ -1032,9 +1054,10 @@ mod tests {
         instructions.extend(std::iter::repeat_n(create, 60));
 
         let outcome = tx::send(&mut svm, &owner, &[], &instructions, &[]).unwrap();
-        let logged: usize = outcome.logs.iter().map(String::len).sum();
-        assert!(logged > 10_000, "only {logged} bytes of logs");
-        assert!(!outcome.logs.iter().any(|line| line == "Log truncated"));
+        assert!(
+            outcome.logs.iter().any(|line| line == "Log truncated"),
+            "expected mainnet 10 KiB log cap to truncate 60 instructions"
+        );
     }
 
     #[test]

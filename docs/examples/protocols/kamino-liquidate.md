@@ -2,45 +2,25 @@
 
 <p class="protocol-line">Kamino</p>
 
-**Status:** Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Kamino's program
-and accounts copied from mainnet; not yet run on devnet or mainnet.
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **684 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Kamino's program and accounts copied from mainnet.
 
-**Cost:** Ballista's own work took 5,776 of the tested transaction's 185,271
-[compute units](/reference/glossary#compute-units); Kamino took the rest. Ballista charges no fee;
-see [what it costs](/guide/why-ballista#cost).
+**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 5,776 of 185,271 [compute units](/reference/glossary#compute-units); Kamino took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
-Liquidates a Kamino loan and reverts unless you receive at least a set amount of collateral.
+Liquidates an unhealthy Kamino Lend obligation and reverts unless the liquidator receives at least `minimumBounty` of redeemed collateral.
 
-A Kamino loan lives in an obligation, the borrower's account of deposits and debts. Once the debt
-passes a set share of the collateral's value, the obligation is unhealthy, and anyone may repay
-part of the debt for collateral worth more.
+Once a borrower's debt passes the market's unhealthy threshold, anyone can repay part of the debt for seized collateral at a bonus. This template protects the liquidator against race conditions, stale oracle pricing, and misrouted payouts:
 
-The template:
+1. requires `liquidator` to own both payout accounts (`userDestinationLiquidity` and `userDestinationCollateral`, both pinned to `[SPL Token, Token-2022]`) since Kamino validates only their mints (`bountyGoesToTheLiquidator`, `seizedCollateralGoesToTheLiquidator`);
+2. runs `step.guardSignerGroup` on `farmAccounts` (`guardFarmAccounts`), preventing the farm group from sneaking another writable account owned by or delegated to `liquidator`;
+3. snapshots `userDestinationLiquidity`'s balance, invokes Kamino's `liquidate_obligation_and_redeem_reserve_collateral_v2`, and requires the payout delta to be at least `minimumBounty` (`liquidationPaidTheBounty`).
 
-- requires the liquidator to own both accounts Kamino pays, `userDestinationLiquidity` and
-  `userDestinationCollateral`, since Kamino checks only their mints (`bountyGoesToTheLiquidator`,
-  `seizedCollateralGoesToTheLiquidator`);
-- records the balance of `userDestinationLiquidity`, where Kamino pays the seized collateral once
-  redeemed: SOL, for SOL collateral;
-- liquidates with Kamino's `liquidate_obligation_and_redeem_reserve_collateral_v2`;
-- requires that balance to have grown by at least `minimumBounty`, or the whole run reverts
-  (`liquidationPaidTheBounty`).
+Inputs:
 
-You supply three inputs:
-
-- `liquidityAmount`: the most debt to repay, in the repaid token's base units, taken from
-  `userSourceLiquidity`. Kamino repays less if one liquidation may not take that much of the debt;
-  in the tested market, one takes at most 10%.
-- `minAcceptableReceived`: Kamino's own floor, `min_acceptable_received_liquidity_amount`. Kamino
-  compares it with its own figure for the collateral it pays, net of its fee, not with what
-  arrives. 0 turns it off, as in the tests.
-- `minimumBounty`: the least `userDestinationLiquidity` must grow by, in the collateral's base
-  units (lamports, for SOL). It is what you receive, not your profit: what you repaid isn't
-  subtracted. To require a profit, set it above the repaid debt's value in the collateral at the
-  oracle price. Collateral Kamino couldn't redeem stays in `userDestinationCollateral` as cTokens
-  (Kamino's deposit receipts) and doesn't count.
+- `liquidityAmount`: maximum debt to repay in base units from `userSourceLiquidity` (Kamino caps a single liquidation, e.g. 10% in the tested market).
+- `minAcceptableReceived`: Kamino's own `min_acceptable_received_liquidity_amount` floor (compared against Kamino's internal net payout; `0` disables it).
+- `minimumBounty`: minimum actual token arrival in `userDestinationLiquidity`. This measures gross received collateral rather than net profit—set it above the repaid debt's oracle value to require profit. Unredeemed cTokens in `userDestinationCollateral` do not count toward it.
 
 ## Template
 
@@ -56,51 +36,29 @@ You supply three inputs:
 
 :::
 
-The Rust template takes its program addresses, discriminators, `token_account()` and
-`balance_of()` from the [shared helpers](/examples/protocols/#rust-helpers).
+The Rust template uses `token_account()` and `balance_of()` from the [shared helpers](/examples/protocols/#rust-helpers).
 
-If the obligation is healthy again when the run lands, say because another liquidator got there
-first, Kamino refuses and the run reverts. To skip instead, make both the liquidation and the
-bounty check depend on two `u128` fields of the obligation, as the refresh leaves them: it can be
-liquidated when `borrow_factor_adjusted_debt_value_sf` (byte 2208, counting the discriminator) is
-at least `unhealthy_borrow_value_sf` (byte 2256). No template reads them yet, so this is untested.
+If another liquidator heals the obligation first, Kamino fails and the run reverts. To skip cleanly instead, gate both the CPI and the bounty check with [`step.if`](/guide/conditional) comparing the obligation's `borrow_factor_adjusted_debt_value_sf` (offset 2208) against `unhealthy_borrow_value_sf` (offset 2256) after Kamino refreshes (untested—verify offsets against Kamino's current IDL).
 
 ## Run it
 
-Kamino's v2 liquidation takes 25 accounts: 20 the template passes, then the `farmAccounts`
-[account group](/guide/accounts-and-cpis#account-groups) of five. A reserve is Kamino's pool for one token, and a
-farm is a Kamino Farms rewards pool attached to one. The group holds:
+Kamino's v2 liquidation takes 25 accounts: 20 declared by the template plus a 5-account `farmAccounts` group:
 
-- the obligation's user state in the withdrawn reserve's collateral farm, and that farm;
-- its user state in the repaid reserve's debt farm, and that farm;
+- withdrawn reserve's collateral farm user state and farm state;
+- repaid reserve's debt farm user state and farm state;
 - Kamino's Farms program.
 
-For a farm a reserve doesn't have, both of its slots hold the Kamino program, read-only.
+For any reserve without a farm, pass the read-only Kamino program ID in both slots.
 
-The Run tabs pass the 19 declared accounts in order (`kamino`, `tokenProgram`,
-`instructionsSysvar`, `liquidator`, Kamino's twelve from `obligation` to
-`withdrawReserveFeeReceiver`, then `userSourceLiquidity`, `userDestinationCollateral` and
-`userDestinationLiquidity`), then the inputs `liquidityAmount`, `minAcceptableReceived` and
-`minimumBounty`, then `farmAccounts`.
+The Run tabs pass the 19 declared accounts (`kamino`, `tokenProgram`, `instructionsSysvar`, `liquidator`, Kamino's 12 accounts from `obligation` through `withdrawReserveFeeReceiver`, `userSourceLiquidity`, `userDestinationCollateral`, and `userDestinationLiquidity`), the 3 inputs (`liquidityAmount`, `minAcceptableReceived`, `minimumBounty`), and `farmAccounts`.
 
-Before the run, **refresh Kamino in the same transaction.** Kamino liquidates only against reserves
-and an obligation refreshed in the same slot, and the template doesn't refresh.
-[Refreshing Kamino](/examples/protocols/#kamino-refreshes) has the order and the helpers that build
-it.
+Before the run, **refresh Kamino in the same transaction**; see [Refreshing Kamino](/examples/protocols/#kamino-refreshes).
 
 ## What has been tested
 
-- **In LiteSVM.** `tests/protocols/tests/kamino_liquidate_with_proof.rs` liquidates an obligation
-  that deposited 1 SOL and borrowed 70% of its value in USDC, after the test cut SOL's price 12%,
-  behind Kamino's refreshes. The run repaid 10% of the debt, the market's limit per liquidation, and
-  received more SOL than that USDC was worth at the oracle price, with no cTokens left over. The
-  whole transaction took 185,271 compute units and 1,045 bytes.
-- **Failures.** A `minimumBounty` one lamport above the payout fails at `liquidationPaidTheBounty`,
-  with nothing moved. An attacker's account, approved for the liquidator, as
-  `userDestinationLiquidity` or `userDestinationCollateral` fails at the matching owner check,
-  before Kamino is called.
-- **Not tested.** Devnet and mainnet, a repaid reserve with a debt farm, the health gate above, and
-  Token-2022 tokens: the template accepts SPL Token accounts only. The inputs are the run builder's
-  choice.
+- **Byte size & verification.** Compiles to **684 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **In LiteSVM.** `tests/protocols/tests/kamino_liquidate_with_proof.rs` liquidates a 1 SOL / 70% LTV USDC obligation after a 12% SOL price drop, repaying 10% of the debt and receiving SOL worth more than the repaid USDC.
+- **Failures.** Rejects `minimumBounty` 1 lamport above payout (`liquidationPaidTheBounty`), foreign payout owners (`bountyGoesToTheLiquidator`, `seizedCollateralGoesToTheLiquidator`), and unauthorized writable signer accounts in `farmAccounts` (`guardFarmAccounts`).
+- **Not tested.** Devnet/mainnet execution, a repaid reserve with a debt farm, the optional health gate, and Token-2022 mints (the template pins `tokenProgram` to SPL Token even though both destination accounts accept both token owners).
 
 [All protocol templates](/examples/protocols/) · [What has been tested](/examples/protocols/#what-has-been-tested)

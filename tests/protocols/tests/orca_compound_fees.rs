@@ -649,3 +649,52 @@ fn a_delegates_signature_still_pays_the_position_holder() {
         outcome.compute_units, outcome.size
     );
 }
+
+/// BVM2 accepts both SPL Token and Token-2022 (`owners: [TOKEN, TOKEN_2022]`) for
+/// `positionTokenAccount`: compounding a Token-2022 position NFT lands identically.
+#[test]
+fn a_token_2022_position_nft_compounds_fees() {
+    let examples = examples();
+    let example = &examples[EXAMPLE];
+    let mut setup = setup_with(example, |svm, pool, owner| {
+        let mint = keypair(&orca::seed("compound t22 position"));
+        let range = orca::range(svm, pool, -60, 60);
+        let position = orca::open_position(svm, pool, owner, &mint, range, Nft::Token2022);
+        let liquidity = orca::whirlpool(svm, &SOL_USDC).liquidity / 4;
+        orca::deposit(svm, pool, owner, &position, liquidity);
+        position
+    });
+    earn_both_fees(&mut setup);
+    let before = state(&setup);
+    let bounds = slippage_bounds(&setup, 100);
+
+    compound(&mut setup, example, 0, bounds).unwrap_or_else(|failure| panic!("{failure:?}"));
+
+    let after = state(&setup);
+    assert_eq!((after.fee_owed_a, after.fee_owed_b), (0, 0));
+    assert!(after.liquidity > before.liquidity);
+}
+
+/// BVM2 pins the 8-byte Anchor `Position` discriminator on `position`. Passing the Whirlpool
+/// account (same owner `WHIRLPOOL` and larger than `Position`) fails `AccountConstraintFailed` at
+/// `position`'s slot before step 0 runs.
+#[test]
+fn a_wrong_position_discriminator_fails_account_constraint() {
+    let examples = examples();
+    let example = &examples[EXAMPLE];
+    let mut setup = setup(example, true);
+    let bounds = slippage_bounds(&setup, 100);
+    setup.position.address = setup.pool.address;
+    let position_slot = example
+        .fixed_accounts
+        .iter()
+        .position(|name| name == "position")
+        .unwrap();
+
+    let failure = compound(&mut setup, example, 0, bounds).unwrap_err();
+    assert_eq!(
+        ballista_error(&failure),
+        Some(("AccountConstraintFailed", u16::try_from(position_slot).unwrap())),
+        "{failure:?}"
+    );
+}

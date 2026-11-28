@@ -1,10 +1,10 @@
 //! Every payload `verify` accepts must pass the CPI ceiling pass and the independent reference
-//! checker, both counting the worst case as `verify` does, and must be refused once one of its
-//! rules is broken. Inputs are raw payloads, seeded with real templates; a custom mutator
-//! edits them by structure two times in three, so most stay well-formed enough to verify. See
-//! `ballista_fuzz_support::harness::differential`.
+//! checker (including `CapabilityManifest` and WC-CU parity), and must be refused once one of its
+//! rules is broken. Inputs are raw `BVM2` payloads, seeded with real templates; a custom mutator
+//! edits them by structure two times in three. See `ballista_fuzz_support::harness::differential`.
 #![no_main]
 
+use ballista_common::template::{ProgramView, BALLISTA_PROGRAM_ADDRESS};
 use ballista_fuzz_support::{
     harness,
     model::Program,
@@ -16,10 +16,13 @@ fuzz_target!(|data: &[u8]| {
     if let Some(violation) = harness::differential(data) {
         harness::note_known(&violation);
     }
-    // An accepted payload also gets one rule broken, which `verify` must refuse. The bytes pick
-    // which, so libFuzzer's coverage steers between the breaks too.
-    if ballista_common::template::ProgramView::parse(data).and_then(|view| view.verify()).is_ok() {
-        let choice = data.iter().fold(0usize, |hash, byte| hash.wrapping_mul(31).wrapping_add(*byte as usize));
+    if ProgramView::parse(data)
+        .and_then(|view| view.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None))
+        .is_ok()
+    {
+        let choice = data
+            .iter()
+            .fold(0usize, |hash, byte| hash.wrapping_mul(31).wrapping_add(*byte as usize));
         harness::negative(data, choice);
     }
 });

@@ -1,108 +1,56 @@
 # Why Ballista?
 
-Ballista stores a sequence of Solana program calls, with checks between them, as a template on
-chain. Anyone can run the template later with new inputs, and either every step succeeds or the
-whole transaction fails. This page explains when that is worth doing, what it costs, and when to
-write your own program instead.
+Ballista gives Solana teams **Zero-Deploy, Zero-Audit Trust Compression**: compile a multi-step workflow into compact, statically verifiable `BVM2` bytecode once—or ship it ephemerally with zero rent—and let callers, wallets, and multisigs verify its safety guarantees on chain before signing.
 
-::: warning Not audited
-Ballista is on mainnet, but no third party has audited the program or the SDKs. Use it at your own
-risk. [Details](/guide/security#audit-status)
+::: warning Pre-release & unaudited
+`BVM2` (`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`) is a pre-release devnet and localnet build, **not yet deployed to mainnet**. No third party has audited the program or SDKs. [Details](/guide/security#audit-status)
 
 <AuditFund />
 :::
 
-Most Solana automation starts as client code that builds transactions. As it grows, the same
-account ordering, checks, instruction encoding, and sequence of program calls get copied into bots,
-frontends, scripts, and backends. The usual next step is a custom program, even when the logic is
-short and keeps little or no state of its own. With Ballista, the sequence is stored on chain once,
-and every client runs the same checked version.
+Most Solana workflows start as client scripts that stitch instructions together. When logic must react to live chain state, teams usually reach for a custom Solana program—paying for deployment, rent, maintenance, and an independent audit just to orchestrate a few dozen lines of glue.
 
-## What a transaction cannot say
+Ballista replaces that custom helper program with one audited (once released), non-custodial execution kernel. Your workflow becomes inspectable, bounded `BVM2` bytecode with a machine-verifiable `CapabilityManifest`.
 
-Putting many calls in one transaction is not the reason to use Ballista. Thirty plain SOL transfers
-fit in a single version 1 transaction of 1,670 bytes, well inside its 4,096-byte limit. Sent that
-way, they need no template, no rent for a template account, and none of the
-[compute units](/reference/glossary#compute-units) that a run uses.
+## What a plain transaction cannot say
 
-The reason is what a transaction cannot express. Instruction data is fixed when the transaction is
-signed, so a transaction cannot move *whatever balance is there*, repay *exactly what is owed*,
-skip a call that would fail, or make one payment depend on the one before it. A template runs on
-chain, reads accounts as it goes, and decides:
+Batching independent instructions is not the reason to use Ballista. Thirty plain SOL transfers fit in a single transaction with no VM overhead.
 
-- [Amounts read at run time](/guide/runtime-values): read a balance, then spend it.
-- [Conditional calls](/guide/conditional): skip a call instead of failing the
-  transaction.
-- [Loops over rows and counts](/guide/loops): each row decides from what it finds, or steps repeat
-  a number of times read during the run.
-- [Safety guardrails](/guide/guardrails): check the result after a call returns, and undo
-  everything if the check fails.
+The reason is **what a static transaction cannot express**. Solana locks instruction data when the transaction is signed, so a plain transaction cannot move *whatever balance arrived*, repay *exactly what a swap produced*, branch on an oracle's live exponent, skip an already-done step, or cap total spend across a basket. A `BVM2` template executes inside Frame 1, reads live accounts, and decides:
 
-A guardrail can also check a change, such as how much a balance dropped, more cheaply than
-[Lighthouse](https://github.com/Jac0xb/lighthouse). Lighthouse stores the before value in a memory
-account, which takes an extra instruction and rent; a template keeps it in the run with
-`step.snapshot`, so the check needs neither.
+- [Amounts read at run time](/guide/runtime-values): read a balance or swap delta, then spend exactly that amount.
+- [Conditional calls and `if`/`else`](/guide/conditional): branch cleanly on live state or skip optional CPIs without reverting.
+- [Loops over rows and counts](/guide/loops): process batches with carried totals and early `breakIf` exit.
+- [Stateless Merkle allowlists](/guide/merkle-allowlists): enforce caller allowlists and per-user caps with `SHA256` + `VERIFY_MERKLE` at zero rent.
+- [Safety guardrails](/guide/guardrails): pin 2 owners and 8-byte Anchor discriminators, guard forwarded groups against signer drain (`GUARD_SIGNER_GROUP`), revalidate accounts after CPIs, and revert atomically if any post-check fails.
 
-## What it removes
+## Why `BVM2` + Lighthouse v2 matters for signers
 
-- **Repeated client code.** Every client stops rebuilding the same instruction sequence.
-- **A custom program.** A short, fixed workflow needs no program of your own.
-- **Preflight guesses.** Conditions are checked while the transaction runs, not in a simulation
-  beforehand.
-- **Logic in every transaction.** A run carries only its inputs and accounts.
-- **Oversized batches.** One instruction covers every item, instead of one per item.
+Even when you trust your own code, **wallets and multisigs have to trust what they sign**:
+
+- **On-chain `CapabilityManifest` and `RunChecked`:** Every stored template records its verified safety flags (`CAP_ALL_PROGRAMS_PINNED`, `CAP_NO_SELF_REENTRY`, `CAP_NO_CLOCK_BRANCH`, `CAP_NO_UNSCANNED_GROUPS`, `CAP_IMMUTABLE`), static worst-case VM CU (`<= 400,000`), and deterministic `callee_set_hash`. `RunChecked` enforces the payload hash and required capability flags on chain before instruction 0 runs.
+- **Caller-attached Lighthouse v2 post-condition trailers:** Traditional guards like Lighthouse v1 spend extra instructions and a rent-bearing memory account to store pre-execution balances. In Ballista `BVM2`, callers append up to 16 post-conditions (`PC_SOL_MAX_DEBIT`, `PC_TOKEN_MIN_DELTA`, `PC_TOKEN_AUTHORITY_UNCHANGED`, etc.) straight onto `Run`, `RunChecked`, or `RunInline`—safely bounding even untrusted templates inside Frame 1 with zero extra rent.
+- **Deterministic disassembly & Ballista Studio:** Both SDKs produce byte-identical disassembly, and [Ballista Studio](/guide/studio) turns any `BVM2` payload into a visual flowchart and plain-English signing report with Squads v4 readiness checks.
 
 ## What it costs {#cost}
 
-Ballista charges no fee. Besides Solana's usual transaction fees, you pay
-[rent](/reference/glossary#rent) once for each account Ballista creates, and compute units on every
-run. Rent is 5,080 lamports a byte at today's rate, counting 128 bytes of overhead per account;
-`getMinimumBalanceForRentExemption` returns the current figure.
+Ballista charges no protocol fee. You pay standard Solana transaction fees, optional refundable rent if you store a template, and the VM's compute units on each run. Rent is 5,080 lamports per byte plus 128 bytes of Solana account metadata (`getMinimumBalanceForRentExemption` returns the current rate).
 
-- **Upload.** The creator pays for the template account, an 80-byte header plus the compiled
-  template: (128 + 80 + template bytes) × 5,080 lamports. The 216-byte
-  [Getting started](/guide/getting-started) template locks 2,153,920 lamports (about 0.0022 SOL);
-  the [largest template allowed](/reference/limits) locks about 0.053 SOL. A
-  [finalized](/reference/glossary#finalize) template is never closed, so its rent stays locked.
-- **Registry entries.** The run that creates an [entry](/guide/registries) pays for it, a 72-byte
-  header plus the fields: (128 + 72 + field bytes) × 5,080 lamports. Entries are never closed
-  either.
-- **Each run.** Measured in the test suite, an empty run takes 581 compute units, one SOL transfer
-  2,390, and a 30-row SOL payroll 46,435. In a loop of Jupiter swaps, each pass adds about 3,400 to
-  Jupiter's own cost.
+- **Zero rent with `RunInline`:** Small workflows (up to ~250–400 bytes in v0 transactions, and up to 4,096 bytes in v1 transactions) run ephemerally via [`RunInline`](/guide/inline-and-trailers) with **0 lamports of rent**.
+- **Refundable rent for stored templates:** A stored template account holds a 128-byte v3 header (80-byte base + 48-byte `CapabilityManifest`) plus the compiled payload: `(128 + 128 + payloadBytes) × 5,080` lamports. The 188-byte [Getting started](/guide/getting-started) template needs **2,255,520 lamports (~0.0023 SOL)**; every one of the 12 flagship protocol templates compiles under 958 bytes and uploads in **one transaction**.
+- **Zero permanent rent traps:** Stored templates are **closable by default** (`CloseTemplate` refunds 100% of rent to the creator). Opt into `immutable: true` only when third parties or multisigs require permanent lock-in. Permanent, unclosable `RegistryEntry` accounts have been removed completely.
+- **Compute units:** Measured against the optimized `BVM2` SBF build in Mollusk (`benches/compute_units.md`, `fixtures/cu-*.json`): **653 CU** empty run, **2,851 CU** single transfer (**3,376 CU** with a 2-rule Lighthouse v2 trailer; **357 CU** marginal per SOL post-condition, **0 CU** when unused), **2,066 CU** empty `RunInline` (**5,443 CU** inline transfer), **46,110 CU** 30-row payroll (beating `BVM1`'s 46,435 CU), **8,741 CU** 30-row sum (−15.6% vs `BVM1`), **105 CU/member** for `GUARD_SIGNER_GROUP`, and **966 CU** for a 4-level Merkle proof (**0.00 CU/iter** loop register snapshot overhead).
 
 ## When to write your own program {#boundary}
 
-Ballista makes [CPIs](/reference/glossary#cpi) in a fixed order, with checks between them; it is
-not a general smart-contract language. Write your own program for any of these:
+Ballista orchestrates existing programs in bounded steps; it is not a general smart-contract language. Write your own program for:
 
-- **Custody.** A template can't take custody of funds: it has no authority of its own.
-- **PDA signing.** A template can't sign as a [PDA](/reference/glossary#pda); see
-  [when Ballista signs](/guide/trust-model#signing).
-- **Protocol-owned state.** [Registry entries](/guide/registries) hold small per-template state,
-  such as counters, spending limits, allowlists and nonces, so permission rules and replay
-  protection fit in a template. A state machine, or state other programs rely on, needs a program.
-- **More than about 61 accounts.** A run receives every account it touches from its transaction,
-  which caps them; see [Limits](/reference/limits#transaction-ceilings).
-- **Deep CPI routes.** A run takes one level of Solana's [call depth](/reference/limits#call-depth),
-  leaving one fewer for the programs it calls.
-- **Compute-critical or unbounded work.** Every run adds Ballista's own [cost](#cost), and every
-  loop has a fixed maximum number of passes.
-
-A finalized template is public, and anyone can run it, but it never runs by itself. Automation that
-runs without a user signing needs a delegate or authority model from another program.
-
-## The security bargain
-
-The template language is kept small so that the Ballista program can check a whole template once,
-when it is finalized, before anyone runs it. The trust model lists
-[what finalization checks](/guide/trust-model#finalization-checks). Pinning a called program's
-address is checked only by the SDK compilers, not the program; see [Pins](/guide/trust-model#pins).
-
-What finalization cannot decide is who may run the template. Every run still relies on the
-transaction's signers, and on the checks inside the programs it calls, for authorization.
+- **Custody or PDA signing:** Ballista never holds resting assets and never signs a template's CPIs; see [Signing](/guide/trust-model#signing).
+- **Mutable protocol-owned state:** Ballista has no resting state between runs. Use [stateless Merkle allowlists](/guide/merkle-allowlists) for allowlists/caps, or pair Ballista with a dedicated state program for counters, nonces, or orderbooks.
+- **More than 64 accounts:** Solana caps transaction locks at 64 accounts total (leaving at most 61–63 runtime accounts); see [Limits](/reference/limits#transaction-ceilings).
+- **Deep CPI routes past 5 frames:** A Ballista run executes in Frame 1, so invoked programs start at Frame 2 of Solana's 5-frame call depth. Use [compile-time module inlining](/guide/composition) instead of nested Ballista CPIs so composition costs 0 extra frames.
+- **Unbounded work or signerless automation:** Every loop has a fixed static maximum (`worst_case_vm_cu <= 400,000`), and every run requires transaction signers or downstream delegate authorities.
 
 ::: tip A rule of thumb
-If you can draw the workflow as a short list of program calls with checks between them, plus at
-most one table of rows handled the same way, it is a good fit for Ballista.
+If your workflow is a bounded sequence of program calls, live account reads, branches, and guards that relies on existing signers—and you want wallets to read and verify it before signing—it belongs in Ballista.
 :::

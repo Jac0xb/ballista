@@ -1,9 +1,16 @@
 /**
  * Sell SOL for USDC through Jupiter, checked against Pyth's price:
  * docs/examples/protocols/jupiter-oracle-swap.md.
+ *
+ * Showcases BVM2:
+ * - 8-byte Anchor discriminator on `PriceUpdateV2`
+ * - Whole `routeArgs: bytes` inspected via `readBytes` (1 input instead of 5)
+ * - `guardSignerGroup` locking down the forwarded `routeAccounts` group
+ * - Structured `step.if` / `else` for Pyth decimal scaling
  */
 // #region template
 import {
+  TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   compileTemplate,
@@ -14,6 +21,9 @@ import {
 } from '@jac0xb/ballista';
 import {
   JUPITER_ROUTE,
+  JUPITER_ROUTE_MAX_ARGS_LENGTH,
+  JUPITER_ROUTE_MIN_ARGS_LENGTH,
+  JUPITER_ROUTE_TAIL_LENGTH,
   JUPITER_V6,
   PYTH,
   PYTH_RECEIVER,
@@ -34,41 +44,39 @@ const balanceOf = (name: string) =>
 /** The route's platform fee account and rate are chosen by whoever builds the run: cap the rate. */
 export const MAX_PLATFORM_FEE_BPS = 0n;
 
-/** The Pyth feed the price must come from: SOL/USD, which prices the SOL sold in the USDC bought. */
+/** The Pyth feed the price must come from: SOL/USD. */
 export const FEED_ID = pythFeedId('ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d');
 
 /** 1%, in basis points: how far below the oracle's valuation the fill may land. */
 export const TOLERANCE_BPS = 100n;
 
+const routeArgs = expression.input('routeArgs');
+const routeLen = expression.variable('routeLen');
+
 export const jupiterOracleCheckedSwap = defineTemplate({
   inputs: {
-    /** `route_plan` as the Swap API encoded it: the bytes between the discriminator and `in_amount`. */
-    routePlan: { type: 'bytes', maxLength: 512 },
-    /** The route's `in_amount`: what the route sells, and exactly what must leave `sourceAta`. */
-    inAmount: { type: 'u64' },
-    /** The quote's `quoted_out_amount`. */
-    quotedOutAmount: { type: 'u64' },
-    /** The quote's `slippage_bps`. */
-    slippageBps: { type: 'u64' },
-    /** The quote's `platform_fee_bps`. */
-    platformFeeBps: { type: 'u64' },
+    /** Complete Jupiter `route` args after the 8-byte discriminator. */
+    routeArgs: { type: 'bytes', maxLength: JUPITER_ROUTE_MAX_ARGS_LENGTH },
   },
   accounts: {
     jupiter: { executable: true, address: addressBytes(JUPITER_V6) },
     tokenProgram: { executable: true, address: TOKEN_PROGRAM_ADDRESS_BYTES },
-    priceUpdate: { owner: addressBytes(PYTH_RECEIVER), minDataLength: PYTH.length },
+    priceUpdate: {
+      owner: addressBytes(PYTH_RECEIVER),
+      minDataLength: PYTH.length,
+      discriminator: PYTH.discriminator,
+    },
     trader: { signer: true, writable: true },
     sourceAta: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
     destinationAta: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
-    // The pair `FEED_ID` prices: what the route sells, and what it buys.
     sourceMint: {
       address: addressBytes(WRAPPED_SOL_MINT),
       owner: TOKEN_PROGRAM_ADDRESS_BYTES,
@@ -82,7 +90,7 @@ export const jupiterOracleCheckedSwap = defineTemplate({
   },
   accountGroups: ['routeAccounts'],
   steps: [
-    // Pin the verification level first: it decides where every other field sits.
+    // Verify Pyth verification level (`Full`), feed ID, and freshness.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('priceUpdate'), PYTH.verificationLevel, 'u8'),
@@ -90,8 +98,6 @@ export const jupiterOracleCheckedSwap = defineTemplate({
       ),
       'priceIsFullyVerified',
     ),
-
-    // The owner pin takes any feed's price; the feed id is what says which one this is.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('priceUpdate'), PYTH.feedId, 'pubkey'),
@@ -99,7 +105,6 @@ export const jupiterOracleCheckedSwap = defineTemplate({
       ),
       'priceIsTheExpectedFeed',
     ),
-
     step.require(
       expression.lessThanOrEqual(
         expression.subtract(
@@ -111,7 +116,7 @@ export const jupiterOracleCheckedSwap = defineTemplate({
       'oracleIsFresh',
     ),
 
-    // Each token account must hold the mint whose decimals scale it.
+    // Each token account must hold the mint whose decimals scale it and belong to the trader.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('sourceAta'), TOKEN_ACCOUNT_MINT_OFFSET, 'pubkey'),
@@ -126,10 +131,6 @@ export const jupiterOracleCheckedSwap = defineTemplate({
       ),
       'destinationHoldsTheDestinationMint',
     ),
-
-    // Both ends of the swap are the trader's: the step that pays the fill can name any account of
-    // the destination mint, so the one measured must be the trader's. The key is read once, into a
-    // register both checks share: without register reuse, the template uses 62 of the runtime's 64.
     step.let('traderKey', expression.accountKey('trader')),
     step.require(
       expression.equal(
@@ -146,10 +147,7 @@ export const jupiterOracleCheckedSwap = defineTemplate({
       'proceedsGoToTheTrader',
     ),
 
-    // price × 10^exponent is per whole token. In base units the fill is worth
-    // sold × price × 10^(destinationDecimals + exponent − sourceDecimals). The exponent is an
-    // i32 and usually negative, so split the power into a multiplier and a divisor, each ≥ 0,
-    // and let multiplyDivide apply both exactly.
+    // Decimal scale = destinationDecimals + pythExponent - sourceDecimals.
     step.let(
       'scale',
       expression.subtract(
@@ -161,8 +159,6 @@ export const jupiterOracleCheckedSwap = defineTemplate({
       ),
       'computeDecimalScale',
     ),
-
-    // Pyth prices are signed; a negative or zero price means the feed is unusable here.
     step.let(
       'oraclePrice',
       expression.accountData(account.fixed('priceUpdate'), PYTH.price, 'i64'),
@@ -173,18 +169,39 @@ export const jupiterOracleCheckedSwap = defineTemplate({
       'oraclePriceIsPositive',
     ),
 
+    // Inspect whole `routeArgs` directly via `readBytes` (healing the 5-input ABI).
+    step.let('routeLen', expression.bytesLength(routeArgs), 'measureRouteArgs'),
+    step.require(
+      expression.greaterThanOrEqual(routeLen, expression.u64(JUPITER_ROUTE_MIN_ARGS_LENGTH)),
+      'routeArgsWellFormed',
+    ),
+    step.let(
+      'platformFeeBps',
+      expression.readBytes(routeArgs, expression.subtract(routeLen, expression.u64(1)), 'u8'),
+      'readPlatformFeeBps',
+    ),
+    step.require(
+      expression.lessThanOrEqual(expression.variable('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
+      'platformFeeWithinCap',
+    ),
+    step.let(
+      'inAmount',
+      expression.readBytes(routeArgs, expression.subtract(routeLen, expression.u64(JUPITER_ROUTE_TAIL_LENGTH)), 'u64'),
+      'readInAmount',
+    ),
+
+    // Guard forwarded route accounts so no other writable token account or authority of `trader` is drained.
+    step.guardSignerGroup({
+      group: 'routeAccounts',
+      signer: account.fixed('trader'),
+      allowed: [account.fixed('sourceAta'), account.fixed('destinationAta')],
+      allowSignerWritable: true,
+      label: 'guardRouteAccounts',
+    }),
+
     step.snapshot('sourceBefore', balanceOf('sourceAta'), 'readSourceBeforeSwap'),
     step.snapshot('balanceBefore', balanceOf('destinationAta'), 'readBalanceBeforeSwap'),
 
-    // The fee account sits in the route's own accounts: any nonzero rate pays whoever chose it.
-    step.require(
-      expression.lessThanOrEqual(expression.input('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
-      'platformFeeWithinCap',
-    ),
-
-    // `route` takes the token program, the signer, and the user's source and destination token
-    // accounts first; the route's own accounts follow as the group. Jupiter moves the accounts its
-    // steps name, not necessarily these two, which is why `soldTheRouteInput` below exists.
     step.invoke({
       program: account.fixed('jupiter'),
       accounts: [
@@ -194,58 +211,63 @@ export const jupiterOracleCheckedSwap = defineTemplate({
         { account: account.fixed('destinationAta'), signer: false, writable: true },
       ],
       accountGroup: 'routeAccounts',
-      data: [
-        data.literal(JUPITER_ROUTE),
-        data.encode('bytes', expression.input('routePlan')),
-        data.encode('u64', expression.input('inAmount')),
-        data.encode('u64', expression.input('quotedOutAmount')),
-        data.encode('u16', expression.input('slippageBps')),
-        data.encode('u8', expression.input('platformFeeBps')),
-      ],
+      data: [data.literal(JUPITER_ROUTE), data.encode('bytes', routeArgs)],
       label: 'swap',
     }),
 
-    // What actually left, whatever the route data claimed it would sell.
     step.let(
       'sold',
       expression.subtract(expression.snapshot('sourceBefore'), balanceOf('sourceAta')),
       'measureAmountSold',
     ),
-
-    // The route sold `inAmount`, so that much must have left the account measured. If the steps
-    // moved other accounts, `sold` is 0 and so is the floor below, which any fill would clear.
     step.require(
-      expression.equal(expression.variable('sold'), expression.input('inAmount')),
+      expression.equal(expression.variable('sold'), expression.variable('inAmount')),
       'soldTheRouteInput',
     ),
 
-    // sold × price, scaled by 10^scale, is the fill at the oracle price in destination base
-    // units; multiplyDivide computes the exact product and applies it, then the floor keeps all but
-    // `TOLERANCE_BPS` of it. sold × price fits u128 because both factors are below 2^64. Using max
-    // with zero means at least one of the two powers of ten below is 1, so no select is needed: a
-    // select evaluates both branches, and the unused one would fail its cast.
+    // Compute oracle valuation using structured `step.if` / `else` so only one power-of-10 runs.
+    step.let(
+      'scaled',
+      expression.multiply(
+        expression.cast('u128', expression.variable('sold')),
+        expression.cast('u128', expression.variable('oraclePrice')),
+      ),
+      'computeRawValue',
+    ),
+    step.if(
+      expression.greaterThanOrEqual(expression.variable('scale'), expression.i64(0)),
+      [
+        step.assign(
+          'scaled',
+          expression.multiply(
+            expression.variable('scaled'),
+            expression.powerOfTen(expression.cast('u64', expression.variable('scale'))),
+          ),
+        ),
+      ],
+      [
+        step.assign(
+          'scaled',
+          expression.divide(
+            expression.variable('scaled'),
+            expression.powerOfTen(expression.cast('u64', expression.neg(expression.variable('scale')))),
+          ),
+        ),
+      ],
+      'scaleByDecimals',
+    ),
     step.let(
       'fairOut',
       expression.cast(
         'u64',
         expression.multiplyDivide(
-          expression.multiplyDivide(
-            expression.multiply(
-              expression.cast('u128', expression.variable('sold')),
-              expression.cast('u128', expression.variable('oraclePrice')),
-            ),
-            expression.powerOfTen(expression.cast('u64', expression.max(expression.variable('scale'), expression.i64(0)))),
-            expression.powerOfTen(
-              expression.cast('u64', expression.max(expression.subtract(expression.i64(0), expression.variable('scale')), expression.i64(0))),
-            ),
-          ),
+          expression.variable('scaled'),
           expression.u128(10_000n - TOLERANCE_BPS),
           expression.u128(10_000),
         ),
       ),
       'computeOracleFloor',
     ),
-
     step.require(
       expression.greaterThanOrEqual(
         expression.subtract(balanceOf('destinationAta'), expression.snapshot('balanceBefore')),

@@ -1,6 +1,7 @@
 /** Compound collected fees: docs/examples/protocols/orca-compound.md. */
 // #region template
 import {
+  TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   compileTemplate,
@@ -24,17 +25,12 @@ import {
 } from './shared.js';
 
 const position = account.fixed('position');
+const TOKEN_PROGRAMS = [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES];
 
 export const orcaCompoundFees = defineTemplate({
   inputs: {
-    /**
-     * Fees at or below this, in either token's base units, are not worth collecting. Not safe at
-     * 0: a fee too small to buy any liquidity fails the deposit, and the whole run with it.
-     */
     dustFloor: { type: 'u64' },
-    /** The lowest pool sqrt price (Q64.64) the deposit accepts. */
     minSqrtPrice: { type: 'u128' },
-    /** The highest pool sqrt price (Q64.64) the deposit accepts. */
     maxSqrtPrice: { type: 'u128' },
   },
   accounts: {
@@ -43,29 +39,28 @@ export const orcaCompoundFees = defineTemplate({
     memoProgram: { executable: true, address: addressBytes(MEMO_PROGRAM) },
     positionAuthority: { signer: true },
     whirlpool: { writable: true },
-    /** Owner-pinned so `liquidity` and the owed fees are read from a real Whirlpool position. */
+    /** Owner + 8-byte Anchor `Position` discriminator pinned. */
     position: {
       writable: true,
       owner: addressBytes(ORCA_WHIRLPOOL),
       minDataLength: ORCA_POSITION.length,
+      discriminator: ORCA_POSITION.discriminator,
     },
-    /**
-     * Read for its owner field, the position's real holder (`feesGoToThePositionHolder`). Could be
-     * Token- or Token-2022-owned, so its owning program is not pinned; Whirlpools' own mint and
-     * amount checks on this account make that read trustworthy without one.
-     */
-    positionTokenAccount: { unsafeUnpinned: true, minDataLength: TOKEN_ACCOUNT_LENGTH },
+    /** 2-owner `[TOKEN, TOKEN_2022]` pin — zero `unsafeUnpinned` needed in BVM2! */
+    positionTokenAccount: {
+      owners: TOKEN_PROGRAMS,
+      minDataLength: TOKEN_ACCOUNT_LENGTH,
+    },
     tokenMintA: {},
     tokenMintB: {},
-    /** Must belong to the position's holder (`feesGoToThePositionHolder`). */
     tokenOwnerAccountA: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: TOKEN_PROGRAMS,
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
     tokenOwnerAccountB: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: TOKEN_PROGRAMS,
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
     tokenVaultA: { writable: true },
@@ -74,9 +69,6 @@ export const orcaCompoundFees = defineTemplate({
     tickArrayUpper: { writable: true },
   },
   steps: [
-    // Whirlpools' collect_fees checks only the mint of these accounts; nothing stops a run built
-    // by someone other than the position's holder from pointing them elsewhere. The holder is
-    // positionTokenAccount's owner, not positionAuthority, which may only be its delegate.
     step.let(
       'positionHolder',
       expression.accountData(account.fixed('positionTokenAccount'), TOKEN_ACCOUNT_OWNER_OFFSET, 'pubkey'),
@@ -103,8 +95,6 @@ export const orcaCompoundFees = defineTemplate({
       ),
       'readLiquidity',
     ),
-    // Folds the pool's fee growth into the position, so the owed fees are current. Whirlpools
-    // refuses it for a position without liquidity, which earns nothing.
     step.invoke({
       program: account.fixed('whirlpoolProgram'),
       accounts: [
@@ -117,7 +107,6 @@ export const orcaCompoundFees = defineTemplate({
       when: expression.variable('hasLiquidity'),
       label: 'updateFees',
     }),
-    // Read after the update, which makes them current, and before the collect, which zeroes them.
     step.let('owedA', expression.accountData(position, ORCA_POSITION.feeOwedA, 'u64'), 'readFeesOwedA'),
     step.let('owedB', expression.accountData(position, ORCA_POSITION.feeOwedB, 'u64'), 'readFeesOwedB'),
     step.let(
@@ -142,12 +131,9 @@ export const orcaCompoundFees = defineTemplate({
         { account: account.fixed('tokenProgram'), signer: false, writable: false },
       ],
       data: [data.literal(ORCA_COLLECT_FEES)],
-      // Either fee is worth collecting.
       when: expression.or(expression.variable('earnedA'), expression.variable('earnedB')),
       label: 'collectFees',
     }),
-    // By token amounts: with the fees as caps, Whirlpools works out the most liquidity they buy at
-    // the price when it runs. `increase_liquidity` would take a liquidity fixed at signing.
     step.invoke({
       program: account.fixed('whirlpoolProgram'),
       accounts: [
@@ -176,7 +162,6 @@ export const orcaCompoundFees = defineTemplate({
         data.encode('u128', expression.input('maxSqrtPrice')),
         data.literal(OPTION_NONE),
       ],
-      // In range, liquidity needs both tokens; an emptied position stays empty.
       when: expression.and(
         expression.variable('hasLiquidity'),
         expression.and(expression.variable('earnedA'), expression.variable('earnedB')),

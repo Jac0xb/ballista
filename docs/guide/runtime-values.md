@@ -1,23 +1,14 @@
 # Amounts read at run time
 
-A Solana transaction fixes its instruction data when it is signed, so every amount in it must be
-known in advance. Many useful amounts are not: the balance to sweep, the debt to repay, the part of
-a deposit to pass on. They exist only when the transaction executes.
+A plain Solana transaction fixes its instruction data when it is signed, so every amount must be known in advance. Many real workflows depend on amounts that only exist at execution time: a live balance to sweep, a swap's actual output, or a deposit split.
 
-A Ballista template can read a number from an account while it runs and pass it to the next call.
-[Getting started](/guide/getting-started) builds the simplest case: sweep everything above a
-reserve. This page shows two more: forward a token balance and split a deposit.
+A `BVM2` template reads live account data—or captures CPI return data with `step.captureReturnData`—and passes those computed values directly into the next CPI. [Getting started](/guide/getting-started) sweeps a SOL vault above a reserve; this page forwards a full token balance and splits incoming SOL.
 
-In the examples, `step.let` computes a value once and gives it a name, and `step.require` stops
-the whole transaction unless its condition holds. `systemTransfer` and `tokenTransfer` call the
-System program and the Token program. Each example has a **Template** tab, the whole template, and
-a **Run** tab, the code that builds the instruction to run it, in TypeScript or Rust. Where an
-example calls another protocol, the code uses marked stand-ins (the System program and its
-Transfer data) so that it compiles and runs as written; replace them with the protocol's own.
+Where examples call external protocols, they use marked stand-ins so every snippet compiles and verifies as written.
 
 ## Forward the whole token balance
 
-Move a token account's entire balance to another token account.
+Move an SPL Token account's entire live balance to another token account.
 
 ::: code-group
 
@@ -31,27 +22,15 @@ Move a token account's entire balance to another token account.
 
 :::
 
-`accountData` reads a value of the given type at a byte offset in an account's data. An SPL Token
-account stores its balance as a `u64` at offset 64, so the template reads it there. It requires
-both accounts to be owned by the Token program and to hold at least 165 bytes. Those pins don't
-prove a token account: a 355-byte Token multisig passes them too, though the transfer from or to
-one then fails. See [what a pin proves](/guide/trust-model#pins). The `require` stops the run when
-the balance is zero.
+`accountData` reads the `u64` token amount at byte offset 64. To accept **both** SPL Token and Token-2022 accounts in one slot without `unsafeUnpinned`, use a `BVM2` 2-owner pin: `owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES]`. For Anchor accounts, pin the 8-byte struct discriminator via `discriminator: anchorAccountDiscriminator('MyAccount')` so two structs owned by the same program can never be confused. See [Pins](/guide/trust-model#pins).
 
 ::: tip Finding a field's offset
-An offset is the number of bytes before the field in the account's data. Add up the sizes of the
-fields that come before it in the program's account struct: an SPL Token account starts with a
-32-byte mint and a 32-byte owner, so its `u64` amount starts at byte 64. Anchor programs put an
-8-byte discriminator first, so their first field is at byte 8. An Anchor IDL lists each account's
-fields in order with their types, which is enough to add up the sizes, as long as every field
-before the one you want has a fixed size.
+Add up the byte widths of the fields before it in the program's struct. An SPL Token / Token-2022 account starts with a 32-byte mint and a 32-byte owner, placing `amount` (`u64`) at offset 64. Anchor accounts place an 8-byte discriminator at offset `0..8`, so the first struct field starts at offset 8.
 :::
 
 ## Split what arrived
 
-Send a percentage of a vault's balance above a reserve to a partner, and the rest to a treasury.
-The balance keeps changing as deposits arrive, so the split is computed when the transaction
-executes.
+Send a basis-point share of a vault's surplus above `reserve` to a partner and the exact remainder to a treasury.
 
 ::: code-group
 
@@ -65,6 +44,4 @@ executes.
 
 :::
 
-`shareBps` is the partner's share in basis points (hundredths of a percent, so 10,000 is 100%).
-Integer division rounds the partner's share down. The treasury receives the remainder rather than
-a second percentage, so rounding never leaves a lamport of the distributable amount behind.
+Integer division rounds the partner's share down, and the treasury receives `distributable - partnerShare` so rounding never strands a lamport.

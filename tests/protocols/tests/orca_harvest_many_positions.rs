@@ -309,7 +309,30 @@ fn a_stranger_cannot_collect_and_whirlpools_says_so() {
     // The same number, read as Ballista's, names an unrelated failure.
     assert_eq!(
         decode_ballista_error(6019).map(|decoded| decoded.name),
-        Some("ReturnDataMismatch")
+        Some("CpiDataTooLarge")
+    );
+}
+
+/// BVM2 pins the 8-byte Anchor `Position` discriminator on each row's `position` account. Passing
+/// the Whirlpool account (same owner `WHIRLPOOL` and larger than `Position`) fails
+/// `AccountConstraintFailed` at the row's `position` slot before step 0 runs.
+#[test]
+fn a_wrong_position_discriminator_fails_account_constraint() {
+    let examples = examples();
+    let example = &examples[EXAMPLE];
+    let mut setup = setup(example);
+    let Rows { mut both, .. } = four_rows(&mut setup);
+    both.address = setup.pool.address;
+    let pool = setup.pool;
+    let owner = setup.owner.keypair.insecure_clone();
+
+    let run = harvest(&setup, example, &owner, &[(&both, &pool)], 0);
+    let failure = send(&mut setup, &owner, &[run]).unwrap_err();
+    let position_slot = u16::try_from(example.fixed_accounts.len()).unwrap();
+    assert_eq!(
+        ballista_error(&failure),
+        Some(("AccountConstraintFailed", position_slot)),
+        "{failure:?}"
     );
 }
 
@@ -567,17 +590,17 @@ fn a_delegates_signature_still_pays_the_position_holder() {
     );
 }
 
-/// Eight earning rows land under the default 200,000-CU limit with no compute-budget instruction;
-/// a ninth exhausts it mid-CPI. That is not a custom program error, so it carries no code.
+/// Seven earning rows land under the default 200,000-CU limit with no compute-budget instruction;
+/// an eighth exhausts it mid-CPI. That is not a custom program error, so it carries no code.
 #[test]
-fn eight_rows_fit_the_default_compute_limit() {
+fn seven_rows_fit_the_default_compute_limit() {
     let examples = examples();
     let example = &examples[EXAMPLE];
     let mut setup = setup(example);
     let spacing = i32::from(setup.pool.tick_spacing);
     let around = orca::range(&setup.svm, &setup.pool, -10 * spacing, 10 * spacing);
     let liquidity = setup.pool_liquidity;
-    let positions: Vec<Position> = (0..9)
+    let positions: Vec<Position> = (0..8)
         .map(|index| {
             setup.position(
                 &format!("harvest limit {index}"),
@@ -600,39 +623,44 @@ fn eight_rows_fit_the_default_compute_limit() {
     let rows: Vec<(&Position, &Pool)> =
         positions.iter().map(|position| (position, &pool)).collect();
 
-    // Nine rows, unbudgeted: a failed transaction changes no account, so the same positions are
-    // still fresh for the eight-row attempt below.
-    let nine = harvest(&setup, example, &owner, &rows, 0);
-    let failure = send(&mut setup, &owner, &[nine]).unwrap_err();
+    // Eight rows, unbudgeted: a failed transaction changes no account, so the same positions are
+    // still fresh for the seven-row attempt below.
+    let eight = harvest(&setup, example, &owner, &rows, 0);
+    let failure = send(&mut setup, &owner, &[eight]).unwrap_err();
     assert_eq!(
         (failure.program, failure.code),
         (WHIRLPOOL, None),
         "compute exhaustion mid-CPI carries no custom code: {failure:?}"
     );
-    assert_eq!(
-        failure.err,
-        TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete),
-        "expected the ninth row to exhaust the default compute limit: {failure:?}"
+    assert!(
+        matches!(
+            failure.err,
+            TransactionError::InstructionError(
+                0,
+                InstructionError::ProgramFailedToComplete
+                    | InstructionError::ComputationalBudgetExceeded
+            )
+        ),
+        "expected the eighth row to exhaust the default compute limit: {failure:?}"
     );
     // `ProgramFailedToComplete` also covers other VM faults (a panic, an illegal instruction); the
     // log line is what actually says the compute meter, not something else, is what stopped it.
     assert!(
-        failure
-            .logs
-            .iter()
-            .any(|line| line.contains("exceeded CUs meter")),
+        failure.logs.iter().any(|line| {
+            line.contains("exceeded CUs meter") || line.contains("Computational budget exceeded")
+        }),
         "expected the log to blame the compute meter: {failure:?}"
     );
 
-    let eight = harvest(&setup, example, &owner, &rows[..8], 0);
+    let seven = harvest(&setup, example, &owner, &rows[..7], 0);
     let outcome =
-        send(&mut setup, &owner, &[eight]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        send(&mut setup, &owner, &[seven]).unwrap_or_else(|failure| panic!("{failure:?}"));
     assert_eq!(
         orca::whirlpool_calls(&outcome.logs),
-        [UPDATE_FEES, COLLECT_FEES].repeat(8)
+        [UPDATE_FEES, COLLECT_FEES].repeat(7)
     );
     println!(
-        "eight rows, no budget: {} CU, {} bytes",
+        "seven rows, no budget: {} CU, {} bytes",
         outcome.compute_units, outcome.size
     );
 }

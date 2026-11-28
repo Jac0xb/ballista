@@ -87,7 +87,6 @@ import {
   addressBytes,
   anchorDiscriminator,
 } from '../examples/protocols/shared.js';
-import { findRegistryEntryAddress } from './kit.js';
 
 /** Each Jupiter template's module, by export name, for the constants beside it. */
 const protocolModules: Record<string, { MAX_PLATFORM_FEE_BPS?: bigint }> = {
@@ -101,13 +100,18 @@ const protocolModules: Record<string, { MAX_PLATFORM_FEE_BPS?: bigint }> = {
 
 type Invoke = Extract<Step, { kind: 'invoke' }>;
 type Require = Extract<Step, { kind: 'require' }>;
+type GuardSignerGroup = Extract<Step, { kind: 'guardSignerGroup' }>;
 
 function steps(template: Template): Step[] {
   const all: Step[] = [];
-  const visit = (list: Step[]) => {
+  const visit = (list: readonly Step[]) => {
     for (const step of list) {
       all.push(step);
       if (step.kind === 'forEach' || step.kind === 'repeat') visit(step.steps);
+      if (step.kind === 'if') {
+        visit(step.then);
+        if (step.else) visit(step.else);
+      }
     }
   };
   visit(template.steps);
@@ -158,7 +162,10 @@ function dependsOn(
     case 'binary':
       return recurse(expression.left) || recurse(expression.right);
     case 'not':
+    case 'neg':
+    case 'abs':
     case 'cast':
+    case 'bytesLength':
       return recurse(expression.value);
     case 'select':
       return (
@@ -166,6 +173,20 @@ function dependsOn(
       );
     case 'accountData':
       return typeof expression.offset !== 'number' && recurse(expression.offset);
+    case 'readBytes':
+      return recurse(expression.value) || (typeof expression.offset !== 'number' && recurse(expression.offset));
+    case 'sliceBytes':
+      return (
+        recurse(expression.value) ||
+        (typeof expression.offset !== 'number' && recurse(expression.offset)) ||
+        (typeof expression.length !== 'number' && recurse(expression.length))
+      );
+    case 'sha256':
+      return expression.parts.some((p) => p.kind === 'encoded' && recurse(p.value));
+    case 'verifyMerkle':
+      return recurse(expression.leaf) || recurse(expression.root) || recurse(expression.proof);
+    case 'signedDelta':
+      return recurse(expression.after) || recurse(expression.before);
     case 'pda':
       return (
         expression.seeds.some(recurse) || (expression.bump !== undefined && recurse(expression.bump))
@@ -182,9 +203,10 @@ function dependsOn(
     case 'instructionDataBytes':
       return recurse(expression.index) || recurse(expression.offset);
     case 'accountDataBytes':
-      return recurse(expression.offset);
-    case 'bytesLength':
-      return recurse(expression.value);
+      return (
+        (typeof expression.offset !== 'number' && recurse(expression.offset)) ||
+        (typeof expression.length !== 'number' && recurse(expression.length))
+      );
     default:
       return false;
   }
@@ -230,16 +252,19 @@ const jupiterCalls: [string, Template, { program: string; accounts: string[] }][
     tokenSweepIntoSwap,
     { program: 'jupiter', accounts: ['tokenProgram', 'seller', 'sourceAta', 'destinationAta'] },
   ],
-  ['pythFreshPriceGate', pythFreshPriceGate, { program: 'actionProgram', accounts: ['tokenProgram', 'actor'] }],
   [
-    // It passes the source it checks, and lets the destination travel in the group.
+    'pythFreshPriceGate',
+    pythFreshPriceGate,
+    { program: 'actionProgram', accounts: ['tokenProgram', 'actor', 'sourceAta', 'destinationAta'] },
+  ],
+  [
     'jupiterDailyCapSwap',
     jupiterDailyCapSwap,
-    { program: 'actionProgram', accounts: ['tokenProgram', 'actor', 'sourceAta'] },
+    { program: 'actionProgram', accounts: ['tokenProgram', 'actor', 'sourceAta', 'destinationAta'] },
   ],
 ];
 
-describe('Jupiter calls are `route`, with its accounts in its order', () => {
+describe('Jupiter calls are `route`, with its accounts in its order and guarded signer groups', () => {
   test('every example that pins Jupiter is listed here', () => {
     const jupiter = [...addressBytes(JUPITER_V6)];
     const pinning = Object.entries(protocols)
@@ -258,7 +283,6 @@ describe('Jupiter calls are `route`, with its accounts in its order', () => {
     expect(calls).toHaveLength(1);
     const [call] = calls as [Invoke];
 
-    // The discriminator is pinned, so the fixed positions below are the ones `route` defines.
     const [discriminator] = call.data;
     expect(discriminator?.kind).toBe('literal');
     expect(discriminator?.kind === 'literal' ? [...discriminator.bytes] : []).toEqual([...JUPITER_ROUTE]);
@@ -268,18 +292,18 @@ describe('Jupiter calls are `route`, with its accounts in its order', () => {
     expect(call.accounts.map((entry) => entry.signer)).toEqual(
       expected.accounts.map((_, index) => index === 1),
     );
-    // Everything after the accounts the template passes is the route's own and arrives as a group.
     expect(call.accountGroup).toBeDefined();
+    const all = steps(template);
+    const guard = all.find(
+      (s): s is GuardSignerGroup => s.kind === 'guardSignerGroup' && s.group === call.accountGroup,
+    );
+    expect(guard).toBeDefined();
+    expect(guard?.allowSignerWritable).toBe(true);
+    expect(all.indexOf(guard!)).toBeLessThan(all.indexOf(call));
   });
 });
 
-/**
- * Jupiter's `route` pays `platform_fee_bps` of its output to the platform fee account, position 6
- * of its list, which every template forwards in its group. Whoever builds the run picks both, so
- * each template caps the rate at a constant of its own, 0 unless its author raises it, before the
- * call.
- */
-describe('every Jupiter route caps the platform fee', () => {
+describe('every Jupiter route caps the platform fee via readBytes on routeArgs', () => {
   const capped: [string, Template, string, bigint][] = [
     ...jupiterCalls.map(
       ([name, template, { program }]) =>
@@ -289,14 +313,22 @@ describe('every Jupiter route caps the platform fee', () => {
     ['splitSellInner', splitSellInner, 'jupiter', SPLIT_SELL_MAX_PLATFORM_FEE_BPS],
   ];
 
-  test.each(capped)('%s takes the fee as an input, writes it last, and caps it before the call', (_, template, program, cap) => {
+  test.each(capped)('%s inspects routeArgs via readBytes and caps platformFeeBps before the call', (_, template, program, cap) => {
     expect(cap).toBe(0n);
-    expect(template.inputs?.platformFeeBps).toEqual({ type: 'u64' });
+    expect(template.inputs?.routeArgs?.type).toBe('bytes');
     const [call] = invokesOf(template, program) as [Invoke];
-    expect(call.data.at(-1)).toEqual(data.encode('u8', expression.input('platformFeeBps')));
-
+    const bindings = bindingsOf(template);
     const check = requireLabeled(template, 'platformFeeWithinCap');
-    expect(check.condition).toEqual(expression.lessThanOrEqual(expression.input('platformFeeBps'), expression.u64(cap)));
+    expect(check.condition).toEqual(
+      expression.lessThanOrEqual(expression.variable('platformFeeBps'), expression.u64(cap)),
+    );
+    expect(
+      dependsOn(
+        check.condition,
+        bindings,
+        (c) => c.kind === 'readBytes' && c.type === 'u8',
+      ),
+    ).toBe(true);
     const all = steps(template);
     expect(all.indexOf(check)).toBeLessThan(all.indexOf(call));
   });
@@ -304,7 +336,7 @@ describe('every Jupiter route caps the platform fee', () => {
   test('the raised-cap scenario differs from the oracle swap only in its cap', () => {
     const raised = requireLabeled(jupiterOracleCheckedSwapFeeCap100, 'platformFeeWithinCap');
     expect(raised.condition).toEqual(
-      expression.lessThanOrEqual(expression.input('platformFeeBps'), expression.u64(RAISED_PLATFORM_FEE_BPS)),
+      expression.lessThanOrEqual(expression.variable('platformFeeBps'), expression.u64(RAISED_PLATFORM_FEE_BPS)),
     );
     const others = (template: Template) => template.steps.filter((step) => step.label !== 'platformFeeWithinCap');
     expect(others(jupiterOracleCheckedSwapFeeCap100)).toEqual(others(jupiterOracleCheckedSwap));
@@ -316,16 +348,8 @@ describe('the oracle-checked swap', () => {
   const bindings = bindingsOf(jupiterOracleCheckedSwap);
   const check = requireLabeled(jupiterOracleCheckedSwap, 'fillBeatTheOracle');
 
-  // A run input could name another feed, another pair or a wider tolerance: whoever builds the run
-  // would choose what the fill is checked against.
-  test('fixes the feed, the pair it prices and the tolerance in the template, not the run', () => {
-    expect(Object.keys(jupiterOracleCheckedSwap.inputs ?? {})).toEqual([
-      'routePlan',
-      'inAmount',
-      'quotedOutAmount',
-      'slippageBps',
-      'platformFeeBps',
-    ]);
+  test('fixes the feed, the pair it prices and the tolerance in the template, taking only whole routeArgs', () => {
+    expect(Object.keys(jupiterOracleCheckedSwap.inputs ?? {})).toEqual(['routeArgs']);
     expect([...oracleSwapModule.FEED_ID]).toEqual([
       ...Buffer.from('ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d', 'hex'),
     ]);
@@ -338,6 +362,14 @@ describe('the oracle-checked swap', () => {
       right: expression.u128(10_000n - oracleSwapModule.TOLERANCE_BPS),
       divisor: expression.u128(10_000),
     });
+  });
+
+  test('uses structured step.if / else for Pyth decimal scaling', () => {
+    const scaleIf = steps(jupiterOracleCheckedSwap).find(
+      (s): s is Extract<Step, { kind: 'if' }> => s.kind === 'if' && s.label === 'scaleByDecimals',
+    );
+    expect(scaleIf).toBeDefined();
+    expect(scaleIf?.else?.length).toBeGreaterThan(0);
   });
 
   test('bounds the fill by the Pyth price', () => {
@@ -372,33 +404,30 @@ describe('the oracle-checked swap', () => {
     expect(dependsOn(destinationCheck.condition, bindings, accountKey('destinationMint'))).toBe(true);
   });
 
-  // Jupiter moves the accounts its steps name. Of `route`'s source it asks only a balance of at
-  // least `in_amount`, so other accounts there leave both measured balances still, and a floor
-  // valued on nothing sold passes any fill.
-  test('writes the route’s `in_amount` itself, from the input it holds the source to', () => {
+  test('forwards whole routeArgs after the route discriminator and parses inAmount via readBytes', () => {
     const [swap] = invokesOf(jupiterOracleCheckedSwap, 'jupiter') as [Invoke];
     expect(swap.data).toEqual([
       data.literal(JUPITER_ROUTE),
-      data.encode('bytes', expression.input('routePlan')),
-      data.encode('u64', expression.input('inAmount')),
-      data.encode('u64', expression.input('quotedOutAmount')),
-      data.encode('u16', expression.input('slippageBps')),
-      data.encode('u8', expression.input('platformFeeBps')),
+      data.encode('bytes', expression.input('routeArgs')),
     ]);
+    expect(
+      dependsOn(
+        expression.variable('inAmount'),
+        bindings,
+        (c) => c.kind === 'readBytes' && c.type === 'u64',
+      ),
+    ).toBe(true);
   });
 
   test('requires exactly `in_amount` to have left the source, before valuing the fill', () => {
     const soldCheck = requireLabeled(jupiterOracleCheckedSwap, 'soldTheRouteInput');
-    expect(soldCheck.condition).toEqual(expression.equal(expression.variable('sold'), expression.input('inAmount')));
+    expect(soldCheck.condition).toEqual(expression.equal(expression.variable('sold'), expression.variable('inAmount')));
     expect(dependsOn(soldCheck.condition, bindings, reads('sourceAta', TOKEN_ACCOUNT_AMOUNT_OFFSET))).toBe(true);
     const labels = jupiterOracleCheckedSwap.steps.map((step) => step.label);
     expect(labels.indexOf('soldTheRouteInput')).toBe(labels.indexOf('measureAmountSold') + 1);
     expect(labels.indexOf('soldTheRouteInput')).toBeLessThan(labels.indexOf('fillBeatTheOracle'));
   });
 
-  // Jupiter checks `route`'s destination by its mint alone, and a step pays whichever account it
-  // names. On the real programs an attacker's USDC account, there and as the step's output, took
-  // the whole fill and cleared the fill check (tests/protocols/findings/oracle-swap.md).
   test('requires the trader to own both token accounts, with the mint checks and before the swap', () => {
     expect(TOKEN_ACCOUNT_OWNER_OFFSET).toBe(32);
     for (const [label, name] of [
@@ -412,7 +441,6 @@ describe('the oracle-checked swap', () => {
         ),
       );
     }
-    // The key is read once, into `traderKey`, right before the two checks.
     expect(bindingsOf(jupiterOracleCheckedSwap).get('traderKey')).toEqual([expression.accountKey('trader')]);
     const labels = jupiterOracleCheckedSwap.steps.map((step) => step.label);
     expect(labels.indexOf('sellsTheTradersOwnTokens')).toBe(labels.indexOf('destinationHoldsTheDestinationMint') + 2);
@@ -421,11 +449,6 @@ describe('the oracle-checked swap', () => {
   });
 });
 
-/**
- * The Pyth receiver owns every feed's price account alike, so pinning the owner takes any feed's
- * price: USDC/USD's would pass for SOL/USD's. Pyth's own `get_price_no_older_than` checks the
- * feed id, and so must every template that reads a price.
- */
 describe('the Pyth templates', () => {
   const pythTemplates: [string, Template][] = [
     ['jupiterOracleCheckedSwap', jupiterOracleCheckedSwap],
@@ -445,7 +468,10 @@ describe('the Pyth templates', () => {
     expect(reading).toEqual(pythTemplates.map(([name]) => name).sort());
   });
 
-  // The gate's caller names the feed; the swap pins it, so whoever builds its run cannot.
+  test.each(pythTemplates)('%s pins the 8-byte PriceUpdateV2 Anchor discriminator', (_, template) => {
+    expect(template.accounts.priceUpdate?.discriminator?.bytes).toEqual(PYTH.discriminator);
+  });
+
   test.each([
     ['jupiterOracleCheckedSwap', jupiterOracleCheckedSwap, expression.pubkey(oracleSwapModule.FEED_ID)],
     ['pythFreshPriceGate', pythFreshPriceGate, expression.input('feedId')],
@@ -455,17 +481,12 @@ describe('the Pyth templates', () => {
     );
   });
 
-  // The feed id's offset holds only once the verification level has fixed the layout, and a
-  // price read before the pin would be a price from whichever feed was passed.
   test.each(pythTemplates)('%s pins the feed right after the layout, before reading anything else', (_, template) => {
     const labels = template.steps.map((step) => step.label);
     expect(labels.indexOf('priceIsFullyVerified')).toBe(0);
     expect(labels.indexOf('priceIsTheExpectedFeed')).toBe(1);
   });
 
-  // A price is `price × 10^exponent`. A requirement that never reads the exponent compares raw
-  // integers whose meaning the feed decides, and another exponent would move each of them by a
-  // power of ten.
   test.each(pythTemplates)("%s makes a requirement depend on the feed's exponent", (_, template) => {
     const bindings = bindingsOf(template);
     const reading = steps(template).some(
@@ -476,39 +497,36 @@ describe('the Pyth templates', () => {
 });
 
 describe('the Pyth gate', () => {
-  // Its bounds are raw integers at the exponent the caller set them for, so it requires that
-  // exponent, as soon as the feed is known.
-  test("requires the feed's exponent to be `exponent`, right after the feed pin", () => {
+  test("requires the feed's exponent to be `exponent` (narrow i32 wire input), right after the feed pin", () => {
     expect(requireLabeled(pythFreshPriceGate, 'priceExponentIsExpected').condition).toEqual(
       expression.equal(
         expression.accountData(account.fixed('priceUpdate'), PYTH.exponent, 'i32'),
         expression.input('exponent'),
       ),
     );
-    expect(pythFreshPriceGate.inputs?.exponent).toEqual({ type: 'i64' });
+    expect(pythFreshPriceGate.inputs?.exponent).toEqual({ type: 'i32' });
     const labels = pythFreshPriceGate.steps.map((step) => step.label);
     expect(labels.indexOf('priceExponentIsExpected')).toBe(labels.indexOf('priceIsTheExpectedFeed') + 1);
   });
 });
 
-describe('the daily cap', () => {
+describe('the zero-rent Merkle-allowlisted swap cap', () => {
   const bindings = bindingsOf(jupiterDailyCapSwap);
-  const within = requireLabeled(jupiterDailyCapSwap, 'withinRateLimit');
-  const input = (name: string) => (candidate: Expression) => candidate.kind === 'input' && candidate.name === name;
+  const within = requireLabeled(jupiterDailyCapSwap, 'withinSwapCap');
+  const allowlisted = requireLabeled(jupiterDailyCapSwap, 'callerInAllowlist');
 
-  test('charges the inAmount it forwards to Jupiter, before the swap', () => {
+  test('verifies a Merkle proof committing (actor, callerCap) and enforces inAmount <= min(callerCap, MAX_SWAP_CAP)', () => {
     const [swap] = invokesOf(jupiterDailyCapSwap, 'actionProgram') as [Invoke];
-    expect(swap.data[2]).toEqual(data.encode('u64', expression.input('inAmount')));
-    expect(dependsOn(within.condition, bindings, input('inAmount'))).toBe(true);
-    // The cap and the rate are literals: no other input reaches the limit.
-    for (const other of ['routePlan', 'quotedOutAmount', 'slippageBps', 'platformFeeBps']) {
-      expect(dependsOn(within.condition, bindings, input(other))).toBe(false);
-    }
+    expect(swap.data).toEqual([data.literal(JUPITER_ROUTE), data.encode('bytes', expression.input('routeArgs'))]);
+    expect(dependsOn(allowlisted.condition, bindings, (c) => c.kind === 'verifyMerkle')).toBe(true);
+    expect(dependsOn(allowlisted.condition, bindings, accountKey('actor'))).toBe(true);
+    expect(dependsOn(within.condition, bindings, (c) => c.kind === 'readBytes' && c.type === 'u64')).toBe(true);
     const all = steps(jupiterDailyCapSwap);
+    expect(all.indexOf(allowlisted)).toBeLessThan(all.indexOf(swap));
     expect(all.indexOf(within)).toBeLessThan(all.indexOf(swap));
   });
 
-  test("sells only the caller's own wrapped SOL, checked before the charge and the swap", () => {
+  test("sells only the caller's own wrapped SOL, checked before the swap", () => {
     expect(requireLabeled(jupiterDailyCapSwap, 'spendsWrappedSol').condition).toEqual(
       expression.equal(
         expression.accountData(account.fixed('sourceAta'), TOKEN_ACCOUNT_MINT_OFFSET, 'pubkey'),
@@ -522,47 +540,41 @@ describe('the daily cap', () => {
       ),
     );
     const all = steps(jupiterDailyCapSwap);
-    const firstWrite = all.findIndex((step) => step.kind === 'setRegistry');
     const swap = all.findIndex((step) => step.kind === 'invoke');
     for (const label of ['spendsWrappedSol', 'sourceBelongsToTheCaller']) {
       const check = all.indexOf(requireLabeled(jupiterDailyCapSwap, label));
       expect(check).toBeLessThan(all.indexOf(within));
-      expect(check).toBeLessThan(firstWrite);
       expect(check).toBeLessThan(swap);
     }
   });
 
-  test('requires exactly the charge to have left the source, after the swap', () => {
+  test('requires exactly the cap-checked inAmount to have left the source, after the swap', () => {
     const sold = requireLabeled(jupiterDailyCapSwap, 'soldWhatTheCapCharged');
-    expect(dependsOn(sold.condition, bindings, input('inAmount'))).toBe(true);
+    expect(dependsOn(sold.condition, bindings, (c) => c.kind === 'readBytes' && c.type === 'u64')).toBe(true);
     expect(dependsOn(sold.condition, bindings, reads('sourceAta', TOKEN_ACCOUNT_AMOUNT_OFFSET))).toBe(true);
     const all = steps(jupiterDailyCapSwap);
     expect(all.indexOf(sold)).toBeGreaterThan(all.findIndex((step) => step.kind === 'invoke'));
   });
 
-  test("keys each caller's entry by the caller's own signing address, and has the caller pay for it", () => {
-    expect(jupiterDailyCapSwap.accounts.spend?.registry).toEqual({
-      name: 'dailySpend',
-      key: expression.accountKey('actor'),
-      payer: 'actor',
-    });
-    expect(jupiterDailyCapSwap.accounts.actor).toMatchObject({ signer: true, writable: true });
-  });
-
-  test("the runner passes the actor's own entry, writable, where the template opens it", async () => {
+  test('the runner binds zero-rent Merkle inputs without any registry PDA or System Program', () => {
     const decoder = getAddressDecoder();
     const key = (byte: number): Address => decoder.decode(new Uint8Array(32).fill(byte));
-    const [templateAddress, actor] = [key(1), key(2)];
-    // A `route` with an empty plan: the discriminator, a u32 zero, then the 19-byte tail.
+    const [templateAddress, actor, sourceAta, destinationAta] = [key(1), key(2), key(3), key(4)];
     const routeData = Uint8Array.from([...JUPITER_ROUTE, 0, 0, 0, 0, ...new Uint8Array(19)]);
-    const sourceAta = key(3);
-    const instruction = await buildDailyCapRun({ templateAddress, actor, sourceAta, routeData, actionAccounts: [] });
-    const [entry] = await findRegistryEntryAddress(templateAddress, 0, actor);
-    expect(instruction.accounts?.slice(3, 7)).toEqual([
+    const instruction = buildDailyCapRun({
+      templateAddress,
+      actor,
+      sourceAta,
+      destinationAta,
+      routeData,
+      callerCap: 500_000_000n,
+      allowlistProof: new Uint8Array(64),
+      actionAccounts: [],
+    });
+    expect(instruction.accounts?.slice(3, 6)).toEqual([
       { address: actor, role: AccountRole.WRITABLE_SIGNER },
       { address: sourceAta, role: AccountRole.WRITABLE },
-      { address: entry, role: AccountRole.WRITABLE },
-      { address: address('11111111111111111111111111111111'), role: AccountRole.READONLY },
+      { address: destinationAta, role: AccountRole.WRITABLE },
     ]);
   });
 });
@@ -572,9 +584,9 @@ describe('the token sweep', () => {
   const [swap] = invokesOf(tokenSweepIntoSwap, 'jupiter') as [Invoke];
   const sourceBalance = reads('sourceAta', TOKEN_ACCOUNT_AMOUNT_OFFSET);
 
-  // `route(route_plan, in_amount, quoted_out_amount, slippage_bps, platform_fee_bps)`, after the
-  // discriminator.
-  test('sells the balance it read, not the amount the route was quoted for', () => {
+  test('sells the balance it read, not the amount the route was quoted for, slicing the route plan', () => {
+    const planSlice = swap.data[1];
+    expect(planSlice?.kind === 'encoded' && planSlice.value.kind === 'sliceBytes').toBe(true);
     const inAmount = swap.data[2];
     expect(inAmount?.kind === 'encoded' ? inAmount.encoding : undefined).toBe('u64');
     expect(inAmount?.kind === 'encoded' && dependsOn(inAmount.value, bindings, sourceBalance)).toBe(
@@ -590,9 +602,6 @@ describe('the token sweep', () => {
     ).toBe(true);
   });
 
-  // Jupiter checks `route`'s destination by its mint alone, and a step pays whichever account it
-  // names. On the real programs an attacker's wrapped SOL account, there and as the step's output,
-  // took the whole sale and met the quote (tests/protocols/findings/token-sweep.md).
   test('requires the seller to own both token accounts, before reading either', () => {
     expect(TOKEN_ACCOUNT_OWNER_OFFSET).toBe(32);
     for (const [label, name] of [
@@ -602,12 +611,12 @@ describe('the token sweep', () => {
       expect(requireLabeled(tokenSweepIntoSwap, label).condition).toEqual(
         expression.equal(
           expression.accountData(account.fixed(name), TOKEN_ACCOUNT_OWNER_OFFSET, 'pubkey'),
-          expression.accountField(account.fixed('seller'), 'key'),
+          expression.variable('sellerKey'),
         ),
       );
     }
     const labels = tokenSweepIntoSwap.steps.map((step) => step.label);
-    expect(labels.slice(0, 2)).toEqual(['sweepsTheSellersOwnBalance', 'proceedsGoToTheSeller']);
+    expect(labels.slice(1, 3)).toEqual(['sweepsTheSellersOwnBalance', 'proceedsGoToTheSeller']);
   });
 });
 
@@ -698,7 +707,10 @@ describe('every token account a lending template pays belongs to its signer', ()
     const bindings = bindingsOf(template);
     expect(dependsOn(check.condition, bindings, reads(account, TOKEN_ACCOUNT_OWNER_OFFSET))).toBe(true);
     expect(dependsOn(check.condition, bindings, accountKey(signer))).toBe(true);
-    expect(template.accounts[account]?.owner).toEqual(TOKEN_PROGRAM_ADDRESS_BYTES);
+    const owners =
+      template.accounts[account]?.owners ??
+      (template.accounts[account]?.owner ? [template.accounts[account]!.owner!] : []);
+    expect(owners).toContainEqual(TOKEN_PROGRAM_ADDRESS_BYTES);
     expect(template.accounts[signer]?.signer).toBe(true);
     const all = steps(template);
     expect(all.indexOf(check)).toBeLessThan(all.findIndex((step) => step.kind === 'invoke'));
@@ -825,6 +837,24 @@ describe('Orca fee destinations belong to the position holder', () => {
     }
     expect(dependsOn(check.condition, bindings, accountKey('positionAuthority'))).toBe(false);
   });
+
+  test('Orca templates pin 8B Position discriminator and 2-owner [TOKEN, TOKEN_2022] with zero unsafeUnpinned', () => {
+    for (const template of [orcaCompoundFees, orcaHarvestManyPositions]) {
+      for (const constraint of [...Object.values(template.accounts), ...Object.values(template.batch?.row ?? {})]) {
+        expect(constraint.unsafeUnpinned).toBeFalsy();
+      }
+    }
+    expect(orcaCompoundFees.accounts.position?.discriminator?.bytes).toHaveLength(8);
+    expect(orcaCompoundFees.accounts.positionTokenAccount?.owners).toEqual([
+      TOKEN_PROGRAM_ADDRESS_BYTES,
+      TOKEN_2022_PROGRAM_ADDRESS_BYTES,
+    ]);
+    expect(orcaHarvestManyPositions.batch?.row.position?.discriminator?.bytes).toHaveLength(8);
+    expect(orcaHarvestManyPositions.batch?.row.positionTokenAccount?.owners).toEqual([
+      TOKEN_PROGRAM_ADDRESS_BYTES,
+      TOKEN_2022_PROGRAM_ADDRESS_BYTES,
+    ]);
+  });
 });
 
 describe('the Orca harvest runner', () => {
@@ -902,9 +932,9 @@ describe('the Orca harvest runner names the program that refused', () => {
     const logs = [
       `Program ${BALLISTA} invoke [1]`,
       `Program ${BALLISTA} consumed 1200 of 200000 compute units`,
-      `Program ${BALLISTA} failed: custom program error: 0x81784`,
+      `Program ${BALLISTA} failed: custom program error: 0x81787`,
     ];
-    expect(describeFailure((8 << 16) | 6020, logs)).toBe(
+    expect(describeFailure((8 << 16) | 6023, logs)).toBe(
       'AccountConstraintFailed: account position in row 0 does not satisfy its constraint',
     );
   });
@@ -993,6 +1023,12 @@ describe('the signed-quote settlement', () => {
       expression.equal(
         expression.accountData(account.fixed('makerQuoteAccount'), TOKEN_ACCOUNT_OWNER_OFFSET, 'pubkey'),
         expression.accountField(account.fixed('maker'), 'key'),
+      ),
+    );
+    expect(requirement('distinctQuoteAccounts')).toEqual(
+      expression.notEqual(
+        expression.accountField(account.fixed('takerQuoteAccount'), 'key'),
+        expression.accountField(account.fixed('makerQuoteAccount'), 'key'),
       ),
     );
   });
@@ -1112,6 +1148,7 @@ describe('the pump.fun basket', () => {
       expression.not(expression.accountData(row('bondingCurve'), PUMP_BONDING_CURVE.complete, 'bool')),
     );
     expect(pumpFunBuyBasket.batch?.row.bondingCurve?.owner).toEqual(addressBytes(PUMP_FUN));
+    expect(pumpFunBuyBasket.batch?.row.bondingCurve?.discriminator?.bytes).toEqual(PUMP_BONDING_CURVE.discriminator);
     const labels = loop.steps.map((step) => step.label);
     expect(labels.indexOf('curveNotGraduated')).toBeLessThan(labels.indexOf('buyOnTheCurve'));
   });

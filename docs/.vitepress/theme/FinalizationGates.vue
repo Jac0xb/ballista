@@ -1,59 +1,59 @@
 <script setup lang="ts">
-// The finalization checks on the Trust model page, drawn as the gates an upload passes through
-// before the template becomes immutable. Each gate shows its full rule, and folds away on a click.
+// The verification gates on the Trust model page, drawn as the checks every BVM2 payload passes
+// before CreateTemplate/FinalizeTemplate stamps its CapabilityManifest (or before RunInline executes).
 
 const gates = [
   {
-    title: 'Sound bytes',
-    short: 'Complete, hash-matched, well formed',
+    title: 'Sound bytes & canonical ISA',
+    short: 'Exact sections, pure-match decode, no dead tables',
     detail:
-      'The upload is complete and matches the hash recorded when it began, and the bytes are well formed: a known format and version, no unknown instructions, and no reserved bits or fields set.',
+      'The payload starts with BVM2 v2, its eight precomputed section offsets tile the exact byte length, all reserved bits are zero, every instruction has canonical unused fields, and every CPI descriptor, CPI account record, data segment, constant, and pubkey entry is referenced.',
   },
   {
-    title: 'Typed values',
-    short: 'Set before read, right type',
+    title: 'Typed 4-bank registers',
+    short: 'Set before read, exact bank and type, loop-partitioned',
     detail:
-      'Each value is set before it is read and has the type each instruction expects. A call’s return data is read only straight after that call, and only if the call always runs.',
+      'Each value lives in its typed bank (w64, w128, pk, or bytes) and must be defined on every path before use. Structured if/else branches join types at ENDIF. Loops partition registers at carry_limit_* so carried variables keep their pre-loop type with zero runtime snapshot copies.',
   },
   {
-    title: 'Declared accounts',
-    short: 'Every reference is declared',
+    title: 'Declared accounts & discriminators',
+    short: 'Every reference declared, valid mutability & pins',
     detail:
-      'Each account reference points at a declared account, and row accounts and row inputs appear only inside a row loop.',
+      'Every account reference points at a declared fixed or batch-row slot (row slots inside FOREACH only). Each constraint sets at most one of writable, dynamicWritable, or strictReadonly, at most two distinct owners, and any 1–8 byte discriminator pin fits inside min_data_len.',
   },
   {
-    title: 'Privileges',
-    short: 'Calls stay within declarations',
+    title: 'Privileges & read-only enforcement',
+    short: 'CPIs stay within declarations; STRICT_READONLY protected',
     detail:
-      'No call passes a declared account as a signer or as writable unless its declaration requires that privilege, and every program the template calls, or derives a PDA with, is declared executable.',
+      'No CPI passes a declared account as signer, writable, or dynamicWritable unless its declaration allows it, and every CPI/PDA program account is executable. Byte-slice reads require STRICT_READONLY (or a zero-CPI non-writable slot), and runtime CPIs block writable aliases to the template or any STRICT_READONLY slot.',
   },
   {
-    title: 'Bounded reads',
-    short: 'Every read stays in bounds',
+    title: 'Bounded reads & introspection',
+    short: 'Static bounds checked; sysvar pinned',
     detail:
-      'Each fixed-offset read stays within the account’s declared minimum length, introspection reads only the Instructions sysvar, pinned to its address, and a group filter names its programs and compares only bytes its minimum length covers.',
+      'Static-offset account reads stay within min_data_len, introspection opcodes target a fixed account pinned to the Instructions sysvar, and CAPTURE_RETURN_DATA verifies a prior invoke or executable program pin.',
   },
   {
-    title: 'Bounded work',
-    short: 'No nested loops, fixed maximums',
+    title: 'Bounded work & static WC-CU',
+    short: 'No nested loops, <= 64 CPIs, <= 400,000 VM CU',
     detail:
-      'Loops are never nested, and each has a fixed maximum, so even the worst case stays within every program limit: inputs, registers, instructions, accounts, loops, calls, call data, seeds, output and registries.',
+      'Loops are never nested (<= 8 total, IF depth <= 4), and every loop has a static pass bound. Worst-case expanded CPIs stay <= 64 and worst-case static VM compute stays <= 400,000 CU.',
   },
   {
-    title: 'Registries and output',
-    short: 'Opened first, tagged, set once',
+    title: 'Outputs & CapabilityManifest',
+    short: 'Tagged emits, single return, manifest stamped',
     detail:
-      'A registry entry is opened at the top level, before any call and before it is used. It is read and written only through its declared fields, and never passed writable to a call; a call that reaches it through another slot or an account group fails the run. Return data is set at most once, after the last call, and every emit starts with a literal tag.',
+      'SET_RETURN_DATA runs at most once outside loops with no later CPI, and every EMIT starts with a 4+ byte literal tag outside "BEV" (logged with a 2-slice template/inline origin). Passing all gates stamps the 48-byte CapabilityManifest (cap_flags, worst_case_vm_cu, callee_set_hash).',
   },
 ];
 </script>
 
 <template>
-  <figure class="gates" aria-label="The checks a template passes before it becomes immutable">
+  <figure class="gates" aria-label="The checks a BVM2 template passes before finalization or inline execution">
     <div class="gates-end gates-start">
       <span class="gates-glyph" aria-hidden="true">⇡</span>
-      <strong>Upload</strong>
-      <span>the template’s bytes</span>
+      <strong>Verify</strong>
+      <span>BVM2 payload bytes</span>
     </div>
     <ol class="gates-list">
       <li v-for="(gate, index) in gates" :key="gate.title" class="gate">
@@ -69,10 +69,10 @@ const gates = [
     </ol>
     <div class="gates-end gates-locked">
       <span class="gates-glyph" aria-hidden="true">🔒</span>
-      <strong>Finalized</strong>
-      <span>immutable: it can never change</span>
+      <strong>Verified</strong>
+      <span>CapabilityManifest stamped — closable by default, or opt-in IMMUTABLE</span>
     </div>
-    <figcaption>Fail any gate and the template is never finalized. Click a gate to fold it away.</figcaption>
+    <figcaption>Fail any gate and the template is rejected. Click a gate to fold it away.</figcaption>
   </figure>
 </template>
 

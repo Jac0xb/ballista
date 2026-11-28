@@ -406,7 +406,8 @@ fn the_precompile_costs_a_signature_s_fee_and_no_compute() {
     );
     assert_eq!(outcome.compute_units, run_units, "{outcome:?}");
     assert_eq!(outcome.fee, 3 * LAMPORTS_PER_SIGNATURE, "{outcome:?}");
-    assert_eq!(outcome.size, 783);
+    // 784 bytes: BVM2's `Run` instruction carries a 1-byte `run_flags` byte after `IX_RUN`.
+    assert_eq!(outcome.size, 784);
 
     let signed = signed_by(&market.maker, &quote.message());
     // The key, the signature, the quote and the 16 bytes before them.
@@ -735,4 +736,30 @@ fn a_settlement_the_maker_does_not_co_sign_fails() {
                 ),
         "{failure:?}"
     );
+}
+
+/// BVM2 enforces `takerQuoteAccount != makerQuoteAccount` (`distinctQuoteAccounts`) to block
+/// self-transfer payment bypasses even when the taker owns or is delegated on the quote account.
+#[test]
+fn aliasing_taker_and_maker_quote_accounts_fails_at_distinct_quote_accounts() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let examples = examples();
+    let example = &examples[TEMPLATE];
+    let mut market = Market::new(&snapshot, example);
+    // Point both `takerQuoteAccount` and `makerQuoteAccount` at `maker_usdc` (owned by maker so
+    // `paymentReachesTheMaker` passes, leaving `distinctQuoteAccounts` to refuse the alias).
+    let signed = signed_by(&market.maker, &market.quote().message());
+    let run = Run::new(market.template, example)
+        .account("instructions", INSTRUCTIONS_SYSVAR_ID, false, false)
+        .account("tokenProgram", TOKEN_PROGRAM_ID, false, false)
+        .account("taker", market.taker.pubkey(), false, true)
+        .account("maker", market.maker.pubkey(), false, true)
+        .account("takerQuoteAccount", market.maker_usdc, true, false)
+        .account("makerQuoteAccount", market.maker_usdc, true, false)
+        .account("makerBaseAccount", market.maker_wsol, true, false)
+        .account("takerBaseAccount", market.taker_wsol, true, false)
+        .input_u64("amount", AMOUNT)
+        .build();
+    let failure = market.refuse(&[signed, run]);
+    assert_requirement_failed(&failure, example, "distinctQuoteAccounts");
 }

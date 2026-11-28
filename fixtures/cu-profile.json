@@ -1,66 +1,66 @@
 {
   "32-byte bytes input": {
-    "computeUnits": 43,
+    "computeUnits": 29,
     "group": "Inputs",
     "note": "decoded before execution"
   },
   "Account data read": {
-    "computeUnits": 90,
+    "computeUnits": 96,
     "group": "Instructions",
     "note": "u64 at a fixed offset"
   },
   "Account data read, dynamic offset": {
-    "computeUnits": 96,
+    "computeUnits": 103,
     "group": "Instructions",
     "note": "offset from a register"
   },
   "Account emptiness read": {
-    "computeUnits": 58,
+    "computeUnits": 61,
     "group": "Instructions",
     "note": "bool header field"
   },
   "Account key read": {
-    "computeUnits": 71,
+    "computeUnits": 69,
     "group": "Instructions",
-    "note": "32 bytes into a register"
+    "note": "32 bytes into a pk register"
   },
   "Account lamports read": {
-    "computeUnits": 52,
+    "computeUnits": 59,
     "group": "Instructions",
     "note": "u64 header field"
   },
   "Account length read": {
-    "computeUnits": 54,
+    "computeUnits": 56,
     "group": "Instructions",
     "note": "u64 header field"
   },
   "Account passed to an invocation": {
-    "computeUnits": 110,
+    "computeUnits": 174,
     "group": "Invocations",
     "note": "resolved and given a meta"
   },
   "Account pinned to an address": {
-    "computeUnits": 67,
+    "computeUnits": 77,
     "group": "Accounts",
     "note": "32-byte comparison"
   },
   "Account pinned to an owner": {
-    "computeUnits": 67,
+    "computeUnits": 77,
     "group": "Accounts",
     "note": "32-byte comparison"
   },
   "Account with a minimum length": {
-    "computeUnits": 50,
+    "computeUnits": 62,
     "group": "Accounts",
     "note": "length comparison"
   },
   "Assertion": {
-    "computeUnits": 30,
+    "computeUnits": 28,
     "group": "Instructions",
     "note": "reads a bool register and continues"
   },
   "Boolean and": {
-    "computeUnits": 61,
+    "computeUnits": 75,
     "group": "Instructions",
     "note": "bool && bool"
   },
@@ -70,92 +70,122 @@
     "note": "measured across 1,000 extra bytes"
   },
   "Cast": {
-    "computeUnits": 55,
+    "computeUnits": 139,
     "group": "Instructions",
     "note": "u64 to u128"
   },
   "Checked add": {
-    "computeUnits": 83,
+    "computeUnits": 80,
     "group": "Instructions",
-    "note": "u64 + u64"
+    "note": "u64 + u64 (untagged bank)"
   },
   "Clock slot": {
-    "computeUnits": 159,
+    "computeUnits": 216,
     "group": "Instructions",
     "note": "sysvar read"
   },
   "Clock timestamp": {
-    "computeUnits": 161,
+    "computeUnits": 218,
     "group": "Instructions",
     "note": "sysvar read"
   },
   "Comparison": {
-    "computeUnits": 66,
+    "computeUnits": 88,
     "group": "Instructions",
     "note": "u64 < u64"
   },
   "Constant": {
-    "computeUnits": 33,
+    "computeUnits": 41,
     "group": "Instructions",
     "note": "const u64"
   },
   "Cross-program invocation": {
-    "computeUnits": 1579,
+    "computeUnits": 1699,
     "group": "Invocations",
     "note": "System transfer, 2 accounts, 12 bytes"
   },
   "Declared register, per iteration": {
     "computeUnits": 0.0,
     "group": "Batches",
-    "note": "restored from the pre-loop snapshot whether or not the body writes it"
+    "note": "zero-snapshot carry_limit_* partitioning (0 CU/iter)"
   },
   "Fixed cost of any run": {
-    "computeUnits": 595,
+    "computeUnits": 653,
     "group": "Run",
     "note": "parse, validate, allocate, one assertion"
   },
   "Fixed invocation account, per iteration": {
-    "computeUnits": 39,
+    "computeUnits": 47,
     "group": "Batches",
     "note": "resolved again every row"
   },
+  "Guard signer group, per token member": {
+    "computeUnits": 105,
+    "group": "Instructions",
+    "note": "checks owner, delegate, close_authority + account overhead"
+  },
   "Iteration with one invocation": {
-    "computeUnits": 1516,
+    "computeUnits": 1484,
     "group": "Batches",
     "note": "the shape a payroll run repeats"
   },
   "Iteration, three instructions": {
-    "computeUnits": 305,
+    "computeUnits": 326,
     "group": "Batches",
     "note": "one account read, compare, assert"
   },
-  "Move": {
-    "computeUnits": 47,
+  "Merkle proof (depth 4, sorted)": {
+    "computeUnits": 966,
     "group": "Instructions",
-    "note": "copy a register"
+    "note": "4 sorted SHA-256 levels + require"
+  },
+  "Move": {
+    "computeUnits": 35,
+    "group": "Instructions",
+    "note": "copy a w64 register"
   },
   "PDA derivation": {
-    "computeUnits": 1300,
+    "computeUnits": 1222,
     "group": "Instructions",
     "note": "one literal seed, bump search"
   },
   "PDA derivation, supplied bump": {
-    "computeUnits": 769,
+    "computeUnits": 671,
     "group": "Instructions",
     "note": "one literal seed, no search"
   },
+  "Post-condition trailer (1 SOL check)": {
+    "computeUnits": 357,
+    "group": "Run",
+    "note": "pre-snapshot + post-check over 1 runtime account"
+  },
+  "RunInline, empty template": {
+    "computeUnits": 2066,
+    "group": "Run",
+    "note": "zero-rent ephemeral parse, verify, and execute"
+  },
+  "SHA-256 (32-byte input)": {
+    "computeUnits": 369,
+    "group": "Instructions",
+    "note": "sol_sha256 syscall into pk bank"
+  },
+  "Structured if/else branch": {
+    "computeUnits": 51,
+    "group": "Instructions",
+    "note": "IF + ELSE skip + ENDIF overhead"
+  },
   "Unconstrained account": {
-    "computeUnits": 50,
+    "computeUnits": 59,
     "group": "Accounts",
     "note": "declared and supplied, nothing checked"
   },
   "pubkey input": {
-    "computeUnits": 46,
+    "computeUnits": 19,
     "group": "Inputs",
     "note": "decoded before execution"
   },
   "u64 input": {
-    "computeUnits": 25,
+    "computeUnits": 21,
     "group": "Inputs",
     "note": "decoded before execution"
   }

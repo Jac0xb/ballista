@@ -2,7 +2,7 @@
 layout: home
 title: Ballista — execution, composed
 titleTemplate: false
-description: Ballista stores a sequence of Solana program calls, and the checks between them, as a template on chain. Anyone can run it later with new inputs.
+description: Zero-deploy, zero-audit trust compression for Solana. Compile bounded, statically verifiable BVM2 workflows, verify capabilities on chain with RunChecked, and bound outcomes with Lighthouse v2 post-condition trailers.
 ---
 
 <!-- The front page is drawn by .vitepress/theme/FieldManual.vue: the cover with its status line, the

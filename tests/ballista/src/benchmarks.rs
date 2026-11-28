@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use ballista_common::instruction::{IX_CREATE_TEMPLATE, IX_RUN};
+use ballista_common::instruction::{encode_create_template, encode_run, RunFlags};
 use mollusk_svm::{program::loader_keys::LOADER_V3, Mollusk, MolluskContext};
 use mollusk_svm_programs_token::{associated_token, token};
 use solana_account::Account;
@@ -112,11 +112,26 @@ fn materialize(roles: &[String], signer: Pubkey, mint: Pubkey, seed: u32) -> Vec
     for (index, role) in roles.iter().enumerate() {
         let fresh = key(seed + index as u32 + 2);
         let entry = match role.as_str() {
-            "system-program" => Materialized { address: system_program::id(), account: None },
-            "token-program" => Materialized { address: token::ID, account: None },
-            "ata-program" => Materialized { address: associated_token::ID, account: None },
-            "signer" => Materialized { address: signer, account: None },
-            "mint" => Materialized { address: mint, account: None },
+            "system-program" => Materialized {
+                address: system_program::id(),
+                account: None,
+            },
+            "token-program" => Materialized {
+                address: token::ID,
+                account: None,
+            },
+            "ata-program" => Materialized {
+                address: associated_token::ID,
+                account: None,
+            },
+            "signer" => Materialized {
+                address: signer,
+                account: None,
+            },
+            "mint" => Materialized {
+                address: mint,
+                account: None,
+            },
             "wallet" | "recipient" => Materialized {
                 address: fresh,
                 account: Some(Account::new(1_000_000_000, 0, &system_program::id())),
@@ -143,7 +158,10 @@ fn materialize(roles: &[String], signer: Pubkey, mint: Pubkey, seed: u32) -> Vec
                     account: Some(Account::new(0, 0, &system_program::id())),
                 }
             }
-            "state-account" => Materialized { address: fresh, account: Some(state_account()) },
+            "state-account" => Materialized {
+                address: fresh,
+                account: Some(state_account()),
+            },
             // Zero data, so `isEmpty` is true and a conditional initialize fires.
             "empty-account" => Materialized {
                 address: fresh,
@@ -154,7 +172,10 @@ fn materialize(roles: &[String], signer: Pubkey, mint: Pubkey, seed: u32) -> Vec
                     &[b"position", signer.as_ref(), &7u64.to_le_bytes()],
                     &system_program::id(),
                 );
-                Materialized { address, account: Some(state_account()) }
+                Materialized {
+                    address,
+                    account: Some(state_account()),
+                }
             }
             other => panic!("unknown benchmark role {other}"),
         };
@@ -193,7 +214,10 @@ fn measure_every_example() {
         // A disjoint slice of the key space per case, so one case's accounts cannot collide with
         // another's and every address is the same on every run.
         let seed = case_seed(name);
-        assert!(seeds.insert(seed), "{name}: key-space seed collides with another case");
+        assert!(
+            seeds.insert(seed),
+            "{name}: key-space seed collides with another case"
+        );
         let signer = key(seed);
         let mint_address = key(seed + 1);
         let roles: Vec<String> = case["runtimeAccounts"]
@@ -205,7 +229,10 @@ fn measure_every_example() {
         let accounts = materialize(&roles, signer, mint_address, seed);
 
         let mut store: HashMap<Pubkey, Account> = HashMap::new();
-        store.insert(signer, Account::new(100_000_000_000, 0, &system_program::id()));
+        store.insert(
+            signer,
+            Account::new(100_000_000_000, 0, &system_program::id()),
+        );
         store.insert(
             mint_address,
             token::create_account_for_mint(Mint {
@@ -227,11 +254,8 @@ fn measure_every_example() {
         let payload = decode_hex(case["templateHex"].as_str().unwrap());
         let template_id = template_id as u16 + 1;
         let (template, _) = find_template_pda(&signer, template_id);
-        let mut create_data = Vec::with_capacity(35 + payload.len());
-        create_data.push(IX_CREATE_TEMPLATE);
-        create_data.extend_from_slice(&template_id.to_le_bytes());
-        create_data.extend_from_slice(&solana_sha256_hasher::hash(&payload).to_bytes());
-        create_data.extend_from_slice(&payload);
+        let hash = solana_sha256_hasher::hash(&payload).to_bytes();
+        let create_data = encode_create_template(template_id, 0, &hash, &payload);
         let created = run_context.process_instruction(&Instruction {
             program_id: ID,
             accounts: vec![
@@ -258,8 +282,10 @@ fn measure_every_example() {
                 is_writable: flag["writable"].as_bool().unwrap(),
             })
             .collect();
-        let mut run_data = vec![IX_RUN];
-        run_data.extend_from_slice(&decode_hex(case["runData"].as_str().unwrap()));
+        let run_data = encode_run(
+            RunFlags::NONE,
+            &decode_hex(case["runData"].as_str().unwrap()),
+        );
         let mut run_metas = vec![AccountMeta::new_readonly(template, false)];
         run_metas.extend(metas);
         let run = run_context.process_instruction(&Instruction {
@@ -275,7 +301,10 @@ fn measure_every_example() {
 
         // The same work as plain instructions, in a fresh context so both start from one state.
         let mut baseline_store: HashMap<Pubkey, Account> = HashMap::new();
-        baseline_store.insert(signer, Account::new(100_000_000_000, 0, &system_program::id()));
+        baseline_store.insert(
+            signer,
+            Account::new(100_000_000_000, 0, &system_program::id()),
+        );
         baseline_store.insert(
             mint_address,
             token::create_account_for_mint(Mint {
@@ -334,7 +363,10 @@ fn measure_every_example() {
     // rewritten on request, so a CI run leaves the tree clean.
     let update = std::env::var("UPDATE_BENCHMARKS").as_deref() == Ok("1");
     if update {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/benchmark-results.json");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/benchmark-results.json"
+        );
         std::fs::write(
             path,
             format!("{}\n", serde_json::to_string_pretty(&results).unwrap()),
@@ -350,36 +382,47 @@ fn measure_every_example() {
     }
 }
 
-
 /// The same ratchet the hand-built cases use, over every cookbook example.
 ///
 /// The bench cases are built straight from `ProgramBuilder`, so they measure the executor and are
 /// blind to the compiler. These come from compiled templates, which is where a change to the SDK
-/// shows up. `pnpm benchmarks` lowers a ceiling an improvement has beaten and never raises one.
+/// shows up. `pnpm benchmarks` lowers a ceiling an improvement has beaten and never raises one
+/// unless `RESET_CEILINGS=1` is explicitly set.
 fn check_example_ceilings(results: &serde_json::Map<String, serde_json::Value>, update: bool) {
-    const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/example-ceilings.json");
+    const PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/example-ceilings.json"
+    );
     let ceilings: std::collections::BTreeMap<String, u64> = std::fs::read_to_string(PATH)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     let measured: std::collections::BTreeMap<String, u64> = results
         .iter()
-        .map(|(name, entry)| (name.clone(), entry["ballistaComputeUnits"].as_u64().unwrap()))
+        .map(|(name, entry)| {
+            (
+                name.clone(),
+                entry["ballistaComputeUnits"].as_u64().unwrap(),
+            )
+        })
         .collect();
 
     if update {
-        let lowered: std::collections::BTreeMap<String, u64> = measured
+        let reset = std::env::var("RESET_CEILINGS").as_deref() == Ok("1");
+        let updated: std::collections::BTreeMap<String, u64> = measured
             .iter()
             .map(|(name, units)| {
-                (
-                    name.clone(),
-                    ceilings.get(name).copied().unwrap_or(u64::MAX).min(*units),
-                )
+                let ceiling = if reset {
+                    *units
+                } else {
+                    ceilings.get(name).copied().unwrap_or(u64::MAX).min(*units)
+                };
+                (name.clone(), ceiling)
             })
             .collect();
         std::fs::write(
             PATH,
-            format!("{}\n", serde_json::to_string_pretty(&lowered).unwrap()),
+            format!("{}\n", serde_json::to_string_pretty(&updated).unwrap()),
         )
         .expect("write example ceilings");
         return;
@@ -389,8 +432,12 @@ fn check_example_ceilings(results: &serde_json::Map<String, serde_json::Value>, 
         .iter()
         .filter_map(|(name, units)| {
             let ceiling = *ceilings.get(name)?;
-            (*units > ceiling)
-                .then(|| format!("  {name}: {units} CU, ceiling {ceiling}, over by {}", units - ceiling))
+            (*units > ceiling).then(|| {
+                format!(
+                    "  {name}: {units} CU, ceiling {ceiling}, over by {}",
+                    units - ceiling
+                )
+            })
         })
         .collect();
     assert!(

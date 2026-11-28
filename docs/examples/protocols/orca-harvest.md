@@ -2,38 +2,23 @@
 
 <p class="protocol-line">Orca</p>
 
-**Status:** Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Orca's
-Whirlpools program and a SOL/USDC pool copied from mainnet; not yet run on devnet or mainnet.
+**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **526 bytes** (smallest flagship template—uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Orca's Whirlpools program and a SOL/USDC pool copied from mainnet.
 
-**Cost:** Ballista's own work took 14,587 of the tested four-row transaction's 60,880
-[compute units](/reference/glossary#compute-units); Whirlpools took the rest. Ballista charges no
-fee; see [what it costs](/guide/why-ballista#cost).
+**Reference cost (`BVM1` LiteSVM baseline):** Ballista took 14,587 of 60,880 [compute units](/reference/glossary#compute-units) on a 4-row harvest; Whirlpools took the rest. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
-Collects fees from up to 12 Orca Whirlpools positions in one transaction, skipping the ones whose
-fees are all at or below `dustFloor`. The positions must share one pool and one holder.
+Harvests fees from up to 12 Orca Whirlpools positions in one transaction (same pool and holder), skipping any position whose fees are at or below `dustFloor`.
 
-A liquidity provider may hold dozens of positions. Which of them have earned since the last harvest
-depends on trades that land after the transaction is signed, so the template checks each one during
-the run. Whoever holds a position's NFT, a token with a supply of one, owns the position.
+In `BVM2`, every batch row's `position` account pins Orca as owner, `minDataLength: 216`, and the 8-byte Anchor `Position` discriminator, while `positionTokenAccount`, `tokenOwnerAccountA`, and `tokenOwnerAccountB` use 2-owner `[SPL Token, Token-2022]` pins (supporting Token-2022 position NFTs with zero `unsafeUnpinned` overrides).
 
-The template reads who owns the fee accounts, `tokenOwnerAccountA` and `tokenOwnerAccountB`, once.
-Then, for each position, it:
+The template reads the owners of `tokenOwnerAccountA` and `tokenOwnerAccountB` once, then for each row:
 
-1. requires the holder of the position's NFT to own both fee accounts
-   (`positionBelongsToTheFeeOwner`). Whirlpools checks only the fee accounts' mints, so a run built
-   by someone else could otherwise send the fees anywhere;
-2. calls `update_fees_and_rewards` if the position has liquidity. Without it, `fee_owed_a` and
-   `fee_owed_b` hold only what the last update recorded, and a position that earned looks empty;
-3. calls `collect_fees` if either fee is above `dustFloor`.
+1. requires the row's position NFT holder to match both fee-account owners (`positionBelongsToTheFeeOwner`);
+2. calls `update_fees_and_rewards` only if `position.liquidity > 0` (`updateIfLiquid`);
+3. calls `collect_fees` only if `fee_owed_a > dustFloor || fee_owed_b > dustFloor` (`collectIfWorthIt`).
 
-Skipping a collect saves about 13,300 compute units and leaves dust alone. It doesn't prevent
-reverts: `collect_fees` with nothing owed succeeds and moves nothing. What reverts the whole harvest
-is a row that fails regardless of its fees: a position the signer isn't allowed to sign for
-(Whirlpools' `MissingOrInvalidDelegate`, 6019), one from another pool (`ConstraintHasOne`, 2001), or
-one of another holder (`positionBelongsToTheFeeOwner`). None of these depends on trades, so leave
-such positions out when you build the run.
+Skipping `collect_fees` on dust positions saves roughly 13,300 CU per row. A row that fails unconditionally—wrong signer (`MissingOrInvalidDelegate`, 6019), wrong pool (`ConstraintHasOne`, 2001), or another holder (`positionBelongsToTheFeeOwner`)—reverts the entire batch, so omit invalid rows before submitting.
 
 ## Template
 
@@ -49,73 +34,26 @@ such positions out when you build the run.
 
 :::
 
-The offsets come from Orca's `Position` account and the SPL Token account; see
-[reading offsets](/examples/protocols/#reading-offsets-from-an-account). The Rust template takes
-its program addresses, offsets, discriminators and `token_account()` from the
-[shared helpers](/examples/protocols/#rust-helpers).
+Offsets come from Orca's `Position` layout and SPL Token / Token-2022; see [reading offsets](/examples/protocols/#reading-offsets-from-an-account). The Rust template uses `token_account()` and constants from the [shared helpers](/examples/protocols/#rust-helpers).
 
 ## Run it
 
-The positions form a [batch](/guide/batching). The Run tabs pass the eight declared accounts in
-order, `whirlpoolProgram`, `tokenProgram`, `positionAuthority`, `whirlpool`, `tokenOwnerAccountA`,
-`tokenOwnerAccountB`, `tokenVaultA` and `tokenVaultB`, then one row of four accounts per position,
-then the input `dustFloor`. A row is:
+The positions form a [batch](/guide/batching) of 1 to 12 rows (the row count is inferred from the trailing accounts). Pass the 8 declared accounts (`whirlpoolProgram`, `tokenProgram`, `positionAuthority`, `whirlpool`, `tokenOwnerAccountA`, `tokenOwnerAccountB`, `tokenVaultA`, `tokenVaultB`), then 4 accounts per row (`position`, `positionTokenAccount`, `tickArrayLower`, `tickArrayUpper`), and the input `dustFloor`.
 
-- `position`;
-- `positionTokenAccount`, the token account holding the position's NFT;
-- `tickArrayLower` and `tickArrayUpper`, which hold the position's lower and upper ticks, the prices
-  its range starts and ends at. Whirlpools stores a pool's ticks 88 to an account, in tick arrays.
-  `getOrcaTickArrayAddress`, in the TypeScript run, finds the one holding a tick; a test checks it
-  against mainnet's tick arrays.
-
-Pass 1 to 12 rows; the row count comes from the account list, so there is no count to pass. Every
-row must be a position in `whirlpool`, held by the owner of the fee accounts. Another holder's
-positions need their own run, with that holder's fee accounts. Both pool mints must be SPL Token
-mints, as SOL and USDC are.
-
-`positionAuthority` signs for every position. It can be the holder, or a delegate: an account, such
-as a keeper bot, that the holder approved on each `positionTokenAccount` with the token program's
-`approve`. Through this template the fees still go to the holder's accounts, and since a harvest
-never spends from them, a delegate needs no other approval.
+- `getOrcaTickArrayAddress` in the TypeScript runner derives the tick-array PDA for each tick bound.
+- `positionAuthority` may be the holder or an SPL delegate approved on each `positionTokenAccount` (no approval on fee accounts is needed because harvesting never spends from them).
+- Budget roughly 24,000–27,000 CU per collecting row: in `BVM2` LiteSVM tests, **7 earning rows** land within Solana's default 200,000 CU limit, while 10 rows take 268,628 CU (raise the compute limit above 200,000 CU for 8+ earning rows) and add an address lookup table when harvesting more than ~10 rows.
 
 ::: warning Approving a keeper hands it the positions
-The approval isn't limited to this template. Outside it, the delegate can call Whirlpools'
-`collect_fees` itself and send the fees to accounts of its own, or move the NFT, and with it the
-position. Approve only a keeper you would trust with the positions themselves.
+SPL Token delegation is not scoped to this template. Outside Ballista, a delegate can call `collect_fees` to its own accounts or transfer the position NFT. Only delegate to a trusted keeper.
 :::
 
-A row that collects costs about 24,000 compute units, so eight fit the default limit of 200,000;
-for more, add a compute-budget instruction that raises the limit. Rows that share tick arrays fit
-about ten to a transaction; more need an address lookup table.
-
-Whirlpools numbers its errors from 6000, as Ballista does, so a failed run's code alone can't say
-which program refused; see [which program failed](/guide/errors-and-events#which-program-failed).
-The TypeScript run's `describeFailure` reads the logs to tell.
+Whirlpools numbers custom errors from 6000 just like Ballista; inspect the transaction logs with `explainRunError` / `describeFailure` to see which program failed (see [which program failed](/guide/errors-and-events#which-program-failed)).
 
 ## What has been tested
 
-- **In LiteSVM.** `tests/protocols/tests/orca_harvest_many_positions.rs` earns fees with real swaps
-  through the pool, then harvests:
-  - Four rows: fees in both tokens; fees in token B only, with the NFT held in a Token-2022
-    account; out of range, with no fees; and no liquidity. The first two update and collect, the
-    third only updates, and the fourth makes no call. The holder receives exactly the first two
-    rows' fees. The run took 60,880 compute units and 747 bytes.
-  - A row whose only fee equals `dustFloor` updates and leaves the fee owed, while a row above the
-    floor collects.
-- **Failures.** A stranger signing fails in Whirlpools with `MissingOrInvalidDelegate`, which the
-  test tells apart from Ballista's own 6019 by the logs. A row from another pool fails with
-  `ConstraintHasOne`, and a row from another holder at `positionBelongsToTheFeeOwner`; in both, the
-  first row's collect reverts too. A stranger's account in both fee slots, or in token B's alone,
-  fails at `positionBelongsToTheFeeOwner`.
-- **A delegate.** A keeper approved on the NFT signs the run, and the holder's own accounts receive
-  the fees.
-- **Limits.** Eight earning rows land within the default 200,000 compute units, with no
-  compute-budget instruction, using 192,418; nine run out. Ten rows sharing tick arrays fit one
-  transaction with a compute-budget instruction; eleven don't.
-- **Whirlpools alone.** `collect_fees` with nothing owed succeeds and moves nothing
-  (`tests/protocols/tests/orca_setup.rs`).
-- Every Whirlpools call passes the same accounts, in the same order and with the same signer and
-  writable flags, as Orca's own Rust client (`tests/protocols/tests/orca_cpis.rs`).
-- An opt-in test checks the Orca offsets against devnet accounts.
+- **Byte size & verification.** Compiles to **526 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts` (zero unpinned reads).
+- **In LiteSVM.** `tests/protocols/tests/orca_harvest_many_positions.rs` tests mixed rows (both fees, one-sided Token-2022 NFT position, out-of-range, zero liquidity), `dustFloor` boundaries, delegate harvesting, 8-row default-CU fit and 10-row transaction-size limits, plus error attribution between Whirlpools and Ballista.
+- Account order and flags match Orca's Rust client (`tests/protocols/tests/orca_cpis.rs`), and an opt-in devnet test verifies offsets against live accounts.
 
 [All protocol templates](/examples/protocols/) · [What has been tested](/examples/protocols/#what-has-been-tested)

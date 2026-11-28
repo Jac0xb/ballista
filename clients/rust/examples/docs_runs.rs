@@ -21,9 +21,7 @@ pub mod templates;
 use std::error::Error;
 
 use ballista_sdk::template::Row;
-use ballista_sdk::{
-    find_registry_entry_address, ASSOCIATED_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
-};
+use ballista_sdk::{ASSOCIATED_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID};
 use solana_program::{
     instruction::{AccountMeta, Instruction},
     pubkey,
@@ -119,14 +117,8 @@ pub const ALL: &[ExampleRun] = &[
     ("reserve-preserving-sweep", |_| {
         reserve_preserving_sweep(key(200), key(1), key(2), 1_000_000_000, 50_000).unwrap()
     }),
-    ("payment-agent", |_| {
-        payment_agent(key(200), key(1), key(2), 1_000).unwrap()
-    }),
-    ("daily-limit-per-caller", |_| {
-        daily_limit_per_caller(key(200), key(1), key(2), 1_000).unwrap()
-    }),
     ("listed-callers-only", |_| {
-        listed_callers_only(key(200), key(1), key(2), Some((key(3), true))).unwrap()
+        listed_callers_only(key(200), key(6), key(2), &[9; 64]).unwrap()
     }),
     ("assert-recipient-ata", |_| {
         assert_recipient_ata(key(200), key(1), key(2), TOKEN_PROGRAM_ID).unwrap()
@@ -658,72 +650,21 @@ pub fn reserve_preserving_sweep(
 }
 // #endregion reserve-preserving-sweep
 
-// #region payment-agent
-pub fn payment_agent(template: Pubkey, agent: Pubkey, recipient: Pubkey, amount: u64) -> RunResult {
-    let compiled = templates::payment_agent().compile()?;
-    // The agent's entry in `limits`, keyed by the agent's address.
-    let limits = compiled.registry_index("limits").unwrap();
-    let (agent_limit, _) = find_registry_entry_address(&template, limits, &agent.to_bytes());
-    let instruction = compiled
-        .run(template)
-        .input("amount", amount)
-        .account("agent", agent)
-        .account("recipient", recipient)
-        .account("agentLimit", agent_limit)
-        .account("systemProgram", SYSTEM_PROGRAM_ID)
-        .instruction()?;
-    Ok(instruction)
-}
-// #endregion payment-agent
-
-// ------------------------------------------------------------------ registries
-
-// #region daily-limit-per-caller
-pub fn daily_limit_per_caller(
-    template: Pubkey,
-    caller: Pubkey,
-    recipient: Pubkey,
-    amount: u64,
-) -> RunResult {
-    let compiled = templates::daily_limit_per_caller().compile()?;
-    // The caller's entry in `limits`, keyed by the caller's address.
-    let limits = compiled.registry_index("limits").unwrap();
-    let (caller_limit, _) = find_registry_entry_address(&template, limits, &caller.to_bytes());
-    let instruction = compiled
-        .run(template)
-        .input("amount", amount)
-        .account("caller", caller)
-        .account("recipient", recipient)
-        .account("callerLimit", caller_limit)
-        .account("systemProgram", SYSTEM_PROGRAM_ID)
-        .instruction()?;
-    Ok(instruction)
-}
-// #endregion daily-limit-per-caller
-
 // #region listed-callers-only
-/// `set` is for the author's runs only: the member to add or remove, and the flag to set.
+/// Zero-rent Merkle-allowlisted call: `proof` is the caller's sorted-pair SHA-256 Merkle proof.
 pub fn listed_callers_only(
     template: Pubkey,
     caller: Pubkey,
     pool: Pubkey,
-    set: Option<(Pubkey, bool)>,
+    proof: &[u8],
 ) -> RunResult {
-    const PROTOCOL_PROGRAM: Pubkey = SYSTEM_PROGRAM_ID; // the same stand-in
+    const PROTOCOL_PROGRAM: Pubkey = SYSTEM_PROGRAM_ID;
 
-    let compiled = templates::listed_callers_only().compile()?;
-    // The key the template computes: the member in the author's runs, the caller in everyone else's.
-    let (member, allow) = set.unwrap_or((caller, false));
-    let allowed = compiled.registry_index("allowed").unwrap();
-    let (entry, _) = find_registry_entry_address(&template, allowed, &member.to_bytes());
-    let instruction = compiled
+    let instruction = templates::listed_callers_only()
+        .compile()?
         .run(template)
-        // Every run passes both inputs. Only the author's runs read them.
-        .input("member", member)
-        .input("allow", allow)
+        .input("proof", proof)
         .account("caller", caller)
-        .account("entry", entry)
-        .account("systemProgram", SYSTEM_PROGRAM_ID)
         .account("protocolProgram", PROTOCOL_PROGRAM)
         .account("pool", pool)
         .instruction()?;

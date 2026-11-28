@@ -1,17 +1,28 @@
-/** Cap each caller's Jupiter sales of wrapped SOL: docs/examples/protocols/daily-cap.md. */
+/**
+ * Zero-rent Merkle-allowlisted capped Jupiter swap of wrapped SOL:
+ * docs/examples/protocols/daily-cap.md.
+ *
+ * Enforces a zero-rent stateless SHA-256 Merkle allowlist (`OP_SHA256` + `OP_VERIFY_MERKLE`)
+ * committing `(actor, maxSwapAmount)`, plus `readBytes` on whole `routeArgs` and
+ * `guardSignerGroup` on forwarded `actionAccounts`.
+ */
 // #region template
 import {
+  TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   compileTemplate,
   data,
   defineTemplate,
   expression,
-  rateLimit,
+  merkleAllowlist,
   step,
 } from '@jac0xb/ballista';
 import {
   JUPITER_ROUTE,
+  JUPITER_ROUTE_MAX_ARGS_LENGTH,
+  JUPITER_ROUTE_MIN_ARGS_LENGTH,
+  JUPITER_ROUTE_TAIL_LENGTH,
   JUPITER_V6,
   TOKEN_ACCOUNT_AMOUNT_OFFSET,
   TOKEN_ACCOUNT_LENGTH,
@@ -23,44 +34,46 @@ import {
 
 const sourceBalance = expression.accountData(account.fixed('sourceAta'), TOKEN_ACCOUNT_AMOUNT_OFFSET, 'u64');
 
-/** 1.728 SOL, in lamports: the most a caller can sell at once. */
-export const DAILY_CAP = 1_728_000_000n;
-/** The cap over 86,400 seconds, so a caller can sell about twice the cap in any 24 hours. */
-export const REFILL_PER_SECOND = 20_000n;
+/** 1.728 SOL, in lamports: global ceiling enforced in addition to each caller's Merkle-committed cap. */
+export const MAX_SWAP_CAP = 1_728_000_000n;
+/** Backwards-compatible alias for the cap constant. */
+export const DAILY_CAP = MAX_SWAP_CAP;
+
+/** Domain tag separating `(actor, maxSwapAmount)` allowlist leaves from internal Merkle nodes. */
+export const ALLOWLIST_LEAF_DOMAIN = new TextEncoder().encode('BVM2CAP1');
+
+/** Pinned 32-byte Merkle root over allowed `(actor, maxSwapAmount)` leaves (replace with your deployment's root). */
+export const ALLOWLIST_ROOT = new Uint8Array(32).fill(0x42);
 
 /** The route's platform fee account and rate are chosen by whoever builds the run: cap the rate. */
 export const MAX_PLATFORM_FEE_BPS = 0n;
 
+const routeArgs = expression.input('routeArgs');
+const routeLen = expression.variable('routeLen');
+
 export const jupiterDailyCapSwap = defineTemplate({
   inputs: {
-    /** `route_plan` as the Swap API encoded it: the bytes between the discriminator and `in_amount`. */
-    routePlan: { type: 'bytes', maxLength: 512 },
-    /** The route's `in_amount`, in lamports: what it sells, what the cap is charged, and what must leave `sourceAta`. */
-    inAmount: { type: 'u64' },
-    /** The quote's `quoted_out_amount`. */
-    quotedOutAmount: { type: 'u64' },
-    /** The quote's `slippage_bps`. */
-    slippageBps: { type: 'u64' },
-    /** The quote's `platform_fee_bps`. */
-    platformFeeBps: { type: 'u64' },
+    /** Complete Jupiter `route` args after the 8-byte discriminator. */
+    routeArgs: { type: 'bytes', maxLength: JUPITER_ROUTE_MAX_ARGS_LENGTH },
+    /** The caller's per-swap cap committed in the Merkle allowlist leaf. */
+    callerCap: { type: 'u64' },
+    /** Sorted-pair SHA-256 Merkle proof (32 bytes per tree level; up to 8 levels = 256 callers). */
+    allowlistProof: { type: 'bytes', maxLength: 256 },
   },
-  registries: { dailySpend: { spent: 'u64', lastSpend: 'i64' } },
   accounts: {
     actionProgram: { executable: true, address: addressBytes(JUPITER_V6) },
     tokenProgram: { executable: true, address: TOKEN_PROGRAM_ADDRESS_BYTES },
     actor: { signer: true, writable: true },
-    /** The actor's wrapped-SOL token account, which the route sells from. */
     sourceAta: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
-    spend: account.registry('dailySpend', { key: expression.accountKey('actor'), payer: 'actor' }),
-    systemProgram: account.systemProgram(),
+    destinationAta: { writable: true },
   },
   accountGroups: ['actionAccounts'],
   steps: [
-    // The cap counts lamports: a route that sells another mint would be charged in its units.
+    // Verify wrapped-SOL source account belongs to the signing actor.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('sourceAta'), TOKEN_ACCOUNT_MINT_OFFSET, 'pubkey'),
@@ -75,43 +88,70 @@ export const jupiterDailyCapSwap = defineTemplate({
       ),
       'sourceBelongsToTheCaller',
     ),
-    ...rateLimit({
-      registry: 'spend',
-      cap: expression.u64(DAILY_CAP),
-      refillPerSecond: expression.u64(REFILL_PER_SECOND),
-      amount: expression.input('inAmount'),
-    }),
-    step.snapshot('sourceBefore', sourceBalance, 'readSourceBeforeSwap'),
 
-    // The fee account sits in the route's own accounts: any nonzero rate pays whoever chose it.
+    // Zero-rent stateless Merkle proof authorizing `(actor, callerCap)`.
+    merkleAllowlist({
+      leafParts: [
+        data.literal(ALLOWLIST_LEAF_DOMAIN),
+        data.encode('pubkey', expression.accountKey('actor')),
+        data.encode('u64', expression.input('callerCap')),
+      ],
+      root: ALLOWLIST_ROOT,
+      proof: expression.input('allowlistProof'),
+      label: 'callerInAllowlist',
+    }),
+
+    // Inspect whole `routeArgs` via `readBytes`.
+    step.let('routeLen', expression.bytesLength(routeArgs), 'measureRouteArgs'),
     step.require(
-      expression.lessThanOrEqual(expression.input('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
+      expression.greaterThanOrEqual(routeLen, expression.u64(JUPITER_ROUTE_MIN_ARGS_LENGTH)),
+      'routeArgsWellFormed',
+    ),
+    step.let(
+      'platformFeeBps',
+      expression.readBytes(routeArgs, expression.subtract(routeLen, expression.u64(1)), 'u8'),
+      'readPlatformFeeBps',
+    ),
+    step.require(
+      expression.lessThanOrEqual(expression.variable('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
       'platformFeeWithinCap',
     ),
+    step.let(
+      'inAmount',
+      expression.readBytes(routeArgs, expression.subtract(routeLen, expression.u64(JUPITER_ROUTE_TAIL_LENGTH)), 'u64'),
+      'readInAmount',
+    ),
+    step.require(
+      expression.lessThanOrEqual(expression.variable('inAmount'), expression.min(expression.input('callerCap'), expression.u64(MAX_SWAP_CAP))),
+      'withinSwapCap',
+    ),
+
+    step.guardSignerGroup({
+      group: 'actionAccounts',
+      signer: account.fixed('actor'),
+      allowed: [account.fixed('sourceAta'), account.fixed('destinationAta')],
+      allowSignerWritable: true,
+      label: 'guardActionAccounts',
+    }),
+
+    step.snapshot('sourceBefore', sourceBalance, 'readSourceBeforeSwap'),
+
     step.invoke({
       program: account.fixed('actionProgram'),
       accounts: [
         { account: account.fixed('tokenProgram'), signer: false, writable: false },
         { account: account.fixed('actor'), signer: true, writable: false },
         { account: account.fixed('sourceAta'), signer: false, writable: true },
+        { account: account.fixed('destinationAta'), signer: false, writable: true },
       ],
       accountGroup: 'actionAccounts',
-      data: [
-        data.literal(JUPITER_ROUTE),
-        data.encode('bytes', expression.input('routePlan')),
-        data.encode('u64', expression.input('inAmount')),
-        data.encode('u64', expression.input('quotedOutAmount')),
-        data.encode('u16', expression.input('slippageBps')),
-        data.encode('u8', expression.input('platformFeeBps')),
-      ],
+      data: [data.literal(JUPITER_ROUTE), data.encode('bytes', routeArgs)],
       label: 'swapWithinTheCap',
     }),
-    // Jupiter moves the accounts its steps name, not the source it was handed: a step that sold
-    // another account's tokens would leave the charge in their units. Jupiter required the source
-    // to hold `inAmount`, so the subtraction cannot underflow.
+
     step.require(
       expression.equal(
-        expression.subtract(expression.snapshot('sourceBefore'), expression.input('inAmount')),
+        expression.subtract(expression.snapshot('sourceBefore'), expression.variable('inAmount')),
         sourceBalance,
       ),
       'soldWhatTheCapCharged',

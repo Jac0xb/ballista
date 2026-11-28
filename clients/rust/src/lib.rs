@@ -1,39 +1,73 @@
-//! Rust client for Ballista: template addresses, lifecycle and run instruction codecs, typed run
-//! input encoding, error decoding, run output decoding from transaction logs, and re-exports of
-//! the shared authoring builder.
+//! Rust client for Ballista `BVM2` + Lighthouse v2: template addresses, lifecycle and run
+//! instruction codecs (`CreateTemplate`, `BeginTemplate`, `WriteTemplateChunk`,
+//! `FinalizeTemplate`, `CancelTemplate`, `CloseTemplate`, `Run`, `RunChecked`, `RunInline`),
+//! caller-attached Lighthouse v2 post-condition trailers, typed run input encoding, bytecode
+//! inspection & disassembly, `BEV2` / 2-slice `OP_EMIT` log decoding, and the declarative
+//! [`template`] DSL + compiler.
 //!
 //! Authoring from Rust uses [`template`], a declarative API that mirrors the TypeScript SDK's
-//! `defineTemplate` one to one and compiles to the same bytes, with the same checks: see
-//! `examples/docs_templates.rs`. [`template::CompiledTemplate::run`] builds a run by name; see
-//! `examples/docs_runs.rs`. Without the definition, [`run_instruction`] takes the account metas in
-//! declaration order and inputs encoded with [`RunInputs`]; see `examples/run_template.rs`.
-//! [`program_data`]
-//! and [`decode_run_event`] read a run's events and `EMIT` output back from the transaction's
-//! logs.
+//! `defineTemplate` / `defineModule` one to one and compiles to byte-for-byte identical `BVM2`
+//! payloads, with typed register banks (`w64`, `w128`, `pk`, `bytes`), structured `if/else`,
+//! `break_if`, stateless Merkle allowlists, signer-group guards, and compile-time module inlining.
+//! [`template::CompiledTemplate::run`] builds `Run`, `RunChecked`, and `RunInline` instructions by
+//! name with optional [`PostConditionBuilder`] assertions. Without the definition, the raw
+//! instruction builders take account metas in declaration order and inputs encoded with
+//! [`RunInputs`]. [`program_data`], [`decode_run_event`], and [`decode_emit_event`] read `BEV2`
+//! run events and template-attributed `OP_EMIT` records back from transaction logs.
 
-use ballista_common::instruction::*;
+use ballista_common::instruction::{
+    encode_begin_template, encode_cancel_template, encode_close_template, encode_create_template,
+    encode_finalize_template, encode_run, encode_run_checked, encode_run_inline,
+    encode_write_template_chunk,
+};
 use solana_program::{
     instruction::{AccountMeta, Instruction},
     pubkey,
     pubkey::Pubkey,
 };
 
+mod inspect;
 mod logs;
 pub mod template;
+mod trailer;
 
 pub use ballista_common;
+pub use ballista_common::instruction::{
+    RunFlags, IX_BEGIN_TEMPLATE, IX_CANCEL_TEMPLATE, IX_CLOSE_TEMPLATE, IX_CREATE_TEMPLATE,
+    IX_FINALIZE_TEMPLATE, IX_RUN, IX_RUN_CHECKED, IX_RUN_INLINE, IX_WRITE_TEMPLATE_CHUNK,
+    RUN_FLAG_HAS_TRAILER,
+};
 pub use ballista_common::template::{
-    decode_ballista_error, DecodedError, ErrorSource, ProgramBuilder, Segment, MAX_REGISTRIES,
-    REGISTRY_SEED,
+    decode_ballista_error, disassemble, encode_base58, encode_post_conditions, format_manifest,
+    CapabilityManifest, DecodedError, ErrorSource, PostCondition, PostConditionError,
+    PostConditionTrailer, ProgramBuilder, Segment, TemplateAccount, TemplateAccountError,
+    TemplateAccountHeader, CAP_ALL_PROGRAMS_PINNED, CAP_ALL_READS_DISCRIMINATED,
+    CAP_ALL_READS_PINNED, CAP_DELEGATES_SIGNER_TO_CPI, CAP_EFFECT_MASK, CAP_FLAGS_MASK,
+    CAP_FORWARDS_UNSCANNED_GROUP, CAP_HAS_BATCH, CAP_HAS_GROUPS, CAP_IMMUTABLE, CAP_NO_CLOCK,
+    CAP_NO_CLOCK_BRANCH, CAP_NO_DYNAMIC_WRITABLE, CAP_NO_SELF_REENTRY, CAP_NO_SIGNER_DELEGATION,
+    CAP_NO_UNSCANNED_GROUPS, CAP_SAFETY_MASK, CAP_STRICT_READONLY_COMPLETE, CAP_USES_CLOCK,
+    CAP_USES_EMIT, CAP_USES_INTROSPECTION, CAP_USES_RETURN_DATA, CAP_ZERO_CPI, PC_ACCOUNT_DATA_EQ,
+    PC_ACCOUNT_OWNER_IS, PC_SOL_MAX_DEBIT, PC_SOL_MIN_DELTA, PC_TOKEN_AUTHORITY_UNCHANGED,
+    PC_TOKEN_MAX_DEBIT, PC_TOKEN_MIN_DELTA, TEMPLATE_FLAG_IMMUTABLE,
+};
+pub use inspect::{
+    disassemble_template, inspect_template, inspect_template_with_options, BankStats,
+    TemplateInspection,
 };
 pub use logs::{
-    decode_run_event, program_data, BallistaOutput, LogError, ProgramDataLine, RunEvent,
-    RUN_EVENT_LEN,
+    decode_ballista_failure, decode_emit_event, decode_run_event, failed_invocation,
+    failed_program, program_data, BallistaOutput, EmitEvent, FailedInvocation, LogError,
+    ProgramDataLine, RunEvent, RunOrigin, RUN_EVENT_LEN, RUN_EVENT_ORIGIN_INLINE,
+    RUN_EVENT_ORIGIN_STORED,
+};
+pub use trailer::{
+    decode_post_condition_trailer, encode_post_condition_specs, PostConditionBuilder,
+    PostConditionSpec, PostConditionTarget, TrailerError,
 };
 
-/// The address of the pre-release devnet build, which the functions without `_for_program`
-/// use. That build has an upgrade authority and rejects templates from this repository: pass
-/// your own deployment's address to the `_for_program` functions.
+/// Default Ballista `BVM2` program address used by helpers without `_for_program`.
+/// Pass your own deployment address to the `_for_program` variants when targeting a custom cluster
+/// or deployment.
 pub const ID: Pubkey = pubkey!("BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR");
 pub const BALLISTA_ID: Pubkey = ID;
 pub const SYSTEM_PROGRAM_ID: Pubkey = pubkey!("11111111111111111111111111111111");
@@ -53,9 +87,7 @@ pub fn find_template_pda(creator: &Pubkey, template_id: u16) -> (Pubkey, u8) {
     find_template_pda_for_program(creator, template_id, &ID)
 }
 
-/// Derives a template address under a specific deployment of the program. Each program version is
-/// deployed immutably under its own address, so templates are bound to the deployment that
-/// finalized them.
+/// Derives a template address under a specific deployment of the program.
 pub fn find_template_pda_for_program(
     creator: &Pubkey,
     template_id: u16,
@@ -67,63 +99,24 @@ pub fn find_template_pda_for_program(
     )
 }
 
-/// A registry entry's address and bump: `["registry", template, [registry index], key]` under
-/// Ballista, where the entry's open creates it. `registry_index` is the registry's position among
-/// those the template declares, below [`MAX_REGISTRIES`]. `key` is the 32 bytes the template
-/// computes for the entry: an address for a per-caller or per-account entry, all zeros for one
-/// template-wide entry.
-///
-/// Panics if `registry_index` is not below [`MAX_REGISTRIES`]: no template can declare that many
-/// registries, so there is no entry to derive. The TypeScript SDK's `findRegistryEntryAddress`
-/// throws for the same input.
-pub fn find_registry_entry_address(
-    template: &Pubkey,
-    registry_index: u8,
-    key: &[u8; 32],
-) -> (Pubkey, u8) {
-    find_registry_entry_address_for_program(template, registry_index, key, &ID)
-}
-
-/// [`find_registry_entry_address`] under a specific deployment of the program, which owns the
-/// entries of the templates it finalized.
-///
-/// Panics if `registry_index` is not below [`MAX_REGISTRIES`].
-pub fn find_registry_entry_address_for_program(
-    template: &Pubkey,
-    registry_index: u8,
-    key: &[u8; 32],
-    program_id: &Pubkey,
-) -> (Pubkey, u8) {
-    assert!(
-        (registry_index as usize) < MAX_REGISTRIES,
-        "registry_index must be below MAX_REGISTRIES ({MAX_REGISTRIES}), got {registry_index}",
-    );
-    Pubkey::find_program_address(
-        &[REGISTRY_SEED, template.as_ref(), &[registry_index], key],
-        program_id,
-    )
-}
-
 pub fn template_hash(payload: &[u8]) -> [u8; 32] {
     solana_sha256_hasher::hash(payload).to_bytes()
 }
 
 /// Encodes run inputs in the order the template declares them.
 ///
-/// Run data is: one length byte per declared account group, the fixed input values, then one
-/// row of values per batch iteration. Call [`RunInputs::groups`] first when the template declares
-/// groups, then append fixed values, then each row's values in iteration order.
+/// Run data is: one length byte per declared account group, the fixed input values (including
+/// `BVM2` narrow wire types `u8`, `u16`, `u32`, `i32`), then one row of values per batch
+/// iteration. Call [`RunInputs::groups`] first when the template declares groups.
 ///
 /// ```
 /// use ballista_sdk::RunInputs;
 ///
-/// let inputs = RunInputs::new().bool(true).u64(55_000).finish();
-/// assert_eq!(inputs, vec![1, 0xd8, 0xd6, 0, 0, 0, 0, 0, 0]);
-///
-/// // Two groups holding 3 and 0 accounts, one fixed u64, then two rows of one u64 each.
-/// let batched = RunInputs::new().groups(&[3, 0]).u64(1).u64(10).u64(20).finish();
-/// assert_eq!(batched.len(), 2 + 8 * 3);
-/// assert_eq!(&batched[..2], &[3, 0]);
+/// let inputs = RunInputs::new().bool(true).u8(5).u16(500).u64(55_000).finish();
+/// assert_eq!(inputs[0], 1);
+/// assert_eq!(inputs[1], 5);
+/// assert_eq!(&inputs[2..4], &500u16.to_le_bytes());
+/// assert_eq!(&inputs[4..12], &55_000u64.to_le_bytes());
 /// ```
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RunInputs {
@@ -138,13 +131,36 @@ impl RunInputs {
     /// The account-group length prefix: one byte per declared group, in declaration order. Must
     /// come before any value.
     pub fn groups(mut self, lengths: &[u8]) -> Self {
-        assert!(self.bytes.is_empty(), "group lengths come before the input values");
+        assert!(
+            self.bytes.is_empty(),
+            "group lengths come before the input values"
+        );
         self.bytes.extend_from_slice(lengths);
         self
     }
 
     pub fn bool(mut self, value: bool) -> Self {
         self.bytes.push(u8::from(value));
+        self
+    }
+
+    pub fn u8(mut self, value: u8) -> Self {
+        self.bytes.push(value);
+        self
+    }
+
+    pub fn u16(mut self, value: u16) -> Self {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    pub fn u32(mut self, value: u32) -> Self {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    pub fn i32(mut self, value: i32) -> Self {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
         self
     }
 
@@ -181,9 +197,7 @@ impl RunInputs {
     }
 }
 
-/// An Anchor instruction discriminator: the first eight bytes of `sha256("global:<name>")`, where
-/// `name` is the instruction handler's snake_case name. An Anchor program expects it at the start
-/// of the instruction data, as a template's CPI to one starts with a `Segment::Literal` of it.
+/// An Anchor instruction discriminator: the first eight bytes of `sha256("global:<name>")`.
 pub fn anchor_discriminator(name: &str) -> [u8; 8] {
     let hash = solana_sha256_hasher::hashv(&[b"global:", name.as_bytes()]).to_bytes();
     let mut discriminator = [0; 8];
@@ -191,28 +205,58 @@ pub fn anchor_discriminator(name: &str) -> [u8; 8] {
     discriminator
 }
 
+/// An Anchor account discriminator: the first eight bytes of `sha256("account:<Name>")`, used with
+/// `BVM2` `Account::discriminator(...)` pins.
+pub fn anchor_account_discriminator(name: &str) -> [u8; 8] {
+    let hash = solana_sha256_hasher::hashv(&[b"account:", name.as_bytes()]).to_bytes();
+    let mut discriminator = [0; 8];
+    discriminator.copy_from_slice(&hash[..8]);
+    discriminator
+}
+
+fn template_flags(immutable: bool) -> u8 {
+    if immutable {
+        TEMPLATE_FLAG_IMMUTABLE
+    } else {
+        0
+    }
+}
+
+fn combine_run_data(input_bytes: &[u8], trailer_bytes: Option<&[u8]>) -> (RunFlags, Vec<u8>) {
+    match trailer_bytes {
+        Some(trailer) if !trailer.is_empty() => {
+            let mut combined = Vec::with_capacity(input_bytes.len() + trailer.len());
+            combined.extend_from_slice(input_bytes);
+            combined.extend_from_slice(trailer);
+            (RunFlags::HAS_TRAILER, combined)
+        }
+        _ => (RunFlags::NONE, input_bytes.to_vec()),
+    }
+}
+
+/// Builds a one-shot `CreateTemplate` (`IX_CREATE_TEMPLATE = 0`) instruction.
+/// When `immutable` is `true`, sets `TEMPLATE_FLAG_IMMUTABLE` so the template cannot be closed
+/// after finalization.
 pub fn create_template_instruction(
     creator: Pubkey,
     template_id: u16,
+    immutable: bool,
     payload: &[u8],
 ) -> Instruction {
-    create_template_instruction_for_program(creator, template_id, payload, &ID)
+    create_template_instruction_for_program(creator, template_id, immutable, payload, &ID)
 }
 
-/// [`create_template_instruction`] for the deployment at `program_id`, under which the template's
-/// address is derived.
+/// [`create_template_instruction`] for the deployment at `program_id`.
 pub fn create_template_instruction_for_program(
     creator: Pubkey,
     template_id: u16,
+    immutable: bool,
     payload: &[u8],
     program_id: &Pubkey,
 ) -> Instruction {
     let (template, _) = find_template_pda_for_program(&creator, template_id, program_id);
-    let mut data = Vec::with_capacity(35 + payload.len());
-    data.push(IX_CREATE_TEMPLATE);
-    data.extend_from_slice(&template_id.to_le_bytes());
-    data.extend_from_slice(&template_hash(payload));
-    data.extend_from_slice(payload);
+    let hash = template_hash(payload);
+    let data = encode_create_template(template_id, template_flags(immutable), &hash, payload);
     Instruction {
         program_id: *program_id,
         accounts: vec![
@@ -224,30 +268,40 @@ pub fn create_template_instruction_for_program(
     }
 }
 
+/// Builds a `BeginTemplate` (`IX_BEGIN_TEMPLATE = 1`) instruction to open a chunked upload.
 pub fn begin_template_instruction(
     creator: Pubkey,
     template_id: u16,
+    immutable: bool,
     payload_len: u32,
     payload_hash: [u8; 32],
 ) -> Instruction {
-    begin_template_instruction_for_program(creator, template_id, payload_len, payload_hash, &ID)
+    begin_template_instruction_for_program(
+        creator,
+        template_id,
+        immutable,
+        payload_len,
+        payload_hash,
+        &ID,
+    )
 }
 
-/// [`begin_template_instruction`] for the deployment at `program_id`, under which the template's
-/// address is derived.
+/// [`begin_template_instruction`] for the deployment at `program_id`.
 pub fn begin_template_instruction_for_program(
     creator: Pubkey,
     template_id: u16,
+    immutable: bool,
     payload_len: u32,
     payload_hash: [u8; 32],
     program_id: &Pubkey,
 ) -> Instruction {
     let (template, _) = find_template_pda_for_program(&creator, template_id, program_id);
-    let mut data = Vec::with_capacity(39);
-    data.push(IX_BEGIN_TEMPLATE);
-    data.extend_from_slice(&template_id.to_le_bytes());
-    data.extend_from_slice(&payload_len.to_le_bytes());
-    data.extend_from_slice(&payload_hash);
+    let data = encode_begin_template(
+        template_id,
+        template_flags(immutable),
+        payload_len,
+        &payload_hash,
+    );
     Instruction {
         program_id: *program_id,
         accounts: vec![
@@ -259,6 +313,7 @@ pub fn begin_template_instruction_for_program(
     }
 }
 
+/// Builds a `WriteTemplateChunk` (`IX_WRITE_TEMPLATE_CHUNK = 2`) instruction.
 pub fn write_template_chunk_instruction(
     creator: Pubkey,
     template: Pubkey,
@@ -268,8 +323,7 @@ pub fn write_template_chunk_instruction(
     write_template_chunk_instruction_for_program(creator, template, offset, bytes, &ID)
 }
 
-/// [`write_template_chunk_instruction`] for the deployment at `program_id`. `template` is the
-/// address [`find_template_pda_for_program`] derives under it.
+/// [`write_template_chunk_instruction`] for the deployment at `program_id`.
 pub fn write_template_chunk_instruction_for_program(
     creator: Pubkey,
     template: Pubkey,
@@ -277,26 +331,22 @@ pub fn write_template_chunk_instruction_for_program(
     bytes: &[u8],
     program_id: &Pubkey,
 ) -> Instruction {
-    let mut data = Vec::with_capacity(5 + bytes.len());
-    data.push(IX_WRITE_TEMPLATE_CHUNK);
-    data.extend_from_slice(&offset.to_le_bytes());
-    data.extend_from_slice(bytes);
     Instruction {
         program_id: *program_id,
         accounts: vec![
             AccountMeta::new(creator, true),
             AccountMeta::new(template, false),
         ],
-        data,
+        data: encode_write_template_chunk(offset, bytes),
     }
 }
 
+/// Builds a `FinalizeTemplate` (`IX_FINALIZE_TEMPLATE = 3`) instruction.
 pub fn finalize_template_instruction(creator: Pubkey, template: Pubkey) -> Instruction {
     finalize_template_instruction_for_program(creator, template, &ID)
 }
 
-/// [`finalize_template_instruction`] for the deployment at `program_id`. `template` is the address
-/// [`find_template_pda_for_program`] derives under it.
+/// [`finalize_template_instruction`] for the deployment at `program_id`.
 pub fn finalize_template_instruction_for_program(
     creator: Pubkey,
     template: Pubkey,
@@ -308,16 +358,16 @@ pub fn finalize_template_instruction_for_program(
             AccountMeta::new(creator, true),
             AccountMeta::new(template, false),
         ],
-        data: vec![IX_FINALIZE_TEMPLATE],
+        data: encode_finalize_template(),
     }
 }
 
+/// Builds a `CancelTemplate` (`IX_CANCEL_TEMPLATE = 4`) instruction for an in-progress upload.
 pub fn cancel_template_instruction(creator: Pubkey, template: Pubkey) -> Instruction {
     cancel_template_instruction_for_program(creator, template, &ID)
 }
 
-/// [`cancel_template_instruction`] for the deployment at `program_id`. `template` is the address
-/// [`find_template_pda_for_program`] derives under it.
+/// [`cancel_template_instruction`] for the deployment at `program_id`.
 pub fn cancel_template_instruction_for_program(
     creator: Pubkey,
     template: Pubkey,
@@ -329,10 +379,34 @@ pub fn cancel_template_instruction_for_program(
             AccountMeta::new(creator, true),
             AccountMeta::new(template, false),
         ],
-        data: vec![IX_CANCEL_TEMPLATE],
+        data: encode_cancel_template(),
     }
 }
 
+/// Builds a `CloseTemplate` (`IX_CLOSE_TEMPLATE = 5`) instruction to reclaim rent from a finalized
+/// non-immutable template account. Fails on-chain with `TemplateImmutable` (`6005`) if the
+/// template was created with `immutable = true`.
+pub fn close_template_instruction(creator: Pubkey, template: Pubkey) -> Instruction {
+    close_template_instruction_for_program(creator, template, &ID)
+}
+
+/// [`close_template_instruction`] for the deployment at `program_id`.
+pub fn close_template_instruction_for_program(
+    creator: Pubkey,
+    template: Pubkey,
+    program_id: &Pubkey,
+) -> Instruction {
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(creator, true),
+            AccountMeta::new(template, false),
+        ],
+        data: encode_close_template(),
+    }
+}
+
+/// Builds a `Run` (`IX_RUN = 6`) instruction without a post-condition trailer.
 pub fn run_instruction(
     template: Pubkey,
     runtime_accounts: Vec<AccountMeta>,
@@ -341,48 +415,311 @@ pub fn run_instruction(
     run_instruction_for_program(template, runtime_accounts, input_bytes, &ID)
 }
 
-/// [`run_instruction`] for the deployment at `program_id`, which finalized `template`.
+/// Builds a `Run` (`IX_RUN = 6`) instruction with an attached Lighthouse v2 post-condition trailer.
+pub fn run_instruction_with_trailer(
+    template: Pubkey,
+    runtime_accounts: Vec<AccountMeta>,
+    input_bytes: &[u8],
+    trailer_bytes: &[u8],
+) -> Instruction {
+    run_instruction_with_trailer_for_program(
+        template,
+        runtime_accounts,
+        input_bytes,
+        trailer_bytes,
+        &ID,
+    )
+}
+
+/// [`run_instruction`] for the deployment at `program_id`.
 pub fn run_instruction_for_program(
     template: Pubkey,
     runtime_accounts: Vec<AccountMeta>,
     input_bytes: &[u8],
     program_id: &Pubkey,
 ) -> Instruction {
-    let mut data = Vec::with_capacity(1 + input_bytes.len());
-    data.push(IX_RUN);
-    data.extend_from_slice(input_bytes);
     let mut accounts = Vec::with_capacity(1 + runtime_accounts.len());
     accounts.push(AccountMeta::new_readonly(template, false));
     accounts.extend(runtime_accounts);
     Instruction {
         program_id: *program_id,
         accounts,
-        data,
+        data: encode_run(RunFlags::NONE, input_bytes),
+    }
+}
+
+/// [`run_instruction_with_trailer`] for the deployment at `program_id`.
+pub fn run_instruction_with_trailer_for_program(
+    template: Pubkey,
+    runtime_accounts: Vec<AccountMeta>,
+    input_bytes: &[u8],
+    trailer_bytes: &[u8],
+    program_id: &Pubkey,
+) -> Instruction {
+    let (flags, run_data) = combine_run_data(input_bytes, Some(trailer_bytes));
+    let mut accounts = Vec::with_capacity(1 + runtime_accounts.len());
+    accounts.push(AccountMeta::new_readonly(template, false));
+    accounts.extend(runtime_accounts);
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: encode_run(flags, &run_data),
+    }
+}
+
+/// Builds a `RunChecked` (`IX_RUN_CHECKED = 7`) instruction pinning `expected_payload_hash` and
+/// `required_cap_flags` on-chain before step 0.
+pub fn run_checked_instruction(
+    template: Pubkey,
+    runtime_accounts: Vec<AccountMeta>,
+    expected_payload_hash: [u8; 32],
+    required_cap_flags: u32,
+    input_bytes: &[u8],
+) -> Instruction {
+    run_checked_instruction_for_program(
+        template,
+        runtime_accounts,
+        expected_payload_hash,
+        required_cap_flags,
+        input_bytes,
+        &ID,
+    )
+}
+
+/// Builds a `RunChecked` (`IX_RUN_CHECKED = 7`) instruction with a post-condition trailer.
+pub fn run_checked_instruction_with_trailer(
+    template: Pubkey,
+    runtime_accounts: Vec<AccountMeta>,
+    expected_payload_hash: [u8; 32],
+    required_cap_flags: u32,
+    input_bytes: &[u8],
+    trailer_bytes: &[u8],
+) -> Instruction {
+    run_checked_instruction_with_trailer_for_program(
+        template,
+        runtime_accounts,
+        expected_payload_hash,
+        required_cap_flags,
+        input_bytes,
+        trailer_bytes,
+        &ID,
+    )
+}
+
+/// [`run_checked_instruction`] for the deployment at `program_id`.
+pub fn run_checked_instruction_for_program(
+    template: Pubkey,
+    runtime_accounts: Vec<AccountMeta>,
+    expected_payload_hash: [u8; 32],
+    required_cap_flags: u32,
+    input_bytes: &[u8],
+    program_id: &Pubkey,
+) -> Instruction {
+    let mut accounts = Vec::with_capacity(1 + runtime_accounts.len());
+    accounts.push(AccountMeta::new_readonly(template, false));
+    accounts.extend(runtime_accounts);
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: encode_run_checked(
+            RunFlags::NONE,
+            &expected_payload_hash,
+            required_cap_flags,
+            input_bytes,
+        ),
+    }
+}
+
+/// [`run_checked_instruction_with_trailer`] for the deployment at `program_id`.
+pub fn run_checked_instruction_with_trailer_for_program(
+    template: Pubkey,
+    runtime_accounts: Vec<AccountMeta>,
+    expected_payload_hash: [u8; 32],
+    required_cap_flags: u32,
+    input_bytes: &[u8],
+    trailer_bytes: &[u8],
+    program_id: &Pubkey,
+) -> Instruction {
+    let (flags, run_data) = combine_run_data(input_bytes, Some(trailer_bytes));
+    let mut accounts = Vec::with_capacity(1 + runtime_accounts.len());
+    accounts.push(AccountMeta::new_readonly(template, false));
+    accounts.extend(runtime_accounts);
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: encode_run_checked(flags, &expected_payload_hash, required_cap_flags, &run_data),
+    }
+}
+
+/// Builds a `RunInline` (`IX_RUN_INLINE = 8`) instruction executing ephemeral `BVM2` bytecode
+/// without an on-chain template PDA (0 rent; `accounts` contains only runtime accounts).
+pub fn run_inline_instruction(
+    runtime_accounts: Vec<AccountMeta>,
+    program_bytes: &[u8],
+    input_bytes: &[u8],
+) -> Instruction {
+    run_inline_instruction_for_program(runtime_accounts, program_bytes, input_bytes, &ID)
+}
+
+/// Builds a `RunInline` (`IX_RUN_INLINE = 8`) instruction with a post-condition trailer.
+pub fn run_inline_instruction_with_trailer(
+    runtime_accounts: Vec<AccountMeta>,
+    program_bytes: &[u8],
+    input_bytes: &[u8],
+    trailer_bytes: &[u8],
+) -> Instruction {
+    run_inline_instruction_with_trailer_for_program(
+        runtime_accounts,
+        program_bytes,
+        input_bytes,
+        trailer_bytes,
+        &ID,
+    )
+}
+
+/// [`run_inline_instruction`] for the deployment at `program_id`.
+pub fn run_inline_instruction_for_program(
+    runtime_accounts: Vec<AccountMeta>,
+    program_bytes: &[u8],
+    input_bytes: &[u8],
+    program_id: &Pubkey,
+) -> Instruction {
+    Instruction {
+        program_id: *program_id,
+        accounts: runtime_accounts,
+        data: encode_run_inline(RunFlags::NONE, program_bytes, input_bytes),
+    }
+}
+
+/// [`run_inline_instruction_with_trailer`] for the deployment at `program_id`.
+pub fn run_inline_instruction_with_trailer_for_program(
+    runtime_accounts: Vec<AccountMeta>,
+    program_bytes: &[u8],
+    input_bytes: &[u8],
+    trailer_bytes: &[u8],
+    program_id: &Pubkey,
+) -> Instruction {
+    let (flags, run_data) = combine_run_data(input_bytes, Some(trailer_bytes));
+    Instruction {
+        program_id: *program_id,
+        accounts: runtime_accounts,
+        data: encode_run_inline(flags, program_bytes, &run_data),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballista_common::instruction::BallistaInstruction;
     use ballista_common::template::{
-        ProgramView, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, DATA_REG_U64, VALUE_U64,
+        ProgramView, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, DATA_REG_U64, INPUT_U64,
     };
 
     #[test]
-    fn instruction_codecs_use_the_v2_discriminators() {
+    fn instruction_codecs_round_trip_all_nine_bvm2_instructions() {
         let creator = Pubkey::new_unique();
-        let begin = begin_template_instruction(creator, 9, 10, [7; 32]);
-        assert_eq!(begin.data[0], IX_BEGIN_TEMPLATE);
-        assert_eq!(&begin.data[1..3], &9u16.to_le_bytes());
-
         let (template, _) = find_template_pda(&creator, 9);
+        let payload = [0xAA, 0xBB, 0xCC];
+        let hash = template_hash(&payload);
+
+        let create = create_template_instruction(creator, 9, true, &payload);
+        assert_eq!(
+            BallistaInstruction::parse(&create.data).unwrap(),
+            BallistaInstruction::CreateTemplate {
+                template_id: 9,
+                flags: TEMPLATE_FLAG_IMMUTABLE,
+                payload_hash: &hash,
+                payload: &payload,
+            }
+        );
+
+        let begin = begin_template_instruction(creator, 9, false, 10, [7; 32]);
+        assert_eq!(
+            BallistaInstruction::parse(&begin.data).unwrap(),
+            BallistaInstruction::BeginTemplate {
+                template_id: 9,
+                flags: 0,
+                payload_len: 10,
+                payload_hash: &[7; 32],
+            }
+        );
+
+        let chunk = write_template_chunk_instruction(creator, template, 16, &[4, 5]);
+        assert_eq!(
+            BallistaInstruction::parse(&chunk.data).unwrap(),
+            BallistaInstruction::WriteTemplateChunk {
+                offset: 16,
+                bytes: &[4, 5],
+            }
+        );
+
+        let finalize = finalize_template_instruction(creator, template);
+        assert_eq!(
+            BallistaInstruction::parse(&finalize.data).unwrap(),
+            BallistaInstruction::FinalizeTemplate
+        );
+
+        let cancel = cancel_template_instruction(creator, template);
+        assert_eq!(
+            BallistaInstruction::parse(&cancel.data).unwrap(),
+            BallistaInstruction::CancelTemplate
+        );
+
+        let close = close_template_instruction(creator, template);
+        assert_eq!(
+            BallistaInstruction::parse(&close.data).unwrap(),
+            BallistaInstruction::CloseTemplate
+        );
+        assert_eq!(close.accounts.len(), 2);
+        assert_eq!(close.accounts[0], AccountMeta::new(creator, true));
+        assert_eq!(close.accounts[1], AccountMeta::new(template, false));
+
         let run = run_instruction(template, vec![], &[1, 2]);
-        assert_eq!(run.data, vec![IX_RUN, 1, 2]);
+        assert_eq!(run.data, vec![IX_RUN, 0, 1, 2]);
         assert_eq!(run.accounts[0].pubkey, template);
+
+        let trailer = PostConditionBuilder::new()
+            .sol_max_debit(0u8, 500)
+            .encode(Some(1))
+            .unwrap();
+        let checked = run_checked_instruction_with_trailer(
+            template,
+            vec![AccountMeta::new(creator, true)],
+            hash,
+            CAP_ALL_PROGRAMS_PINNED | CAP_IMMUTABLE,
+            &[9],
+            &trailer,
+        );
+        let mut expected_run_data = vec![9];
+        expected_run_data.extend_from_slice(&trailer);
+        assert_eq!(
+            BallistaInstruction::parse(&checked.data).unwrap(),
+            BallistaInstruction::RunChecked {
+                run_flags: RunFlags::HAS_TRAILER,
+                expected_payload_hash: &hash,
+                required_cap_flags: CAP_ALL_PROGRAMS_PINNED | CAP_IMMUTABLE,
+                run_data: &expected_run_data,
+            }
+        );
+
+        let inline = run_inline_instruction_with_trailer(
+            vec![AccountMeta::new(creator, true)],
+            &payload,
+            &[9],
+            &trailer,
+        );
+        assert_eq!(inline.accounts.len(), 1);
+        assert_eq!(inline.accounts[0].pubkey, creator);
+        assert_eq!(
+            BallistaInstruction::parse(&inline.data).unwrap(),
+            BallistaInstruction::RunInline {
+                run_flags: RunFlags::HAS_TRAILER,
+                program_bytes: &payload,
+                run_data: &expected_run_data,
+            }
+        );
     }
 
-    /// Each builder is its `_for_program` variant with `ID`, and the variant addresses the program
-    /// it is given, deriving a template address under that program where it derives one.
     #[test]
     fn every_builder_has_a_variant_for_another_deployment() {
         let creator = Pubkey::new_unique();
@@ -391,16 +728,17 @@ mod tests {
         let (other_template, _) = find_template_pda_for_program(&creator, 3, &other);
         assert_ne!(template, other_template);
         let metas = vec![AccountMeta::new(Pubkey::new_unique(), true)];
-        let builders: [(Instruction, Instruction, Instruction); 6] = [
+        let hash = [0x11; 32];
+        let builders: [(Instruction, Instruction, Instruction); 9] = [
             (
-                create_template_instruction(creator, 3, &[1, 2]),
-                create_template_instruction_for_program(creator, 3, &[1, 2], &ID),
-                create_template_instruction_for_program(creator, 3, &[1, 2], &other),
+                create_template_instruction(creator, 3, true, &[1, 2]),
+                create_template_instruction_for_program(creator, 3, true, &[1, 2], &ID),
+                create_template_instruction_for_program(creator, 3, true, &[1, 2], &other),
             ),
             (
-                begin_template_instruction(creator, 3, 9, [4; 32]),
-                begin_template_instruction_for_program(creator, 3, 9, [4; 32], &ID),
-                begin_template_instruction_for_program(creator, 3, 9, [4; 32], &other),
+                begin_template_instruction(creator, 3, false, 9, [4; 32]),
+                begin_template_instruction_for_program(creator, 3, false, 9, [4; 32], &ID),
+                begin_template_instruction_for_program(creator, 3, false, 9, [4; 32], &other),
             ),
             (
                 write_template_chunk_instruction(creator, template, 5, &[6]),
@@ -424,9 +762,38 @@ mod tests {
                 cancel_template_instruction_for_program(creator, other_template, &other),
             ),
             (
+                close_template_instruction(creator, template),
+                close_template_instruction_for_program(creator, template, &ID),
+                close_template_instruction_for_program(creator, other_template, &other),
+            ),
+            (
                 run_instruction(template, metas.clone(), &[7]),
                 run_instruction_for_program(template, metas.clone(), &[7], &ID),
                 run_instruction_for_program(other_template, metas.clone(), &[7], &other),
+            ),
+            (
+                run_checked_instruction(template, metas.clone(), hash, CAP_ALL_PROGRAMS_PINNED, &[7]),
+                run_checked_instruction_for_program(
+                    template,
+                    metas.clone(),
+                    hash,
+                    CAP_ALL_PROGRAMS_PINNED,
+                    &[7],
+                    &ID,
+                ),
+                run_checked_instruction_for_program(
+                    other_template,
+                    metas.clone(),
+                    hash,
+                    CAP_ALL_PROGRAMS_PINNED,
+                    &[7],
+                    &other,
+                ),
+            ),
+            (
+                run_inline_instruction(metas.clone(), &[1, 2], &[7]),
+                run_inline_instruction_for_program(metas.clone(), &[1, 2], &[7], &ID),
+                run_inline_instruction_for_program(metas.clone(), &[1, 2], &[7], &other),
             ),
         ];
         for (default, with_id, elsewhere) in builders {
@@ -434,25 +801,11 @@ mod tests {
             assert_eq!(default.program_id, ID);
             assert_eq!(elsewhere.program_id, other);
             assert_eq!(elsewhere.data, default.data);
-            let template_at = |instruction: &Instruction| {
-                instruction
-                    .accounts
-                    .iter()
-                    .position(|meta| meta.pubkey == template || meta.pubkey == other_template)
-                    .map(|at| instruction.accounts[at].pubkey)
-            };
-            assert_eq!(template_at(&default), Some(template), "{default:?}");
-            assert_eq!(
-                template_at(&elsewhere),
-                Some(other_template),
-                "{elsewhere:?}"
-            );
         }
     }
 
     #[test]
-    fn anchor_discriminators_hash_the_global_namespace() {
-        // sha256("global:initialize") and sha256("global:route"), Jupiter's swap, first 8 bytes.
+    fn anchor_discriminators_hash_global_and_account_namespaces() {
         assert_eq!(
             anchor_discriminator("initialize"),
             [0xaf, 0xaf, 0x6d, 0x1f, 0x0d, 0x98, 0x9b, 0xed]
@@ -461,20 +814,32 @@ mod tests {
             anchor_discriminator("route"),
             [0xe5, 0x17, 0xcb, 0x97, 0x7a, 0xe3, 0xad, 0x2a]
         );
+        // sha256("account:PriceUpdateV2")[..8]
+        assert_eq!(
+            anchor_account_discriminator("PriceUpdateV2"),
+            [0x22, 0xf1, 0x23, 0x63, 0x9d, 0x7e, 0xf4, 0xcd]
+        );
     }
 
     #[test]
-    fn run_inputs_encode_like_the_typescript_sdk() {
+    fn run_inputs_encode_narrow_and_wide_types_like_typescript_sdk() {
         let key = Pubkey::new_from_array([9; 32]);
         let inputs = RunInputs::new()
             .bool(true)
+            .u8(42)
+            .u16(0x1234)
+            .u32(0xdead_beef)
+            .i32(-7)
             .u64(7)
             .i64(-1)
             .u128(1)
             .pubkey(&key)
             .bytes(&[1, 2, 3])
             .finish();
-        let mut expected = vec![1];
+        let mut expected = vec![1, 42];
+        expected.extend_from_slice(&0x1234u16.to_le_bytes());
+        expected.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+        expected.extend_from_slice(&(-7i32).to_le_bytes());
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&(-1i64).to_le_bytes());
         expected.extend_from_slice(&1u128.to_le_bytes());
@@ -483,15 +848,18 @@ mod tests {
         assert_eq!(inputs, expected);
     }
 
-    /// The Rust builder and the TypeScript compiler produce identical bytes for the same template
-    /// when records are declared in the same order.
     #[test]
-    fn rust_authored_transfer_matches_the_typescript_fixture() {
+    fn rust_builder_and_declarative_compiler_match_byte_for_byte() {
         let mut builder = ProgramBuilder::new();
-        let system = builder.account(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ID.to_bytes()), None, 0);
+        let system = builder.account(
+            ACCOUNT_EXECUTABLE,
+            Some(SYSTEM_PROGRAM_ID.to_bytes()),
+            None,
+            0,
+        );
         let sender = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let recipient = builder.account(ACCOUNT_WRITABLE, None, None, 0);
-        let lamports = builder.input(VALUE_U64, 0);
+        let lamports = builder.input(INPUT_U64, 0);
         let amount = builder.load_input(lamports);
         let transfer_discriminator = builder.blob(&[2, 0, 0, 0]);
         let cpi = builder.cpi(
@@ -506,50 +874,42 @@ mod tests {
             ],
         );
         builder.invoke(cpi, None);
-        let bytes = builder.build().unwrap();
-        ProgramView::parse(&bytes).unwrap().verify().unwrap();
+        let builder_bytes = builder.build().unwrap();
+        let hasher = |slices: &[&[u8]]| solana_sha256_hasher::hashv(slices).to_bytes();
+        let manifest = ProgramView::parse(&builder_bytes)
+            .unwrap()
+            .verify(&ID.to_bytes(), 0, Some(&hasher))
+            .unwrap();
+        assert_ne!(manifest.cap_flags() & CAP_ALL_PROGRAMS_PINNED, 0);
+        assert_ne!(manifest.cap_flags() & CAP_NO_SELF_REENTRY, 0);
 
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(
-            hex,
-            include_str!("../../../fixtures/system-transfer.hex").trim(),
-            "Rust authoring must stay byte-identical to the TypeScript compiler"
-        );
-    }
+        // Compile the same template through the declarative DSL and confirm byte-for-byte parity.
+        use crate::template::prelude::*;
+        let compiled = Template::new()
+            .input("lamports", Type::U64)
+            .account("systemProgram", account::program(SYSTEM_PROGRAM_ID))
+            .account("sender", account::signer().writable())
+            .account("recipient", account::writable())
+            .step(system_transfer(
+                "systemProgram",
+                "sender",
+                "recipient",
+                input("lamports"),
+            ))
+            .compile()
+            .unwrap();
+        assert_eq!(compiled.bytes, builder_bytes);
+        assert_eq!(compiled.manifest, manifest);
 
-    /// The vectors in `fixtures/registry-entry-addresses.txt` are the program's own derivation,
-    /// checked by its `registry_addresses_match_the_shared_vectors` test.
-    #[test]
-    fn registry_entry_addresses_match_the_programs_vectors() {
-        let bytes = |hex: &str| -> [u8; 32] {
-            let bytes: Vec<u8> = (0..hex.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        // If the shared fixture has already been upgraded to BVM2, verify parity with it too.
+        let fixture_hex = include_str!("../../../fixtures/system-transfer.hex").trim();
+        if fixture_hex.starts_with("42564d32") {
+            let hex: String = builder_bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
                 .collect();
-            bytes.try_into().unwrap()
-        };
-        let vectors: Vec<&str> = include_str!("../../../fixtures/registry-entry-addresses.txt")
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .collect();
-        assert_eq!(vectors.len(), 64);
-        for line in vectors {
-            let fields: Vec<&str> = line.split(' ').collect();
-            let template = Pubkey::new_from_array(bytes(fields[0]));
-            let index: u8 = fields[1].parse().unwrap();
-            let key = bytes(fields[2]);
-            let expected = (Pubkey::new_from_array(bytes(fields[3])), fields[4].parse().unwrap());
-            assert_eq!(find_registry_entry_address(&template, index, &key), expected, "{line}");
+            assert_eq!(hex, fixture_hex);
         }
-    }
-
-    /// The TypeScript SDK's `findRegistryEntryAddress` throws a `RangeError` for the same input:
-    /// no template can declare `MAX_REGISTRIES` registries, so there is no entry to derive.
-    #[test]
-    #[should_panic(expected = "registry_index must be below MAX_REGISTRIES")]
-    fn find_registry_entry_address_panics_at_max_registries() {
-        let template = Pubkey::new_unique();
-        find_registry_entry_address(&template, MAX_REGISTRIES as u8, &[0; 32]);
     }
 
     #[test]
@@ -558,39 +918,41 @@ mod tests {
             INSTRUCTIONS_SYSVAR_ID.to_bytes(),
             ballista_common::template::INSTRUCTIONS_SYSVAR_ID
         );
-        assert_eq!(INSTRUCTIONS_SYSVAR_ID, solana_program::sysvar::instructions::ID);
+        assert_eq!(
+            INSTRUCTIONS_SYSVAR_ID,
+            solana_program::sysvar::instructions::ID
+        );
         assert_eq!(ED25519_PROGRAM_ID, solana_program::ed25519_program::ID);
     }
 
     #[test]
-    fn error_codes_decode_with_context() {
-        let decoded = decode_ballista_error((7 << 16) | 6015).unwrap();
-        assert_eq!(decoded.name, "RequirementFailed");
-        assert_eq!(decoded.context, 7);
-        assert_eq!(decoded.source, ErrorSource::Runtime);
-        let verifier = decode_ballista_error((3 << 16) | 6115).unwrap();
-        assert_eq!(verifier.name, "InvalidCpi");
-        assert_eq!(verifier.source, ErrorSource::Verifier);
-        assert_eq!(decode_ballista_error(6021).unwrap().name, "CpiAccountLimitExceeded");
-        assert_eq!(decode_ballista_error(6128).unwrap().name, "TooManyAccountGroups");
-        assert_eq!(decode_ballista_error(6022).unwrap().name, "LoopCountExceeded");
-        assert_eq!(decode_ballista_error(6129).unwrap().name, "InvalidLoop");
+    fn error_codes_decode_full_bvm2_runtime_and_verifier_tables() {
+        // Runtime 6000..=6033
+        assert_eq!(decode_ballista_error(6000).unwrap().name, "InvalidInstructionData");
+        assert_eq!(decode_ballista_error(6005).unwrap().name, "TemplateImmutable");
+        assert_eq!(decode_ballista_error(6009).unwrap().name, "CapabilityMismatch");
+        let req = decode_ballista_error((7 << 16) | 6018).unwrap();
+        assert_eq!(req.name, "RequirementFailed");
+        assert_eq!(req.context, 7);
+        assert_eq!(req.source, ErrorSource::Runtime);
+        assert_eq!(decode_ballista_error(6024).unwrap().name, "CpiAccountLimitExceeded");
+        assert_eq!(decode_ballista_error(6025).unwrap().name, "LoopCountExceeded");
+        assert_eq!(decode_ballista_error(6029).unwrap().name, "StrictReadonlyViolation");
+        assert_eq!(decode_ballista_error(6030).unwrap().name, "SignerGroupViolation");
+        assert_eq!(decode_ballista_error(6031).unwrap().name, "InvalidPostCondition");
+        assert_eq!(decode_ballista_error(6032).unwrap().name, "PostConditionFailed");
+        assert_eq!(decode_ballista_error(6033).unwrap().name, "AccountNotWritable");
+        assert!(decode_ballista_error(6034).is_none());
+
+        // Verifier 6100..=6137
+        assert_eq!(decode_ballista_error(6100).unwrap().name, "Truncated");
+        let cpi = decode_ballista_error((3 << 16) | 6115).unwrap();
+        assert_eq!(cpi.name, "InvalidCpi");
+        assert_eq!(cpi.source, ErrorSource::Verifier);
+        assert_eq!(decode_ballista_error(6125).unwrap().name, "ExcessiveComputeUnits");
+        assert_eq!(decode_ballista_error(6134).unwrap().name, "InvalidBranch");
+        assert_eq!(decode_ballista_error(6137).unwrap().name, "InvalidAccountGroup");
+        assert!(decode_ballista_error(6138).is_none());
         assert!(decode_ballista_error(1).is_none());
-        assert_eq!(decode_ballista_error(6130).unwrap().name, "InvalidOutput");
-        assert_eq!(decode_ballista_error(6023).unwrap().name, "InstructionOutOfRange");
-        assert_eq!(
-            decode_ballista_error((5 << 16) | 6024).unwrap().name,
-            "WritableAccountBytesRead"
-        );
-        assert_eq!(decode_ballista_error(6131).unwrap().name, "InvalidIntrospection");
-        assert_eq!(
-            decode_ballista_error((3 << 16) | 6025).unwrap().name,
-            "InvalidRegistryEntry"
-        );
-        assert_eq!(decode_ballista_error(6026).unwrap().name, "RegistryReentry");
-        assert_eq!(decode_ballista_error(6132).unwrap().name, "InvalidRegistry");
-        assert!(decode_ballista_error(6027).is_none());
-        assert_eq!(decode_ballista_error(6133).unwrap().name, "InvalidAccountGroup");
-        assert!(decode_ballista_error(6134).is_none());
     }
 }

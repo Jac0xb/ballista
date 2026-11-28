@@ -16,7 +16,7 @@ const title = 'Ballista — execution, composed';
 
 // Numbers in prose and tables render as inline code chips (`.num` in style.css): a standalone
 // number such as 1,014, 4,096 or 0.5, and inline code that is only a number. A currency symbol or
-// unit next to the number goes in the same chip: $5, 1 SOL, 5,080 lamports, 80-byte, 64 KiB.
+// unit next to the number goes in the same chip: $5, 1 SOL, 5,080 lamports, 128-byte, 64 KiB.
 // Headings, code blocks and numbers inside words (v1, ed25519) are left alone.
 const UNIT = String.raw`(?:%|-?bytes?\b|\s(?:SOL|USDC|USDT|lamports?|bytes?|KiB|MiB|seconds?|minutes?|hours?|days?|ms|CU|bps)\b)`;
 const NUMBER = new RegExp(String.raw`(?<![\w.#/-])\$?\d[\d,]*(?:\.\d+)?${UNIT}?(?![\w])`, 'g');
@@ -70,7 +70,7 @@ function numberChips(state: { tokens: MdToken[]; Token: new (type: string, tag: 
   }
 }
 const summary =
-  'Ballista stores a sequence of Solana program calls, and the checks between them, as a template on chain. Anyone can run it later with new inputs.';
+  'Zero-deploy, zero-audit trust compression for Solana. Compile bounded BVM2 workflows, verify capabilities on chain with RunChecked, and bound outcomes with Lighthouse v2 post-conditions.';
 
 // Examples live in the guide's sidebar: patterns first, then each protocol's templates in a group
 // of their own.
@@ -88,7 +88,6 @@ const examplesSidebar = [
           { text: 'Weighted rewards', link: '/examples/payments#index-weighted-rewards' },
           { text: 'Deadline refund', link: '/examples/payments#deadline-refund' },
           { text: 'Reserve-preserving sweep', link: '/examples/payments#reserve-preserving-sweep' },
-          { text: 'Payment agent', link: '/examples/payments#payment-agent' },
         ],
       },
       {
@@ -113,6 +112,7 @@ const examplesSidebar = [
           { text: 'Fallback route', link: '/examples/composition#primary-or-fallback-route' },
           { text: 'Time-gated governance', link: '/examples/composition#time-gated-governance-execution' },
           { text: 'Keeper crank', link: '/examples/composition#bounded-keeper-crank' },
+          { text: 'Compile-time inlining vs nested runs', link: '/examples/composition#compile-time-module-inlining' },
         ],
       },
     ],
@@ -128,7 +128,7 @@ const examplesSidebar = [
           { text: 'Deposit what a swap produced', link: '/examples/protocols/jupiter-deposit' },
           { text: 'Swap checked against an oracle', link: '/examples/protocols/jupiter-oracle-swap' },
           { text: 'Sell a whole balance', link: '/examples/protocols/token-sweep' },
-          { text: "Cap a caller's daily swaps", link: '/examples/protocols/daily-cap' },
+          { text: 'Allowlisted capped swaps', link: '/examples/protocols/daily-cap' },
         ],
       },
       {
@@ -168,16 +168,20 @@ const guideSidebar = [
       { text: 'Why Ballista?', link: '/guide/why-ballista' },
       { text: 'Getting started', link: '/guide/getting-started' },
       { text: 'How it works', link: '/guide/mental-model' },
+      { text: 'Ballista Studio', link: '/guide/studio' },
     ],
   },
   {
     text: 'What templates can do',
     items: [
       { text: 'Amounts read at run time', link: '/guide/runtime-values' },
-      { text: 'Conditional calls', link: '/guide/conditional' },
+      { text: 'Conditional calls & branches', link: '/guide/conditional' },
       { text: 'Loops over rows and counts', link: '/guide/loops' },
-      { text: 'Remember state between runs', link: '/guide/registries' },
+      { text: 'Stateless Merkle allowlists', link: '/guide/merkle-allowlists' },
       { text: 'Safety guardrails', link: '/guide/guardrails' },
+      { text: 'Capabilities & RunChecked', link: '/guide/capabilities' },
+      { text: 'RunInline & Lighthouse trailers', link: '/guide/inline-and-trailers' },
+      { text: 'Compile-time composition', link: '/guide/composition' },
     ],
   },
   {

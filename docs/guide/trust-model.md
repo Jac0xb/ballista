@@ -1,143 +1,76 @@
 # Trust model
 
-Who controls what when a template runs, what Ballista checks, and where those checks stop. A
-template calls other programs with accounts the caller supplies, so its checks protect you only if
-you know which parts the caller controls.
+Who controls what during a `BVM2` run, what Ballista enforces on chain, and where those guarantees stop.
 
 ## Who controls what
 
-Several parties can shape what a run does. Here is what each one decides, and what keeps them in
-check.
+- **The template author** defines accounts, inputs, constraints, and steps. Once finalized, bytecode cannot be modified in place. If the template is `IMMUTABLE`, the author can never close or replace it; if closable (default), the author can close it and publish new bytecode at the same PDA—which [`RunChecked`](/guide/capabilities) blocks by pinning `expectedPayloadHash`.
+- **The caller / transaction builder** chooses every input, every unconstrained account, every account-group member, and any sibling instructions in the same transaction. Treat the transaction builder as untrusted unless the template pins or checks the field—or the wallet attaches a [Lighthouse v2 post-condition trailer](/guide/inline-and-trailers).
+- **The called programs (and their upgrade authorities)** decide what each CPI does. Ballista cannot stop an upgradeable callee from changing behavior later; pin callees whose code and upgrade authority you trust, and check outcomes after the CPI.
+- **Ballista** verifies the bytecode, enforces constraints and post-conditions, executes the steps, and holds no custody or signing authority of its own.
+- **Ballista's pre-release upgrade authority** can still upgrade the devnet build (`BLSTAm...`). Production mainnet releases will be audited and deployed immutable with no upgrade authority; see [Deployments](#deployments).
 
-- **The template's author** writes its accounts, inputs and steps. Once the template is
-  [finalized](#finalization-checks) it can never change, so the author has no further say.
-- **Whoever runs it** chooses every input and every account, and supplies the signatures. The
-  template's rules are the only limit: an input it doesn't check, or an account it doesn't fix by
-  address or owner, is the caller's to choose. Treat the caller as hostile unless the template
-  rules something out.
-- **Whoever builds the transaction**, if that isn't the signer (a wallet, an app or a bot), makes
-  the same choices, and can add other instructions before or after the run. The signer's review
-  before signing is the only check on those. A template can inspect the other instructions only
-  through [introspection](/reference/language#introspection).
-- **The programs a template calls** decide what each call does. Their own checks apply, and the
-  template can check the result after the call returns.
-- **Whoever can upgrade those programs** can change what they do later, and nothing in the template
-  can stop that. Call programs whose upgrade authority you trust, or that have none.
-- **Ballista** enforces the template and keeps its registry entries, but holds no authority of its
-  own; see [Signing](#signing) and [State](#state).
-- **Ballista's upgrade authority** can change the pre-release devnet build, and every template on
-  it. Releases will have no upgrade authority; see [Deployments](#deployments).
+## Static verification gates {#finalization-checks}
 
-## Template finalization checks {#finalization-checks}
-
-Finalization is the one-time check, at the end of an upload, that makes a template immutable. Every
-template passes through these gates first:
+Every `BVM2` payload passes these linear-time gates in `ProgramView::verify` before `CreateTemplate` / `FinalizeTemplate` stamps its `CapabilityManifest`—or before `RunInline` executes instruction 0:
 
 <FinalizationGates />
 
-Finalization does not check that a called program's address is pinned (only the SDK compilers
-require that; see [Pins](#pins)), what the called programs do, or who may run the
-template.
+Verification computes `CapabilityManifest` deterministically, including whether every CPI program and account read is pinned (`CAP_ALL_PROGRAMS_PINNED`, `CAP_ALL_READS_PINNED`, `CAP_ALL_READS_DISCRIMINATED`). Use [`RunChecked`](/guide/capabilities) to require those bits on chain.
 
-Each run then checks every account against its declaration (signer, writable, executable,
-address, owner and minimum length), decodes the inputs exactly, and checks the account and row
-counts. Arithmetic and casts are checked, a failed `require` stops the run, and the run never
-writes to the template.
+On every run, Ballista validates every fixed and batch-row account against its `AccountConstraint` v2 (signer, writable, executable, exact address, owner A/B, minimum length, 1–8 byte discriminator), streams and validates `run_inputs`, snapshots any caller-attached post-conditions, runs the bytecode, and verifies every post-condition before committing.
 
-## Privileges
+## Privileges & `STRICT_READONLY` {#privileges}
 
-A call can pass an account as a signer or writable only if its declaration asks for that and the
-transaction granted it. Three gaps remain:
+A CPI can pass a declared account as `signer`, `writable`, or `dynamicWritable` only if its `AccountConstraint` allows it and the outer transaction granted it.
 
-- **It bounds accounts, not calls.** A declared signer can sign for every call in the template,
-  including a call whose data comes from an input.
-- **It bounds slots, not addresses.** The caller fills every slot, so one address can sit in a
-  read-only slot, even a pinned one, and in a writable slot that a call passes writable. Where it
-  matters, require the two keys to differ, as in [Aliased accounts](#aliased-accounts).
-- **Group members have no declaration.** [Account group](/guide/accounts-and-cpis#account-groups)
-  members are passed writable whenever the transaction marked them so (never as signers).
-
-A template has no authority of its own: every call it makes, its signers could have made directly.
-It only guarantees that its steps and checks run together, in one transaction, exactly as written.
+- **Slot vs address aliasing:** Because Solana lets a transaction pass the same pubkey in two slots, a read-only slot and a separate writable slot (or group member) could alias the same address. In `BVM2`:
+  - **`ACCOUNT_STRICT_READONLY`** closes this inside `invoke_cpi`: before executing any CPI, Ballista checks every writable CPI meta against the template address and every `STRICT_READONLY` runtime account address, failing with `StrictReadonlyViolation` (`6029`). Meanwhile, `validate_account` never rejects transaction-wide `is_writable` on `STRICT_READONLY` slots, so sibling instructions (such as `Pyth::post_update + Run` or `Kamino::refresh_reserve + Run`) compose cleanly.
+  - **`OP_GUARD_SIGNER_GROUP`** prevents writable account-group members from draining a signer's SOL, SPL/Token-2022 accounts (checking `owner`, `delegate`, and `close_authority`), or Mint authorities (`mint_authority`, `freeze_authority`), failing with `SignerGroupViolation` (`6030`).
+- **Per-call signer scope:** A declared signer can sign any CPI in the template that marks it `signer: true`. Review the template's CPI table (or its [Ballista Studio](/guide/studio) signing report) before signing.
 
 ## Signing
 
-Ballista signs only to create its own accounts: a template's account at upload, and a registry
-entry the first time a run opens it (the template's named payer pays the rent). It never signs a
-template's calls, so no template can sign as a PDA; [`assertPda`](/guide/pda-assertions) only
-checks how an address was derived.
+Ballista **never signs a template's CPIs**. Every template CPI executes via `invoke_signed_unchecked(..., &[])`.
+
+Ballista uses PDA signing in exactly one place: creating a `TemplateAccount` PDA during `CreateTemplate` or `BeginTemplate`. Consequently:
+
+- Ballista never holds resting user custody.
+- `assertPda` (`OP_DERIVE_PDA` / `OP_CREATE_PDA`) only verifies address derivation; it never grants signing authority.
+- A template can never act with authority that the transaction's signers do not already possess.
 
 ## State
 
-Ballista keeps run-to-run state only in the [registry entries](/guide/registries) a template
-declares. Each entry is an account Ballista owns, at an address derived from the template, the
-registry and a key the template computes, and only that template's runs can change it. A run
-checks each entry against the template and the key before using it. Entries are never closed, and
-anyone can read them.
+Ballista holds **zero resting user or application state** between runs. The only accounts Ballista creates and owns are `TemplateAccount` PDAs holding verified `BVM2` bytecode.
 
-Ballista creates only templates and registry entries. Each holds its rent plus anything someone
-sends it, and nothing withdraws those lamports from a finalized template or an entry. Anyone can
-also make an account Ballista-owned through the System program, but it holds only zeros: every
-Ballista instruction refuses it, and nothing moves its lamports.
+- Closable templates (`immutable: false`) return 100% of their lamports to `creator` via `CloseTemplate`.
+- Immutable templates (`immutable: true`) cannot be closed once finalized.
+- Ephemeral `RunInline` runs create no accounts at all.
+- For caller allowlists and per-user caps, use zero-rent [stateless Merkle allowlists](/guide/merkle-allowlists).
 
 ## Aliased accounts
 
-A run accepts the same account in two slots and checks each slot against its own declaration. So
-one account can fill two roles: one signer can count as two approvers, and one deposit can satisfy
-two "received at least" checks. Where a template's checks assume two accounts differ, require it
-with `notEqual(accountKey(a), accountKey(b))`, as
-[Exact lamport delta](/guide/assertions#exact-lamport-delta) does. Registry entries are the
-exception: opening an entry that is already open in the run fails with `InvalidRegistryEntry`
-(6025).
+Unless prevented by `STRICT_READONLY`, `GUARD_SIGNER_GROUP`, or an explicit check, a transaction may pass the same account in two declared slots. Whenever a template assumes two accounts are distinct (such as sender and receiver in `exactLamportDelta` or `takerQuoteAccount != makerQuoteAccount` in `signedQuoteSettlement`), require `notEqual(accountKey(a), accountKey(b))`.
 
-## Pins
+## Pins (address, 2 owners, and 8-byte discriminators) {#pins}
 
-To pin a fact about an account is to fix it in the template, so that a run fails if the caller
-passes an account that does not match. An account declaration can pin two facts:
+`AccountConstraint` v2 lets a template pin three independent facts on any fixed or batch-row account—checked before step 0 (and re-checkable mid-run via `step.revalidateAccount`):
 
-- **`address`** fixes the account to one exact address. Pin every program a template calls, or
-  derives a PDA with, this way. Otherwise the caller could substitute any program, and the
-  template's calls would mean nothing.
-- **`owner`** fixes the program that owns the account, and so which program wrote its data.
+- **`address`:** Fixes the exact 32-byte pubkey. Always pin CPI callee programs, PDA programs, and known mints/sysvars.
+- **`owner` or `owners: [ownerA, ownerB]`:** Fixes one or two allowed owner programs. Two-owner pins let a single slot accept both **SPL Token** and **Token-2022** without `unsafeUnpinned`.
+- **`discriminator` (1–8 bytes at any `u16` offset):** Pins an Anchor 8-byte account discriminator (or custom tag) inside `minDataLength`, closing type-confusion attacks where two different account structs owned by the same program share a minimum size.
 
-An owner pin is not a type pin: it accepts every account that program owns. A 355-byte Token
-multisig passes an owner pin to the Token Program and a `minDataLength` of 165, and its bytes 64 to
-72, where a token account keeps its balance, fall inside its list of signer addresses. An Anchor
-program tells its account types apart only by their first eight bytes, the discriminator. Before a
-template relies on an account's data, it should also check:
+By default, both SDK compilers refuse unpinned CPI programs and unpinned account reads. `CapabilityManifest` exposes those exact properties on chain (`CAP_ALL_PROGRAMS_PINNED`, `CAP_ALL_READS_PINNED`, `CAP_ALL_READS_DISCRIMINATED`), and `RunChecked` enforces them before execution.
 
-- **the type**: the discriminator, or the exact data length, such as 165 bytes for a token account;
-- **the identity**: the address, a derivation ([`assertPda`](/guide/pda-assertions)), or fields
-  that tie the account to the run, such as a token account's mint and owner.
+## Opting out (`unsafeUnpinned`)
 
-Only the SDK compilers require pins, unless you opt out as described below. TypeScript
-`compileTemplate` and Rust `Template::compile` both refuse a template that calls a program without a
-pinned address, or that reads the data of an account that pins neither its owner nor its address;
-neither rule checks a type. The Ballista program checks no pins, so a template built by hand or with
-other tools can leave a program unpinned and still be finalized. Check the pins of any template you did not compile yourself.
-
-## Opting out
-
-`unsafeUnpinned: true` on an account declaration, or `.unsafe_unpinned()` in Rust, turns off both
-compiler requirements for that account, so the template accepts whatever the caller passes. That
-suits a template only its caller relies on, such as a wallet's own maintenance template, and not one
-that someone else relies on as a safeguard: the caller could point a call at any program. The long
-name is meant to stand out in code review. The flag exists only in the template you compile and is
-not stored on chain.
+Setting `unsafeUnpinned: true` (TypeScript) or `.unsafe_unpinned()` (Rust) turns off the compiler's pin checks for one slot. It is not stored on chain—instead, omitting pins automatically clears the corresponding `CAP_*` bits in the template's `CapabilityManifest` so wallets, `RunChecked` policies, and [Ballista Studio](/guide/studio) flag it immediately.
 
 ## Deployments
 
-Each release of the Ballista program will be deployed under its own address with no upgrade
-authority, so that nobody can change what a stored template means. No release exists yet. The
-pre-release build on devnet, built from this repository, still has an upgrade authority: whoever
-holds it can change what every template on that build does, so while you use it, you trust that
-key. See [Audit status](/guide/security#audit-status).
+Each production release of Ballista will be deployed under its own immutable program ID with no upgrade authority. **No mainnet release exists yet.**
 
-- **Devnet program:** [`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`](https://explorer.solana.com/address/BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR?cluster=devnet)
-- **Its upgrade authority:** `A9TciQEkWp1uh8ee4DpPyXgi4twSfUuNFe9sGEvjxfsQ`
+- **Pre-release devnet / localnet program ID:** [`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`](https://explorer.solana.com/address/BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR?cluster=devnet) (unaudited, upgradeable pre-release)
+- **Pre-release upgrade authority:** `A9TciQEkWp1uh8ee4DpPyXgi4twSfUuNFe9sGEvjxfsQ`
 
-A template's address is derived from the program that finalized it, so each template belongs to
-that one deployment. A new deployment is a different program, and templates must be uploaded again
-to use it. For this reason the TypeScript SDK takes the program address as a parameter, and the
-Rust SDK's `_for_program` functions, such as `find_template_pda_for_program`, take any deployment
-other than `ballista_sdk::ID`.
+Because template PDAs derive from the Ballista program ID, every deployment has its own isolated template namespace. Both SDKs accept custom program IDs (`programAddress` in TypeScript; `*_for_program` functions in Rust).

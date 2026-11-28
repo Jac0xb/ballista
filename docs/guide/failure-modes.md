@@ -1,78 +1,65 @@
 # Failure modes and recovery
 
-What can go wrong with a template, and what you can do about it.
+What can go wrong when uploading or running a `BVM2` template, and how to recover cleanly.
 
 ## A run fails part way through
 
-**What happens:** nothing. A run is all or nothing. If any check or call fails, Solana undoes the
-whole transaction, including calls that had already succeeded. The caller still pays the
-transaction fee.
+**What happens:** Nothing persists. A run is atomic. If any `require`, CPI, arithmetic check, `GUARD_SIGNER_GROUP` scan, or Lighthouse post-condition fails, Solana rolls back every state change in the transaction. The fee payer still pays the transaction fee.
 
-**Recover:** read the error code to find the failing step, fix the inputs or accounts, and run
-again. See [Errors and events](/guide/errors-and-events).
+**Recover:** Decode the error code and logs (`explainRunError` / `compiled.explain_error`), inspect which program and stack height failed, fix the inputs or accounts, and retry. See [Errors and events](/guide/errors-and-events).
+
+## `RunChecked` rejects a template
+
+**What happens:** Before step 0 executes, `RunChecked` fails with `HashMismatch` (`6008`) if the stored payload hash differs from `expected_payload_hash`, or `CapabilityMismatch` (`6009`) if the template's `CapabilityManifest` lacks any bit in `required_cap_flags`.
+
+**Recover:** Fetch and inspect the template account (`decodeTemplateAccount` / `inspectTemplate`), verify why its hash or capability bits changed (for example, a closable template was recreated or lacks `CAP_IMMUTABLE` / `CAP_NO_UNSCANNED_GROUPS`), and update the template or expected hash only after reviewing its disassembly.
+
+## A Lighthouse post-condition fails
+
+**What happens:** A malformed trailer fails before step 0 with `InvalidPostCondition` (`6031`, context `0..15` or `0xFFFF`). A violated balance, debit, owner, authority, or data assertion fails after execution with `PostConditionFailed` (`6032`, context `0..15`), reverting the entire run.
+
+**Recover:** Check the failing assertion index (`context`). Verify that `acct_idx` indexes `runtime_accounts` (`0` = first account after `template` on `Run`/`RunChecked`, or `0` = first account on `RunInline`), and confirm whether slippage, fees, or an unauthorized `SPL::Approve`/`SetAuthority` triggered the guard.
+
+## `StrictReadonlyViolation` or `SignerGroupViolation`
+
+**What happens:**
+- **`StrictReadonlyViolation` (`6029`):** A CPI tried to pass a writable account whose address aliases either the stored template account or a declared `STRICT_READONLY` slot.
+- **`SignerGroupViolation` (`6030`):** `GUARD_SIGNER_GROUP` found an unauthorized writable group member matching the signer's key, token owner/delegate/close authority, or mint/freeze authority—or detected an unsorted/duplicate group when `requireSortedUnique` was set.
+
+**Recover:** Inspect the caller's account list and route accounts. Never disable `GUARD_SIGNER_GROUP` to silence an unexpected violation; verify why a signer-controlled account appeared inside the forwarded group.
 
 ## The transaction runs too many instructions
 
-**What happens:** a transaction runs at most 64 instructions, counting every CPI at every depth.
-The call that would be the 65th fails the whole transaction with Solana's
-`MaxInstructionTraceLengthExceeded`, not a Ballista code. Ballista counts only the template's own
-calls, so a loop within its `max` can still overflow.
+**What happens:** Solana caps a transaction at 64 total instructions (including every nested CPI). The 65th fails with Solana's `MaxInstructionTraceLengthExceeded`, not a Ballista code.
 
-**Recover:** count one pass's entries in a simulation (each `invoke` line in the logs is one), then
-lower the loop's count or split the work across transactions. See
-[Instruction trace](/reference/limits#instruction-trace).
+**Recover:** Count nested `invoke` lines from simulation logs, reduce batch rows or `repeat` count, or split across transactions. See [Instruction trace](/reference/limits#instruction-trace).
 
 ## A call nests too deep
 
-**What happens:** Solana nests calls at most 5 frames deep, and a run called by the transaction is
-the first. A call into frame 6 fails the whole transaction with Solana's `CallDepth` error, not a
-Ballista code. Each template that runs another template adds a frame.
+**What happens:** Solana allows at most 5 call frames (`CallDepth` on frame 6). A top-level Ballista run occupies frame 1; a nested Ballista CPI occupies frame 2.
 
-**Recover:** call the deep program from fewer frames: send the inner template's run as its own
-instruction instead of nesting it, or pick a route that nests less. See
-[Call depth](/reference/limits#call-depth).
+**Recover:** Replace nested Ballista CPIs with [compile-time module inlining](/guide/composition) (`step.inline` / `step::inline`) so composed workflows run flat in Frame 1 with zero extra CPI frames.
 
 ## The template has a bug
 
-**What happens:** a finalized template can never be changed or closed. The bug stays, and so does
-the rent deposit paid to store it: those lamports are locked for good.
+**What happens:** Finalized bytecode can never be edited in place.
 
-**Recover:**
+- **Closable template (`immutable: false`, default):** Call `CloseTemplate` (`disc = 5`) as `creator` to close the account and reclaim 100% of its rent, then upload the fixed version (at a new `templateId` or the same ID once closed).
+- **Immutable template (`immutable: true`):** `CloseTemplate` fails with `TemplateImmutable` (`6005`), and the rent stays locked permanently. Upload the fixed version under a new `templateId` (`findFreeTemplateId`), update callers, and tell third parties to switch.
 
-1. Upload a fixed version under a new template ID. `findFreeTemplateId` finds one.
-2. Point your callers at the new template address.
-3. Tell anyone else who runs the old one. There is no way to disable it.
-
-Before you finalize, test the template locally and keep it small, so the cost of a mistake is a
-small locked deposit. An upload that is not yet finalized can still be cancelled with
-`CancelTemplate`, which returns the deposit.
+Unfinished uploads (`state == UPLOADING`) can always be cancelled with `CancelTemplate` (`disc = 4`) to recover 100% of rent. For small workflows, test and even run in production with zero-rent [`RunInline`](/guide/inline-and-trailers).
 
 ## The creator key is compromised
 
-**What happens:** the key cannot touch templates that are already finalized. Their bytes are
-locked. With the key, an attacker can:
+**What happens:**
+- **`IMMUTABLE` finalized templates:** The attacker cannot modify or close them.
+- **Closable finalized templates:** The attacker can close them with `CloseTemplate` and upload malicious bytecode at the same PDA. Callers using `RunChecked` (pinning `expectedPayloadHash` or `CAP_IMMUTABLE`) reject the swapped template automatically.
+- **Unfinished uploads & free IDs:** The attacker can cancel pending uploads or publish new templates under the compromised creator address.
 
-- publish new templates under your creator address, at any free template ID;
-- cancel or finish uploads you have started but not finalized.
-
-**Recover:** stop using the key, upload under a new creator, and tell callers to use the new
-addresses. Callers should trust a template by its exact address, or by reading its contents, not by
-its creator alone.
+**Recover:** Stop using the compromised key, publish under a new creator key with `immutable: true` for public templates, and pin `expectedPayloadHash` with `RunChecked`.
 
 ## A called protocol changes its layout
 
-**What happens:** a template stores the programs it calls, their instruction bytes, and the byte
-offsets it reads. If a protocol upgrades its program and moves a field or changes an instruction,
-the template still uses the old layout. Usually the run then fails: a `require`, an owner or
-length check, or the protocol itself rejects it. A template that pins less, or reads a field whose
-offset now holds something else, might instead run with the wrong value.
+**What happens:** Templates encode exact discriminators, offsets, and CPI account orders. If a callee program upgrades and changes its struct layout or instruction ABI, `AccountConstraint` v2 discriminator pins, `minDataLength`, `revalidateAccount`, or `require` checks reject the run safely—or the callee rejects the instruction.
 
-**Recover:** upload a new template for the new layout under a new ID. To fail safely in the
-meantime, pin each account's `owner`, check the values you read with `require`, and set a minimum
-data length that matches the layout you expect.
-
-## The Ballista program changes
-
-Each Ballista release is a new deployment at a new address, and templates belong to the deployment
-that finalized them. An old template keeps working on its old deployment. To move to a new
-release, upload the template again under it.
+**Recover:** Close obsolete closable templates (or publish a fresh `templateId`), update offsets/discriminators against the callee's new IDL, and verify on localnet before switching callers.

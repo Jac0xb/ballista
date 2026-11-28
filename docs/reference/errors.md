@@ -1,114 +1,117 @@
 # Error codes
 
-Ballista fails with a Solana custom program error, `Custom(u32)`. The low 16 bits are the error
-kind, listed below, and the high 16 bits are a context number that says where the failure happened.
-[Errors and events](/guide/errors-and-events#decoding) shows how to decode a code and name the step
-that failed.
+Ballista returns Solana custom program errors (`Custom(u32)`) packed as:
 
 ```text
 code = kind | (context << 16)
 ```
 
-In hex, the last four digits are the kind: `0x7177F` is `0x177F` (6015, `RequirementFailed`) at
-program counter 7. A program the run calls can fail with its own code, which passes through
-unchanged, and Anchor programs number theirs from 6000 too. Check
-[which program failed](/guide/errors-and-events#which-program-failed) before you read a code as
-Ballista's.
+- Low 16 bits (`kind`): **34 runtime codes** (`6000..=6033`, `0x1770..=0x1791`) and **38 verifier codes** (`6100..=6137`, `0x17D4..=0x17F9`).
+- High 16 bits (`context`): locates the failure.
 
-## Context
+Example: `0x00081782` (`530306`) decodes to `0x1782` (`6018`, `RequirementFailed`) at word program counter `8`.
 
-For most runtime kinds, the context is the program counter: the index of the failing bytecode
-instruction. Four carry something else:
+Because Anchor programs also number custom errors from `6000` and callee errors pass through unchanged, always check transaction logs (`failedInvocation` / `explainRunError(code, compiled, { logs, expectedHeight })`) before decoding a code as Ballista's; see [Which program failed](/guide/errors-and-events#which-program-failed).
 
-| Kind | Name | Context |
+## Context meaning {#context}
+
+For VM execution errors, `context` is the **word program counter (`pc`)** in the 4-byte-aligned code stream. Six runtime errors carry a different context:
+
+| Kind | Name | Context meaning |
 | ---: | --- | --- |
-| 6008 | `InvalidRunInputs` | Index of the value that could not be decoded, fixed values first. For leftover bytes, the number of values. For missing group-length bytes, `0` |
-| 6010 | `InvalidAccountRange` | The number of accounts, or of rows, that was out of range |
-| 6020 | `AccountConstraintFailed` | Index of the account, where `0` is the first account after the template account |
-| 6021 | `CpiAccountLimitExceeded` | The CPI's total account count, which exceeded 64 |
+| `6010` | `InvalidRunInputs` | `0..fixed_count` = fixed input index; `fixed + row * row_count + j` = row input `j` in `row`; `0xFFFF` = truncated group prefix, unexpected trailing bytes, or `> 1,024` input bytes |
+| `6012` | `InvalidAccountRange` | Out-of-range runtime account count or batch iteration count |
+| `6023` | `AccountConstraintFailed` | Runtime account index (`0..63`, where `0` is the first runtime account after `template` on `Run`/`RunChecked`, or account `0` on `RunInline`) |
+| `6024` | `CpiAccountLimitExceeded` | Total CPI account count that exceeded `64` (never a PC) |
+| `6031` | `InvalidPostCondition` | Invalid post-condition index (`0..15`), or `0xFFFF` for framing/length/EOF errors |
+| `6032` | `PostConditionFailed` | Failing post-condition index (`0..15`) |
 
-For a verifier kind, the context is the index of the offending instruction, account, input,
-register, CPI or data segment, where there is one.
+Lifecycle/header errors (`6000`, `6001`, `6003`..`6009`, `6033`) carry `context = 0`. Verifier errors carry the offending word `pc`, account index, input index, register index, CPI index, or table index where applicable.
 
-## Runtime codes
+## Runtime codes (`6000..=6033`)
 
-Raised while uploading or running a template.
-
-| Code | Hex | Name | Meaning |
-| ---: | --- | --- | --- |
-| 6000 | `0x1770` | `InvalidInstructionData` | The instruction data could not be parsed |
-| 6001 | `0x1771` | `InvalidTemplateAccount` | The template account has the wrong address, owner or layout |
-| 6002 | `0x1772` | `InvalidTemplateProgram` | The template size is invalid, or the stored template does not match what the run expects |
-| 6003 | `0x1773` | `TemplateNotUploading` | Write, finalize or cancel on a template that is already finalized |
-| 6004 | `0x1774` | `TemplateNotFinalized` | Run on a template that is still uploading |
-| 6005 | `0x1775` | `InvalidCreator` | The signer is not the template's creator |
-| 6006 | `0x1776` | `InvalidChunkOffset` | A chunk does not start where the last one ended, or bytes are missing at finalize |
-| 6007 | `0x1777` | `HashMismatch` | The uploaded bytes do not match the hash recorded at the start |
-| 6008 | `0x1778` | `InvalidRunInputs` | The run data could not be decoded |
-| 6009 | `0x1779` | `InvalidRuntimeAccount` | An account failed a check while the template ran |
-| 6010 | `0x177A` | `InvalidAccountRange` | Too many or too few accounts or rows |
-| 6011 | `0x177B` | `InvalidRegister` | A step read a value that was never set |
-| 6012 | `0x177C` | `TypeMismatch` | A value had the wrong type |
-| 6013 | `0x177D` | `ArithmeticOverflow` | Arithmetic or a cast overflowed |
-| 6014 | `0x177E` | `DivisionByZero` | Division by zero |
-| 6015 | `0x177F` | `RequirementFailed` | A `require` step was false |
-| 6016 | `0x1780` | `CpiDataTooLarge` | A CPI built more data than its declared maximum |
-| 6017 | `0x1781` | `InvalidPdaDerivation` | A PDA could not be derived, or the bump was invalid |
-| 6018 | `0x1782` | `MissingReturnData` | The CPI returned no data, or too little for the read |
-| 6019 | `0x1783` | `ReturnDataMismatch` | The return data came from a different program |
-| 6020 | `0x1784` | `AccountConstraintFailed` | An account does not match its declaration |
-| 6021 | `0x1785` | `CpiAccountLimitExceeded` | A CPI's accounts plus its account group exceed 64 |
-| 6022 | `0x1786` | `LoopCountExceeded` | A `repeat` count was above the loop's `max` |
-| 6023 | `0x1787` | `InstructionOutOfRange` | A read asked for an instruction, account position or byte range that does not exist |
-| 6024 | `0x1788` | `WritableAccountBytesRead` | `accountDataBytes` read an account the transaction passed as writable |
-| 6025 | `0x1789` | `InvalidRegistryEntry` | An account passed as a registry entry is not that entry (wrong address, owner, size or header), or is an entry this run already has open (two entries of one registry with equal keys) |
-| 6026 | `0x178A` | `RegistryReentry` | A CPI passed an open registry entry as writable |
-
-A declared signer that did not sign fails with Solana's `MissingRequiredSignature`, not a Ballista
-code. A registry entry passed read-only fails before the first step with `AccountConstraintFailed`
-(6020) and the entry's account index.
-
-## Verifier codes
-
-Raised by `CreateTemplate` or `FinalizeTemplate` when the template fails its checks.
+Matches `fixtures/runtime-error-names.txt` and `RUNTIME_ERROR_NAMES` in exact order:
 
 | Code | Hex | Name | Meaning |
 | ---: | --- | --- | --- |
-| 6100 | `0x17D4` | `Truncated` | The template is shorter than its header says |
-| 6101 | `0x17D5` | `PayloadTooLarge` | The template is over 10,240 bytes |
-| 6102 | `0x17D6` | `InvalidMagic` | The template does not start with `BVM1` |
-| 6103 | `0x17D7` | `UnsupportedVersion` | Unknown bytecode version |
-| 6104 | `0x17D8` | `InvalidReservedBytes` | A reserved byte or flag is set |
-| 6105 | `0x17D9` | `SectionLengthMismatch` | The sections do not add up to the template's length |
-| 6106 | `0x17DA` | `CountOverflow` | A section count overflows |
-| 6107 | `0x17DB` | `TooManyAccounts` | Too many accounts at the maximum rows |
-| 6108 | `0x17DC` | `TooManyInputs` | Too many inputs or input values |
-| 6109 | `0x17DD` | `TooManyRegisters` | More than 64 registers |
-| 6110 | `0x17DE` | `TooManyInstructions` | No instructions, or more than 128 |
-| 6111 | `0x17DF` | `InvalidBatch` | The batch or a `forEach` is malformed, or a batch has no `forEach` |
-| 6112 | `0x17E0` | `InvalidAccountConstraint` | An account declaration is invalid |
-| 6113 | `0x17E1` | `InvalidInput` | An input declaration is invalid |
-| 6114 | `0x17E2` | `InvalidInstruction` | An instruction is invalid, or sets a field its opcode doesn't use |
-| 6115 | `0x17E3` | `InvalidCpi` | A CPI is invalid, is never invoked, or asks for more privilege than the account allows |
-| 6116 | `0x17E4` | `InvalidDataSegment` | A data part or PDA seed is invalid, or nothing uses it |
-| 6117 | `0x17E5` | `InvalidRegister` | A register index is out of range |
-| 6118 | `0x17E6` | `RegisterNotInitialized` | A register is read before it is set |
-| 6119 | `0x17E7` | `TypeMismatch` | An instruction receives the wrong type |
-| 6120 | `0x17E8` | `InvalidBlobRange` | A `u128` or `bytes` constant points outside the stored bytes, or has the wrong length |
-| 6121 | `0x17E9` | `ExcessiveCpiExpansion` | More than 64 CPIs in the worst case, with every loop run to its maximum |
-| 6122 | `0x17EA` | `InvalidFlags` | An instruction sets flags its opcode does not accept |
-| 6123 | `0x17EB` | `InvalidCarry` | A carried value is unset before the loop or changes type in it |
-| 6124 | `0x17EC` | `ReadOutOfBounds` | A fixed-offset read runs past the account's minimum length |
-| 6125 | `0x17ED` | `TooManyCpiAccounts` | A CPI lists more than 64 accounts |
-| 6126 | `0x17EE` | `InvalidReturnData` | A return-data read is not directly after an unguarded invoke |
-| 6127 | `0x17EF` | `InvalidMinIterations` | The minimum rows exceed the maximum, or are set without a batch |
-| 6128 | `0x17F0` | `TooManyAccountGroups` | More than 8 account groups |
-| 6129 | `0x17F1` | `InvalidLoop` | More than 8 loops, a `repeat` inside another loop or naming a row, or a malformed `repeat` |
-| 6130 | `0x17F2` | `InvalidOutput` | An `emit` or `setReturnData` breaks a rule in [Output](/reference/language#output) |
-| 6131 | `0x17F3` | `InvalidIntrospection` | A read of the transaction's instructions names an account not pinned to the Instructions sysvar |
-| 6132 | `0x17F4` | `InvalidRegistry` | A registry entry is opened in a loop or after a CPI, passed writable to a CPI, read as raw data, or otherwise breaks a rule in [Registries](/reference/language#registries) |
-| 6133 | `0x17F5` | `InvalidAccountGroup` | A group expression names an undeclared group, or its filter breaks a rule in [Account groups](/reference/language#account-groups) |
+| `6000` | `0x1770` | `InvalidInstructionData` | Unknown discriminator, truncated/trailing bytes, or unknown flag bits |
+| `6001` | `0x1771` | `InvalidTemplateAccount` | Wrong PDA address, owner, discriminator, version, or corrupt header |
+| `6002` | `0x1772` | `InvalidTemplateProgram` | Stored or inline program failed parsing |
+| `6003` | `0x1773` | `TemplateNotUploading` | `WriteTemplateChunk`, `FinalizeTemplate`, or `CancelTemplate` on a finalized template |
+| `6004` | `0x1774` | `TemplateNotFinalized` | `Run`, `RunChecked`, or `CloseTemplate` on an uploading template |
+| `6005` | `0x1775` | `TemplateImmutable` | `CloseTemplate` called on a template created with `TEMPLATE_FLAG_IMMUTABLE` |
+| `6006` | `0x1776` | `InvalidCreator` | Signer does not match `header.creator` |
+| `6007` | `0x1777` | `InvalidChunkOffset` | Chunk `offset != written_len`, overflow past `payload_len`, or incomplete payload at finalize |
+| `6008` | `0x1778` | `HashMismatch` | `SHA-256(payload)` mismatch at `CreateTemplate`, `FinalizeTemplate`, or `RunChecked` |
+| `6009` | `0x1779` | `CapabilityMismatch` | Template `CapabilityManifest.cap_flags` lacks required bits in `RunChecked` |
+| `6010` | `0x177A` | `InvalidRunInputs` | Run input decoding failed (bad bool, truncated value, group prefix, or trailing bytes) |
+| `6011` | `0x177B` | `InvalidRuntimeAccount` | Dynamic account read offset/length out of bounds at runtime |
+| `6012` | `0x177C` | `InvalidAccountRange` | Account count or batch iteration count invalid |
+| `6013` | `0x177D` | `InvalidRegister` | Out-of-range register index at runtime |
+| `6014` | `0x177E` | `TypeMismatch` | Runtime type mismatch |
+| `6015` | `0x177F` | `InvalidBoolData` | Non-`0`/`1` byte read as `bool` from account, bytes slice, or instruction data |
+| `6016` | `0x1780` | `ArithmeticOverflow` | Checked arithmetic, shift-left, `pow10`, `signedDelta`, cast, or narrowing encode overflow |
+| `6017` | `0x1781` | `DivisionByZero` | Division, remainder, or `mulDiv` divisor is zero |
+| `6018` | `0x1782` | `RequirementFailed` | `OP_REQUIRE` evaluated to `false` |
+| `6019` | `0x1783` | `CpiDataTooLarge` | Encoded CPI instruction data exceeded `max_data_len` |
+| `6020` | `0x1784` | `InvalidPdaDerivation` | Seed > 32 B, bump > 255, or derived hash lies on the Ed25519 curve |
+| `6021` | `0x1785` | `MissingReturnData` | `OP_CAPTURE_RETURN_DATA` saw empty return data or no prior CPI |
+| `6022` | `0x1786` | `ReturnDataMismatch` | Return data was set by a different program than expected |
+| `6023` | `0x1787` | `AccountConstraintFailed` | Runtime account failed its `AccountConstraint` v2 (at run start or `OP_REVALIDATE_ACCOUNT`) |
+| `6024` | `0x1788` | `CpiAccountLimitExceeded` | CPI declared accounts plus forwarded group exceeded 64 |
+| `6025` | `0x1789` | `LoopCountExceeded` | `OP_REPEAT` runtime count exceeded `max_passes` |
+| `6026` | `0x178A` | `InstructionOutOfRange` | Introspection instruction index, account position, or byte range out of bounds |
+| `6027` | `0x178B` | `BytesOutOfRange` | `OP_READ_BYTES` or `OP_SLICE_BYTES` offset/length exceeded slice bounds |
+| `6028` | `0x178C` | `WritableAccountBytesRead` | Zero-copy `OP_READ_ACCOUNT(BYTES)` attempted on a writable account |
+| `6029` | `0x178D` | `StrictReadonlyViolation` | Writable CPI meta aliased the stored template account or a `STRICT_READONLY` runtime slot |
+| `6030` | `0x178E` | `SignerGroupViolation` | `OP_GUARD_SIGNER_GROUP` rejected an unauthorized writable member or unsorted/duplicate group |
+| `6031` | `0x178F` | `InvalidPostCondition` | Caller-attached post-condition trailer is malformed |
+| `6032` | `0x1790` | `PostConditionFailed` | Caller-attached Lighthouse v2 post-condition assertion failed |
+| `6033` | `0x1791` | `AccountNotWritable` | `creator` or `template` account not writable on a lifecycle instruction |
 
-The same names, in code order, are in `fixtures/runtime-error-names.txt` and
-`fixtures/verifier-error-names.txt`, which the program and both SDKs are tested against. The
-TypeScript SDK exports them as `RUNTIME_ERROR_NAMES` and `VERIFIER_ERROR_NAMES`.
+Missing signatures return Solana's built-in `MissingRequiredSignature`, and wrong System Program ID returns `IncorrectProgramId`.
+
+## Verifier codes (`6100..=6137`)
+
+Raised by `CreateTemplate`, `FinalizeTemplate`, and `RunInline`. Matches `fixtures/verifier-error-names.txt` and `VERIFIER_ERROR_NAMES` in exact order:
+
+| Code | Hex | Name | Meaning |
+| ---: | --- | --- | --- |
+| `6100` | `0x17D4` | `Truncated` | Payload shorter than header or section offsets require |
+| `6101` | `0x17D5` | `PayloadTooLarge` | Payload exceeds `10,240` B (stored) or `4,096` B (`RunInline`) |
+| `6102` | `0x17D6` | `InvalidMagic` | Payload does not start with `BVM2` |
+| `6103` | `0x17D7` | `UnsupportedVersion` | Bytecode version is not `2` |
+| `6104` | `0x17D8` | `InvalidReservedBytes` | Non-zero reserved byte or unknown header flag |
+| `6105` | `0x17D9` | `SectionLengthMismatch` | Precomputed section offsets do not match counts or exact payload length |
+| `6106` | `0x17DA` | `CountOverflow` | Arithmetic overflow computing section sizes |
+| `6107` | `0x17DB` | `TooManyAccounts` | `fixed + batch_stride * batch_max > 64` or `batch_stride > 16` |
+| `6108` | `0x17DC` | `TooManyInputs` | `fixed + row > 32`, `row > 8`, or `fixed + row * max > 256` |
+| `6109` | `0x17DD` | `TooManyRegisters` | Bank size exceeds `64`/`32`/`32`/`32` or `carry_limit_* > regs_*` |
+| `6110` | `0x17DE` | `TooManyInstructions` | `0` code words, `> 1,024` words, or `> 512` instructions |
+| `6111` | `0x17DF` | `InvalidBatch` | Malformed batch metadata or `FOREACH` without batch (or batch without `FOREACH`) |
+| `6112` | `0x17E0` | `InvalidAccountConstraint` | Invalid flags, duplicate/out-of-range owners, or bad discriminator pin |
+| `6113` | `0x17E1` | `InvalidInput` | Unknown `input_type`, non-zero reserved byte, or invalid `max_len` |
+| `6114` | `0x17E2` | `InvalidInstruction` | Unknown opcode, truncated multi-word instruction, or non-canonical unused field |
+| `6115` | `0x17E3` | `InvalidCpi` | Invalid CPI descriptor, privilege escalation, or unreferenced CPI descriptor |
+| `6116` | `0x17E4` | `InvalidCpiAccount` | Invalid or unreferenced `CpiAccountRecord`, or incompatible mutability flags |
+| `6117` | `0x17E5` | `InvalidDataSegment` | Invalid or unreferenced `DataSegment` |
+| `6118` | `0x17E6` | `InvalidConst` | Unreferenced `ConstU64` entry or count `> 128` |
+| `6119` | `0x17E7` | `InvalidPubkey` | Unreferenced `PubkeyRecord` entry or count `> 128` |
+| `6120` | `0x17E8` | `InvalidRegister` | Out-of-range register index in its typed bank |
+| `6121` | `0x17E9` | `RegisterNotInitialized` | Register read before definite initialization on all paths |
+| `6122` | `0x17EA` | `TypeMismatch` | Instruction operand has the wrong static `RegType` |
+| `6123` | `0x17EB` | `InvalidBlobRange` | Constant or literal segment points outside `blob` or exceeds `1,024` B |
+| `6124` | `0x17EC` | `ExcessiveCpiExpansion` | Worst-case expanded CPIs exceed `64` |
+| `6125` | `0x17ED` | `ExcessiveComputeUnits` | Static `worst_case_vm_cu` exceeds `400,000` |
+| `6126` | `0x17EE` | `InvalidFlags` | Invalid opcode sub-flags or reserved flag bits |
+| `6127` | `0x17EF` | `InvalidCarry` | Loop writes `r < carry_limit_B` that was unset pre-loop, changed type, or grew `bytes` max length |
+| `6128` | `0x17F0` | `ReadOutOfBounds` | Static-offset account read exceeds `min_data_len` |
+| `6129` | `0x17F1` | `TooManyCpiAccounts` | CPI descriptor lists `> 64` accounts |
+| `6130` | `0x17F2` | `InvalidReturnData` | `OP_CAPTURE_RETURN_DATA` without prior CPI or non-executable `expected_prog` |
+| `6131` | `0x17F3` | `InvalidMinIterations` | `batch_min_iterations > batch_max_iterations` or non-zero without a batch |
+| `6132` | `0x17F4` | `TooManyAccountGroups` | `account_group_count > 8` |
+| `6133` | `0x17F5` | `InvalidLoop` | More than 8 loops, nested loop, `BREAK_IF` outside loop, or row ref in `REPEAT` |
+| `6134` | `0x17F6` | `InvalidBranch` | `IF`/`ELSE`/`ENDIF` mismatch, depth `> 4`, `skip < 3`, or branch crossing a loop boundary |
+| `6135` | `0x17F7` | `InvalidOutput` | `OP_EMIT` or `OP_SET_RETURN_DATA` breaks tag, size, loop, or post-CPI rules |
+| `6136` | `0x17F8` | `InvalidIntrospection` | `OP_IX_META` / `OP_IX_READ` targets an account not pinned to the Instructions sysvar |
+| `6137` | `0x17F9` | `InvalidAccountGroup` | Out-of-range group index or invalid `GUARD_SIGNER_GROUP` flags / `allowed_mask` |

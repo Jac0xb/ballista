@@ -1,25 +1,53 @@
 /**
- * The compiler's opcode table is a copy of the constants in `common/src/template/wire.rs`, and so
- * are the two that shape an emit's tag. This pairs every Rust opcode with its TypeScript name and
- * checks the values agree, so a change on either side that the other does not follow fails here
- * rather than as a verifier rejection.
+ * The compiler's opcode table and wire limits mirror `common/src/template/wire.rs` and
+ * `common/src/template/account.rs`. This pairs every Rust constant with its TypeScript equivalent
+ * so any drift between Rust and TypeScript fails immediately.
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { expect, test } from 'vitest';
 
+import { RUN_EVENT_LENGTH } from './events.js';
 import {
-  MAX_REGISTRY_OPENS,
+  MAX_CODE_WORDS,
+  MAX_CONSTS_U64,
+  MAX_CPI_ACCOUNTS,
+  MAX_CPI_DATA_LENGTH,
+  MAX_CPI_DESCRIPTORS,
+  MAX_DISC_LEN,
+  MAX_EXPANDED_CPIS,
+  MAX_IF_DEPTH,
+  MAX_INLINE_PAYLOAD_LENGTH,
+  MAX_INPUT_BYTES,
+  MAX_LOOPS,
+  MAX_MERKLE_DEPTH,
+  MAX_OUTPUT_SEGMENTS,
+  MAX_POST_CONDITIONS,
+  MAX_PUBKEYS,
+  MAX_REGS_BYTES,
+  MAX_REGS_PK,
+  MAX_REGS_W128,
+  MAX_REGS_W64,
+  MAX_RETURN_DATA_LENGTH,
+  MAX_RUNTIME_ACCOUNTS,
+  MAX_SHA256_SEGMENTS,
+  MAX_TEMPLATE_PAYLOAD_LENGTH,
+  MAX_TRAILER_BYTES,
+  MAX_VM_INSTRUCTIONS,
+  MAX_WORST_CASE_VM_CU,
   MIN_EMIT_TAG_LENGTH,
-  opcode,
-  REGISTRY_ENTRY_HEADER_LENGTH,
   RUN_EVENT_TAG_FAMILY,
-} from './compiler.js';
-import { MAX_GROUP_EXCEPTS, MAX_GROUP_MATCHES, MAX_REGISTRIES, MAX_REGISTRY_SIZE } from './schema.js';
+  TEMPLATE_ACCOUNT_HEADER_LENGTH,
+  opcode,
+} from './wire.js';
 
 const wire = readFileSync(
   fileURLToPath(new URL('../../../common/src/template/wire.rs', import.meta.url)),
+  'utf8',
+);
+const accountRs = readFileSync(
+  fileURLToPath(new URL('../../../common/src/template/account.rs', import.meta.url)),
   'utf8',
 );
 const rust = new Map(
@@ -31,116 +59,95 @@ const rust = new Map(
 
 const rustName: Record<keyof typeof opcode, string> = {
   loadInput: 'OP_LOAD_INPUT',
-  constBool: 'OP_CONST_BOOL',
-  constU64: 'OP_CONST_U64',
-  constI64: 'OP_CONST_I64',
-  constU128: 'OP_CONST_U128',
-  constPubkey: 'OP_CONST_PUBKEY',
-  constBytes: 'OP_CONST_BYTES',
-  accountKey: 'OP_ACCOUNT_KEY',
-  accountOwner: 'OP_ACCOUNT_OWNER',
-  accountLamports: 'OP_ACCOUNT_LAMPORTS',
-  accountDataLength: 'OP_ACCOUNT_DATA_LEN',
-  accountIsEmpty: 'OP_ACCOUNT_IS_EMPTY',
-  readU64: 'OP_READ_U64',
-  readI64: 'OP_READ_I64',
-  readU128: 'OP_READ_U128',
-  readPubkey: 'OP_READ_PUBKEY',
-  clockSlot: 'OP_CLOCK_SLOT',
-  clockTimestamp: 'OP_CLOCK_TIMESTAMP',
-  add: 'OP_ADD',
-  subtract: 'OP_SUB',
-  multiply: 'OP_MUL',
-  divide: 'OP_DIV',
-  equal: 'OP_EQ',
-  notEqual: 'OP_NE',
-  lessThan: 'OP_LT',
-  lessThanOrEqual: 'OP_LTE',
-  greaterThan: 'OP_GT',
-  greaterThanOrEqual: 'OP_GTE',
-  and: 'OP_AND',
-  or: 'OP_OR',
-  not: 'OP_NOT',
-  min: 'OP_MIN',
-  max: 'OP_MAX',
-  select: 'OP_SELECT',
-  castU64: 'OP_CAST_U64',
-  castI64: 'OP_CAST_I64',
-  castU128: 'OP_CAST_U128',
-  loopIndex: 'OP_LOOP_INDEX',
-  require: 'OP_REQUIRE',
-  invoke: 'OP_INVOKE',
-  forEach: 'OP_FOREACH',
-  readU8: 'OP_READ_U8',
-  readU16: 'OP_READ_U16',
-  readU32: 'OP_READ_U32',
-  readBool: 'OP_READ_BOOL',
-  derivePda: 'OP_DERIVE_PDA',
-  returnData: 'OP_RETURN_DATA',
+  const: 'OP_CONST',
   move: 'OP_MOVE',
-  createPda: 'OP_CREATE_PDA',
+  alu64: 'OP_ALU_64',
+  alu128: 'OP_ALU_128',
   mulDiv: 'OP_MUL_DIV',
-  mulDivCeil: 'OP_MUL_DIV_CEIL',
-  remainder: 'OP_REM',
-  shiftLeft: 'OP_SHL',
-  shiftRight: 'OP_SHR',
-  bitAnd: 'OP_BIT_AND',
-  bitOr: 'OP_BIT_OR',
-  bitXor: 'OP_BIT_XOR',
-  powerOfTen: 'OP_POW10',
-  readI32: 'OP_READ_I32',
+  pow10: 'OP_POW10',
+  signedDelta: 'OP_SIGNED_DELTA',
+  cmp64: 'OP_CMP_64',
+  cmp128: 'OP_CMP_128',
+  eqFixed: 'OP_EQ_FIXED',
+  select: 'OP_SELECT',
+  require: 'OP_REQUIRE',
+  if: 'OP_IF',
+  else: 'OP_ELSE',
+  endif: 'OP_ENDIF',
+  forEach: 'OP_FOREACH',
   repeat: 'OP_REPEAT',
+  breakIf: 'OP_BREAK_IF',
+  accountMeta: 'OP_ACCOUNT_META',
+  readAccount: 'OP_READ_ACCOUNT',
+  revalidateAccount: 'OP_REVALIDATE_ACCOUNT',
+  readBytes: 'OP_READ_BYTES',
+  sliceBytes: 'OP_SLICE_BYTES',
+  bytesLen: 'OP_BYTES_LEN',
+  captureReturnData: 'OP_CAPTURE_RETURN_DATA',
+  sha256: 'OP_SHA256',
+  verifyMerkle: 'OP_VERIFY_MERKLE',
+  derivePda: 'OP_DERIVE_PDA',
+  createPda: 'OP_CREATE_PDA',
+  clock: 'OP_CLOCK',
+  ixMeta: 'OP_IX_META',
+  ixRead: 'OP_IX_READ',
+  invoke: 'OP_INVOKE',
+  guardSignerGroup: 'OP_GUARD_SIGNER_GROUP',
   emit: 'OP_EMIT',
   setReturnData: 'OP_SET_RETURN_DATA',
-  instructionCount: 'OP_INSTRUCTION_COUNT',
-  instructionIndex: 'OP_INSTRUCTION_INDEX',
-  instructionProgram: 'OP_INSTRUCTION_PROGRAM',
-  instructionAccountCount: 'OP_INSTRUCTION_ACCOUNT_COUNT',
-  instructionAccount: 'OP_INSTRUCTION_ACCOUNT',
-  instructionAccountFlags: 'OP_INSTRUCTION_ACCOUNT_FLAGS',
-  instructionDataLength: 'OP_INSTRUCTION_DATA_LEN',
-  readInstructionData: 'OP_READ_INSTRUCTION_DATA',
-  readInstructionBytes: 'OP_READ_INSTRUCTION_BYTES',
-  readAccountBytes: 'OP_READ_ACCOUNT_BYTES',
-  bytesLength: 'OP_BYTES_LEN',
-  openRegistry: 'OP_OPEN_REGISTRY',
-  readRegistry: 'OP_READ_REGISTRY',
-  writeRegistry: 'OP_WRITE_REGISTRY',
-  groupLength: 'OP_GROUP_LENGTH',
-  groupAny: 'OP_GROUP_ANY',
-  groupCount: 'OP_GROUP_COUNT',
 };
 
-test('every opcode has the same number in Rust and TypeScript', () => {
+test('every BVM2 opcode (1..=37) has the same number in Rust and TypeScript', () => {
+  expect(Object.keys(rustName)).toHaveLength(37);
   for (const [key, name] of Object.entries(rustName) as [keyof typeof opcode, string][]) {
     expect(rust.get(name), `${key} ↔ ${name}`).toBe(opcode[key]);
   }
   expect([...rust.keys()].sort()).toEqual(Object.values(rustName).sort());
 });
 
-test("an emit's tag rule is the same in Rust and TypeScript", () => {
+test("an emit's tag rule and run event size are the same in Rust and TypeScript", () => {
   const family = /pub const RUN_EVENT_TAG_FAMILY: \[u8; \d+\] = \*b"([^"]*)";/.exec(wire)?.[1];
   const minimum = /pub const MIN_EMIT_TAG_LEN: usize = (\d+);/.exec(wire)?.[1];
+  const eventLen = /pub const RUN_EVENT_LEN: usize = (\d+);/.exec(wire)?.[1];
   expect(family, 'RUN_EVENT_TAG_FAMILY in wire.rs').toBeDefined();
   expect(minimum, 'MIN_EMIT_TAG_LEN in wire.rs').toBeDefined();
+  expect(eventLen, 'RUN_EVENT_LEN in wire.rs').toBeDefined();
   expect(new TextEncoder().encode(family)).toEqual(RUN_EVENT_TAG_FAMILY);
   expect(Number(minimum)).toBe(MIN_EMIT_TAG_LENGTH);
+  expect(Number(eventLen)).toBe(RUN_EVENT_LENGTH);
 });
 
-test('the registry limits are the same in Rust and TypeScript', () => {
+test('every BVM2 wire limit matches common/src/template/wire.rs and account.rs', () => {
   const of = (name: string) => {
-    const value = new RegExp(`pub const ${name}: usize = (\\d+);`).exec(wire)?.[1];
-    expect(value, `${name} in wire.rs`).toBeDefined();
-    return Number(value);
+    const raw = new RegExp(`pub const ${name}: (?:usize|u32) = ([\\d_]+);`).exec(wire)?.[1];
+    expect(raw, `${name} in wire.rs`).toBeDefined();
+    return Number(raw!.replaceAll('_', ''));
   };
-  expect(MAX_REGISTRIES, 'MAX_REGISTRIES').toBe(of('MAX_REGISTRIES'));
-  expect(MAX_REGISTRY_SIZE, 'MAX_REGISTRY_SIZE').toBe(of('MAX_REGISTRY_SIZE'));
-  expect(MAX_REGISTRY_OPENS, 'MAX_REGISTRY_OPENS').toBe(of('MAX_REGISTRY_OPENS'));
-  expect(REGISTRY_ENTRY_HEADER_LENGTH, 'REGISTRY_ENTRY_HEADER_LEN').toBe(of('REGISTRY_ENTRY_HEADER_LEN'));
-});
-
-test('the group filter limits are the same in Rust and TypeScript', () => {
-  const of = (name: string) => Number(new RegExp(`pub const ${name}: usize = (\\d+);`).exec(wire)?.[1]);
-  expect(MAX_GROUP_MATCHES, 'MAX_GROUP_MATCHES').toBe(of('MAX_GROUP_MATCHES'));
-  expect(MAX_GROUP_EXCEPTS, 'MAX_GROUP_EXCEPTS').toBe(of('MAX_GROUP_EXCEPTS'));
+  expect(MAX_TEMPLATE_PAYLOAD_LENGTH).toBe(of('MAX_TEMPLATE_PAYLOAD_LEN'));
+  expect(MAX_INLINE_PAYLOAD_LENGTH).toBe(of('MAX_INLINE_PAYLOAD_LEN'));
+  expect(MAX_RUNTIME_ACCOUNTS).toBe(of('MAX_RUNTIME_ACCOUNTS'));
+  expect(MAX_INPUT_BYTES).toBe(of('MAX_INPUT_BYTES'));
+  expect(MAX_REGS_W64).toBe(of('MAX_REGS_W64'));
+  expect(MAX_REGS_W128).toBe(of('MAX_REGS_W128'));
+  expect(MAX_REGS_PK).toBe(of('MAX_REGS_PK'));
+  expect(MAX_REGS_BYTES).toBe(of('MAX_REGS_BYTES'));
+  expect(MAX_CONSTS_U64).toBe(of('MAX_CONSTS_U64'));
+  expect(MAX_PUBKEYS).toBe(of('MAX_PUBKEYS'));
+  expect(MAX_CODE_WORDS).toBe(of('MAX_CODE_WORDS'));
+  expect(MAX_VM_INSTRUCTIONS).toBe(of('MAX_VM_INSTRUCTIONS'));
+  expect(MAX_CPI_DESCRIPTORS).toBe(of('MAX_CPI_DESCRIPTORS'));
+  expect(MAX_EXPANDED_CPIS).toBe(of('MAX_EXPANDED_CPIS'));
+  expect(MAX_CPI_ACCOUNTS).toBe(of('MAX_CPI_ACCOUNTS'));
+  expect(MAX_CPI_DATA_LENGTH).toBe(of('MAX_CPI_DATA_LEN'));
+  expect(MAX_LOOPS).toBe(of('MAX_LOOPS'));
+  expect(MAX_IF_DEPTH).toBe(of('MAX_IF_DEPTH'));
+  expect(MAX_WORST_CASE_VM_CU).toBe(of('MAX_WORST_CASE_VM_CU'));
+  expect(MAX_RETURN_DATA_LENGTH).toBe(of('MAX_RETURN_DATA_LEN'));
+  expect(MAX_MERKLE_DEPTH).toBe(of('MAX_MERKLE_DEPTH'));
+  expect(MAX_DISC_LEN).toBe(of('MAX_DISC_LEN'));
+  expect(MAX_POST_CONDITIONS).toBe(of('MAX_POST_CONDITIONS'));
+  expect(MAX_TRAILER_BYTES).toBe(of('MAX_TRAILER_BYTES'));
+  expect(MAX_SHA256_SEGMENTS).toBe(of('MAX_SHA256_SEGMENTS'));
+  expect(MAX_OUTPUT_SEGMENTS).toBe(of('MAX_OUTPUT_SEGMENTS'));
+  expect(accountRs).toContain(`assert!(TEMPLATE_ACCOUNT_HEADER_LEN == ${TEMPLATE_ACCOUNT_HEADER_LENGTH})`);
 });

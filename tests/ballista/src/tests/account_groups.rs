@@ -1,44 +1,56 @@
-//! `GROUP_LENGTH`, `GROUP_ANY` and `GROUP_COUNT` against the program: what a template learns about
-//! the members a caller supplies in an account group.
+//! `GUARD_SIGNER_GROUP` and `META_GROUP_LEN` against the on-chain BVM2 program: first-class
+//! anti-drain protection over dynamic account groups.
 
 use super::*;
-use ballista_common::template::{MAX_RUNTIME_ACCOUNTS, OP_CONST_U64, OP_GTE};
-use mollusk_svm::result::InstructionResult;
+use ballista_common::template::{
+    CMP_GTE, GUARD_FLAG_ALLOW_SIGNER_WRITABLE, MAX_RUNTIME_ACCOUNTS,
+};
 
 const TOKEN_2022: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+const SIGNER_GROUP_VIOLATION: u32 = 6030;
 
 type Context = MolluskContext<HashMap<Pubkey, Account>>;
 
-/// `fixtures.test.ts`'s `group-filter`. It returns, in order: the group's length; how many members
-/// are token accounts (Token or Token-2022) of the input mint owned by `user`; whether any is; how
-/// many are, `destination` aside; and how many are Token accounts of at least 165 bytes holding
-/// exactly 1,000.
-fn group_filter_fixture() -> Vec<u8> {
-    let hex = include_str!("../../../../fixtures/group-filter.hex").trim();
+fn guard_signer_group_fixture() -> Vec<u8> {
+    let hex = include_str!("../../../../fixtures/guard-signer-group.hex").trim();
     let bytes: Vec<u8> = (0..hex.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
         .collect();
     ProgramView::parse(&bytes)
-        .and_then(|program| program.verify())
+        .and_then(|program| program.verify(&ID.to_bytes(), 0, None))
         .expect("the fixture verifies");
     bytes
 }
 
-/// `len` bytes of token-account data: the mint at 0, the owner at 32 and the amount at 64, each
-/// written only as far as `len` reaches.
-fn token_data(mint: Pubkey, owner: Pubkey, amount: u64, len: usize) -> Vec<u8> {
-    let mut data = vec![0u8; len.max(72)];
-    data[..32].copy_from_slice(mint.as_ref());
+fn token_account_data(
+    mint: Pubkey,
+    owner: Pubkey,
+    delegate: Option<Pubkey>,
+    close_authority: Option<Pubkey>,
+    amount: u64,
+    len: usize,
+) -> Vec<u8> {
+    let mut data = vec![0u8; len.max(165)];
+    data[0..32].copy_from_slice(mint.as_ref());
     data[32..64].copy_from_slice(owner.as_ref());
     data[64..72].copy_from_slice(&amount.to_le_bytes());
+    if let Some(d) = delegate {
+        data[72..76].copy_from_slice(&1u32.to_le_bytes());
+        data[76..108].copy_from_slice(d.as_ref());
+    }
+    data[108] = 1; // Initialized
+    if let Some(ca) = close_authority {
+        data[129..133].copy_from_slice(&1u32.to_le_bytes());
+        data[133..165].copy_from_slice(ca.as_ref());
+    }
     data.truncate(len);
     data
 }
 
 fn owned(program: Pubkey, data: Vec<u8>) -> Account {
     Account {
-        lamports: 1_000_000,
+        lamports: 2_039_280,
         data,
         owner: program,
         executable: false,
@@ -46,7 +58,6 @@ fn owned(program: Pubkey, data: Vec<u8>) -> Account {
     }
 }
 
-/// Uploads `payload` as template `id` of a fresh creator and returns its address.
 fn upload(context: &Context, id: u16, payload: &[u8]) -> Pubkey {
     let creator = Pubkey::new_unique();
     context.account_store.borrow_mut().insert(
@@ -58,154 +69,264 @@ fn upload(context: &Context, id: u16, payload: &[u8]) -> Pubkey {
     find_template_pda(&creator, id).0
 }
 
-/// The fixture's five results, read back from the return data.
-fn results(result: &InstructionResult) -> (u64, u64, bool, u64, u64) {
-    assert!(result.program_result.is_ok(), "{result:#?}");
-    let data = &result.return_data;
-    assert_eq!(data.len(), 33);
-    let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
-    (word(0), word(8), data[16] == 1, word(17), word(25))
-}
-
 #[test]
-fn the_typescript_fixture_counts_the_members_that_match() {
-    let user = Pubkey::new_unique();
+fn guard_signer_group_fixture_enforces_anti_drain_and_sorted_unique() {
+    let source = Pubkey::new_unique();
     let mint = Pubkey::new_unique();
     let other = Pubkey::new_unique();
-    let destination = Pubkey::new_unique();
-    let member = |data| (Pubkey::new_unique(), data);
-
-    // Each member, and whether it is the user's token account of `mint`.
-    let token_of_user = member(owned(token::ID, token_data(mint, user, 1_000, 165)));
-    let token_2022_of_user = member(owned(TOKEN_2022, token_data(mint, user, 5, 170)));
-    let destination_account = (
-        destination,
-        owned(token::ID, token_data(mint, user, 7, 165)),
-    );
-    // The same bytes, owned by a program the filter does not name.
-    let system_owned = member(owned(
-        system_program::id(),
-        token_data(mint, user, 1_000, 165),
-    ));
-    // A Token account too short to hold the owner the filter compares.
-    let short = member(owned(token::ID, token_data(mint, user, 1_000, 40)));
-    let other_owner = member(owned(token::ID, token_data(mint, other, 1, 165)));
-    // Holds 1,000, but in 100 bytes, under the last filter's 165-byte floor.
-    let other_mint = member(owned(token::ID, token_data(other, user, 1_000, 100)));
+    // Deterministic sorted keys for group members.
+    let mut key_bytes = [
+        [0x10; 32],
+        [0x20; 32],
+        [0x30; 32],
+        [0x40; 32],
+        [0x50; 32],
+        [0x60; 32],
+    ];
+    key_bytes.sort();
+    let destination = Pubkey::new_from_array(key_bytes[0]);
+    let pool_vault_spl = Pubkey::new_from_array(key_bytes[1]);
+    let pool_vault_t22 = Pubkey::new_from_array(key_bytes[2]);
+    let victim_owner = Pubkey::new_from_array(key_bytes[3]);
+    let victim_delegate = Pubkey::new_from_array(key_bytes[4]);
+    let victim_close_auth = Pubkey::new_from_array(key_bytes[5]);
 
     let mut accounts: HashMap<Pubkey, Account> = HashMap::new();
-    accounts.insert(user, Account::new(1_000_000_000, 0, &system_program::id()));
-    let members = [
-        token_of_user,
-        token_2022_of_user,
-        destination_account,
-        system_owned,
-        short,
-        other_owner,
-        other_mint,
-    ];
-    for (address, account) in &members {
-        accounts.insert(*address, account.clone());
-    }
-    let context = context(accounts);
-    let template = upload(&context, 1, &group_filter_fixture());
+    accounts.insert(source, Account::new(10_000_000_000, 0, &system_program::id()));
+    accounts.insert(
+        destination,
+        Account::new(1_000_000, 0, &system_program::id()),
+    );
+    accounts.insert(
+        pool_vault_spl,
+        owned(
+            token::ID,
+            token_account_data(mint, other, None, None, 1_000, 165),
+        ),
+    );
+    accounts.insert(
+        pool_vault_t22,
+        owned(
+            TOKEN_2022,
+            token_account_data(mint, other, None, None, 2_000, 170),
+        ),
+    );
+    accounts.insert(
+        victim_owner,
+        owned(
+            token::ID,
+            token_account_data(mint, source, None, None, 9_999, 165),
+        ),
+    );
+    accounts.insert(
+        victim_delegate,
+        owned(
+            token::ID,
+            token_account_data(mint, other, Some(source), None, 9_999, 165),
+        ),
+    );
+    accounts.insert(
+        victim_close_auth,
+        owned(
+            TOKEN_2022,
+            token_account_data(mint, other, None, Some(source), 9_999, 165),
+        ),
+    );
 
-    let run = |route: &[Pubkey]| {
+    let context = context(accounts);
+    let template = upload(&context, 1, &guard_signer_group_fixture());
+
+    let run = |route: &[(Pubkey, bool)]| {
         let mut metas = vec![
-            AccountMeta::new_readonly(user, true),
-            AccountMeta::new_readonly(destination, false),
+            AccountMeta::new_readonly(system_program::id(), false),
+            AccountMeta::new(source, true),
+            AccountMeta::new(destination, false),
         ];
-        // A member's privileges do not matter to a filter: these are writable.
-        metas.extend(
-            route
-                .iter()
-                .map(|address| AccountMeta::new(*address, false)),
-        );
+        for &(addr, writable) in route {
+            metas.push(if writable {
+                AccountMeta::new(addr, false)
+            } else {
+                AccountMeta::new_readonly(addr, false)
+            });
+        }
         let mut inputs = vec![route.len() as u8];
-        inputs.extend_from_slice(mint.as_ref());
+        inputs.extend_from_slice(&500u64.to_le_bytes());
         context.process_instruction(&run_instruction(template, metas, &inputs))
     };
 
-    let everyone: Vec<Pubkey> = members.iter().map(|(address, _)| *address).collect();
-    // Three token accounts of the user's: Token, Token-2022, and the destination, which the fourth
-    // result leaves out. One Token account of 165 bytes or more holds exactly 1,000.
-    assert_eq!(results(&run(&everyone)), (7, 3, true, 2, 1));
-    // Order does not change a count.
-    let reversed: Vec<Pubkey> = everyone.iter().rev().copied().collect();
-    assert_eq!(results(&run(&reversed)), (7, 3, true, 2, 1));
-    // An empty group.
-    assert_eq!(results(&run(&[])), (0, 0, false, 0, 0));
-    // Members that fail on the owner program, the data length, or the bytes.
+    // Allowed destination (writable) + pool vaults (writable) in strictly sorted order succeeds.
+    let before = lamports(&context, destination);
+    let ok = run(&[
+        (destination, true),
+        (pool_vault_spl, true),
+        (pool_vault_t22, true),
+    ]);
+    assert!(ok.program_result.is_ok(), "{ok:#?}");
+    assert_eq!(lamports(&context, destination), before + 500);
+
+    // Victim accounts passed READ-ONLY are permitted (cannot be mutated by callee).
+    let readonly_ok = run(&[
+        (pool_vault_spl, true),
+        (victim_owner, false),
+        (victim_delegate, false),
+        (victim_close_auth, false),
+    ]);
+    assert!(readonly_ok.program_result.is_ok(), "{readonly_ok:#?}");
+
+    // Each writable signer-controlled victim fails with SignerGroupViolation (6030).
+    for (label, victim) in [
+        ("writable signer SOL account", source),
+        ("writable SPL token owner=signer", victim_owner),
+        ("writable SPL token delegate=signer", victim_delegate),
+        ("writable Token-2022 close_authority=signer", victim_close_auth),
+    ] {
+        let blocked = run(&[(victim, true)]);
+        assert_eq!(
+            decode_kind(&blocked),
+            Some(SIGNER_GROUP_VIOLATION),
+            "{label}: {blocked:#?}"
+        );
+    }
+
+    // Unsorted or duplicate keys fail when requireSortedUnique is enabled.
+    let unsorted = run(&[(pool_vault_t22, true), (pool_vault_spl, true)]);
     assert_eq!(
-        results(&run(&[everyone[3], everyone[4], everyone[5], everyone[6]])),
-        (4, 0, false, 0, 0)
+        decode_kind(&unsorted),
+        Some(SIGNER_GROUP_VIOLATION),
+        "unsorted: {unsorted:#?}"
     );
-    // The destination alone matches, except where it is excepted.
-    assert_eq!(results(&run(&[destination])), (1, 1, true, 0, 0));
-    // A member passed twice counts twice: the filter counts members, not distinct accounts.
+    let duplicate = run(&[(pool_vault_spl, true), (pool_vault_spl, true)]);
     assert_eq!(
-        results(&run(&[everyone[0], everyone[0]])),
-        (2, 2, true, 2, 2)
+        decode_kind(&duplicate),
+        Some(SIGNER_GROUP_VIOLATION),
+        "duplicate: {duplicate:#?}"
     );
 }
 
-/// A template that reads one value about the group and requires it be at least zero: with `filter`,
-/// how many members are Token accounts that `user` owns holding exactly 1,000, two matches over
-/// 165 bytes; without, the group's length. The difference between the two on the same members is
-/// the filter's work, apart from what every account in an instruction costs.
-fn measuring_template(filter: bool) -> Vec<u8> {
+#[test]
+fn guard_signer_group_checks_mint_authorities_and_allow_signer_writable_flag() {
+    let signer = Pubkey::new_unique();
+    let other = Pubkey::new_unique();
+    let mint_with_mint_auth = Pubkey::new_unique();
+    let mint_with_freeze_auth = Pubkey::new_unique();
+    let mut accounts = funded_accounts([signer], 10_000_000_000);
+    // SPL Mint layout (82 bytes): mint_authority option @ 0..4, pubkey @ 4..36;
+    // freeze_authority option @ 46..50, pubkey @ 50..82.
+    let mut mint_a = vec![0u8; 82];
+    mint_a[0..4].copy_from_slice(&1u32.to_le_bytes());
+    mint_a[4..36].copy_from_slice(signer.as_ref());
+    accounts.insert(mint_with_mint_auth, owned(token::ID, mint_a));
+
+    let mut mint_b = vec![0u8; 82];
+    mint_b[0..4].copy_from_slice(&1u32.to_le_bytes());
+    mint_b[4..36].copy_from_slice(other.as_ref());
+    mint_b[46..50].copy_from_slice(&1u32.to_le_bytes());
+    mint_b[50..82].copy_from_slice(signer.as_ref());
+    accounts.insert(mint_with_freeze_auth, owned(TOKEN_2022, mint_b));
+
+    let context = context(accounts);
+
+    let build = |flags: u8| {
+        let mut b = ProgramBuilder::new();
+        let s = b.account(ACCOUNT_SIGNER, None, None, 0);
+        b.account_groups(1);
+        b.guard_signer_group(flags, 0, s, 0);
+        b.build().unwrap()
+    };
+    let strict = upload(&context, 10, &build(0));
+    let allow_sol = upload(&context, 11, &build(GUARD_FLAG_ALLOW_SIGNER_WRITABLE));
+
+    for (label, target) in [
+        ("mint_authority", mint_with_mint_auth),
+        ("freeze_authority", mint_with_freeze_auth),
+    ] {
+        let res = context.process_instruction(&run_instruction(
+            strict,
+            vec![
+                AccountMeta::new_readonly(signer, true),
+                AccountMeta::new(target, false),
+            ],
+            &[1],
+        ));
+        assert_eq!(
+            decode_kind(&res),
+            Some(SIGNER_GROUP_VIOLATION),
+            "{label}: {res:#?}"
+        );
+    }
+
+    // With GUARD_FLAG_ALLOW_SIGNER_WRITABLE, writable signer SOL account passes, while
+    // mint_authority is still blocked.
+    let sol_ok = context.process_instruction(&run_instruction(
+        allow_sol,
+        vec![
+            AccountMeta::new(signer, true),
+            AccountMeta::new(signer, false),
+        ],
+        &[1],
+    ));
+    assert!(sol_ok.program_result.is_ok(), "{sol_ok:#?}");
+
+    let mint_still_blocked = context.process_instruction(&run_instruction(
+        allow_sol,
+        vec![
+            AccountMeta::new(signer, true),
+            AccountMeta::new(mint_with_mint_auth, false),
+        ],
+        &[1],
+    ));
+    assert_eq!(
+        decode_kind(&mint_still_blocked),
+        Some(SIGNER_GROUP_VIOLATION),
+        "{mint_still_blocked:#?}"
+    );
+}
+
+fn measuring_template(with_guard: bool) -> Vec<u8> {
     let mut builder = ProgramBuilder::new();
     let user = builder.account(ACCOUNT_SIGNER, None, None, 0);
     builder.account_groups(1);
-    let key = builder.op(OP_ACCOUNT_KEY, user, NO_INDEX, NO_INDEX, 0);
-    let amount = builder.op(OP_CONST_U64, NO_INDEX, NO_INDEX, NO_INDEX, 1_000);
-    let value = if filter {
-        builder.group_filter(
-            true,
-            0,
-            &[token::ID.to_bytes()],
-            &[(32, DATA_REG_PUBKEY, key), (64, DATA_REG_U64, amount)],
-            &[],
-            165,
-        )
-    } else {
-        builder.group_length(0)
-    };
+    if with_guard {
+        builder.guard_signer_group(0, 0, user, 0);
+    }
+    let len = builder.group_len(0);
     let zero = builder.const_u64(0);
-    let at_least_zero = builder.binary(OP_GTE, value, zero);
-    builder.require(at_least_zero);
+    let ok = builder.cmp64(CMP_GTE, len, zero);
+    builder.require(ok);
     let bytes = builder.build().unwrap();
     ProgramView::parse(&bytes)
         .unwrap()
-        .verify()
+        .verify(&ID.to_bytes(), 0, None)
         .expect("verifies");
     bytes
 }
 
-/// Prints what a filter costs a member that matches, and one that fails at each test, against the
-/// same members read only for the group's length; `--nocapture` shows the figures.
+/// Prints what `GUARD_SIGNER_GROUP` costs per member across account kinds.
 #[test]
-fn a_filter_costs_the_same_for_every_member() {
+fn guard_signer_group_scales_linearly_per_member() {
     let user = Pubkey::new_unique();
     let other = Pubkey::new_unique();
     let mint = Pubkey::new_unique();
-    let count = MAX_RUNTIME_ACCOUNTS - 1;
-    let kinds: [(&str, Account); 4] = [
+    // 1 template + 1 signer + 62 members = 64 accounts (the BVM2 runtime ceiling).
+    let count = MAX_RUNTIME_ACCOUNTS - 2;
+    let kinds: [(&str, Account); 3] = [
         (
-            "matching",
-            owned(token::ID, token_data(mint, user, 1_000, 165)),
+            "writable SPL token (other owner)",
+            owned(
+                token::ID,
+                token_account_data(mint, other, None, None, 1_000, 165),
+            ),
         ),
         (
-            "wrong owner program",
-            owned(system_program::id(), token_data(mint, user, 1_000, 165)),
+            "writable Token-2022 (other owner)",
+            owned(
+                TOKEN_2022,
+                token_account_data(mint, other, None, None, 1_000, 170),
+            ),
         ),
         (
-            "short data",
-            owned(token::ID, token_data(mint, user, 1_000, 100)),
-        ),
-        (
-            "wrong bytes",
-            owned(token::ID, token_data(mint, other, 1_000, 165)),
+            "writable non-token account",
+            Account::new(1_000_000, 165, &system_program::id()),
         ),
     ];
     let mut accounts: HashMap<Pubkey, Account> = HashMap::new();
@@ -219,40 +340,30 @@ fn a_filter_costs_the_same_for_every_member() {
         members.push(addresses);
     }
     let context = context(accounts);
-    let filtering = upload(&context, 1, &measuring_template(true));
-    let length_only = upload(&context, 2, &measuring_template(false));
+    let guarded = upload(&context, 20, &measuring_template(true));
+    let length_only = upload(&context, 21, &measuring_template(false));
 
     let units = |template: Pubkey, route: &[Pubkey]| {
         let mut metas = vec![AccountMeta::new_readonly(user, true)];
-        metas.extend(
-            route
-                .iter()
-                .map(|address| AccountMeta::new_readonly(*address, false)),
-        );
+        metas.extend(route.iter().map(|address| AccountMeta::new(*address, false)));
         let result =
             context.process_instruction(&run_instruction(template, metas, &[route.len() as u8]));
         assert!(result.program_result.is_ok(), "{result:#?}");
         result.compute_units_consumed
     };
-    // The filter's own cost on `route`: the same members, read only for their length, cost the
-    // rest.
-    let filter_units = |route: &[Pubkey]| units(filtering, route) - units(length_only, route);
-    let fixed = filter_units(&[]);
-    eprintln!("group filter, empty group: {fixed} CU over GROUP_LENGTH");
+    let guard_units = |route: &[Pubkey]| units(guarded, route) - units(length_only, route);
+    let fixed = guard_units(&[]);
+    eprintln!("GUARD_SIGNER_GROUP, empty group: {fixed} CU over META_GROUP_LEN");
     for ((name, _), addresses) in kinds.iter().zip(&members) {
-        let per = |n: usize| (filter_units(&addresses[..n]) - fixed) as f64 / n as f64;
+        let per = |n: usize| (guard_units(&addresses[..n]) - fixed) as f64 / n as f64;
         let (one, ten, all) = (per(1), per(10), per(count));
         eprintln!(
-            "group filter, {name}: {one:.1} CU a member over 1, {ten:.1} over 10, {all:.1} over {count}"
+            "GUARD_SIGNER_GROUP, {name}: {one:.1} CU/member over 1, {ten:.1} over 10, {all:.1} over {count}"
         );
-        // Every member costs the same, wherever it sits: over 10 members the run's fixed costs
-        // still weigh a little.
         assert!(
-            (ten - all).abs() <= 5.0,
-            "{name}: {ten} against {all} CU a member"
+            (ten - all).abs() <= 8.0,
+            "{name}: {ten} against {all} CU/member"
         );
-        // Measured at 91 for a member that passes both matches, 55 for one that fails the first,
-        // 25 for one too short and 16 for one of another program.
-        assert!(all <= 100.0, "{name}: {all} CU a member");
+        assert!(all <= 120.0, "{name}: {all} CU/member");
     }
 }

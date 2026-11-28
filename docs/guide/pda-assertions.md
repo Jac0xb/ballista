@@ -1,15 +1,10 @@
 # PDA and ATA assertions
 
-These assertions check that an account the caller passed is the [PDA](/reference/glossary#pda) or
-[ATA](/reference/glossary#ata) the template expects, and this page shows how to keep that cheap.
-They prove how an address was derived; they don't let Ballista sign for it (see
-[Signing](/guide/trust-model#signing)).
+These assertions verify that a caller-supplied account is the [PDA](/reference/glossary#pda) or [ATA](/reference/glossary#ata) your template expects. They prove how an address was derived; they never let Ballista sign for that address (see [Signing](/guide/trust-model#signing)).
 
 ## Assert an associated token account
 
-`assertAta` derives the ATA for `[owner, tokenProgram, mint]` with the canonical bump, and the run
-fails unless `associatedTokenAccount` has that address. The Run tabs compute the same address off
-chain.
+`assertAta` derives the canonical ATA for `[owner, tokenProgram, mint]` and fails the run unless `associatedTokenAccount` matches.
 
 ::: code-group
 
@@ -25,9 +20,7 @@ chain.
 
 ## Assert an arbitrary PDA
 
-`assertPda` fails the run unless `account` is the canonical PDA of `program`, which must have a
-fixed `address`, for these seeds. Seeds are encoded by type, and a template can pass at most 15 of
-up to 32 bytes each.
+`assertPda` fails the run unless `account` matches the canonical PDA of `program` (which must be `executable` and address-pinned) for `seeds`. Pass 1 to 15 seeds, each up to 32 bytes.
 
 ```ts
 import { account, assertPda, expression } from '@jac0xb/ballista';
@@ -38,15 +31,16 @@ assertPda({
   seeds: [
     expression.bytes(new TextEncoder().encode('position')),
     expression.accountField(account.fixed('owner'), 'key'),
-    expression.input('positionId'), // u64, encoded little-endian
+    expression.input('positionId'), // u64, little-endian
   ],
 });
 ```
 
-## Supply the bump
+## Supplying the bump (compute cost)
 
-Searching for the canonical bump costs 1,500 [compute units](/reference/glossary#compute-units) per
-attempt. The caller can find it off chain for free and pass it to `assertPda` or `assertAta`:
+Ballista derives PDAs via `sol_sha256` and `sol_curve_validate_point` (`utils/pda.rs`) rather than Solana's `find_program_address` / `create_program_address` syscalls. That cuts per-bump cost from Solana's 1,500 CU syscall down to **~300 CU per bump attempt** while producing identical results.
+
+Passing a `bump` (`0..=255`) switches from `OP_DERIVE_PDA` (canonical search `255 -> 1`, ~300 CU per attempt) to `OP_CREATE_PDA` (single derivation, ~300 CU total):
 
 ```ts
 import { account, assertPda, expression } from '@jac0xb/ballista';
@@ -59,13 +53,10 @@ assertPda({
     expression.accountField(account.fixed('owner'), 'key'),
     expression.input('positionId'),
   ],
-  bump: expression.input('positionBump'), // computed off chain, 0 to 255
+  bump: expression.input('positionBump'), // computed off chain, 0..=255
 });
 ```
 
-- **The trade-off.** A supplied bump proves only that the address comes from those seeds with that
-  bump. A caller could pass a lower bump that also works, giving a valid but non-canonical PDA.
-- **When that's fine.** For ATAs: the Associated Token Program only creates canonical ones.
-  Otherwise leave `bump` out, or hard-code the canonical bump when every seed is a constant.
-- **The saving.** With one constant seed, the search took 4,852 compute units and a supplied bump
-  1,898. The search costs more the further the bump is below 255.
+- **Trade-off:** A caller-supplied bump proves the address derives from `(seeds, bump)`, not that `bump` is the canonical (highest valid) bump. A caller could supply a lower valid bump.
+- **When supplying a bump is safe:** For ATAs (the Associated Token Program only initializes canonical ATAs), or when every seed is a template constant and you hard-code the canonical bump. Otherwise omit `bump` so `OP_DERIVE_PDA` proves canonicity—at ~300 CU per attempt, most canonical bumps (typically 255–253) take well under 1,000 CU.
+- **Static WC-CU accounting:** In the `CapabilityManifest`, `OP_DERIVE_PDA` is budgeted at `5,000` static WC-CU and `OP_CREATE_PDA` at `600` static WC-CU.

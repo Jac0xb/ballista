@@ -11,16 +11,26 @@ import {
   setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash,
 } from '@solana/kit';
-import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 
-import { compileTemplate, registryIndex } from './compiler.js';
+import { compileTemplate } from './compiler.js';
+import { systemTransfer } from './helpers.js';
 import {
+  INSTRUCTION_CLOSE_TEMPLATE,
+  INSTRUCTION_CREATE_TEMPLATE,
+  INSTRUCTION_RUN,
+  INSTRUCTION_RUN_CHECKED,
+  INSTRUCTION_RUN_INLINE,
+} from './instructions.js';
+import {
+  buildKitCloseTemplateInstruction,
+  buildKitCreateTemplateInstruction,
+  buildKitRunCheckedInstruction,
+  buildKitRunInlineInstruction,
   buildKitRunInstruction,
   buildKitTemplateUploadPlan,
   createComputeUnitProvider,
   findFreeTemplateId,
-  findRegistryEntryAddress,
   getComputeUnitLimitWithMargin,
   getComputeUnitsConsumed,
   getLoadedAccountsDataSizeLimitWithHeadroom,
@@ -29,11 +39,11 @@ import {
   type ComputeUnitRpc,
 } from './kit.js';
 import { account, defineTemplate, expression, step } from './schema.js';
-import { systemTransfer } from './helpers.js';
+import { postConditions } from './trailer.js';
+import { RUN_FLAG_HAS_TRAILER, TEMPLATE_FLAG_IMMUTABLE, capabilityFlag } from './wire.js';
 
 const decoder = getAddressDecoder();
 const byteAddress = (byte: number) => decoder.decode(new Uint8Array(32).fill(byte));
-const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g)!, (pair) => Number.parseInt(pair, 16));
 const systemAddress = address('11111111111111111111111111111111');
 
 describe('Solana Kit adapter', () => {
@@ -42,61 +52,6 @@ describe('Solana Kit adapter', () => {
       address('DbDNUnVFe9GDHz2gYsnqiM4n2Zkb8ZZn5J29NhLNc9kH'),
       252,
     ]);
-  });
-
-  // The program derives these in its `registry_addresses_match_the_shared_vectors` test.
-  const registryVectors = readFileSync(
-    new URL('../../../fixtures/registry-entry-addresses.txt', import.meta.url),
-    'utf8',
-  )
-    .split('\n')
-    .filter((line) => line !== '' && !line.startsWith('#'))
-    .map((line) => {
-      const [template, index, key, entry, bump] = line.split(' ');
-      return {
-        template: decoder.decode(fromHex(template!)),
-        index: Number(index),
-        key: fromHex(key!),
-        entry: decoder.decode(fromHex(entry!)),
-        bump: Number(bump),
-      };
-    });
-
-  test('derives registry entry addresses as the program does', async () => {
-    expect(registryVectors).toHaveLength(64);
-    for (const [at, vector] of registryVectors.entries()) {
-      // A key is 32 bytes, or an address such as the caller's.
-      const key = at % 2 === 0 ? vector.key : decoder.decode(vector.key);
-      await expect(findRegistryEntryAddress(vector.template, vector.index, key)).resolves.toEqual([
-        vector.entry,
-        vector.bump,
-      ]);
-    }
-    const [first] = registryVectors;
-    await expect(findRegistryEntryAddress(first!.template, 8, first!.key)).rejects.toThrow(RangeError);
-    await expect(findRegistryEntryAddress(first!.template, 0.5, first!.key)).rejects.toThrow(RangeError);
-    await expect(findRegistryEntryAddress(first!.template, 0, new Uint8Array(31))).rejects.toThrow('32 bytes');
-  });
-
-  test('finds a registry entry by its registry name in a compiled template', async () => {
-    const compiled = compileTemplate(
-      defineTemplate({
-        registries: { limits: { spent: 'u64' }, allowed: { ok: 'bool' } },
-        accounts: {
-          caller: { signer: true, writable: true },
-          allowed: account.registry('allowed', { key: expression.accountKey('caller'), payer: 'caller' }),
-          systemProgram: account.systemProgram(),
-        },
-        steps: [step.require(expression.registry('allowed', 'ok'))],
-      }),
-    );
-    expect(compiled.registryOrder).toEqual(['limits', 'allowed']);
-    expect(registryIndex(compiled, 'allowed')).toBe(1);
-    expect(() => registryIndex(compiled, 'missing')).toThrow('Unknown registry: missing');
-    const vector = registryVectors.find(({ index }) => index === 1)!;
-    await expect(
-      findRegistryEntryAddress(vector.template, registryIndex(compiled, 'allowed'), vector.key),
-    ).resolves.toEqual([vector.entry, vector.bump]);
   });
 
   test('keeps a 30-recipient Ballista-only v1 message below 4096 bytes', () => {
@@ -126,9 +81,66 @@ describe('Solana Kit adapter', () => {
     );
     const measurement = measureTransactionMessage(message);
     expect(instruction.accounts).toHaveLength(33);
+    expect(instruction.data?.[0]).toBe(INSTRUCTION_RUN);
+    expect(instruction.data?.[1]).toBe(0);
     expect(measurement.limit).toBe(4_096);
     expect(measurement.fits).toBe(true);
-    expect(measurement.size).toBe(1_240);
+    expect(measurement.size).toBe(1_241);
+  });
+
+  test('builds immutable CreateTemplate, CloseTemplate, RunChecked, RunInline, and trailer-bearing Run instructions', async () => {
+    const compiled = batchTransferTemplate();
+    const creator = byteAddress(3);
+    const recipient = byteAddress(4);
+    const source = byteAddress(2);
+    const [templateAddress] = await getTemplateAddress(creator, 9);
+
+    const createIx = await buildKitCreateTemplateInstruction({
+      compiled,
+      creator,
+      templateId: 9,
+      immutable: true,
+    });
+    expect(createIx.data?.[0]).toBe(INSTRUCTION_CREATE_TEMPLATE);
+    expect(createIx.data?.[3]).toBe(TEMPLATE_FLAG_IMMUTABLE);
+
+    const closeIx = await buildKitCloseTemplateInstruction({
+      creator,
+      templateId: 9,
+    });
+    expect(closeIx.data).toEqual(Uint8Array.of(INSTRUCTION_CLOSE_TEMPLATE));
+    expect(closeIx.accounts?.map((a) => a.address)).toEqual([creator, templateAddress]);
+
+    const checkedIx = buildKitRunCheckedInstruction({
+      compiled,
+      templateAddress,
+      requiredCapFlags: capabilityFlag.allProgramsPinned | capabilityFlag.noClock,
+      inputs: { amount: 10_000n },
+      accounts: {
+        systemProgram: { address: systemAddress },
+        source: { address: source },
+      },
+      batchRows: [{ recipient: { address: recipient } }],
+      postConditions: [postConditions.solMaxDebit('source', 20_000n)],
+    });
+    expect(checkedIx.data?.[0]).toBe(INSTRUCTION_RUN_CHECKED);
+    expect(checkedIx.data?.[1]).toBe(RUN_FLAG_HAS_TRAILER);
+    expect(checkedIx.data?.slice(2, 34)).toEqual(compiled.hash);
+
+    const inlineIx = buildKitRunInlineInstruction({
+      compiled,
+      inputs: { amount: 10_000n },
+      accounts: {
+        systemProgram: { address: systemAddress },
+        source: { address: source },
+      },
+      batchRows: [{ recipient: { address: recipient } }],
+      postConditions: [postConditions.solMinDelta(2, 10_000n)],
+    });
+    expect(inlineIx.data?.[0]).toBe(INSTRUCTION_RUN_INLINE);
+    expect(inlineIx.data?.[1]).toBe(RUN_FLAG_HAS_TRAILER);
+    // RunInline has no TemplateAccount meta — only the 3 runtime accounts.
+    expect(inlineIx.accounts).toHaveLength(3);
   });
 
   test('uses exact v1 measurement when selecting an upload plan', async () => {
@@ -147,9 +159,11 @@ describe('Solana Kit adapter', () => {
       compiled,
       creator,
       templateId: 4,
+      immutable: true,
       transactionMessage: baseMessage,
     });
     expect(plan.mode).toBe('oneShot');
+    expect(plan.instructions[0]?.instruction.data?.[3]).toBe(TEMPLATE_FLAG_IMMUTABLE);
     const measured = measureTransactionMessage(
       appendTransactionMessageInstruction(plan.instructions[0]!.instruction, baseMessage),
     );
@@ -234,7 +248,7 @@ describe('Solana Kit adapter', () => {
     expect(getLoadedAccountsDataSizeLimitWithHeadroom(32_769)).toBe(65_536);
   });
 
-  test('carries a binding\'s signer on the account the template declares a signer', () => {
+  test("carries a binding's signer on the account the template declares a signer", () => {
     const compiled = batchTransferTemplate();
     const source = createNoopSigner(byteAddress(2));
     const instruction = buildKitRunInstruction({

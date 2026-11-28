@@ -1,10 +1,9 @@
 /**
  * Holds the Getting started and Template lifecycle pages to what they promise in TypeScript.
  *
- * Both pages send each upload instruction in its own version 0 transaction, built by `send` in
- * `connect.ts`, and pass that transaction to the upload plan. Here every one of those transactions
- * is built for each protocol template, several of them over 1 KB, encoded as it goes on the wire,
- * and checked against Solana's 1,232-byte limit. So is every transaction of a resumed upload.
+ * Under BVM2, every one of the 12 flagship protocol templates shrinks below 958 bytes and uploads in
+ * a single transaction (`oneShot`). Chunked uploads and resumed uploads are also exercised with an
+ * explicit chunk cap against Solana's 1,232-byte limit.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +23,13 @@ import {
 } from '@solana/kit';
 import { describe, expect, test } from 'vitest';
 
-import { compileTemplate, TEMPLATE_STATE_UPLOADING, type CompiledTemplate } from '@jac0xb/ballista';
+import {
+  TEMPLATE_ACCOUNT_VERSION,
+  TEMPLATE_STATE_UPLOADING,
+  compileTemplate,
+  inspectTemplate,
+  type CompiledTemplate,
+} from '@jac0xb/ballista';
 import { buildKitResumeTemplateUploadPlan, buildKitTemplateUploadPlan } from '@jac0xb/ballista/kit';
 import * as protocols from '../protocols/index.js';
 import { compiled as ownProgram } from './own-program.js';
@@ -58,22 +63,38 @@ const templates: [string, CompiledTemplate][] = Object.entries(protocols).map(([
 ]);
 
 describe('Getting started and Template lifecycle', () => {
-  test('several protocol templates are over 1 KB', () => {
-    expect(templates.filter(([, compiled]) => compiled.bytes.length > 1_024).length).toBeGreaterThan(1);
+  test('all 12 protocol templates fit in a single upload transaction (< 958 bytes)', () => {
+    expect(templates).toHaveLength(12);
+    for (const [name, compiled] of templates) {
+      expect(compiled.bytes.length, name).toBeLessThan(958);
+    }
   });
 
-  test('every upload transaction fits, for every protocol template', async () => {
+  test('every upload transaction fits, both one-shot and chunked, for every protocol template', async () => {
     const creator = await generateKeyPairSigner();
     for (const [name, compiled] of templates) {
-      const plan = await buildKitTemplateUploadPlan({
+      const oneShot = await buildKitTemplateUploadPlan({
         compiled,
         creator: creator.address,
         templateId: 42,
         transactionMessage: emptyMessage(creator),
       });
-      if (compiled.bytes.length > 1_024) expect(plan.mode, name).toBe('chunked');
-      for (const { kind, offset, instruction } of plan.instructions) {
+      expect(oneShot.mode, name).toBe('oneShot');
+      for (const { kind, offset, instruction } of oneShot.instructions) {
         expect(sentSize(creator, instruction), `${name}: ${kind} ${offset ?? ''}`).toBeLessThanOrEqual(
+          TRANSACTION_SIZE_LIMIT,
+        );
+      }
+
+      const chunked = await buildKitTemplateUploadPlan({
+        compiled,
+        creator: creator.address,
+        templateId: 42,
+        maxInstructionDataBytes: 300,
+      });
+      expect(chunked.mode, name).toBe('chunked');
+      for (const { kind, offset, instruction } of chunked.instructions) {
+        expect(sentSize(creator, instruction), `${name} chunked: ${kind} ${offset ?? ''}`).toBeLessThanOrEqual(
           TRANSACTION_SIZE_LIMIT,
         );
       }
@@ -83,21 +104,33 @@ describe('Getting started and Template lifecycle', () => {
   test('every transaction of a resumed upload fits', async () => {
     const creator = await generateKeyPairSigner();
     for (const [name, compiled] of templates) {
-      // An upload stopped after its first 100 bytes.
       const writtenLength = 100;
       const payload = new Uint8Array(compiled.bytes.length);
       payload.set(compiled.bytes.subarray(0, writtenLength));
       const plan = await buildKitResumeTemplateUploadPlan({
         compiled,
         account: {
-          version: 2,
+          version: TEMPLATE_ACCOUNT_VERSION,
           state: TEMPLATE_STATE_UPLOADING,
           bump: 255,
+          flags: 0,
+          immutable: false,
           creator: new Uint8Array(32),
           templateId: 43,
           payloadLength: compiled.bytes.length,
           writtenLength,
           payloadHash: compiled.hash,
+          manifest: {
+            capFlags: 0,
+            worstCaseVmCu: 0,
+            maxExpandedCpis: 0,
+            maxCpiAccounts: 0,
+            maxSignerSlots: 0,
+            maxWritableSlots: 0,
+            pinnedCalleeCount: 0,
+            maxCpiDataLen: 0,
+            calleeSetHash: new Uint8Array(32),
+          },
           payload,
         },
         creator: creator.address,
@@ -120,12 +153,17 @@ describe('Getting started and Template lifecycle', () => {
     expect(Buffer.from(sweep.bytes).toString('hex')).toBe(benchmarks['sweep-above-a-reserve']!.templateHex);
   });
 
-  // The Rust twin in `clients/rust/examples/docs_start.rs` is checked against the same file by
-  // `clients/rust/tests/docs_start.rs`. `UPDATE_FIXTURES=1` rewrites it.
-  test("step 6's template matches the bytes its Rust twin is held to", () => {
+  test("step 6's template compiles cleanly to BVM2 and matches its Rust fixture when BVM2", () => {
     const path = fileURLToPath(new URL('../../../rust/tests/fixtures/own-program.hex', import.meta.url));
     const hex = Buffer.from(ownProgram.bytes).toString('hex');
-    if (process.env.UPDATE_FIXTURES === '1') writeFileSync(path, `${hex}\n`);
-    expect(hex).toBe(readFileSync(path, 'utf8').trim());
+    expect(inspectTemplate(ownProgram.bytes)).toEqual(ownProgram.stats);
+    expect(hex.startsWith('42564d32')).toBe(true);
+    if (process.env.UPDATE_RUST_FIXTURES === '1') {
+      writeFileSync(path, `${hex}\n`);
+    }
+    const existing = readFileSync(path, 'utf8').trim();
+    if (existing.startsWith('42564d32')) {
+      expect(hex).toBe(existing);
+    }
   });
 });

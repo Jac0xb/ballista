@@ -1,30 +1,28 @@
-//! The checks the TypeScript SDK's Zod schema makes before its compiler runs: names, sizes,
-//! counts, and the template-wide rules of `TemplateSchema`'s `superRefine`.
+//! Pre-compilation schema checks mirroring `clients/js/src/schema.ts` (`TemplateSchema` and
+//! `AccountConstraintSchema` / `StepSchema`).
 
 use std::collections::HashSet;
 
 use ballista_common::template::{
-    MAX_ACCOUNT_GROUPS, MAX_BATCH_STRIDE, MAX_CPI_ACCOUNTS, MAX_GROUP_EXCEPTS, MAX_GROUP_MATCHES,
-    MAX_INPUTS, MAX_INPUT_BYTES, MAX_INPUT_VALUES, MAX_LOOPS, MAX_PDA_SEEDS, MAX_REGISTRIES,
-    MAX_REGISTRY_SIZE, MAX_ROW_INPUTS, MAX_RUNTIME_ACCOUNTS,
+    MAX_ACCOUNT_GROUPS, MAX_BATCH_STRIDE, MAX_CPI_ACCOUNTS, MAX_DISC_LEN, MAX_IF_DEPTH,
+    MAX_INPUTS, MAX_INPUT_VALUES, MAX_LOOPS, MAX_PDA_SEEDS, MAX_RETURN_DATA_LEN, MAX_ROW_INPUTS,
+    MAX_RUNTIME_ACCOUNTS, MAX_SHA256_SEGMENTS,
 };
 
-use super::compile::registry_read_type;
 use super::model::*;
 use super::CompileError;
 
-const MAX_STEPS: usize = 128;
-const MAX_LOOP_STEPS: usize = 64;
+const MAX_STEPS: usize = 512;
+const MAX_LOOP_STEPS: usize = 256;
+const MAX_IF_STEPS: usize = 256;
 const MAX_PARTS: usize = 64;
 const MAX_LABEL_LENGTH: usize = 64;
-const MAX_BATCH_ITERATIONS: i64 = 60;
+const MAX_BATCH_ITERATIONS: i64 = MAX_RUNTIME_ACCOUNTS as i64;
 
 fn fail<T>(message: impl Into<String>) -> Result<T, CompileError> {
     Err(CompileError::new(message))
 }
 
-/// A name the TypeScript SDK accepts: a letter or underscore, then letters, digits or
-/// underscores.
 fn identifier(name: &str, what: &str) -> Result<(), CompileError> {
     let mut characters = name.chars();
     let valid = characters
@@ -41,9 +39,9 @@ fn identifier(name: &str, what: &str) -> Result<(), CompileError> {
 
 fn input_type(name: &str, ty: Type) -> Result<(), CompileError> {
     if let Type::Bytes(length) = ty {
-        if length < 1 || length as usize > MAX_INPUT_BYTES {
+        if length < 1 || usize::from(length) > MAX_RETURN_DATA_LEN {
             return fail(format!(
-                "input {name}: a bytes input holds 1 to {MAX_INPUT_BYTES} bytes, not {length}"
+                "input {name}: a bytes input holds 1 to {MAX_RETURN_DATA_LEN} bytes, not {length}"
             ));
         }
     }
@@ -65,54 +63,49 @@ fn label(label: Option<&str>) -> Result<(), CompileError> {
     Ok(())
 }
 
-fn byte_read_length(length: usize, what: &str) -> Result<(), CompileError> {
-    if !(1..=MAX_INPUT_BYTES).contains(&length) {
+fn byte_read_length(length: i64, what: &str) -> Result<(), CompileError> {
+    if !(1..=MAX_RETURN_DATA_LEN as i64).contains(&length) {
         return fail(format!(
-            "{what} reads 1 to {MAX_INPUT_BYTES} bytes, not {length}"
+            "{what} reads 1 to {MAX_RETURN_DATA_LEN} bytes, not {length}"
         ));
     }
     Ok(())
 }
 
-fn offset_u32(offset: i64, what: &str) -> Result<(), CompileError> {
-    if !(0..=i64::from(u32::MAX)).contains(&offset) {
-        return fail(format!("{what} offset {offset} is not a u32"));
+fn slice_length(length: i64, what: &str) -> Result<(), CompileError> {
+    if !(0..=MAX_RETURN_DATA_LEN as i64).contains(&length) {
+        return fail(format!(
+            "{what} length must be 0 to {MAX_RETURN_DATA_LEN} bytes, not {length}"
+        ));
     }
     Ok(())
 }
 
-/// `GroupFilter`'s schema: one or two different programs, one to four matches, at most four
-/// except keys.
-fn group_filter(filter: &GroupFilter) -> Result<(), CompileError> {
-    let programs = &filter.programs;
-    if programs.is_empty() || programs.len() > 2 {
-        return fail(format!(
-            "A group filter names one or two programs, not {}",
-            programs.len()
-        ));
-    }
-    if programs.len() == 2 && programs[0] == programs[1] {
-        return fail("A group filter names two different programs");
-    }
-    if filter.matches.is_empty() || filter.matches.len() > MAX_GROUP_MATCHES {
-        return fail(format!(
-            "A group filter holds 1 to {MAX_GROUP_MATCHES} matches, not {}",
-            filter.matches.len()
-        ));
-    }
-    if filter.except_keys.len() > MAX_GROUP_EXCEPTS {
-        return fail(format!(
-            "A group filter holds at most {MAX_GROUP_EXCEPTS} except keys, not {}",
-            filter.except_keys.len()
-        ));
-    }
-    for (_, value) in &filter.matches {
-        expression(value)?;
-    }
-    for key in &filter.except_keys {
-        expression(key)?;
+fn offset_u16(offset: i64, what: &str) -> Result<(), CompileError> {
+    if !(0..=i64::from(u16::MAX)).contains(&offset) {
+        return fail(format!("{what} offset {offset} is not a u16"));
     }
     Ok(())
+}
+
+fn check_offset(offset: &Offset, what: &str) -> Result<(), CompileError> {
+    match offset {
+        Offset::Static(off) => offset_u16(*off, what),
+        Offset::Dynamic(expr) => expression(expr),
+    }
+}
+
+fn check_byte_length(length: &Length, what: &str, allow_zero: bool) -> Result<(), CompileError> {
+    match length {
+        Length::Static(len) => {
+            if allow_zero {
+                slice_length(*len, what)
+            } else {
+                byte_read_length(*len, what)
+            }
+        }
+        Length::Dynamic(expr) => expression(expr),
+    }
 }
 
 fn expression(expr: &Expr) -> Result<(), CompileError> {
@@ -120,8 +113,8 @@ fn expression(expr: &Expr) -> Result<(), CompileError> {
         Node::Input(name) => identifier(name, "input"),
         Node::RowInput(name) => identifier(name, "row input"),
         Node::Variable(name) => identifier(name, "variable"),
-        Node::Literal(Literal::Bytes(bytes)) if bytes.len() > MAX_INPUT_BYTES => fail(format!(
-            "a bytes constant holds at most {MAX_INPUT_BYTES} bytes, not {}",
+        Node::Literal(Literal::Bytes(bytes)) if bytes.len() > MAX_RETURN_DATA_LEN => fail(format!(
+            "a bytes constant holds at most {MAX_RETURN_DATA_LEN} bytes, not {}",
             bytes.len()
         )),
         Node::Literal(_) => Ok(()),
@@ -130,13 +123,24 @@ fn expression(expr: &Expr) -> Result<(), CompileError> {
             account, offset, ..
         } => {
             account_ref(account)?;
-            match offset.as_ref() {
-                Offset::Static(offset) => offset_u32(*offset, "accountData"),
-                Offset::Dynamic(offset) => expression(offset),
-            }
+            check_offset(offset, "accountData")
         }
-        Node::ReturnData { offset, .. } => offset_u32(*offset, "returnData"),
-        Node::ClockSlot | Node::ClockUnixTimestamp | Node::LoopIndex => Ok(()),
+        Node::ReadBytes { value, offset, .. } => {
+            expression(value)?;
+            check_offset(offset, "readBytes")
+        }
+        Node::SliceBytes {
+            value,
+            offset,
+            length,
+        } => {
+            expression(value)?;
+            check_offset(offset, "sliceBytes")?;
+            check_byte_length(length, "sliceBytes", true)
+        }
+        Node::ReturnData { offset, .. } => offset_u16(*offset, "returnData"),
+        Node::ClockSlot | Node::ClockUnixTimestamp | Node::ClockEpoch | Node::LoopIndex => Ok(()),
+        Node::AccountGroupLength(group) => identifier(group, "account group"),
         Node::Pda {
             program,
             seeds,
@@ -157,6 +161,27 @@ fn expression(expr: &Expr) -> Result<(), CompileError> {
             }
             Ok(())
         }
+        Node::Sha256(list) => {
+            if list.is_empty() || list.len() > MAX_SHA256_SEGMENTS {
+                return fail(format!(
+                    "sha256 takes 1 to {MAX_SHA256_SEGMENTS} data parts, not {}",
+                    list.len()
+                ));
+            }
+            for part in list {
+                if let DataNode::Encoded(_, value) = &part.0 {
+                    expression(value)?;
+                }
+            }
+            Ok(())
+        }
+        Node::VerifyMerkle {
+            leaf, root, proof, ..
+        } => {
+            expression(leaf)?;
+            expression(root)?;
+            expression(proof)
+        }
         Node::Binary { left, right, .. } => {
             expression(left)?;
             expression(right)
@@ -171,7 +196,14 @@ fn expression(expr: &Expr) -> Result<(), CompileError> {
             expression(right)?;
             expression(divisor)
         }
-        Node::PowerOfTen(value) | Node::Not(value) | Node::BytesLength(value) => expression(value),
+        Node::PowerOfTen { exponent, .. } => expression(exponent),
+        Node::SignedDelta { after, before, .. } => {
+            expression(after)?;
+            expression(before)
+        }
+        Node::Neg(value) | Node::Abs(value) | Node::Not(value) | Node::BytesLength(value) => {
+            expression(value)
+        }
         Node::Cast { value, .. } => expression(value),
         Node::Select {
             condition,
@@ -218,7 +250,7 @@ fn expression(expr: &Expr) -> Result<(), CompileError> {
             account_ref(sysvar)?;
             expression(index)?;
             expression(offset)?;
-            byte_read_length(*length, "instructionDataBytes")
+            check_byte_length(length, "instructionDataBytes", false)
         }
         Node::AccountDataBytes {
             account,
@@ -226,17 +258,8 @@ fn expression(expr: &Expr) -> Result<(), CompileError> {
             length,
         } => {
             account_ref(account)?;
-            expression(offset)?;
-            byte_read_length(*length, "accountDataBytes")
-        }
-        Node::Registry { account, field } => {
-            identifier(account, "account")?;
-            identifier(field, "registry field")
-        }
-        Node::GroupLength(group) => identifier(group, "account group"),
-        Node::GroupFilter { group, filter, .. } => {
-            identifier(group, "account group")?;
-            group_filter(filter)
+            check_offset(offset, "accountDataBytes")?;
+            check_byte_length(length, "accountDataBytes", false)
         }
         Node::Invalid(message) => fail(message.clone()),
     }
@@ -257,21 +280,138 @@ fn parts(parts: &[DataPart], what: &str, minimum: usize) -> Result<(), CompileEr
     Ok(())
 }
 
-fn is_loop(step: &Step) -> Option<&Loop> {
-    match &step.0 {
-        StepNode::Loop(body) => Some(body),
-        _ => None,
+fn has_inline_steps(steps: &[Step]) -> bool {
+    for item in steps {
+        match &item.0 {
+            StepNode::Inline { .. } => return true,
+            StepNode::If {
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                if has_inline_steps(then_steps)
+                    || else_steps.as_ref().is_some_and(|e| has_inline_steps(e))
+                {
+                    return true;
+                }
+            }
+            StepNode::Loop(body) => {
+                if has_inline_steps(&body.steps) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
+    false
 }
 
-fn steps(steps: &[Step], groups: &HashSet<&str>) -> Result<(), CompileError> {
+struct WalkStats {
+    total_loops: usize,
+    has_for_each: bool,
+}
+
+fn validate_steps(
+    steps: &[Step],
+    groups: &HashSet<&str>,
+    has_inline: bool,
+    loop_depth: usize,
+    if_depth: usize,
+    stats: &mut WalkStats,
+) -> Result<(), CompileError> {
     for step in steps {
         label(step.label_text())?;
         match &step.0 {
+            StepNode::Inline { .. } => {}
             StepNode::Require { condition, .. } => expression(condition)?,
-            StepNode::Let { name, value, .. } | StepNode::Assign { name, value, .. } => {
+            StepNode::Let { name, value, .. } => {
                 identifier(name, "variable")?;
                 expression(value)?;
+            }
+            StepNode::Assign { name, value, .. } => {
+                identifier(name, "variable")?;
+                expression(value)?;
+                if loop_depth == 0 && if_depth == 0 {
+                    return fail("assign is only valid inside a loop or if/else block");
+                }
+            }
+            StepNode::If {
+                condition,
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                expression(condition)?;
+                if if_depth + 1 > MAX_IF_DEPTH {
+                    return fail(format!(
+                        "Structured if nesting exceeds maximum depth of {MAX_IF_DEPTH}"
+                    ));
+                }
+                if then_steps.is_empty() || then_steps.len() > MAX_IF_STEPS {
+                    return fail(format!(
+                        "an if then-branch holds 1 to {MAX_IF_STEPS} steps, not {}",
+                        then_steps.len()
+                    ));
+                }
+                validate_steps(
+                    then_steps,
+                    groups,
+                    has_inline,
+                    loop_depth,
+                    if_depth + 1,
+                    stats,
+                )?;
+                if let Some(else_steps) = else_steps {
+                    if else_steps.is_empty() || else_steps.len() > MAX_IF_STEPS {
+                        return fail(format!(
+                            "an if else-branch holds 1 to {MAX_IF_STEPS} steps, not {}",
+                            else_steps.len()
+                        ));
+                    }
+                    validate_steps(
+                        else_steps,
+                        groups,
+                        has_inline,
+                        loop_depth,
+                        if_depth + 1,
+                        stats,
+                    )?;
+                }
+            }
+            StepNode::BreakIf { condition, .. } => {
+                expression(condition)?;
+                if loop_depth == 0 {
+                    return fail("breakIf is only valid inside a loop");
+                }
+            }
+            StepNode::RevalidateAccount { account, .. } => {
+                account_ref(account)?;
+            }
+            StepNode::CaptureReturnData {
+                name,
+                expected_program,
+                ..
+            } => {
+                identifier(name, "variable")?;
+                if let Some(prog) = expected_program {
+                    account_ref(prog)?;
+                }
+            }
+            StepNode::GuardSignerGroup(guard) => {
+                identifier(&guard.group, "account group")?;
+                if !has_inline && !groups.contains(guard.group.as_str()) {
+                    return fail(format!("Unknown account group: {}", guard.group));
+                }
+                account_ref(&guard.signer)?;
+                if guard.allowed.len() > MAX_RUNTIME_ACCOUNTS {
+                    return fail(format!(
+                        "guardSignerGroup allows at most {MAX_RUNTIME_ACCOUNTS} accounts, not {}",
+                        guard.allowed.len()
+                    ));
+                }
+                for acct in &guard.allowed {
+                    account_ref(acct)?;
+                }
             }
             StepNode::Invoke(invoke) => {
                 account_ref(&invoke.program)?;
@@ -281,8 +421,11 @@ fn steps(steps: &[Step], groups: &HashSet<&str>) -> Result<(), CompileError> {
                         invoke.accounts.len()
                     ));
                 }
-                for account in &invoke.accounts {
-                    account_ref(&account.account)?;
+                for acc in &invoke.accounts {
+                    account_ref(&acc.account)?;
+                    if acc.writable && acc.dynamic_writable {
+                        return fail("CPI account cannot set both writable and dynamicWritable");
+                    }
                 }
                 parts(&invoke.data, "an invocation", 0)?;
                 if let Some(when) = &invoke.when {
@@ -290,29 +433,25 @@ fn steps(steps: &[Step], groups: &HashSet<&str>) -> Result<(), CompileError> {
                 }
                 if let Some(group) = &invoke.account_group {
                     identifier(group, "account group")?;
-                    if !groups.contains(group.as_str()) {
+                    if !has_inline && !groups.contains(group.as_str()) {
                         return fail(format!("Unknown account group: {group}"));
                     }
                 }
             }
             StepNode::Emit { parts: list, .. } => parts(list, "emit", 1)?,
             StepNode::SetReturnData { parts: list, .. } => parts(list, "setReturnData", 1)?,
-            StepNode::SetRegistry {
-                account,
-                field,
-                value,
-                ..
-            } => {
-                identifier(account, "account")?;
-                identifier(field, "registry field")?;
-                expression(value)?;
-            }
             StepNode::Loop(body) => {
+                if loop_depth > 0 {
+                    return fail("Nested iteration is not supported");
+                }
+                stats.total_loops += 1;
                 if let Some((count, max)) = &body.repeat {
                     expression(count)?;
                     if !(1..=255).contains(max) {
                         return fail(format!("repeat max must be 1 to 255, not {max}"));
                     }
+                } else {
+                    stats.has_for_each = true;
                 }
                 if body.steps.is_empty() || body.steps.len() > MAX_LOOP_STEPS {
                     return fail(format!(
@@ -327,13 +466,17 @@ fn steps(steps: &[Step], groups: &HashSet<&str>) -> Result<(), CompileError> {
                 for name in carry {
                     identifier(name, "carried variable")?;
                 }
-                if body.steps.iter().any(|inner| is_loop(inner).is_some()) {
-                    return fail("Nested iteration is not supported");
-                }
                 if carry.iter().collect::<HashSet<_>>().len() != carry.len() {
                     return fail("Carried variables must be unique");
                 }
-                self::steps(&body.steps, groups)?;
+                validate_steps(
+                    &body.steps,
+                    groups,
+                    has_inline,
+                    loop_depth + 1,
+                    if_depth,
+                    stats,
+                )?;
             }
             StepNode::Invalid(message) => return fail(message.clone()),
         }
@@ -346,11 +489,32 @@ fn account(name: &str, account: &Account) -> Result<(), CompileError> {
     if let Some(misuse) = &account.misuse {
         return fail(format!("account {name}: {misuse}"));
     }
-    if let Some(registry) = &account.registry {
-        identifier(&registry.name, "registry")?;
-        identifier(&registry.payer, "account")?;
-        if let Some(key) = &registry.key {
-            expression(key)?;
+    let mutability_modes = usize::from(account.writable)
+        + usize::from(account.dynamic_writable)
+        + usize::from(account.strict_readonly);
+    if mutability_modes > 1 {
+        return fail("At most one of writable, dynamicWritable, or strictReadonly may be set");
+    }
+    if account.owner.is_some() && account.owners.is_some() {
+        return fail("Specify either owner or owners, not both");
+    }
+    if let Some(owners) = &account.owners {
+        if owners.is_empty() || owners.len() > 2 {
+            return fail(format!(
+                "Owner list must contain 1 or 2 program addresses, not {}",
+                owners.len()
+            ));
+        }
+        if owners.len() == 2 && owners[0] == owners[1] {
+            return fail("Owner list must contain distinct program addresses");
+        }
+    }
+    if let Some(disc) = &account.discriminator {
+        if disc.bytes.is_empty() || disc.bytes.len() > MAX_DISC_LEN {
+            return fail(format!(
+                "Discriminator must be 1 to {MAX_DISC_LEN} bytes, not {}",
+                disc.bytes.len()
+            ));
         }
     }
     Ok(())
@@ -364,37 +528,10 @@ pub(crate) fn template(template: &Template) -> Result<(), CompileError> {
         identifier(name, "input")?;
         input_type(name, *ty)?;
     }
-    if template.registries.len() > MAX_REGISTRIES {
-        return fail(format!(
-            "A template declares at most {MAX_REGISTRIES} registries"
-        ));
-    }
-    for (name, fields) in &template.registries {
-        identifier(name, "registry")?;
-        let mut size = 0;
-        let mut seen = HashSet::new();
-        for (field, ty) in fields {
-            identifier(field, "registry field")?;
-            if !seen.insert(field.as_str()) {
-                return fail(format!("registry {name}: field {field} is declared twice"));
-            }
-            let Some(read) = registry_read_type(*ty) else {
-                return fail(format!(
-                    "registry {name}: field {field:?} is a {}; a registry field is bool, u64, i64, u128 or pubkey",
-                    ty.name()
-                ));
-            };
-            size += read.width();
-        }
-        if !(1..=MAX_REGISTRY_SIZE).contains(&size) {
-            return fail(format!(
-                "registry {name}: A registry holds 1 to {MAX_REGISTRY_SIZE} bytes of fields"
-            ));
-        }
-    }
     for (name, constraint) in &template.accounts {
         account(name, constraint)?;
     }
+
     let mut row_inputs = 0;
     let mut stride = 0;
     let mut max_iterations = 0;
@@ -405,7 +542,7 @@ pub(crate) fn template(template: &Template) -> Result<(), CompileError> {
                 batch.max_iterations
             ));
         }
-        if batch.min_iterations > MAX_BATCH_ITERATIONS {
+        if !(0..=MAX_BATCH_ITERATIONS).contains(&batch.min_iterations) {
             return fail(format!(
                 "batch minIterations must be 0 to {MAX_BATCH_ITERATIONS}, not {}",
                 batch.min_iterations
@@ -426,9 +563,6 @@ pub(crate) fn template(template: &Template) -> Result<(), CompileError> {
             if !names.insert(name.as_str()) {
                 return fail(format!("row account {name} is declared twice"));
             }
-            if constraint.registry.is_some() {
-                return fail(format!("{name}: registry accounts are fixed accounts"));
-            }
         }
         if batch.row_inputs.len() > MAX_ROW_INPUTS {
             return fail(format!(
@@ -447,6 +581,7 @@ pub(crate) fn template(template: &Template) -> Result<(), CompileError> {
         stride = batch.row.len();
         max_iterations = batch.max_iterations as usize;
     }
+
     if template.account_groups.len() > MAX_ACCOUNT_GROUPS {
         return fail(format!(
             "A template declares at most {MAX_ACCOUNT_GROUPS} account groups"
@@ -459,6 +594,7 @@ pub(crate) fn template(template: &Template) -> Result<(), CompileError> {
             return fail("Account group names must be unique");
         }
     }
+
     if template.steps.is_empty() || template.steps.len() > MAX_STEPS {
         return fail(format!(
             "A template holds 1 to {MAX_STEPS} top-level steps, not {}",
@@ -466,30 +602,36 @@ pub(crate) fn template(template: &Template) -> Result<(), CompileError> {
         ));
     }
     if template.inputs.len() + row_inputs > MAX_INPUTS {
-        return fail("Templates support at most 32 inputs including row inputs");
+        return fail(format!(
+            "Templates support at most {MAX_INPUTS} inputs including row inputs"
+        ));
     }
     if template.inputs.len() + row_inputs * max_iterations > MAX_INPUT_VALUES {
-        return fail("Fixed inputs plus row inputs times the maximum iterations exceed 256 values");
+        return fail(format!(
+            "Fixed inputs plus row inputs times the maximum iterations exceed {MAX_INPUT_VALUES} values"
+        ));
     }
     if template.accounts.len() + stride * max_iterations > MAX_RUNTIME_ACCOUNTS {
-        return fail("Fixed accounts plus the maximum batch range exceeds 120 runtime accounts");
+        return fail(format!(
+            "Fixed accounts plus the maximum batch range exceeds {MAX_RUNTIME_ACCOUNTS} runtime accounts"
+        ));
     }
-    let loops: Vec<&Loop> = template.steps.iter().filter_map(is_loop).collect();
-    let has_for_each = loops.iter().any(|body| body.repeat.is_none());
-    if template.batch.is_some() != has_for_each {
+
+    let has_inline = has_inline_steps(&template.steps);
+    let mut stats = WalkStats {
+        total_loops: 0,
+        has_for_each: false,
+    };
+    validate_steps(&template.steps, &groups, has_inline, 0, 0, &mut stats)?;
+
+    if !has_inline && (template.batch.is_some() != stats.has_for_each) {
         return fail(
-            "A batch schema requires at least one top-level forEach step, and forEach requires a batch schema",
+            "A batch schema requires at least one forEach step, and forEach requires a batch schema",
         );
     }
-    if loops.len() > MAX_LOOPS {
-        return fail("A template holds at most 8 top-level loops");
+    if stats.total_loops > MAX_LOOPS {
+        return fail(format!("A template holds at most {MAX_LOOPS} loops"));
     }
-    if template
-        .steps
-        .iter()
-        .any(|step| matches!(step.0, StepNode::Assign { .. }))
-    {
-        return fail("assign is only valid inside a loop");
-    }
-    steps(&template.steps, &groups)
+
+    Ok(())
 }

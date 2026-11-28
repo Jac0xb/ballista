@@ -1,6 +1,6 @@
-//! The TypeScript SDK's step helpers: transfers, associated token accounts, PDA assertions, the
-//! Ed25519 signature binding and the rate limit. Each builds the same steps its TypeScript
-//! counterpart builds, so a template compiles to the same bytes in either language.
+//! `BVM2` step helpers: transfers, associated token accounts, PDA assertions, hardened Ed25519
+//! signature binding, and zero-rent stateless Merkle allowlists (`OP_SHA256` + `OP_VERIFY_MERKLE`).
+//! Each builds the exact same steps as `clients/js/src/helpers.ts`, compiling to identical bytes.
 
 use solana_program::pubkey::Pubkey;
 
@@ -12,9 +12,7 @@ const SYSTEM_PROGRAM: [u8; 32] = [0; 32];
 const TOKEN_PROGRAM: Pubkey = crate::TOKEN_PROGRAM_ID;
 const ASSOCIATED_TOKEN_PROGRAM: Pubkey = crate::ASSOCIATED_TOKEN_PROGRAM_ID;
 
-/// A System program transfer of `lamports`, a `u64`, from `from` (a writable signer) to `to`. The
-/// invocation is written for the System program: compiling fails if `system_program` pins
-/// another address.
+/// A System program transfer of `lamports`, a `u64`, from `from` (a writable signer) to `to`.
 pub fn system_transfer(
     system_program: impl Into<AccountRef>,
     from: impl Into<AccountRef>,
@@ -47,22 +45,7 @@ pub fn token_transfer(
         .data(data::u64(amount))
 }
 
-/// The accounts an associated token account's creation names, as the TypeScript SDK's object of
-/// the same fields. A plain `&str` names a fixed account:
-///
-/// ```
-/// use ballista_sdk::template::prelude::*;
-///
-/// let create = ensure_associated_token_account(AtaAccounts {
-///     associated_token_program: "associatedTokenProgram".into(),
-///     payer: "payer".into(),
-///     associated_token_account: "ata".into(),
-///     owner: "wallet".into(),
-///     mint: "mint".into(),
-///     system_program: "systemProgram".into(),
-///     token_program: "tokenProgram".into(),
-/// });
-/// ```
+/// The accounts an associated token account's creation names.
 #[derive(Clone, Debug)]
 pub struct AtaAccounts {
     pub associated_token_program: AccountRef,
@@ -74,8 +57,7 @@ pub struct AtaAccounts {
     pub token_program: AccountRef,
 }
 
-/// The Associated Token program's `Create`: fails if the account exists. See
-/// [`ensure_associated_token_account`] for the version that skips an existing account.
+/// The Associated Token program's `Create`: fails if the account exists.
 pub fn create_associated_token_account(accounts: AtaAccounts) -> Invoke {
     step::invoke(accounts.associated_token_program)
         .program_address(ASSOCIATED_TOKEN_PROGRAM)
@@ -87,15 +69,13 @@ pub fn create_associated_token_account(accounts: AtaAccounts) -> Invoke {
         .readonly(accounts.token_program)
 }
 
-/// `Create`, guarded on the account being empty: an existing account is left alone. A further
-/// `.when(...)` adds to the guard.
+/// `Create`, guarded on the account being empty: an existing account is left alone.
 pub fn ensure_associated_token_account(accounts: AtaAccounts) -> Invoke {
     let is_missing = expr::is_empty(accounts.associated_token_account.clone());
     create_associated_token_account(accounts).when(is_missing)
 }
 
-/// Requires that `account`'s key is the program address of `seeds` under `program`. Supply a bump
-/// with `.bump(...)` to derive once instead of searching for the canonical bump.
+/// Requires that `account`'s key is the program address of `seeds` under `program`.
 pub fn assert_pda(
     account: impl Into<AccountRef>,
     program: impl Into<AccountRef>,
@@ -126,7 +106,7 @@ pub fn assert_ata(
     )
 }
 
-/// The TypeScript SDK's `assertAssociatedTokenAccount`, the same as [`assert_ata`].
+/// Alias for [`assert_ata`].
 pub fn assert_associated_token_account(
     associated_token_account: impl Into<AccountRef>,
     owner: impl Into<AccountRef>,
@@ -154,9 +134,6 @@ pub struct AssertPda {
 }
 
 impl AssertPda {
-    /// Derives with this `u64` bump, about 1,900 compute units instead of about 4,850 for a
-    /// search three bumps deep. The assertion then proves only that the account derives from these
-    /// seeds and this bump, which need not be the canonical one.
     pub fn bump(mut self, bump: impl Into<Expr>) -> Self {
         self.bump = Some(bump.into());
         self
@@ -182,9 +159,198 @@ impl From<AssertPda> for Step {
     }
 }
 
+// ----------------------------------------------------------------------------- provenance checks
+
+fn offset_is_constant(offset: &Offset) -> bool {
+    match offset {
+        Offset::Static(_) => true,
+        Offset::Dynamic(e) => is_template_constant(e),
+    }
+}
+
+fn length_is_constant(length: &Length) -> bool {
+    match length {
+        Length::Static(_) => true,
+        Length::Dynamic(e) => is_template_constant(e),
+    }
+}
+
+fn offset_is_trusted_signer(offset: &Offset) -> bool {
+    match offset {
+        Offset::Static(_) => true,
+        Offset::Dynamic(e) => is_trusted_signer_expression(e),
+    }
+}
+
+fn length_is_trusted_signer(length: &Length) -> bool {
+    match length {
+        Length::Static(_) => true,
+        Length::Dynamic(e) => is_trusted_signer_expression(e),
+    }
+}
+
+/// Strict allow-list provenance check for template-constant expressions (e.g., Merkle roots).
+/// Refuses inputs, row inputs, variables, account reads, introspection, clock, and loop index.
+pub fn is_template_constant(value: &Expr) -> bool {
+    match &value.0 {
+        Node::Literal(_) => true,
+        Node::Binary { left, right, .. } => {
+            is_template_constant(left) && is_template_constant(right)
+        }
+        Node::MultiplyDivide {
+            left,
+            right,
+            divisor,
+            ..
+        } => {
+            is_template_constant(left)
+                && is_template_constant(right)
+                && is_template_constant(divisor)
+        }
+        Node::PowerOfTen { exponent, .. } => is_template_constant(exponent),
+        Node::SignedDelta { after, before, .. } => {
+            is_template_constant(after) && is_template_constant(before)
+        }
+        Node::Neg(v) | Node::Abs(v) | Node::Not(v) | Node::BytesLength(v) => {
+            is_template_constant(v)
+        }
+        Node::Cast { value, .. } => is_template_constant(value),
+        Node::Select {
+            condition,
+            if_true,
+            if_false,
+        } => {
+            is_template_constant(condition)
+                && is_template_constant(if_true)
+                && is_template_constant(if_false)
+        }
+        Node::ReadBytes { value, offset, .. } => {
+            is_template_constant(value) && offset_is_constant(offset)
+        }
+        Node::SliceBytes {
+            value,
+            offset,
+            length,
+        } => {
+            is_template_constant(value)
+                && offset_is_constant(offset)
+                && length_is_constant(length)
+        }
+        Node::Sha256(parts) => parts.iter().all(|p| match &p.0 {
+            DataNode::Literal(_) => true,
+            DataNode::Encoded(_, v) => is_template_constant(v),
+        }),
+        _ => false,
+    }
+}
+
+/// Strict allow-list provenance check for `ed25519_signature`'s `signer` expression, mirroring
+/// `clients/js/src/helpers.ts:isTrustedSignerExpression`.
+///
+/// Allows only template constants, direct account keys (`AccountField::Key`), or PDAs / hashes /
+/// selects derived exclusively from those trusted sources. Refuses `input`, `row_input`,
+/// `variable`, `account_data`, `account_data_bytes`, `return_data`, `instruction_*` reads,
+/// `clock_*`, and `loop_index`.
+pub fn is_trusted_signer_expression(value: &Expr) -> bool {
+    match &value.0 {
+        Node::Literal(_) => true,
+        Node::AccountField(_, AccountField::Key) => true,
+        Node::Pda { seeds, bump, .. } => {
+            seeds.iter().all(is_trusted_signer_expression)
+                && bump
+                    .as_ref()
+                    .is_none_or(|b| is_trusted_signer_expression(b))
+        }
+        Node::Sha256(parts) => parts.iter().all(|p| match &p.0 {
+            DataNode::Literal(_) => true,
+            DataNode::Encoded(_, v) => is_trusted_signer_expression(v),
+        }),
+        Node::Binary { left, right, .. } => {
+            is_trusted_signer_expression(left) && is_trusted_signer_expression(right)
+        }
+        Node::MultiplyDivide {
+            left,
+            right,
+            divisor,
+            ..
+        } => {
+            is_trusted_signer_expression(left)
+                && is_trusted_signer_expression(right)
+                && is_trusted_signer_expression(divisor)
+        }
+        Node::PowerOfTen { exponent, .. } => is_trusted_signer_expression(exponent),
+        Node::SignedDelta { after, before, .. } => {
+            is_trusted_signer_expression(after) && is_trusted_signer_expression(before)
+        }
+        Node::Neg(v) | Node::Abs(v) | Node::Not(v) | Node::BytesLength(v) => {
+            is_trusted_signer_expression(v)
+        }
+        Node::Cast { value, .. } => is_trusted_signer_expression(value),
+        Node::Select {
+            condition,
+            if_true,
+            if_false,
+        } => {
+            is_trusted_signer_expression(condition)
+                && is_trusted_signer_expression(if_true)
+                && is_trusted_signer_expression(if_false)
+        }
+        Node::ReadBytes { value, offset, .. } => {
+            is_trusted_signer_expression(value) && offset_is_trusted_signer(offset)
+        }
+        Node::SliceBytes {
+            value,
+            offset,
+            length,
+        } => {
+            is_trusted_signer_expression(value)
+                && offset_is_trusted_signer(offset)
+                && length_is_trusted_signer(length)
+        }
+        _ => false,
+    }
+}
+
+fn expr_kind_name(expr: &Expr) -> &'static str {
+    match &expr.0 {
+        Node::Input(_) => "input",
+        Node::RowInput(_) => "rowInput",
+        Node::Variable(_) => "variable",
+        Node::Literal(_) => "literal",
+        Node::AccountField(_, _) => "accountField",
+        Node::AccountData { .. } => "accountData",
+        Node::AccountDataBytes { .. } => "accountDataBytes",
+        Node::ReadBytes { .. } => "readBytes",
+        Node::SliceBytes { .. } => "sliceBytes",
+        Node::ReturnData { .. } => "returnData",
+        Node::ClockSlot | Node::ClockUnixTimestamp | Node::ClockEpoch => "clock",
+        Node::LoopIndex => "loopIndex",
+        Node::AccountGroupLength(_) => "accountGroupLength",
+        Node::Pda { .. } => "pda",
+        Node::Sha256(_) => "sha256",
+        Node::VerifyMerkle { .. } => "verifyMerkle",
+        Node::Binary { .. } => "binary",
+        Node::MultiplyDivide { .. } => "multiplyDivide",
+        Node::PowerOfTen { .. } => "powerOfTen",
+        Node::SignedDelta { .. } => "signedDelta",
+        Node::Neg(_) => "neg",
+        Node::Abs(_) => "abs",
+        Node::Not(_) => "not",
+        Node::Select { .. } => "select",
+        Node::Cast { .. } => "cast",
+        Node::InstructionCount(_) => "instructionCount",
+        Node::CurrentInstructionIndex(_) => "currentInstructionIndex",
+        Node::Instruction { .. } => "instruction",
+        Node::InstructionAccount { .. } => "instructionAccount",
+        Node::InstructionData { .. } => "instructionData",
+        Node::InstructionDataBytes { .. } => "instructionDataBytes",
+        Node::BytesLength(_) => "bytesLength",
+        Node::Invalid(_) => "invalid",
+    }
+}
+
 // ------------------------------------------------------------------------------------- Ed25519
 
-/// Byte offsets in the first 16 bytes of an Ed25519 precompile instruction with one signature.
 const SIGNATURE_COUNT: usize = 0;
 const SIGNATURE_INSTRUCTION_INDEX: usize = 4;
 const PUBLIC_KEY_OFFSET: u64 = 6;
@@ -192,17 +358,10 @@ const PUBLIC_KEY_INSTRUCTION_INDEX: usize = 8;
 const MESSAGE_DATA_OFFSET: u64 = 10;
 const MESSAGE_DATA_SIZE: usize = 12;
 const MESSAGE_INSTRUCTION_INDEX: usize = 14;
-/// An instruction-index field of `u16::MAX`: the Ed25519 instruction's own data.
 const THIS_INSTRUCTION: u128 = 0xffff;
 
-/// Binds an Ed25519 signature the transaction's precompile instruction verified to this
-/// template, as the TypeScript SDK's `ed25519Signature`.
-///
-/// [`Ed25519Signature::steps`] require that instruction `index` is the Ed25519 program, holds
-/// exactly one self-contained signature by `signer` over exactly `message_length` bytes;
-/// [`Ed25519Signature::field`] then reads the signed message. `signer` must be a key the
-/// transaction's builder cannot choose, such as a pinned key or a signer's key: an input is
-/// refused.
+/// Binds an Ed25519 signature verified by the transaction's Ed25519 precompile instruction to this
+/// template. `signer` must satisfy [`is_trusted_signer_expression`].
 pub fn ed25519_signature(
     sysvar: impl Into<AccountRef>,
     index: impl Into<Expr>,
@@ -229,8 +388,6 @@ pub struct Ed25519Signature {
 }
 
 impl Ed25519Signature {
-    /// Prefixes the step labels and the two variables the steps bind, `<name>Instruction` and
-    /// `<name>Message`, so one template can check more than one signature. Default `signature`.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
@@ -240,15 +397,13 @@ impl Ed25519Signature {
         if self.message_length < 1 || self.message_length > 0xffff {
             return Some("messageLength must be from 1 to 65535 bytes".into());
         }
-        match &self.signer.0 {
-            Node::Input(name) => Some(format!(
-                "signer must be a key the transaction's builder cannot choose, not the input {name}"
-            )),
-            Node::RowInput(name) => Some(format!(
-                "signer must be a key the transaction's builder cannot choose, not the rowInput {name}"
-            )),
-            _ => None,
+        if !is_trusted_signer_expression(&self.signer) {
+            return Some(format!(
+                "signer must be a key the transaction's builder cannot choose (a literal pubkey, an account key, or a trusted derivation), not a {} expression",
+                expr_kind_name(&self.signer)
+            ));
         }
+        None
     }
 
     fn offset_field(&self, offset: u64) -> Expr {
@@ -343,182 +498,252 @@ impl Ed25519Signature {
     }
 }
 
-// ----------------------------------------------------------------------------------- rate limit
+// ------------------------------------------------------------------- stateless Merkle allowlists
 
-/// Whether `value` is built only from literals, arithmetic or logic over them, and registry
-/// reads: the expressions [`rate_limit`] trusts for `cap` and `refill_per_second`. An allow
-/// list, as the TypeScript SDK's.
-fn is_template_constant(value: &Expr) -> bool {
-    match &value.0 {
-        Node::Literal(_) | Node::Registry { .. } => true,
-        Node::Binary { left, right, .. } => {
-            is_template_constant(left) && is_template_constant(right)
-        }
-        Node::MultiplyDivide {
-            left,
-            right,
-            divisor,
-            ..
-        } => {
-            is_template_constant(left)
-                && is_template_constant(right)
-                && is_template_constant(divisor)
-        }
-        Node::PowerOfTen(value) | Node::Not(value) | Node::BytesLength(value) => {
-            is_template_constant(value)
-        }
-        Node::Cast { value, .. } => is_template_constant(value),
-        Node::Select {
-            condition,
-            if_true,
-            if_false,
-        } => {
-            is_template_constant(condition)
-                && is_template_constant(if_true)
-                && is_template_constant(if_false)
-        }
-        _ => false,
-    }
+/// Default 8-byte domain tag separating Merkle allowlist leaves from internal 64-byte nodes.
+pub const MERKLE_LEAF_DOMAIN: &[u8] = b"BVM2LEAF";
+
+/// Hashes `data` with the default [`MERKLE_LEAF_DOMAIN`] into a 32-byte Merkle leaf.
+pub fn hash_merkle_leaf(data: &[u8]) -> [u8; 32] {
+    hash_merkle_leaf_with_domain(data, MERKLE_LEAF_DOMAIN)
 }
 
-/// Steps that spend `amount` from a limit that refills over time, kept in the registry entry in
-/// fixed account `registry`, as the TypeScript SDK's `rateLimit`.
-///
-/// The entry's `spent` field (a `u64`) is what has been spent and not yet refilled, and its
-/// `lastSpend` field (an `i64`) the Unix time of the last spend. Each run refills `spent` by the
-/// seconds elapsed times `refill_per_second`, adds `amount`, requires the total to be at most
-/// `cap`, and writes both fields back.
-///
-/// `cap` and `refill_per_second` must be template constants written inline: literals, arithmetic
-/// or logic over literals, or registry fields. An input, a variable, or a read of the transaction
-/// or of an account is refused. The registry account's key must not come from the caller either,
-/// which this helper cannot check.
-pub fn rate_limit(
-    registry: impl Into<String>,
-    cap: impl Into<Expr>,
-    refill_per_second: impl Into<Expr>,
-    amount: impl Into<Expr>,
-) -> RateLimit {
-    RateLimit {
-        registry: registry.into(),
-        cap: cap.into(),
-        refill_per_second: refill_per_second.into(),
-        amount: amount.into(),
-        spent: "spent".into(),
-        last_spend: "lastSpend".into(),
-        name: None,
-    }
+/// Hashes `data` with a custom domain prefix into a 32-byte Merkle leaf.
+pub fn hash_merkle_leaf_with_domain(data: &[u8], domain: &[u8]) -> [u8; 32] {
+    solana_sha256_hasher::hashv(&[domain, data]).to_bytes()
 }
 
-/// See [`rate_limit`]. Iterate it, or pass it to `Template::steps`, for its steps.
+/// Hashes two 32-byte nodes in sorted-pair order (`min || max`), matching `OP_VERIFY_MERKLE(sorted)`.
+pub fn merkle_hash_sorted_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let (first, second) = if left <= right {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    solana_sha256_hasher::hashv(&[first, second]).to_bytes()
+}
+
+/// Hashes two 32-byte nodes in positional order (`left || right`), matching
+/// `OP_VERIFY_MERKLE(positional)`.
+pub fn merkle_hash_positional(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    solana_sha256_hasher::hashv(&[left, right]).to_bytes()
+}
+
+/// Binary Merkle tree built by [`build_merkle_tree`].
 #[derive(Clone, Debug)]
-pub struct RateLimit {
-    registry: String,
-    cap: Expr,
-    refill_per_second: Expr,
-    amount: Expr,
-    spent: String,
-    last_spend: String,
-    name: Option<String>,
+pub struct MerkleTree {
+    levels: Vec<Vec<[u8; 32]>>,
+    mode: MerkleMode,
 }
 
-fn capitalized(text: &str) -> String {
-    let mut characters = text.chars();
-    match characters.next() {
-        Some(first) => first.to_uppercase().chain(characters).collect(),
-        None => String::new(),
-    }
-}
-
-impl RateLimit {
-    /// The entry's `u64` field of what has been spent. Default `spent`.
-    pub fn spent(mut self, field: impl Into<String>) -> Self {
-        self.spent = field.into();
-        self
+impl MerkleTree {
+    pub fn root(&self) -> [u8; 32] {
+        self.levels
+            .last()
+            .and_then(|top| top.first().copied())
+            .expect("MerkleTree always has at least one leaf")
     }
 
-    /// The entry's `i64` field of when it was last spent. Default `lastSpend`.
-    pub fn last_spend(mut self, field: impl Into<String>) -> Self {
-        self.last_spend = field.into();
-        self
+    pub fn leaf_count(&self) -> usize {
+        self.levels.first().map_or(0, Vec::len)
     }
 
-    /// Prefixes the variables the steps bind and names the requirement `within<Name>`.
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// The steps, in order.
-    pub fn steps(self) -> Vec<Step> {
-        for (field, value) in [
-            ("cap", &self.cap),
-            ("refillPerSecond", &self.refill_per_second),
-        ] {
-            if !is_template_constant(value) {
-                return vec![Step(StepNode::Invalid(format!(
-                    "{field} must be written inline, from literals and arithmetic: a template \
-                     constant, not an input, a variable, a read of the caller-built transaction, \
-                     or of an account's data or fields. It appears once in the generated steps, \
-                     so inlining it costs nothing."
-                )))];
+    /// Generates the proof bytes for leaf `index`, formatted for `OP_VERIFY_MERKLE` in this tree's
+    /// [`MerkleMode`].
+    pub fn proof_for(&self, index: usize) -> Vec<u8> {
+        assert!(index < self.leaf_count(), "Leaf index {index} out of range");
+        let mut proof = Vec::new();
+        let mut cursor = index;
+        for level in &self.levels[..self.levels.len() - 1] {
+            let is_right = (cursor & 1) == 1;
+            let sib_idx = if is_right {
+                cursor - 1
+            } else {
+                (cursor + 1).min(level.len() - 1)
+            };
+            let sibling = &level[sib_idx];
+            match self.mode {
+                MerkleMode::Sorted => proof.extend_from_slice(sibling),
+                MerkleMode::Positional => {
+                    // side=0 => sha256(sib || h) (current node is right)
+                    // side=1 => sha256(h || sib) (current node is left)
+                    proof.push(if is_right { 0 } else { 1 });
+                    proof.extend_from_slice(sibling);
+                }
             }
+            cursor >>= 1;
         }
-        let prefix = match &self.name {
-            Some(name) => name.clone(),
-            None if self.spent == "spent" => self.registry.clone(),
-            None => format!("{}{}", self.registry, capitalized(&self.spent)),
-        };
-        let u128 = |value: Expr| expr::cast(Type::U128, value);
-        let last = var(format!("{prefix}Last"));
-        let now = var(format!("{prefix}Now"));
-        let spent = var(format!("{prefix}Spent"));
-        let refill = var(format!("{prefix}Refill"));
-        let total = var(format!("{prefix}Total"));
-        let requirement = format!(
-            "within{}",
-            capitalized(self.name.as_deref().unwrap_or("rateLimit"))
-        );
-        vec![
-            step::let_(
-                format!("{prefix}Last"),
-                expr::registry(&self.registry, &self.last_spend),
-            ),
-            step::let_(
-                format!("{prefix}Now"),
-                expr::max(expr::clock_unix_timestamp(), last.clone()),
-            ),
-            step::let_(
-                format!("{prefix}Spent"),
-                u128(expr::registry(&self.registry, &self.spent)),
-            ),
-            step::let_(
-                format!("{prefix}Refill"),
-                expr::multiply(
-                    u128(expr::subtract(now.clone(), last)),
-                    u128(self.refill_per_second),
-                ),
-            ),
-            step::let_(
-                format!("{prefix}Total"),
-                expr::add(
-                    expr::subtract(spent.clone(), expr::min(spent, refill)),
-                    u128(self.amount),
-                ),
-            ),
-            step::require(expr::less_than_or_equal(total.clone(), u128(self.cap)))
-                .label(requirement),
-            step::set_registry(&self.registry, &self.spent, expr::cast(Type::U64, total)),
-            step::set_registry(&self.registry, &self.last_spend, now),
-        ]
+        proof
     }
 }
 
-impl IntoIterator for RateLimit {
-    type Item = Step;
-    type IntoIter = std::vec::IntoIter<Step>;
+/// Builds a binary Merkle tree over `leaves` (`>= 1` 32-byte hashes) in `mode`.
+pub fn build_merkle_tree(leaves: &[[u8; 32]], mode: MerkleMode) -> Result<MerkleTree, String> {
+    if leaves.is_empty() {
+        return Err("Merkle tree requires at least one leaf".into());
+    }
+    let mut levels = vec![leaves.to_vec()];
+    while levels.last().unwrap().len() > 1 {
+        let prev = levels.last().unwrap();
+        let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+        for pair in prev.chunks(2) {
+            let left = &pair[0];
+            let right = pair.get(1).unwrap_or(left);
+            let parent = match mode {
+                MerkleMode::Sorted => merkle_hash_sorted_pair(left, right),
+                MerkleMode::Positional => merkle_hash_positional(left, right),
+            };
+            next.push(parent);
+        }
+        levels.push(next);
+    }
+    Ok(MerkleTree { levels, mode })
+}
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.steps().into_iter()
+/// Pinned Merkle root input accepted by [`merkle_allowlist`]: a 32-byte array, a [`Pubkey`], or a
+/// template-constant `pubkey` [`Expr`].
+#[derive(Clone, Debug)]
+pub struct MerkleRoot(pub(crate) Expr);
+
+impl From<[u8; 32]> for MerkleRoot {
+    fn from(root: [u8; 32]) -> Self {
+        Self(expr::pubkey(Pubkey::new_from_array(root)))
+    }
+}
+
+impl From<&[u8; 32]> for MerkleRoot {
+    fn from(root: &[u8; 32]) -> Self {
+        Self(expr::pubkey(Pubkey::new_from_array(*root)))
+    }
+}
+
+impl From<Pubkey> for MerkleRoot {
+    fn from(root: Pubkey) -> Self {
+        Self(expr::pubkey(root))
+    }
+}
+
+impl From<Expr> for MerkleRoot {
+    fn from(expr: Expr) -> Self {
+        Self(expr)
+    }
+}
+
+impl From<&Expr> for MerkleRoot {
+    fn from(expr: &Expr) -> Self {
+        Self(expr.clone())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MerkleSource {
+    Member(Expr),
+    Leaf(Expr),
+    LeafParts(Vec<DataPart>),
+}
+
+/// Zero-rent stateless Merkle allowlist assertion (`OP_SHA256` + `OP_VERIFY_MERKLE`); converts
+/// into a [`Step`].
+#[derive(Clone, Debug)]
+pub struct MerkleAllowlist {
+    source: MerkleSource,
+    domain: Vec<u8>,
+    root: Expr,
+    proof: Expr,
+    mode: MerkleMode,
+    label: Option<String>,
+}
+
+/// Checks that `member` (a `pubkey` expression, hashed with [`MERKLE_LEAF_DOMAIN`]) is in the
+/// pinned Merkle `root` using caller-supplied `proof` (`bytes`).
+pub fn merkle_allowlist(
+    member: impl Into<Expr>,
+    root: impl Into<MerkleRoot>,
+    proof: impl Into<Expr>,
+) -> MerkleAllowlist {
+    MerkleAllowlist {
+        source: MerkleSource::Member(member.into()),
+        domain: MERKLE_LEAF_DOMAIN.to_vec(),
+        root: root.into().0,
+        proof: proof.into(),
+        mode: MerkleMode::Sorted,
+        label: None,
+    }
+}
+
+/// Checks a pre-hashed 32-byte `leaf` (`pubkey`) against pinned Merkle `root` and `proof`.
+pub fn merkle_allowlist_leaf(
+    leaf: impl Into<Expr>,
+    root: impl Into<MerkleRoot>,
+    proof: impl Into<Expr>,
+) -> MerkleAllowlist {
+    MerkleAllowlist {
+        source: MerkleSource::Leaf(leaf.into()),
+        domain: MERKLE_LEAF_DOMAIN.to_vec(),
+        root: root.into().0,
+        proof: proof.into(),
+        mode: MerkleMode::Sorted,
+        label: None,
+    }
+}
+
+/// Hashes custom `leaf_parts` via `OP_SHA256` and checks membership against pinned Merkle `root`.
+pub fn merkle_allowlist_parts(
+    leaf_parts: impl IntoIterator<Item = DataPart>,
+    root: impl Into<MerkleRoot>,
+    proof: impl Into<Expr>,
+) -> MerkleAllowlist {
+    MerkleAllowlist {
+        source: MerkleSource::LeafParts(leaf_parts.into_iter().collect()),
+        domain: MERKLE_LEAF_DOMAIN.to_vec(),
+        root: root.into().0,
+        proof: proof.into(),
+        mode: MerkleMode::Sorted,
+        label: None,
+    }
+}
+
+impl MerkleAllowlist {
+    /// Overrides the leaf domain tag (default [`MERKLE_LEAF_DOMAIN`] = `b"BVM2LEAF"`).
+    pub fn domain(mut self, domain: impl AsRef<[u8]>) -> Self {
+        self.domain = domain.as_ref().to_vec();
+        self
+    }
+
+    /// Selects sorted-pair or positional proof verification. Default [`MerkleMode::Sorted`].
+    pub fn mode(mut self, mode: MerkleMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Overrides the step label (default `"inAllowlist"`).
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = non_empty(label.into());
+        self
+    }
+}
+
+impl From<MerkleAllowlist> for Step {
+    fn from(check: MerkleAllowlist) -> Self {
+        if !is_template_constant(&check.root) {
+            return Step(StepNode::Invalid(
+                "merkleAllowlist root must be a pinned template constant, not a caller-supplied input or read".into(),
+            ));
+        }
+        let leaf_expr = match check.source {
+            MerkleSource::Leaf(leaf) => leaf,
+            MerkleSource::LeafParts(parts) => expr::sha256(parts),
+            MerkleSource::Member(member) => {
+                expr::sha256([data::literal(check.domain), data::pubkey(member)])
+            }
+        };
+        let label = check.label.unwrap_or_else(|| "inAllowlist".into());
+        step::require(expr::verify_merkle_with_mode(
+            leaf_expr,
+            check.root,
+            check.proof,
+            check.mode,
+        ))
+        .label(label)
     }
 }

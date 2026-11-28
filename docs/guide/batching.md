@@ -1,23 +1,12 @@
 # Batch execution
 
-A template can declare one batch: a row of 1 to 8 accounts, plus optional row inputs, that the
-caller repeats once per item, such as one recipient per row. `step.forEach` runs its steps once per
-row.
+A template can declare one batch: a row of **1 to 16 accounts** (`MAX_BATCH_STRIDE = 16`, raised from 8 to fit multi-account DeFi calls like `pump.fun` `buy_v2`) plus up to **8 row inputs** repeated once per item. `step.forEach` runs its body once per row.
 
-The caller passes the rows after the fixed accounts and before any
-[account group](/guide/accounts-and-cpis#account-groups) members, and the row inputs in the run
-data, one set per row. The program counts the rows from the accounts left over: they must divide
-evenly into rows, and the count must fall between the batch's minimum and maximum (at most 60), or
-the run fails.
+The caller passes batch rows after fixed accounts and before any [account group](/guide/accounts-and-cpis#account-groups) members, and row inputs after fixed inputs. Ballista infers the row count from the remaining accounts: it must divide evenly by `stride` and sit between `minIterations` and `maxIterations`, with `fixed + stride * maxIterations <= 64`.
 
 ## Variable payroll
 
-This template pays each of 1 to 30 recipients its own number of
-[lamports](/reference/glossary#lamports) from a treasury, which must sign. `step.forEach` runs its
-steps once per row, and `account.iteration('recipient')` refers to the current row's account.
-`batch.rowInputs` declares inputs that every row carries, and `expression.rowInput('amount')` reads
-the current row's value. At run time the caller passes one set of values per row, in the same order
-as the rows.
+Pay 1 to 30 recipients individual amounts using `batch.rowInputs` and `expression.rowInput('amount')`:
 
 ::: code-group
 
@@ -31,26 +20,16 @@ as the rows.
 
 :::
 
-These limits apply to row inputs:
+Row-input limits:
+- Fixed + row input declarations `<= 32` (at most `8` row inputs).
+- Total decoded values `fixed + maxIterations * rowInputs <= 256`.
+- Total encoded `run_inputs` `<= 1,024` bytes (excluding any optional Lighthouse post-condition trailer).
 
-- Fixed inputs and row inputs together are limited to 32 declarations, with at most 8 per row.
-- A run can carry at most 256 values: the fixed inputs plus the row inputs times the template's
-  maximum number of rows.
-- The whole run data is limited to 1,024 bytes, which in practice bounds `bytes` row inputs.
+Decoding failures report `InvalidRunInputs` (`6010`) with the exact fixed or row input index (`explainRunError` decodes both the row number and input name).
 
-If the row values do not match the rows, the run fails with `InvalidRunInputs`, and the error
-reports the index of the first missing or malformed value, counting fixed values first.
+## Carry a total across rows (zero-snapshot partitioning)
 
-Rows supply accounts and values, not new calls: the loop body's [CPIs](/reference/glossary#cpi) are
-the same for every row. An `invoke` inside the loop that forwards an account group forwards the
-same group on every row.
-
-## Carry a total across rows
-
-Values set inside the loop body are discarded after each row, unless the loop carries them. A
-carried variable is defined with `step.let` before the loop, listed in the loop's `carry` option,
-updated inside the loop with `step.assign`, and still readable after the loop ends. That lets a
-template enforce a limit over the whole batch, such as a total budget.
+Loop-local variables reset every row. To carry state across rows—such as a running total checked against `budget`—define the variable before the loop, list it in `carry`, and update it with `step.assign`:
 
 ::: code-group
 
@@ -64,20 +43,11 @@ template enforce a limit over the whole batch, such as a total budget.
 
 :::
 
-The `require` carries the label `withinBudget`, so a run that goes over budget fails with an error
-that names that step; the TypeScript Run tab shows how to read it with `explainRunError`.
-
-In Rust, the loop lists its carried variables with `.carry("total")`. Finalization, the one-time
-check before a template is locked on chain, confirms that every carried value is set before the loop
-and keeps its type through the loop body. A carried `bytes` value must also keep its maximum length.
+In `BVM2`, the compiler places carried variables below `carry_limit_*` in each typed bank (`w64`, `w128`, `pk`, `bytes`) and loop-local temporaries above `carry_limit_*`. The verifier enforces that every carried register keeps its pre-loop type (and `bytes` `max_len <= pre_loop_max_len`), eliminating `BVM1`'s 2.5 KiB loop snapshot and per-pass memcpy completely—even when exiting early with [`step.breakIf`](/guide/loops#early-exit-with-step-breakif).
 
 ## Stride-two rows
 
-A row can hold more than one account. The number of accounts in each row is its stride; here each
-row has two, a recipient's wallet and a token account. For every row, the template checks that the
-token account is the wallet's [ATA](/reference/glossary#ata), creates the account if it does not
-exist, and transfers tokens to it. The same template appears on
-[token-account patterns](/examples/token-accounts#assert-create-then-transfer).
+Each row below carries two accounts: a recipient wallet and its [ATA](/reference/glossary#ata).
 
 ::: code-group
 
@@ -91,14 +61,7 @@ exist, and transfers tokens to it. The same template appears on
 
 :::
 
-The caller passes each row's accounts together, in the order `row` declares them: wallet, ATA,
-wallet, ATA, and so on.
-
 ## Rules and limits
 
-- **Checked at finalization.** Up to eight loops (`forEach` and
-  [`repeat`](/guide/loops#crank-once-per-waiting-entry)), one after another and never nested, else
-  `InvalidLoop` (6129). At most 64 CPIs in the worst case: each loop's calls times its maximum, plus
-  the calls outside loops. A 30-row loop with two calls counts 60.
-- **Capped by Solana.** The [instruction trace](/reference/limits#instruction-trace) counts the run
-  and every call the called programs make, and often runs out before 64. Size loops to it.
+- **Verified statically:** Up to 8 non-nested loops (`forEach` + `repeat`), else `InvalidLoop` (`6133`). Worst-case expanded CPIs `<= 64` and static worst-case VM CU `<= 400,000`.
+- **Capped by Solana:** Transaction account lock limit (`64` accounts total) and instruction trace (`64` instructions including nested CPIs) often bind before Ballista's limits. See [Limits](/reference/limits#transaction-ceilings).

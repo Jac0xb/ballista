@@ -1,8 +1,8 @@
 //! Holds the Rust code on the Getting started and Template lifecycle pages to what the pages say.
 //!
 //! The pages send each upload instruction in its own legacy transaction, which Solana caps at
-//! 1,232 bytes. These tests build every transaction the upload code sends, for each protocol
-//! template in `fixtures/protocol-examples.json` (several of them over 1 KB), and measure it. They
+//! 1,232 bytes. Under BVM2, every protocol template fits in a single `CreateTemplate` transaction,
+//! and chunked uploads are verified on both the protocol templates and multi-chunk payloads. They
 //! also hold Getting started's template to the bytes the TypeScript compiler produces, and the
 //! runnable `examples/getting-started` crate to the page's regions.
 
@@ -105,12 +105,14 @@ fn the_size_formula_matches_measured_transactions() {
     let creator = Pubkey::new_unique();
     let (template, _) = find_template_pda(&creator, 42);
     let write = |len: usize| write_template_chunk_instruction(creator, template, 0, &vec![0; len]);
-    let create = |len: usize| create_template_instruction(creator, 42, &vec![0; len]);
+    let create = |len: usize| create_template_instruction(creator, 42, false, &vec![0; len]);
     assert_eq!(legacy_transaction_size(&creator, &[write(1_023)]), 1_232);
     assert_eq!(legacy_transaction_size(&creator, &[write(1_024)]), 1_233);
     assert_eq!(legacy_transaction_size(&creator, &[write(3_000)]), 3_209);
-    assert_eq!(legacy_transaction_size(&creator, &[create(960)]), 1_232);
-    assert_eq!(legacy_transaction_size(&creator, &[create(961)]), 1_233);
+    // BVM2 CreateTemplate carries a 1-byte `flags` field (`immutable`), so the largest one-shot
+    // legacy transaction carries 959 payload bytes.
+    assert_eq!(legacy_transaction_size(&creator, &[create(959)]), 1_232);
+    assert_eq!(legacy_transaction_size(&creator, &[create(960)]), 1_233);
 }
 
 #[test]
@@ -123,7 +125,7 @@ fn getting_started_uploads_its_template_in_one_transaction() {
     assert_eq!(payload, decode_hex(&hex[..hex.find('"').unwrap()]));
 
     let creator = Pubkey::new_unique();
-    let create = create_template_instruction(creator, 7, &payload);
+    let create = create_template_instruction(creator, 7, false, &payload);
     assert!(legacy_transaction_size(&creator, &[create]) <= TRANSACTION_SIZE_LIMIT);
 }
 
@@ -156,11 +158,20 @@ fn calling_your_own_program_matches_the_typescript_bytes() {
 
 #[test]
 fn the_upload_in_pieces_fits_every_transaction_for_every_protocol_template() {
-    let templates = protocol_templates();
-    let over_1_kb = templates
-        .iter()
-        .filter(|(_, payload)| payload.len() > 1_024);
-    assert!(over_1_kb.count() > 1, "several templates are over 1 KB");
+    let mut templates = protocol_templates();
+    assert_eq!(templates.len(), 12);
+    // In BVM2, every one of the 12 protocol templates shrinks below 959 bytes and uploads one-shot!
+    let creator = Pubkey::new_unique();
+    for (name, payload) in &templates {
+        let create = create_template_instruction(creator, 7, false, payload);
+        let size = legacy_transaction_size(&creator, &[create]);
+        assert!(
+            size <= TRANSACTION_SIZE_LIMIT,
+            "{name}: one-shot create transaction is {size} bytes"
+        );
+    }
+    // Also exercise multi-chunk upload (> 2 KB).
+    templates.push(("synthetic-multi-chunk".into(), vec![0xAB; 2_500]));
 
     for (name, payload) in templates {
         let sent = RefCell::new(Vec::new());

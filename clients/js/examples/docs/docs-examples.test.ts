@@ -18,7 +18,7 @@ import { getAddressDecoder, type Address, type Instruction } from '@solana/kit';
 import { describe, expect, test } from 'vitest';
 
 import { INSTRUCTION_RUN, compileTemplate, type Template } from '@jac0xb/ballista';
-import { BALLISTA_ADDRESS, SYSTEM_PROGRAM_ADDRESS, buildKitRunInstruction } from '@jac0xb/ballista/kit';
+import { BALLISTA_ADDRESS } from '@jac0xb/ballista/kit';
 import { assertCreateThenTransfer, runAssertCreateThenTransfer } from './assert-create-then-transfer.js';
 import { assertRecipientAta, runAssertRecipientAta } from './assert-recipient-ata.js';
 import { basisPointRevenueSplit, runBasisPointRevenueSplit } from './basis-point-revenue-split.js';
@@ -34,10 +34,8 @@ import {
   consolidateOnlyTheFundedAccounts,
   runConsolidateOnlyTheFundedAccounts,
 } from './consolidate-only-the-funded-accounts.js';
-import { countRuns } from './count-runs.js';
 import { crankOncePerWaitingEntry, runCrankOncePerWaitingEntry } from './crank-once-per-waiting-entry.js';
 import { crankOnlyTheRipeEntries, runCrankOnlyTheRipeEntries } from './crank-only-the-ripe-entries.js';
-import { dailyLimitPerCaller, runDailyLimitPerCaller } from './daily-limit-per-caller.js';
 import { deadlineAndMinimumOutput, runDeadlineAndMinimumOutput } from './deadline-and-minimum-output.js';
 import { deadlineRefund, runDeadlineRefund } from './deadline-refund.js';
 import { distributeARuntimePotProRata, runDistributeARuntimePotProRata } from './distribute-a-runtime-pot-pro-rata.js';
@@ -52,7 +50,6 @@ import { liquidateOnlyWhenUnhealthy, runLiquidateOnlyWhenUnhealthy } from './liq
 import { listedCallersOnly, runListedCallersOnly } from './listed-callers-only.js';
 import { maximumLamportSpend, runMaximumLamportSpend } from './maximum-lamport-spend.js';
 import { encodeNamedInputs, namedInputs } from './named-inputs.js';
-import { paymentAgent, runPaymentAgent } from './payment-agent.js';
 import { nestedSwapThenDeposit, runNestedSwapThenDeposit } from './nested-swap-then-deposit.js';
 import { oraclePriceBand, runOraclePriceBand } from './oracle-price-band.js';
 import { pinnedProgramAndOwner, runPinnedProgramAndOwner } from './pinned-program-and-owner.js';
@@ -542,47 +539,17 @@ const cases: Case[] = [
         swapData: standInData,
       }),
   },
-  // Examples whose Rust sits with the rest of their page's Rust: the registries page's in
-  // docs_language.rs, the ATA assertion's in docs_security.rs, the input encoding's in docs_limits.rs.
-  {
-    name: 'count-runs',
-    template: countRuns,
-    docsOnlyRows: 0,
-    // The page shows no run for this one, so the Rust test compares only the template.
-    run: () =>
-      buildKitRunInstruction({
-        compiled: compileTemplate(countRuns),
-        templateAddress: TEMPLATE,
-        accounts: {
-          caller: { address: key(1) },
-          callerRuns: { address: key(2) },
-          systemProgram: { address: SYSTEM_PROGRAM_ADDRESS },
-        },
-      }),
-  },
-  {
-    name: 'daily-limit-per-caller',
-    template: dailyLimitPerCaller,
-    docsOnlyRows: 0,
-    run: () => runDailyLimitPerCaller({ templateAddress: TEMPLATE, caller: key(1), recipient: key(2), amount: 1_000n }),
-  },
-  {
-    name: 'payment-agent',
-    template: paymentAgent,
-    docsOnlyRows: 0,
-    run: () => runPaymentAgent({ templateAddress: TEMPLATE, agent: key(1), recipient: key(2), amount: 1_000n }),
-  },
+  // Examples whose Rust sits with the rest of their page's Rust.
   {
     name: 'listed-callers-only',
     template: listedCallersOnly,
     docsOnlyRows: 0,
-    // The author's run, the one that reads both inputs: key(6) is the AUTHOR stand-in, 32 sevens.
     run: () =>
       runListedCallersOnly({
         templateAddress: TEMPLATE,
         caller: key(6),
         pool: key(2),
-        set: { member: key(3), allow: true },
+        proof: new Uint8Array(64).fill(9),
       }),
   },
   {
@@ -596,10 +563,10 @@ const cases: Case[] = [
     name: 'named-inputs',
     template: namedInputs,
     docsOnlyRows: 0,
-    // The page shows only the encoding. A run's data is the Run discriminator, then these bytes.
+    // The page shows only the encoding. A BVM2 Run's data is [INSTRUCTION_RUN, run_flags=0, ...inputs].
     run: () => ({
       programAddress: BALLISTA_ADDRESS,
-      data: Uint8Array.of(INSTRUCTION_RUN, ...encodeNamedInputs(new Uint8Array(40).fill(1))),
+      data: Uint8Array.of(INSTRUCTION_RUN, 0, ...encodeNamedInputs(new Uint8Array(40).fill(1))),
     }),
   },
 ];
@@ -608,10 +575,11 @@ async function record(item: Case, rows: number): Promise<Recorded> {
   const compiled = compileTemplate(item.template);
   const instruction = await item.run(rows);
   const data = instruction.data ?? new Uint8Array();
-  expect(data[0], `${item.name}: Run discriminator`).toBe(5);
+  expect(data[0], `${item.name}: Run discriminator`).toBe(INSTRUCTION_RUN);
+  expect(data[1], `${item.name}: Run flags`).toBe(0);
   return {
     templateHex: hex(compiled.bytes),
-    runData: hex(data.slice(1)),
+    runData: hex(data.slice(2)),
     // The template account is first; the rest follow the template's declared order.
     runtimeAccountFlags: (instruction.accounts ?? []).slice(1).map((entry) => ({
       signer: (Number(entry.role) & 2) !== 0,
@@ -639,12 +607,14 @@ describe('docs examples', () => {
       expect(benchmarks[item.name], `${item.name} is not a benchmark`).toBeUndefined();
       output[item.name] = await record(item, item.docsOnlyRows!);
     }
-    writeFileSync(DOCS_ONLY_PATH, `${JSON.stringify(output, null, 2)}\n`);
-    expect(Object.keys(output)).toHaveLength(16);
+    if (process.env.UPDATE_RUST_FIXTURES === '1') {
+      writeFileSync(DOCS_ONLY_PATH, `${JSON.stringify(output, null, 2)}\n`);
+    }
+    expect(Object.keys(output)).toHaveLength(13);
   });
 
   test('the budget example explains its labelled failure', () => {
-    // RequirementFailed (6015) at program counter 8, the budget check after the loop.
-    expect(explainBudgetFailure((8 << 16) | 6015)).toBe('RequirementFailed at steps[2] (withinBudget)');
+    // RequirementFailed (6018) at word pc 8, the budget check after the loop.
+    expect(explainBudgetFailure((8 << 16) | 6018)).toBe('RequirementFailed at steps[2] (withinBudget)');
   });
 });

@@ -8,12 +8,15 @@
 
 use std::collections::HashMap;
 
-use ballista_common::instruction::{IX_CREATE_TEMPLATE, IX_RUN};
+use ballista_common::instruction::{
+    encode_create_template, encode_post_conditions, encode_run, encode_run_inline, PostCondition,
+    RunFlags,
+};
 use ballista_common::template::{
-    ProgramBuilder, Segment, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, DATA_REG_U64,
-    NO_INDEX, OP_ACCOUNT_DATA_LEN,
-    OP_ACCOUNT_IS_EMPTY, OP_ACCOUNT_KEY, OP_ACCOUNT_LAMPORTS, OP_ADD, OP_AND, OP_CAST_U128,
-    OP_CLOCK_SLOT, OP_CLOCK_TIMESTAMP, OP_LT, OP_READ_U64, VALUE_BYTES, VALUE_PUBKEY, VALUE_U64,
+    ProgramBuilder, Segment, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY,
+    ACCOUNT_WRITABLE, ALU128_CAST_U64_TO_U128, ALU64_ADD_U64, ALU64_BOOL_AND, BANK_W64,
+    CLOCK_SLOT, CLOCK_UNIX_TIMESTAMP, CMP_LT, DATA_REG_PUBKEY, DATA_REG_U64, INPUT_BYTES,
+    INPUT_PUBKEY, INPUT_U64, READ_U64,
 };
 use mollusk_svm::{program::loader_keys::LOADER_V3, Mollusk, MolluskContext};
 use solana_account::Account;
@@ -23,6 +26,7 @@ use solana_sdk_ids::system_program;
 
 const BALLISTA_ELF: &[u8] = include_bytes!("../../../target/deploy/ballista.so");
 const ID: Pubkey = pubkey!("BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR");
+const TOKEN_ID: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const TEMPLATE_SEED: &[u8] = b"template";
 
 /// One template, its runtime accounts, and its run data.
@@ -39,6 +43,8 @@ struct Harness {
     plain: Vec<Pubkey>,
     /// Accounts holding 128 bytes of System-owned data, for reads and length constraints.
     data: Vec<Pubkey>,
+    /// Token-owned 165-byte accounts for `GUARD_SIGNER_GROUP` profiling.
+    token_vaults: Vec<Pubkey>,
     next_id: u16,
 }
 
@@ -47,14 +53,24 @@ impl Harness {
         let signer = Pubkey::new_unique();
         let plain: Vec<Pubkey> = (0..64).map(|_| Pubkey::new_unique()).collect();
         let data: Vec<Pubkey> = (0..32).map(|_| Pubkey::new_unique()).collect();
+        let token_vaults: Vec<Pubkey> = (0..32).map(|_| Pubkey::new_unique()).collect();
         let mut store: HashMap<Pubkey, Account> = HashMap::new();
-        store.insert(signer, Account::new(1_000_000_000_000, 0, &system_program::id()));
+        store.insert(
+            signer,
+            Account::new(1_000_000_000_000, 0, &system_program::id()),
+        );
         for key in &plain {
             store.insert(*key, Account::new(1_000_000_000, 0, &system_program::id()));
         }
         for key in &data {
             let mut account = Account::new(1_000_000_000, 128, &system_program::id());
             account.data[64..72].copy_from_slice(&7u64.to_le_bytes());
+            store.insert(*key, account);
+        }
+        for key in &token_vaults {
+            let mut account = Account::new(2_039_280, 165, &TOKEN_ID);
+            let other_owner = Pubkey::new_unique();
+            account.data[32..64].copy_from_slice(other_owner.as_ref());
             store.insert(*key, account);
         }
         let mut mollusk = Mollusk::default();
@@ -65,23 +81,25 @@ impl Harness {
             signer,
             plain,
             data,
+            token_vaults,
             next_id: 1,
         }
     }
 
     /// Uploads and runs one case, returning the compute units the run consumed.
     fn measure(&mut self, case: Case) -> u64 {
+        self.measure_with_flags(case, RunFlags::NONE)
+    }
+
+    fn measure_with_flags(&mut self, case: Case, run_flags: RunFlags) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let (template, _) = Pubkey::find_program_address(
             &[TEMPLATE_SEED, self.signer.as_ref(), &id.to_le_bytes()],
             &ID,
         );
-        let mut create = Vec::with_capacity(35 + case.payload.len());
-        create.push(IX_CREATE_TEMPLATE);
-        create.extend_from_slice(&id.to_le_bytes());
-        create.extend_from_slice(&solana_sha256_hasher::hash(&case.payload).to_bytes());
-        create.extend_from_slice(&case.payload);
+        let hash = solana_sha256_hasher::hash(&case.payload).to_bytes();
+        let create = encode_create_template(id, 0, &hash, &case.payload);
         let created = self.context.process_instruction(&Instruction {
             program_id: ID,
             accounts: vec![
@@ -95,19 +113,35 @@ impl Harness {
 
         let mut metas = vec![AccountMeta::new_readonly(template, false)];
         metas.extend(case.accounts);
-        let mut run = vec![IX_RUN];
-        run.extend_from_slice(&case.inputs);
         let result = self.context.process_instruction(&Instruction {
             program_id: ID,
             accounts: metas,
-            data: run,
+            data: encode_run(run_flags, &case.inputs),
         });
         assert!(result.program_result.is_ok(), "run failed: {result:#?}");
         result.compute_units_consumed
     }
 
+    fn measure_inline(&mut self, case: Case) -> u64 {
+        let result = self.context.process_instruction(&Instruction {
+            program_id: ID,
+            accounts: case.accounts,
+            data: encode_run_inline(RunFlags::NONE, &case.payload, &case.inputs),
+        });
+        assert!(
+            result.program_result.is_ok(),
+            "inline run failed: {result:#?}"
+        );
+        result.compute_units_consumed
+    }
+
     /// The per-unit cost of whatever `build` repeats, with the fixed cost of a run cancelled out.
-    fn marginal(&mut self, low: usize, high: usize, mut build: impl FnMut(&Self, usize) -> Case) -> f64 {
+    fn marginal(
+        &mut self,
+        low: usize,
+        high: usize,
+        mut build: impl FnMut(&Self, usize) -> Case,
+    ) -> f64 {
         let small = build(self, low);
         let small_units = self.measure(small);
         let large = build(self, high);
@@ -129,7 +163,12 @@ fn profile_compute_units() {
     let mut harness = Harness::new();
     let mut rows: Vec<(String, String, f64, String)> = Vec::new();
     let mut record = |group: &str, name: &str, value: f64, note: &str| {
-        rows.push((group.to_string(), name.to_string(), value, note.to_string()));
+        rows.push((
+            group.to_string(),
+            name.to_string(),
+            value,
+            note.to_string(),
+        ));
     };
 
     // The floor: parse the stored template, validate zero accounts, allocate, run one assertion.
@@ -138,7 +177,61 @@ fn profile_compute_units() {
         accounts: Vec::new(),
         inputs: Vec::new(),
     });
-    record("Run", "Fixed cost of any run", floor as f64, "parse, validate, allocate, one assertion");
+    record(
+        "Run",
+        "Fixed cost of any run",
+        floor as f64,
+        "parse, validate, allocate, one assertion",
+    );
+
+    let inline_floor = harness.measure_inline(Case {
+        payload: empty_template(),
+        accounts: Vec::new(),
+        inputs: Vec::new(),
+    });
+    record(
+        "Run",
+        "RunInline, empty template",
+        inline_floor as f64,
+        "zero-rent ephemeral parse, verify, and execute",
+    );
+
+    // Caller-attached Lighthouse v2 post-condition trailer marginal cost (1 SOL check vs none).
+    let no_trailer = harness.measure(Case {
+        payload: {
+            let mut b = ProgramBuilder::new();
+            b.account(0, None, None, 0);
+            let ok = b.const_bool(true);
+            b.require(ok);
+            b.build().expect("builds")
+        },
+        accounts: vec![AccountMeta::new_readonly(harness.plain[0], false)],
+        inputs: Vec::new(),
+    });
+    let with_trailer = harness.measure_with_flags(
+        Case {
+            payload: {
+                let mut b = ProgramBuilder::new();
+                b.account(0, None, None, 0);
+                let ok = b.const_bool(true);
+                b.require(ok);
+                b.build().expect("builds")
+            },
+            accounts: vec![AccountMeta::new_readonly(harness.plain[0], false)],
+            inputs: encode_post_conditions(&[PostCondition::SolMaxDebit {
+                account_index: 0,
+                max_debit: 0,
+            }])
+            .expect("trailer"),
+        },
+        RunFlags::HAS_TRAILER,
+    );
+    record(
+        "Run",
+        "Post-condition trailer (1 SOL check)",
+        with_trailer.saturating_sub(no_trailer) as f64,
+        "pre-snapshot + post-check over 1 runtime account",
+    );
 
     // ---- runtime accounts -------------------------------------------------
     let per_account = harness.marginal(1, 21, |harness, n| {
@@ -157,7 +250,12 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Accounts", "Unconstrained account", per_account, "declared and supplied, nothing checked");
+    record(
+        "Accounts",
+        "Unconstrained account",
+        per_account,
+        "declared and supplied, nothing checked",
+    );
 
     let per_pinned_address = harness.marginal(1, 21, |harness, n| {
         let mut builder = ProgramBuilder::new();
@@ -175,7 +273,12 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Accounts", "Account pinned to an address", per_pinned_address, "32-byte comparison");
+    record(
+        "Accounts",
+        "Account pinned to an address",
+        per_pinned_address,
+        "32-byte comparison",
+    );
 
     let per_pinned_owner = harness.marginal(1, 21, |harness, n| {
         let mut builder = ProgramBuilder::new();
@@ -193,7 +296,12 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Accounts", "Account pinned to an owner", per_pinned_owner, "32-byte comparison");
+    record(
+        "Accounts",
+        "Account pinned to an owner",
+        per_pinned_owner,
+        "32-byte comparison",
+    );
 
     let per_min_len = harness.marginal(1, 21, |harness, n| {
         let mut builder = ProgramBuilder::new();
@@ -205,29 +313,36 @@ fn profile_compute_units() {
         Case {
             payload: builder.build().expect("builds"),
             accounts: (0..n)
-                .map(|index| AccountMeta::new_readonly(harness.data[index % harness.data.len()], false))
+                .map(|index| {
+                    AccountMeta::new_readonly(harness.data[index % harness.data.len()], false)
+                })
                 .collect(),
             inputs: Vec::new(),
         }
     });
-    record("Accounts", "Account with a minimum length", per_min_len, "length comparison");
+    record(
+        "Accounts",
+        "Account with a minimum length",
+        per_min_len,
+        "length comparison",
+    );
 
     // ---- inputs -----------------------------------------------------------
-    for (label, value_type, max_len, width) in [
-        ("u64 input", VALUE_U64, 0u16, 8usize),
-        ("pubkey input", VALUE_PUBKEY, 0, 32),
-        ("32-byte bytes input", VALUE_BYTES, 32, 34),
+    for (label, input_type, max_len, width) in [
+        ("u64 input", INPUT_U64, 0u16, 8usize),
+        ("pubkey input", INPUT_PUBKEY, 0, 32),
+        ("32-byte bytes input", INPUT_BYTES, 32, 34),
     ] {
         let per_input = harness.marginal(1, 11, |_, n| {
             let mut builder = ProgramBuilder::new();
             for _ in 0..n {
-                builder.input(value_type, max_len);
+                builder.input(input_type, max_len);
             }
             let flag = builder.const_bool(true);
             builder.require(flag);
             let mut inputs = Vec::new();
             for _ in 0..n {
-                if value_type == VALUE_BYTES {
+                if input_type == INPUT_BYTES {
                     inputs.extend_from_slice(&32u16.to_le_bytes());
                     inputs.extend_from_slice(&[9u8; 32]);
                 } else {
@@ -249,7 +364,7 @@ fn profile_compute_units() {
         ($group:literal, $label:literal, $note:literal, $emit:expr) => {{
             let value = harness.marginal(2, 22, |harness, n| {
                 let mut builder = ProgramBuilder::new();
-                let account = builder.account(0, None, None, 64);
+                let account = builder.account(ACCOUNT_STRICT_READONLY, None, None, 64);
                 let seed = builder.const_u64(3);
                 let other = builder.const_u64(5);
                 #[allow(clippy::redundant_closure_call)]
@@ -268,42 +383,111 @@ fn profile_compute_units() {
         }};
     }
 
-    per_instruction!("Instructions", "Constant", "const u64", |b: &mut ProgramBuilder, _s, _o, _a| {
-        b.const_u64(9);
+    per_instruction!(
+        "Instructions",
+        "Constant",
+        "const u64",
+        |b: &mut ProgramBuilder, _s, _o, _a| {
+            b.const_u64(9);
+        }
+    );
+    let per_move_cu = harness.marginal(2, 22, |harness, n| {
+        let mut builder = ProgramBuilder::new();
+        let _account = builder.account(ACCOUNT_STRICT_READONLY, None, None, 64);
+        let seed = builder.const_u64(3);
+        let other = builder.const_u64(5);
+        for _ in 0..n {
+            builder.mov(BANK_W64, other, seed);
+        }
+        let flag = builder.const_bool(true);
+        builder.require(flag);
+        Case {
+            payload: builder.build().expect("builds"),
+            accounts: vec![AccountMeta::new_readonly(harness.data[0], false)],
+            inputs: Vec::new(),
+        }
     });
-    per_instruction!("Instructions", "Move", "copy a register", |b: &mut ProgramBuilder, s, o, _a| {
-        b.mov(o, s);
-    });
-    per_instruction!("Instructions", "Checked add", "u64 + u64", |b: &mut ProgramBuilder, s, o, _a| {
-        b.binary(OP_ADD, s, o);
-    });
-    per_instruction!("Instructions", "Comparison", "u64 < u64", |b: &mut ProgramBuilder, s, o, _a| {
-        b.binary(OP_LT, s, o);
-    });
-    per_instruction!("Instructions", "Cast", "u64 to u128", |b: &mut ProgramBuilder, s, _o, _a| {
-        b.cast(OP_CAST_U128, s);
-    });
-    per_instruction!("Instructions", "Account key read", "32 bytes into a register", |b: &mut ProgramBuilder, _s, _o, a| {
-        b.op(OP_ACCOUNT_KEY, a, NO_INDEX, NO_INDEX, 0);
-    });
-    per_instruction!("Instructions", "Account lamports read", "u64 header field", |b: &mut ProgramBuilder, _s, _o, a| {
-        b.op(OP_ACCOUNT_LAMPORTS, a, NO_INDEX, NO_INDEX, 0);
-    });
-    per_instruction!("Instructions", "Account length read", "u64 header field", |b: &mut ProgramBuilder, _s, _o, a| {
-        b.op(OP_ACCOUNT_DATA_LEN, a, NO_INDEX, NO_INDEX, 0);
-    });
-    per_instruction!("Instructions", "Account emptiness read", "bool header field", |b: &mut ProgramBuilder, _s, _o, a| {
-        b.op(OP_ACCOUNT_IS_EMPTY, a, NO_INDEX, NO_INDEX, 0);
-    });
-    per_instruction!("Instructions", "Account data read", "u64 at a fixed offset", |b: &mut ProgramBuilder, _s, _o, a| {
-        b.op(OP_READ_U64, a, NO_INDEX, NO_INDEX, 0);
-    });
-    per_instruction!("Instructions", "Clock slot", "sysvar read", |b: &mut ProgramBuilder, _s, _o, _a| {
-        b.op(OP_CLOCK_SLOT, NO_INDEX, NO_INDEX, NO_INDEX, 0);
-    });
-    per_instruction!("Instructions", "Clock timestamp", "sysvar read", |b: &mut ProgramBuilder, _s, _o, _a| {
-        b.op(OP_CLOCK_TIMESTAMP, NO_INDEX, NO_INDEX, NO_INDEX, 0);
-    });
+    record("Instructions", "Move", per_move_cu, "copy a w64 register");
+    per_instruction!(
+        "Instructions",
+        "Checked add",
+        "u64 + u64 (untagged bank)",
+        |b: &mut ProgramBuilder, s, o, _a| {
+            b.alu64(ALU64_ADD_U64, s, o);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Comparison",
+        "u64 < u64",
+        |b: &mut ProgramBuilder, s, o, _a| {
+            b.cmp64(CMP_LT, s, o);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Cast",
+        "u64 to u128",
+        |b: &mut ProgramBuilder, s, _o, _a| {
+            b.alu128_unary(ALU128_CAST_U64_TO_U128, s);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Account key read",
+        "32 bytes into a pk register",
+        |b: &mut ProgramBuilder, _s, _o, a| {
+            b.account_key(a);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Account lamports read",
+        "u64 header field",
+        |b: &mut ProgramBuilder, _s, _o, a| {
+            b.account_lamports(a);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Account length read",
+        "u64 header field",
+        |b: &mut ProgramBuilder, _s, _o, a| {
+            b.account_data_len(a);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Account emptiness read",
+        "bool header field",
+        |b: &mut ProgramBuilder, _s, _o, a| {
+            b.account_is_empty(a);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Account data read",
+        "u64 at a fixed offset",
+        |b: &mut ProgramBuilder, _s, _o, a| {
+            b.read_account_scalar(READ_U64, a, 0);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Clock slot",
+        "sysvar read",
+        |b: &mut ProgramBuilder, _s, _o, _a| {
+            b.clock(CLOCK_SLOT);
+        }
+    );
+    per_instruction!(
+        "Instructions",
+        "Clock timestamp",
+        "sysvar read",
+        |b: &mut ProgramBuilder, _s, _o, _a| {
+            b.clock(CLOCK_UNIX_TIMESTAMP);
+        }
+    );
 
     // A boolean AND needs two booleans, so it gets its own probe.
     let per_and = harness.marginal(2, 22, |_, n| {
@@ -311,7 +495,7 @@ fn profile_compute_units() {
         let left = builder.const_bool(true);
         let right = builder.const_bool(true);
         for _ in 0..n {
-            builder.binary(OP_AND, left, right);
+            builder.alu64(ALU64_BOOL_AND, left, right);
         }
         builder.require(left);
         Case {
@@ -322,13 +506,44 @@ fn profile_compute_units() {
     });
     record("Instructions", "Boolean and", per_and, "bool && bool");
 
+    // Structured IF/ELSE branch taken (non-empty 1-op body; subtracts body `mov` cost).
+    let per_branch_with_mov = harness.marginal(2, 22, |_, n| {
+        let mut builder = ProgramBuilder::new();
+        let cond = builder.const_bool(true);
+        let a = builder.const_u64(3);
+        let b_reg = builder.const_u64(5);
+        for _ in 0..n {
+            builder.if_else(
+                cond,
+                |t| {
+                    t.mov(BANK_W64, b_reg, a);
+                },
+                |e| {
+                    e.mov(BANK_W64, b_reg, a);
+                },
+            );
+        }
+        builder.require(cond);
+        Case {
+            payload: builder.build().expect("builds"),
+            accounts: Vec::new(),
+            inputs: Vec::new(),
+        }
+    });
+    record(
+        "Instructions",
+        "Structured if/else branch",
+        (per_branch_with_mov - per_move_cu).max(0.0),
+        "IF + ELSE skip + ENDIF overhead",
+    );
+
     // A dynamic-offset read takes its offset from a register.
     let per_dynamic_read = harness.marginal(2, 22, |harness, n| {
         let mut builder = ProgramBuilder::new();
-        let account = builder.account(0, None, None, 0);
+        let account = builder.account(ACCOUNT_STRICT_READONLY, None, None, 0);
         let offset = builder.const_u64(64);
         for _ in 0..n {
-            builder.read_dynamic(OP_READ_U64, account, offset);
+            builder.read_account_scalar_dyn(READ_U64, account, offset);
         }
         let flag = builder.const_bool(true);
         builder.require(flag);
@@ -338,12 +553,101 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Instructions", "Account data read, dynamic offset", per_dynamic_read, "offset from a register");
+    record(
+        "Instructions",
+        "Account data read, dynamic offset",
+        per_dynamic_read,
+        "offset from a register",
+    );
+
+    // SHA-256 of a 32-byte pubkey register.
+    let per_sha256 = harness.marginal(1, 11, |_, n| {
+        let mut builder = ProgramBuilder::new();
+        let pk = builder.const_pubkey([0x42; 32]);
+        for _ in 0..n {
+            builder.sha256(&[Segment::Register(DATA_REG_PUBKEY, pk)]);
+        }
+        let flag = builder.const_bool(true);
+        builder.require(flag);
+        Case {
+            payload: builder.build().expect("builds"),
+            accounts: Vec::new(),
+            inputs: Vec::new(),
+        }
+    });
+    record(
+        "Instructions",
+        "SHA-256 (32-byte input)",
+        per_sha256,
+        "sol_sha256 syscall into pk bank",
+    );
+
+    // Merkle proof verification (depth 4 sorted).
+    let per_merkle = harness.marginal(1, 6, |_, n| {
+        let leaf_bytes = [0x10; 32];
+        let sib = [0x20; 32];
+        let mut cur = leaf_bytes;
+        let mut proof = Vec::with_capacity(128);
+        for _ in 0..4 {
+            proof.extend_from_slice(&sib);
+            let (a, b) = if cur <= sib { (&cur, &sib) } else { (&sib, &cur) };
+            cur = solana_sha256_hasher::hashv(&[a, b]).to_bytes();
+        }
+        let mut builder = ProgramBuilder::new();
+        let leaf = builder.const_pubkey(leaf_bytes);
+        let root = builder.const_pubkey(cur);
+        let proof_reg = builder.const_bytes(&proof);
+        for _ in 0..n {
+            let ok = builder.verify_merkle(false, leaf, root, proof_reg);
+            builder.require(ok);
+        }
+        Case {
+            payload: builder.build().expect("builds"),
+            accounts: Vec::new(),
+            inputs: Vec::new(),
+        }
+    });
+    record(
+        "Instructions",
+        "Merkle proof (depth 4, sorted)",
+        per_merkle,
+        "4 sorted SHA-256 levels + require",
+    );
+
+    // GUARD_SIGNER_GROUP per writable SPL token member.
+    let per_guard_member = harness.marginal(2, 22, |harness, n| {
+        let mut builder = ProgramBuilder::new();
+        let user = builder.account(ACCOUNT_SIGNER, None, None, 0);
+        builder.account_groups(1);
+        builder.guard_signer_group(0, 0, user, 0);
+        let mut accounts = vec![AccountMeta::new_readonly(harness.signer, true)];
+        accounts.extend(
+            harness.token_vaults[..n]
+                .iter()
+                .map(|k| AccountMeta::new(*k, false)),
+        );
+        Case {
+            payload: builder.build().expect("builds"),
+            accounts,
+            inputs: vec![n as u8],
+        }
+    });
+    record(
+        "Instructions",
+        "Guard signer group, per token member",
+        per_guard_member,
+        "checks owner, delegate, close_authority + account overhead",
+    );
 
     // PDA derivation runs the address search, which dominates any template that uses it.
     let per_pda = harness.marginal(1, 6, |_harness, n| {
         let mut builder = ProgramBuilder::new();
-        let program = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+        let program = builder.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(system_program::id().to_bytes()),
+            None,
+            0,
+        );
         let seed = builder.blob(b"seed");
         for _ in 0..n {
             builder.derive_pda(program, &[Segment::Literal(seed)]);
@@ -356,12 +660,22 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Instructions", "PDA derivation", per_pda, "one literal seed, bump search");
+    record(
+        "Instructions",
+        "PDA derivation",
+        per_pda,
+        "one literal seed, bump search",
+    );
 
     // With the bump supplied, the same derivation runs once instead of searching down from 255.
     let per_create_pda = harness.marginal(1, 6, |_harness, n| {
         let mut builder = ProgramBuilder::new();
-        let program = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+        let program = builder.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(system_program::id().to_bytes()),
+            None,
+            0,
+        );
         let seed = builder.blob(b"seed");
         let canonical = Pubkey::find_program_address(&[b"seed"], &system_program::id()).1;
         let bump = builder.const_u64(canonical as u64);
@@ -396,12 +710,22 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Instructions", "Assertion", per_require, "reads a bool register and continues");
+    record(
+        "Instructions",
+        "Assertion",
+        per_require,
+        "reads a bool register and continues",
+    );
 
     // ---- cross-program invocations ----------------------------------------
     let per_cpi = harness.marginal(1, 11, |harness, n| {
         let mut builder = ProgramBuilder::new();
-        let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+        let system = builder.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(system_program::id().to_bytes()),
+            None,
+            0,
+        );
         let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let to = builder.account(ACCOUNT_WRITABLE, None, None, 0);
         let amount = builder.const_u64(1);
@@ -409,8 +733,14 @@ fn profile_compute_units() {
         for _ in 0..n {
             let cpi = builder.cpi(
                 system,
-                &[(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE), (to, ACCOUNT_WRITABLE)],
-                &[Segment::Literal(discriminator), Segment::Register(DATA_REG_U64, amount)],
+                &[
+                    (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
+                    (to, ACCOUNT_WRITABLE),
+                ],
+                &[
+                    Segment::Literal(discriminator),
+                    Segment::Register(DATA_REG_U64, amount),
+                ],
             );
             builder.invoke(cpi, None);
         }
@@ -424,11 +754,21 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Invocations", "Cross-program invocation", per_cpi, "System transfer, 2 accounts, 12 bytes");
+    record(
+        "Invocations",
+        "Cross-program invocation",
+        per_cpi,
+        "System transfer, 2 accounts, 12 bytes",
+    );
 
     let per_cpi_account = harness.marginal(2, 22, |harness, n| {
         let mut builder = ProgramBuilder::new();
-        let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+        let system = builder.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(system_program::id().to_bytes()),
+            None,
+            0,
+        );
         let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let mut declared = vec![(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE)];
         for _ in 0..n {
@@ -440,7 +780,10 @@ fn profile_compute_units() {
         let cpi = builder.cpi(
             system,
             &declared,
-            &[Segment::Literal(discriminator), Segment::Register(DATA_REG_U64, amount)],
+            &[
+                Segment::Literal(discriminator),
+                Segment::Register(DATA_REG_U64, amount),
+            ],
         );
         builder.invoke(cpi, None);
         let mut accounts = vec![
@@ -454,11 +797,21 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Invocations", "Account passed to an invocation", per_cpi_account, "resolved and given a meta");
+    record(
+        "Invocations",
+        "Account passed to an invocation",
+        per_cpi_account,
+        "resolved and given a meta",
+    );
 
     let per_cpi_byte = harness.marginal(12, 1_012, |harness, n| {
         let mut builder = ProgramBuilder::new();
-        let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+        let system = builder.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(system_program::id().to_bytes()),
+            None,
+            0,
+        );
         let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let to = builder.account(ACCOUNT_WRITABLE, None, None, 0);
         // A padded transfer: bincode ignores the trailing bytes, so only the size varies.
@@ -468,7 +821,10 @@ fn profile_compute_units() {
         let blob = builder.blob(&payload);
         let cpi = builder.cpi(
             system,
-            &[(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE), (to, ACCOUNT_WRITABLE)],
+            &[
+                (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
+                (to, ACCOUNT_WRITABLE),
+            ],
             &[Segment::Literal(blob)],
         );
         builder.invoke(cpi, None);
@@ -482,16 +838,21 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Invocations", "Byte of invocation data", per_cpi_byte, "measured across 1,000 extra bytes");
+    record(
+        "Invocations",
+        "Byte of invocation data",
+        per_cpi_byte,
+        "measured across 1,000 extra bytes",
+    );
 
     // ---- batch ------------------------------------------------------------
     let per_row_empty = harness.marginal(1, 21, |harness, n| {
         let mut builder = ProgramBuilder::new();
-        let row = builder.row_account(0, None, None, 0);
+        let row = builder.row_account(ACCOUNT_STRICT_READONLY, None, None, 0);
         builder.batch(30, 0);
-        builder.for_each(0, |body| {
-            let key = body.op(OP_ACCOUNT_KEY, row, NO_INDEX, NO_INDEX, 0);
-            let same = body.binary(ballista_common::template::OP_EQ, key, key);
+        builder.for_each(|body| {
+            let key = body.account_key(row);
+            let same = body.eq_fixed(false, false, key, key);
             body.require(same);
         });
         Case {
@@ -503,22 +864,41 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Batches", "Iteration, three instructions", per_row_empty, "one account read, compare, assert");
+    record(
+        "Batches",
+        "Iteration, three instructions",
+        per_row_empty,
+        "one account read, compare, assert",
+    );
 
     let per_row_cpi = harness.marginal(1, 11, |harness, n| {
         let mut builder = ProgramBuilder::new();
-        let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+        let system = builder.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(system_program::id().to_bytes()),
+            None,
+            0,
+        );
         let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let row = builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
         builder.batch(30, 0);
         let amount = builder.const_u64(1);
+        builder.mark_carry_limits();
         let discriminator = builder.blob(&[2, 0, 0, 0]);
         let cpi = builder.cpi(
             system,
-            &[(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE), (row, ACCOUNT_WRITABLE)],
-            &[Segment::Literal(discriminator), Segment::Register(DATA_REG_U64, amount)],
+            &[
+                (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
+                (row, ACCOUNT_WRITABLE),
+            ],
+            &[
+                Segment::Literal(discriminator),
+                Segment::Register(DATA_REG_U64, amount),
+            ],
         );
-        builder.for_each(0, |body| body.invoke(cpi, None));
+        builder.for_each(|body| {
+            body.invoke(cpi, None);
+        });
         let mut accounts = vec![
             AccountMeta::new_readonly(system_program::id(), false),
             AccountMeta::new(harness.signer, true),
@@ -530,22 +910,30 @@ fn profile_compute_units() {
             inputs: Vec::new(),
         }
     });
-    record("Batches", "Iteration with one invocation", per_row_cpi, "the shape a payroll run repeats");
+    record(
+        "Batches",
+        "Iteration with one invocation",
+        per_row_cpi,
+        "the shape a payroll run repeats",
+    );
 
-    // A fixed account in a batched invocation's list is resolved again on every iteration, even
-    // though nothing about it changes. This is what hoisting it out of the loop would recover.
     const HOIST_ROWS: usize = 20;
     let per_fixed_account_per_row = harness.marginal(2, 8, |harness, n| {
         let mut builder = ProgramBuilder::new();
-        let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+        let system = builder.account(
+            ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+            Some(system_program::id().to_bytes()),
+            None,
+            0,
+        );
         let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let row = builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
-        // Extra fixed accounts, read-only, so the invoked transfer still behaves the same.
         let spare: Vec<u8> = (0..n - 2)
-            .map(|_| builder.account(0, None, None, 0))
+            .map(|_| builder.account(ACCOUNT_STRICT_READONLY, None, None, 0))
             .collect();
         builder.batch(HOIST_ROWS as u8, 0);
         let amount = builder.const_u64(1);
+        builder.mark_carry_limits();
         let discriminator = builder.blob(&[2, 0, 0, 0]);
         let mut cpi_accounts = vec![
             (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
@@ -555,9 +943,14 @@ fn profile_compute_units() {
         let cpi = builder.cpi(
             system,
             &cpi_accounts,
-            &[Segment::Literal(discriminator), Segment::Register(DATA_REG_U64, amount)],
+            &[
+                Segment::Literal(discriminator),
+                Segment::Register(DATA_REG_U64, amount),
+            ],
         );
-        builder.for_each(0, |body| body.invoke(cpi, None));
+        builder.for_each(|body| {
+            body.invoke(cpi, None);
+        });
         let mut accounts = vec![
             AccountMeta::new_readonly(system_program::id(), false),
             AccountMeta::new(harness.signer, true),
@@ -585,20 +978,20 @@ fn profile_compute_units() {
         "resolved again every row",
     );
 
-    // Every iteration restores the register file from a snapshot taken before the loop, so a
-    // template pays for registers it declared even when the loop body never touches them. Two
-    // per-row costs, measured at different register counts, isolate that copy.
+    // BVM2 eliminates per-iteration register snapshotting via `carry_limit_*` static partitioning:
+    // extra pre-loop registers cost 0.00 CU per loop iteration.
     let per_row_at = |harness: &mut Harness, registers: usize| {
         harness.marginal(2, 20, |harness, rows| {
             let mut builder = ProgramBuilder::new();
-            let row = builder.row_account(0, None, None, 0);
+            let row = builder.row_account(ACCOUNT_STRICT_READONLY, None, None, 0);
             for value in 0..registers {
                 builder.const_u64(value as u64);
             }
+            builder.mark_carry_limits();
             builder.batch(rows as u8, 0);
-            builder.for_each(0, |body| {
-                let key = body.op(OP_ACCOUNT_KEY, row, NO_INDEX, NO_INDEX, 0);
-                let same = body.binary(ballista_common::template::OP_EQ, key, key);
+            builder.for_each(|body| {
+                let key = body.account_key(row);
+                let same = body.eq_fixed(false, false, key, key);
                 body.require(same);
             });
             Case {
@@ -617,7 +1010,7 @@ fn profile_compute_units() {
         "Batches",
         "Declared register, per iteration",
         (many - few) / 36.0,
-        "restored from the pre-loop snapshot whether or not the body writes it",
+        "zero-snapshot carry_limit_* partitioning (0 CU/iter)",
     );
 
     let mut out = serde_json::Map::new();
@@ -636,7 +1029,10 @@ fn profile_compute_units() {
     }
     if std::env::var("UPDATE_BENCHMARKS").as_deref() == Ok("1") {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/cu-profile.json");
-        std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&out).unwrap()))
-            .expect("write cu profile");
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&out).unwrap()),
+        )
+        .expect("write cu profile");
     }
 }

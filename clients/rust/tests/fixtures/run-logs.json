@@ -2,19 +2,19 @@
   "ballista": "BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR",
   "failed": [
     "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR invoke [1]",
-    "Program data: VFJZMQAAAAAAAAAA",
+    "Program data: srVWY8Kxh12v650v0e2/gG/N/pdWRgDMOYY9kYREyNA= VFJZMQAAAAAAAAAA",
     "Program log: 0x3, 0x28, 0x1, 0xff, 0xff",
     "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR consumed 1212 of 1400000 compute units",
-    "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR failed: custom program error: 0x3177f"
+    "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR failed: custom program error: 0x31782"
   ],
   "failing": "D2bwsF8S5p6LNjWJAWWakZpJ5W5WdSxTqwSt7VSZ9CQo",
   "inner": "5zQi9pXMMJ57LQ88L4fZEg64fdoeQJ9YohBo1WEoNRSv",
   "nested": [
     "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR invoke [1]",
-    "Program data: T1VUUgEAAAAAAAAA",
+    "Program data: LmZqsLRFABIE94/Bct3NsQFgiGMiK4hRIEANHISGNQE= T1VUUgEAAAAAAAAA",
     "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR invoke [2]",
-    "Program data: SU5OUgcAAAAAAAAA",
-    "Program data: QkVWMQEAAAAAAAAAAAAASiOpieZItwE0U+3vGQgaQ/1GW9ThSwuhCg0+eTaAH8c=",
+    "Program data: SiOpieZItwE0U+3vGQgaQ/1GW9ThSwuhCg0+eTaAH8c= SU5OUgcAAAAAAAAA",
+    "Program data: QkVWMgIAAAAAAAAAAAAAAEojqYnmSLcBNFPt7xkIGkP9RlvU4UsLoQoNPnk2gB/H",
     "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR consumed 1466 of 1397452 compute units",
     "Program return: BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR BwAAAAAAAAA=",
     "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR success",
@@ -22,8 +22,8 @@
     "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA consumed 179 of 1394437 compute units",
     "Program return: TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA pQAAAAAAAAA=",
     "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA success",
-    "Program data: RE9ORQcAAAAAAAAApQAAAAAAAAA=",
-    "Program data: QkVWMQEAAgMAAAAAAAAALmZqsLRFABIE94/Bct3NsQFgiGMiK4hRIEANHISGNQE=",
+    "Program data: LmZqsLRFABIE94/Bct3NsQFgiGMiK4hRIEANHISGNQE= RE9ORQcAAAAAAAAApQAAAAAAAAA=",
+    "Program data: QkVWMgIAAAIDAAAAAAAAAC5marC0RQASBPePwXLdzbEBYIhjIiuIUSBADRyEhjUB",
     "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR consumed 6724 of 1400000 compute units",
     "Program return: BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR pQAAAAAAAAA=",
     "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR success"

@@ -17,10 +17,10 @@
 
 use std::collections::HashMap;
 
-use ballista_common::instruction::{IX_CREATE_TEMPLATE, IX_RUN};
+use ballista_common::instruction::{encode_create_template, encode_run, RunFlags};
 use ballista_common::template::{
-    ProgramBuilder, Segment, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, DATA_REG_U64,
-    OP_ADD, OP_LTE, VALUE_U64,
+    ProgramBuilder, Segment, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY,
+    ACCOUNT_WRITABLE, ALU64_ADD_U64, BANK_W64, CMP_LTE, DATA_REG_U64, INPUT_U64,
 };
 use mollusk_svm::{program::loader_keys::LOADER_V3, Mollusk, MolluskContext};
 use solana_account::Account;
@@ -94,7 +94,10 @@ fn decode(return_data: &[u8], consumed: u64, clean_total: u64, budget: u64) -> P
         } else {
             calibration
         };
-        phases.push((name.to_string(), (previous - value).saturating_sub(overhead)));
+        phases.push((
+            name.to_string(),
+            (previous - value).saturating_sub(overhead),
+        ));
         previous = value;
     }
     // Each window closes with a counter read of its own.
@@ -130,7 +133,10 @@ impl Harness {
         let rows: Vec<Pubkey> = (0..32).map(|_| Pubkey::new_unique()).collect();
         let store = || {
             let mut store: HashMap<Pubkey, Account> = HashMap::new();
-            store.insert(signer, Account::new(1_000_000_000_000, 0, &system_program::id()));
+            store.insert(
+                signer,
+                Account::new(1_000_000_000_000, 0, &system_program::id()),
+            );
             for key in &rows {
                 store.insert(*key, Account::new(1_000_000_000, 0, &system_program::id()));
             }
@@ -155,18 +161,19 @@ impl Harness {
         }
     }
 
-    fn profile(&mut self, payload: Vec<u8>, accounts: Vec<AccountMeta>, inputs: Vec<u8>) -> Profile {
+    fn profile(
+        &mut self,
+        payload: Vec<u8>,
+        accounts: Vec<AccountMeta>,
+        inputs: Vec<u8>,
+    ) -> Profile {
         let id = self.next_id;
         self.next_id += 1;
         let (template, _) = Pubkey::find_program_address(
             &[TEMPLATE_SEED, self.signer.as_ref(), &id.to_le_bytes()],
             &ID,
         );
-        let mut create = Vec::with_capacity(35 + payload.len());
-        create.push(IX_CREATE_TEMPLATE);
-        create.extend_from_slice(&id.to_le_bytes());
-        create.extend_from_slice(&solana_sha256_hasher::hash(&payload).to_bytes());
-        create.extend_from_slice(&payload);
+        let hash = solana_sha256_hasher::hash(&payload).to_bytes();
         let create = Instruction {
             program_id: ID,
             accounts: vec![
@@ -174,7 +181,7 @@ impl Harness {
                 AccountMeta::new(template, false),
                 AccountMeta::new_readonly(system_program::id(), false),
             ],
-            data: create,
+            data: encode_create_template(id, 0, &hash, &payload),
         };
         for context in [&self.profiled, &self.clean] {
             let created = context.process_instruction(&create);
@@ -183,12 +190,10 @@ impl Harness {
 
         let mut metas = vec![AccountMeta::new_readonly(template, false)];
         metas.extend(accounts);
-        let mut data = vec![IX_RUN];
-        data.extend_from_slice(&inputs);
         let run = Instruction {
             program_id: ID,
             accounts: metas,
-            data,
+            data: encode_run(RunFlags::NONE, &inputs),
         };
         let result = self.profiled.process_instruction(&run);
         assert!(result.program_result.is_ok(), "run failed: {result:#?}");
@@ -212,19 +217,33 @@ fn empty(harness: &mut Harness) -> Profile {
 
 fn payroll(harness: &mut Harness, rows: u8) -> Profile {
     let mut builder = ProgramBuilder::new();
-    let system = builder.account(ACCOUNT_EXECUTABLE, Some(system_program::id().to_bytes()), None, 0);
+    let system = builder.account(
+        ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY,
+        Some(system_program::id().to_bytes()),
+        None,
+        0,
+    );
     let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
     let row = builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
     builder.batch(rows, 1);
-    let input = builder.input(VALUE_U64, 0);
+    let input = builder.input(INPUT_U64, 0);
     let amount = builder.load_input(input);
+    builder.mark_carry_limits();
     let selector = builder.blob(&2u32.to_le_bytes());
     let cpi = builder.cpi(
         system,
-        &[(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE), (row, ACCOUNT_WRITABLE)],
-        &[Segment::Literal(selector), Segment::Register(DATA_REG_U64, amount)],
+        &[
+            (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
+            (row, ACCOUNT_WRITABLE),
+        ],
+        &[
+            Segment::Literal(selector),
+            Segment::Register(DATA_REG_U64, amount),
+        ],
     );
-    builder.for_each(0, |body| body.invoke(cpi, None));
+    builder.for_each(|body| {
+        body.invoke(cpi, None);
+    });
     let mut accounts = vec![
         AccountMeta::new_readonly(system_program::id(), false),
         AccountMeta::new(harness.signer, true),
@@ -243,16 +262,17 @@ fn payroll(harness: &mut Harness, rows: u8) -> Profile {
 
 fn sum_rows(harness: &mut Harness, rows: u8) -> Profile {
     let mut builder = ProgramBuilder::new();
-    let row = builder.row_account(0, None, None, 0);
+    let row = builder.row_account(ACCOUNT_STRICT_READONLY, None, None, 0);
     builder.batch(rows, 1);
     let total = builder.const_u64(0);
-    builder.for_each(1u64 << total, |body| {
+    builder.mark_carry_limits();
+    builder.for_each(|body| {
         let lamports = body.account_lamports(row);
-        let next = body.binary(OP_ADD, total, lamports);
-        body.mov(total, next);
+        let next = body.alu64(ALU64_ADD_U64, total, lamports);
+        body.mov(BANK_W64, total, next);
     });
     let limit = builder.const_u64(u64::MAX);
-    let under = builder.binary(OP_LTE, total, limit);
+    let under = builder.cmp64(CMP_LTE, total, limit);
     builder.require(under);
     let accounts = harness.rows[..rows as usize]
         .iter()
@@ -356,8 +376,6 @@ fn phase_profile() {
     for (name, profile) in &cases {
         let accounted: u64 =
             profile.prologue + profile.phases.iter().map(|(_, units)| units).sum::<u64>();
-        // Subtracting one counter read per interval, and four per invoke, is exact only to
-        // within sampling noise, which grows with the number of samples a case takes.
         let tolerance = 250 + profile.clean_total / 100;
         assert!(
             accounted.abs_diff(profile.clean_total) < tolerance,

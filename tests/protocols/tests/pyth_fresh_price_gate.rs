@@ -1,27 +1,29 @@
 //! `pythFreshPriceGate` against the real programs: route `solToUsdc`, 1 SOL for USDC through
-//! Meteora DLMM, run only while the snapshot's Pyth SOL/USD price is fresh, confident and in band.
+//! Meteora DLMM, run only while the snapshot's Pyth `PriceUpdateV2` SOL/USD price has a valid
+//! 8-byte Anchor discriminator, `VerificationLevel::Full`, and is fresh, confident and in band.
 //!
-//! The gate passes `route` its token program and signer itself and forwards the rest of the
-//! route's accounts as its group. The run takes `route`'s place in Jupiter's own transaction:
-//! Jupiter's setup wraps the SOL and creates the USDC account before it, and its cleanup closes the
-//! wrapped SOL account after.
+//! The gate passes `route` its token program, signer, `sourceAta`, and `destinationAta` itself,
+//! guards `actionAccounts` with `OP_GUARD_SIGNER_GROUP`, and forwards the rest of the route's
+//! accounts as its group.
 
 use {
     ballista_protocol_tests::{
         oracle::{
-            copy_pyth_feed, pyth_price, set_pyth_price, PythPrice, SOL_USD_FEED_ID,
-            USDC_USD_FEED_ID,
+            copy_pyth_feed, pyth_price, set_pyth_discriminator, set_pyth_price,
+            to_partial_pyth_update, PythPrice, SOL_USD_FEED_ID, USDC_USD_FEED_ID,
         },
-        snapshot::{jupiter_ran, warp, Leg, Snapshot, SNAPSHOT_DIR},
+        snapshot::{jupiter_ran, warp, Leg, Snapshot, ROUTE_HEAD, SNAPSHOT_DIR},
         template::{examples, upload, Example, Run},
-        tx::{self, assert_requirement_failed, Failure, Outcome},
-        wallet::{self, fund, keypair, token_account, token_balance, SOL},
+        tx::{self, assert_ballista_failure, assert_requirement_failed, Failure, Outcome},
+        wallet::{
+            self, create_token_account, fund, keypair, token_account, token_balance, SOL, WSOL_MINT,
+        },
     },
     ballista_sdk::TOKEN_PROGRAM_ID,
     litesvm::LiteSVM,
     solana_address::Address,
     solana_clock::Clock,
-    solana_instruction::Instruction,
+    solana_instruction::{AccountMeta, Instruction},
     solana_keypair::Keypair,
     solana_signer::Signer,
 };
@@ -29,9 +31,6 @@ use {
 const TEMPLATE: &str = "pythFreshPriceGate";
 const ROUTE: &str = "solToUsdc";
 const TEMPLATE_ID: u16 = 7;
-/// The accounts at the head of `route`'s list that the gate passes itself: the token program and
-/// the signer. The rest arrive as `actionAccounts`.
-const ROUTE_HEAD: usize = 2;
 /// SOL/USD's exponent, which the bounds below are in units of: hundred-millionths of a dollar.
 const EXPONENT: i32 = -8;
 /// A minute, in seconds.
@@ -79,7 +78,15 @@ impl Gate {
             .iter()
             .map(|meta| meta.pubkey)
             .collect();
-        assert_eq!(head, [TOKEN_PROGRAM_ID, actor.pubkey()]);
+        assert_eq!(
+            head,
+            [
+                TOKEN_PROGRAM_ID,
+                actor.pubkey(),
+                leg.source_token_account,
+                leg.destination_token_account
+            ]
+        );
         Gate {
             svm,
             actor,
@@ -104,31 +111,48 @@ impl Gate {
         }
     }
 
-    fn run(&self, example: &Example, terms: Terms) -> Instruction {
-        let swap = &self.leg.instructions.swap;
+    fn run_with_group(
+        &self,
+        example: &Example,
+        terms: Terms,
+        action_accounts: Vec<AccountMeta>,
+    ) -> Instruction {
         Run::new(self.template, example)
             .account("priceUpdate", terms.price_update, false, false)
             .account("actionProgram", self.jupiter, false, false)
             .account("tokenProgram", TOKEN_PROGRAM_ID, false, false)
             .account("actor", self.actor.pubkey(), true, true)
+            .account("sourceAta", self.leg.source_token_account, true, false)
+            .account(
+                "destinationAta",
+                self.leg.destination_token_account,
+                true,
+                false,
+            )
             .input_pubkey("feedId", terms.feed_id)
-            .input_i64("exponent", terms.exponent.into())
+            .input_i32("exponent", terms.exponent)
             .input_i64("maximumAge", terms.maximum_age)
             .input_u64("maximumConfidence", terms.maximum_confidence)
             .input_i64("floorPrice", terms.floor_price)
             .input_i64("ceilingPrice", terms.ceiling_price)
-            .input_bytes("routePlan", &self.leg.route.route_plan)
-            .input_u64("inAmount", self.leg.route.in_amount)
-            .input_u64("quotedOutAmount", self.leg.route.quoted_out_amount)
-            .input_u64("slippageBps", self.leg.route.slippage_bps.into())
-            .input_u64("platformFeeBps", self.leg.route.platform_fee_bps.into())
-            .group("actionAccounts", swap.accounts[ROUTE_HEAD..].to_vec())
+            .input_bytes("routeArgs", &self.leg.route.args)
+            .group("actionAccounts", action_accounts)
             .build()
+    }
+
+    fn run(&self, example: &Example, terms: Terms) -> Instruction {
+        let swap = &self.leg.instructions.swap;
+        self.run_with_group(example, terms, swap.accounts[ROUTE_HEAD..].to_vec())
     }
 
     /// Sends a run on `terms` in `route`'s place, between Jupiter's own setup and cleanup.
     fn act(&mut self, example: &Example, terms: Terms) -> Result<Outcome, Failure> {
-        let instructions = self.leg.instructions.with_swap(self.run(example, terms));
+        let run = self.run(example, terms);
+        self.send(run)
+    }
+
+    fn send(&mut self, run: Instruction) -> Result<Outcome, Failure> {
+        let instructions = self.leg.instructions.with_swap(run);
         tx::send(
             &mut self.svm,
             &self.actor,
@@ -220,6 +244,43 @@ fn a_fresh_price_in_band_lets_the_route_run() {
     );
 }
 
+/// P94: A Pyth `PriceUpdateV2` with `VerificationLevel::Partial { num_signatures }` shifts every
+/// subsequent Borsh field (`feed_id`, `price`, `conf`, `exponent`, `publish_time`) by +1 byte.
+/// Because `priceIsFullyVerified` checks byte 40 == `Full` (`1`) first, the run is refused before
+/// reading any shifted field or calling Jupiter.
+#[test]
+fn a_partial_pyth_update_fails_at_price_is_fully_verified() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let examples = examples();
+    let example = &examples[TEMPLATE];
+    let mut gate = Gate::new(&snapshot, example);
+    to_partial_pyth_update(&mut gate.svm, &gate.sol_usd, 5);
+
+    let failure = gate.act(example, gate.terms()).unwrap_err();
+    assert_requirement_failed(&failure, example, "priceIsFullyVerified");
+    assert!(!jupiter_ran(&gate.jupiter, &failure), "{failure:?}");
+}
+
+/// P94: `priceUpdate` pins the 8-byte Anchor `PriceUpdateV2` account discriminator. Another Pyth
+/// Receiver-owned account type with a different discriminator fails `AccountConstraintFailed` at
+/// slot 0 before step 0 runs.
+#[test]
+fn a_wrong_price_update_discriminator_fails_account_constraint() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let examples = examples();
+    let example = &examples[TEMPLATE];
+    let mut gate = Gate::new(&snapshot, example);
+    set_pyth_discriminator(&mut gate.svm, &gate.sol_usd, [0xaa; 8]);
+
+    let failure = gate.act(example, gate.terms()).unwrap_err();
+    assert_eq!(
+        tx::ballista_error(&failure),
+        Some(("AccountConstraintFailed", 0)),
+        "{failure:?}"
+    );
+    assert!(!jupiter_ran(&gate.jupiter, &failure), "{failure:?}");
+}
+
 /// Freshness is Pyth's own rule, `publish_time + maximum_age >= now`. With the clock moved on
 /// until the price is exactly `maximumAge` old, the route still runs; one second later the run
 /// fails at `priceIsFresh`.
@@ -292,9 +353,6 @@ fn a_band_that_excludes_the_price_fails_at_its_edge() {
 }
 
 /// A price from another feed is refused, even one inside the band.
-///
-/// The account is SOL/USD's copied to mainnet's USDC/USD feed, at that feed's address and with its
-/// id (write rule 2). Its price is SOL's, so only the feed id tells the two apart.
 #[test]
 fn a_price_from_another_feed_fails_at_the_feed_pin() {
     let snapshot = Snapshot::load(SNAPSHOT_DIR);
@@ -310,8 +368,6 @@ fn a_price_from_another_feed_fails_at_the_feed_pin() {
     let failure = gate.act(example, terms).unwrap_err();
     assert_requirement_failed(&failure, example, "priceIsTheExpectedFeed");
 
-    // Named as what it is, the same account passes every other check: before the pin, nothing told
-    // the feeds apart.
     let named = Terms {
         feed_id: USDC_USD_FEED_ID,
         ..terms
@@ -322,10 +378,6 @@ fn a_price_from_another_feed_fails_at_the_feed_pin() {
 }
 
 /// A price at another exponent is refused, even one whose raw integers pass every other check.
-///
-/// The account is the snapshot's SOL/USD with its exponent moved from −8 to −7 (write rule 2), and
-/// its raw price, confidence and publish time as they were. At −7 the price is $1,230.88 and its
-/// confidence $0.12, outside the terms. But the terms are raw integers at −8, and those still pass.
 #[test]
 fn a_price_at_another_exponent_fails_at_the_exponent_pin() {
     let snapshot = Snapshot::load(SNAPSHOT_DIR);
@@ -340,25 +392,9 @@ fn a_price_at_another_exponent_fails_at_the_exponent_pin() {
     };
     set_pyth_price(&mut gate.svm, &gate.sol_usd, moved);
 
-    let failure = match gate.act(example, gate.terms()) {
-        Err(failure) => failure,
-        // What the pin stops: the route runs on a price its terms were never set for.
-        Ok(outcome) => panic!(
-            "the run landed on a price of {} × 10^{}, with {} × 10^{} of confidence, and bought \
-             {} USDC units. {} CU, {} bytes",
-            moved.price,
-            moved.exponent,
-            moved.conf,
-            moved.exponent,
-            token_balance(&gate.svm, &gate.leg.destination_token_account),
-            outcome.compute_units,
-            outcome.size,
-        ),
-    };
+    let failure = gate.act(example, gate.terms()).unwrap_err();
     assert_requirement_failed(&failure, example, "priceExponentIsExpected");
 
-    // Named with its exponent, the same account passes every other check: the band and the
-    // confidence limit are raw integers, so before the pin nothing read the exponent.
     let named = Terms {
         exponent: moved.exponent,
         ..gate.terms()
@@ -368,11 +404,30 @@ fn a_price_at_another_exponent_fails_at_the_exponent_pin() {
     gate.assert_the_route_ran();
 }
 
+/// `guardActionAccounts` refuses any writable token account owned by `actor` smuggled into
+/// `actionAccounts` outside `[sourceAta, destinationAta]` before Jupiter runs.
+#[test]
+fn an_extra_writable_actor_account_in_action_accounts_fails_at_guard_action_accounts() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let examples = examples();
+    let example = &examples[TEMPLATE];
+    let mut gate = Gate::new(&snapshot, example);
+    let extra = keypair(b"ballista-protocol-tests-extra-01");
+    let actor = gate.actor.pubkey();
+    let create = create_token_account(&gate.svm, &actor, &extra.pubkey(), &WSOL_MINT, &actor);
+    tx::send(&mut gate.svm, &gate.actor, &[&extra], &create, &[]).unwrap();
+
+    let mut group = gate.leg.instructions.swap.accounts[ROUTE_HEAD..].to_vec();
+    group.push(AccountMeta::new(extra.pubkey(), false));
+    let run = gate.run_with_group(example, gate.terms(), group);
+    let failure = gate.send(run).unwrap_err();
+    assert_ballista_failure(&failure, example, "SignerGroupViolation", "guardActionAccounts");
+    assert!(!jupiter_ran(&gate.jupiter, &failure), "{failure:?}");
+}
+
 /// The gate's action is a Jupiter `route`, whose platform fee rate and account are the run's
-/// builder's choice. The template caps `platformFeeBps` at `MAX_PLATFORM_FEE_BPS`, 0, so with the
-/// price fresh and in band, a 1% fee paid to an attacker's USDC account, at 2% slippage so that
-/// Jupiter's own check would let it through, fails at `platformFeeWithinCap` before Jupiter runs.
-/// `findings/platform-fee.md`.
+/// builder's choice. The template caps `platformFeeBps` at `MAX_PLATFORM_FEE_BPS`, 0, so a 1% fee
+/// paid to an attacker's USDC account fails at `platformFeeWithinCap` before Jupiter runs.
 #[test]
 fn a_hostile_platform_fee_fails_at_platform_fee_within_cap() {
     let snapshot = Snapshot::load(SNAPSHOT_DIR);

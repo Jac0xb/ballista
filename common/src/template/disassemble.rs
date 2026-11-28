@@ -376,6 +376,18 @@ fn fmt_cmp_cc(cc: u8) -> &'static str {
 }
 
 fn format_instruction(program: &ProgramView<'_>, w0: u32, w1: u32, w2: u32) -> String {
+    let (op, _, _, _) = unpack_b4(w0);
+    match op {
+        OP_LOAD_INPUT..=OP_SELECT => format_alu_and_cmp(program, w0, w1),
+        OP_REQUIRE..=OP_ACCOUNT_META => format_control_and_meta(w0, w1),
+        OP_READ_ACCOUNT..=OP_IX_READ => format_reads_and_crypto(w0, w1),
+        OP_INVOKE..=OP_DUTCH_BOUNTY => format_cpi_output_and_vault(w0, w1, w2),
+        _ => format!("UNKNOWN_{op}"),
+    }
+}
+
+#[inline(never)]
+fn format_alu_and_cmp(program: &ProgramView<'_>, w0: u32, w1: u32) -> String {
     let (op, f1, f2, f3) = unpack_b4(w0);
     let (_, dst, a, b, sub) = unpack_r3(w0);
     let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
@@ -607,6 +619,16 @@ fn format_instruction(program: &ProgramView<'_>, w0: u32, w1: u32, w2: u32) -> S
             fmt_reg(f1, w1_0),
             fmt_reg(f1, w1_1)
         ),
+        _ => format!("UNKNOWN_{op}"),
+    }
+}
+
+#[inline(never)]
+fn format_control_and_meta(w0: u32, w1: u32) -> String {
+    let (op, f1, f2, f3) = unpack_b4(w0);
+    let (w1_0, w1_1, _, _) = unpack_b4(w1);
+
+    match op {
         OP_REQUIRE => format!("REQUIRE w{f1}"),
         OP_IF => format!("IF w{f1}, skip={}", u16::from_le_bytes([f2, f3])),
         OP_ELSE => format!("ELSE skip={}", u16::from_le_bytes([f2, f3])),
@@ -635,6 +657,16 @@ fn format_instruction(program: &ProgramView<'_>, w0: u32, w1: u32, w2: u32) -> S
             META_GRANT_MAX_RUNS => format!("GRANT_MAX_RUNS w{f2}"),
             _ => format!("ACCOUNT_META_{f1} w{f2}, {}", fmt_acct_ref(f3)),
         },
+        _ => format!("UNKNOWN_{op}"),
+    }
+}
+
+#[inline(never)]
+fn format_reads_and_crypto(w0: u32, w1: u32) -> String {
+    let (op, f1, f2, f3) = unpack_b4(w0);
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+
+    match op {
         OP_READ_ACCOUNT => {
             let kind = f1 & READ_KIND_MASK;
             let dyn_off = (f1 & READ_FLAG_DYN_OFFSET) != 0;
@@ -771,6 +803,16 @@ fn format_instruction(program: &ProgramView<'_>, w0: u32, w1: u32, w2: u32) -> S
                 )
             }
         }
+        _ => format!("UNKNOWN_{op}"),
+    }
+}
+
+#[inline(never)]
+fn format_cpi_output_and_vault(w0: u32, w1: u32, w2: u32) -> String {
+    let (op, f1, f2, f3) = unpack_b4(w0);
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+
+    match op {
         OP_INVOKE => {
             if f2 == NO_INDEX {
                 format!("INVOKE cpi{f1}")

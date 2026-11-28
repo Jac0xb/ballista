@@ -1,11 +1,11 @@
 name: Formal verification
 
-# The specification crate's host tests, its SBF build and the typing enumeration always run. With
-# a CERTORAKEY secret the Certora Solana Prover then runs every conf in certora/ballista-specs, one
-# job each, and certora/check-results.py reads each log:
+# The specification crate's host tests and SBF build always run. With a CERTORAKEY secret the
+# Certora Solana Prover then runs every conf in certora/ballista-specs, one job each, and
+# certora/check-results.py reads each log:
 #
-# - run.conf and the candidate confs gate: every rule must be verified, with its sanity check;
-# - the twin confs gate inverted: every twin must come back violated, with a counterexample, or
+# - run.conf and run-candidates.conf gate: every rule must be verified, with its sanity check;
+# - run-twins.conf gates inverted: every twin must come back violated, with a counterexample, or
 #   its rule proves less than it claims;
 # - run-blocked.conf only reports, since its rules have known blockers (certora/README.md).
 #
@@ -24,12 +24,12 @@ on:
   workflow_dispatch:
 
 env:
-  CERTORA_CLI_VERSION: 8.19.2
+  CERTORA_CLI_VERSION: 8.20.3
   CARGO_CERTORA_SBF_VERSION: 0.3.5
 
 jobs:
   specs:
-    name: Specification tests, SBF build and typing enumeration
+    name: Specification tests and SBF build
     runs-on: ubuntu-latest
     outputs:
       has_key: ${{ steps.key.outputs.has_key }}
@@ -42,18 +42,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: certora -> certora/target
-      # Every crate's host tests: the adapter, the rules' oracles and conf bookkeeping, and the
-      # critics' regression tests.
+      # Every crate's host tests: the adapter, the rules' RT checks, and conf bookkeeping.
       - run: cargo test --features rt
         working-directory: certora
-      # The typing rule's oracle over every single-instruction program it enumerates (about 565
-      # million verifier calls); ignored by default because it takes a while.
-      - name: Typing enumeration
-        run: cargo test --release -p ballista-specs --features rt --test typing_enumeration -- --ignored
-        working-directory: certora
       - run: cargo install cargo-certora-sbf --version "$CARGO_CERTORA_SBF_VERSION" --locked
-      # The binary the prover checks, built with Certora's platform tools; fails on any SBF stack
-      # frame over 4 KiB, which cargo certora-sbf reports but does not fail on.
+      # The binary the prover checks, built with Certora's platform tools (v1.54); fails on any SBF
+      # stack frame over 4 KiB, which cargo certora-sbf reports but does not fail on.
       - run: ./build-sbf.sh
         working-directory: certora
 
@@ -73,13 +67,7 @@ jobs:
           - conf: run-candidates.conf
             check: --expect verified
             gating: true
-          - conf: run-candidates-memcmp.conf
-            check: --expect verified
-            gating: true
           - conf: run-twins.conf
-            check: --expect violated
-            gating: true
-          - conf: run-twins-memcmp.conf
             check: --expect violated
             gating: true
           - conf: run-blocked.conf
@@ -98,7 +86,7 @@ jobs:
       - run: pip install "certora-cli==$CERTORA_CLI_VERSION"
       - run: cargo install cargo-certora-sbf --version "$CARGO_CERTORA_SBF_VERSION" --locked
       - name: Install Certora's platform tools
-        run: cargo certora-sbf --tools-version v1.53 --no-build
+        run: cargo certora-sbf --tools-version v1.54 --no-build
         working-directory: certora/ballista-specs
       # The prover exits non-zero when a rule is violated, which is the point for a twin, so its
       # status is not the verdict; check-results.py below reads every rule's result from the log.

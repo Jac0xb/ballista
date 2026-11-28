@@ -170,7 +170,7 @@ export function mountApp(root: HTMLElement, editor: StudioEditor): AppContext {
   const palette = createPalette(ctx);
   const schema = createSchemaPanel(ctx);
   const inspector = createInspector(ctx);
-  right = createRightPanel(ctx);
+  right = createRightPanel(ctx, { toggleRight: () => toggleRight() });
 
   let leftTab: 'blocks' | 'schema' = 'blocks';
   const blocksTab = h('button', { type: 'button', class: 'tab active', role: 'tab', onClick: () => setLeftTab('blocks') }, icon('blocks', 14), h('span', { class: 'tab-label' }, 'Blocks'));
@@ -189,7 +189,19 @@ export function mountApp(root: HTMLElement, editor: StudioEditor): AppContext {
 
   const leftResizer = h('div', { class: 'resizer resizer-left', title: 'Drag to resize. Double-click to collapse.', role: 'separator' });
   const rightResizer = h('div', { class: 'resizer resizer-right', title: 'Drag to resize. Double-click to collapse.', role: 'separator' });
-  const center = h('main', { class: 'center' }, canvas.root, stackView.root, inspector.el);
+  const rightExpandBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'right-expand-btn',
+      title: 'Expand right sidebar',
+      'aria-label': 'Expand right sidebar',
+      onClick: () => toggleRight(),
+    },
+    icon('chevronLeft', 14),
+    h('span', { class: 'mono' }, 'Sign'),
+  );
+  const center = h('main', { class: 'center' }, canvas.root, stackView.root, inspector.el, rightExpandBtn);
   const main = h('div', { class: 'main' }, left, leftResizer, center, rightResizer, right.el);
   const shell = h('div', { class: 'app' }, toolbar.el, main);
   root.replaceChildren(shell);

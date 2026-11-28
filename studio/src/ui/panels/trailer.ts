@@ -1,4 +1,4 @@
-/** Interactive Lighthouse post-condition trailer builder. */
+/** Interactive Lighthouse post-condition trailer builder (collapsed accordion + click-to-edit rules). */
 
 import { MAX_TRAILER_BYTES } from '../../bvm2/constants.js';
 import { hexEncode, isHex } from '../../bvm2/crypto.js';
@@ -8,7 +8,7 @@ import { h, richText } from '../dom.js';
 import { addressHint, addressInput, field, fieldGrid, iconButton, numberInput, selectInput, textInput } from '../fields.js';
 import { icon } from '../icons.js';
 import { openMenu } from '../popover.js';
-import { copyChip } from './report.js';
+import { accordion, copyChip } from './report.js';
 
 export const PC_KINDS: { value: StudioPostConditionKind; label: string; detail: string }[] = [
   { value: 'solMinDelta', label: 'SOL min delta', detail: 'Account’s lamports must increase by at least N.' },
@@ -23,6 +23,9 @@ export const PC_KINDS: { value: StudioPostConditionKind; label: string; detail: 
 const I64_MIN = -(1n << 63n);
 const I64_MAX = (1n << 63n) - 1n;
 const U64_MAX = (1n << 64n) - 1n;
+
+/** Newly added rule id so its edit drawer opens automatically on the next render. */
+let pendingOpenPcId: string | undefined;
 
 /** True if `text` is a decimal signed 64-bit integer. */
 export function isI64(text: string | undefined): boolean {
@@ -39,6 +42,13 @@ export function isU64(text: string | undefined): boolean {
   return BigInt(t) <= U64_MAX;
 }
 
+function isRuleInvalid(pc: StudioPostCondition): boolean {
+  if (pc.kind === 'solMinDelta' || pc.kind === 'tokenMinDelta') return !isI64(pc.amount);
+  if (pc.kind === 'solMaxDebit' || pc.kind === 'tokenMaxDebit') return !isU64(pc.amount);
+  if (pc.kind === 'accountDataEq') return !!pc.expectedHex && !isHex(pc.expectedHex);
+  return false;
+}
+
 export function renderTrailerBuilder(ctx: AppContext, d: Derived): HTMLElement {
   const { editor } = ctx;
   const g = editor.graph;
@@ -46,6 +56,10 @@ export function renderTrailerBuilder(ctx: AppContext, d: Derived): HTMLElement {
   const bytes = d.compile.trailerBytes;
   const len = bytes?.length ?? 0;
   const explanations = d.report.postConditions;
+  const count = g.postConditions.length;
+
+  const autoOpenId = pendingOpenPcId;
+  pendingOpenPcId = undefined;
 
   const row = (pc: StudioPostCondition, i: number) => {
     const k = (f: string) => `pc:${pc.id}:${f}`;
@@ -57,7 +71,14 @@ export function renderTrailerBuilder(ctx: AppContext, d: Derived): HTMLElement {
       options: [...fixed.map((a, j) => ({ value: a.name, label: `${a.name} (a${j})` })), { value: '#idx', label: 'Runtime account index…' }],
       onChange: (v) => upd({ account: v === '#idx' ? 0 : v }),
     });
-    const fields: HTMLElement[] = [field('Account', isIdx ? h('div', { class: 'inline-pair' }, acctSel, numberInput({ fkey: k('idx'), value: Number(pc.account), min: 0, max: 63, title: 'Runtime account index', onInput: (v) => upd({ account: v }, 'idx') })) : acctSel)];
+    const fields: HTMLElement[] = [
+      field(
+        'Account',
+        isIdx
+          ? h('div', { class: 'inline-pair' }, acctSel, numberInput({ fkey: k('idx'), value: Number(pc.account), min: 0, max: 63, title: 'Runtime account index', onInput: (v) => upd({ account: v }, 'idx') }))
+          : acctSel,
+      ),
+    ];
     if (pc.kind === 'solMinDelta' || pc.kind === 'solMaxDebit' || pc.kind === 'tokenMinDelta' || pc.kind === 'tokenMaxDebit') {
       const signed = pc.kind === 'solMinDelta' || pc.kind === 'tokenMinDelta';
       const ok = signed ? isI64(pc.amount) : isU64(pc.amount);
@@ -77,7 +98,9 @@ export function renderTrailerBuilder(ctx: AppContext, d: Derived): HTMLElement {
         ),
       );
     }
-    if (pc.kind === 'accountOwnerIs') fields.push(field('Owner program', addressInput({ fkey: k('owner'), value: pc.owner, onInput: (v) => upd({ owner: v.trim() }, 'owner') }), addressHint(pc.owner), { wide: true }));
+    if (pc.kind === 'accountOwnerIs') {
+      fields.push(field('Owner program', addressInput({ fkey: k('owner'), value: pc.owner, onInput: (v) => upd({ owner: v.trim() }, 'owner') }), addressHint(pc.owner), { wide: true }));
+    }
     if (pc.kind === 'accountDataEq') {
       fields.push(
         field('Offset', numberInput({ fkey: k('offset'), value: pc.offset ?? 0, min: 0, max: 65535, onInput: (v) => upd({ offset: v }, 'offset') })),
@@ -85,19 +108,49 @@ export function renderTrailerBuilder(ctx: AppContext, d: Derived): HTMLElement {
       );
     }
     const expl = explanations.find((e) => e.index === i);
+    const kindMeta = PC_KINDS.find((x) => x.value === pc.kind);
+    const invalid = isRuleInvalid(pc);
+    const openByDefault = invalid || autoOpenId === pc.id;
+
     return h(
-      'div',
-      { class: 'pc-row' },
+      'details',
+      {
+        class: ['pc-item', invalid && 'is-invalid'],
+        open: openByDefault,
+        dataset: { accKey: `pc:${pc.id}`, accForceOpen: openByDefault ? 'true' : 'false' },
+      },
+      h(
+        'summary',
+        { class: 'pc-item-head', title: 'Click to edit post-condition' },
+        h('span', { class: 'slot-chip mono' }, `#${i}`),
+        h(
+          'span',
+          { class: 'pc-item-summary' },
+          ...(expl ? richText(expl.text) : [document.createTextNode(`${kindMeta?.label ?? pc.kind} on ${pc.account}`)]),
+        ),
+        h('span', { class: 'pc-item-edit mono' }, 'Edit'),
+        iconButton(
+          icon('trash', 12),
+          'Remove post-condition',
+          (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            editor.removePostCondition(pc.id);
+          },
+          { className: 'danger pc-item-del' },
+        ),
+      ),
       h(
         'div',
-        { class: 'pc-row-head' },
-        h('span', { class: 'slot-chip mono' }, `#${i}`),
-        selectInput({ fkey: k('kind'), value: pc.kind, className: 'pc-kind', options: PC_KINDS.map((x) => ({ value: x.value, label: x.label })), onChange: (v) => upd({ kind: v as StudioPostConditionKind }) }),
-        expl ? h('span', { class: 'mini-chip mono', title: `${expl.wireKind} · ${expl.recordBytes} B record` }, `${expl.recordBytes} B`) : null,
-        iconButton(icon('trash', 13), 'Remove post-condition', () => editor.removePostCondition(pc.id), { className: 'danger' }),
+        { class: 'pc-item-body' },
+        h(
+          'div',
+          { class: 'pc-row-head' },
+          selectInput({ fkey: k('kind'), value: pc.kind, className: 'pc-kind', options: PC_KINDS.map((x) => ({ value: x.value, label: x.label })), onChange: (v) => upd({ kind: v as StudioPostConditionKind }) }),
+          expl ? h('span', { class: 'mini-chip mono', title: `${expl.wireKind} · ${expl.recordBytes} B record` }, `${expl.recordBytes} B`) : null,
+        ),
+        fieldGrid(...fields),
       ),
-      fieldGrid(...fields),
-      expl ? h('p', { class: 'pc-expl' }, h('span', null, ...richText(expl.text))) : null,
     );
   };
 
@@ -106,29 +159,52 @@ export function renderTrailerBuilder(ctx: AppContext, d: Derived): HTMLElement {
     {
       type: 'button',
       class: 'btn btn-sm',
-      onClick: () => openMenu(addBtn, PC_KINDS.map((x) => ({ label: x.label, detail: x.detail, onSelect: () => editor.addPostCondition(x.value) })), { width: 300 }),
+      onClick: () =>
+        openMenu(
+          addBtn,
+          PC_KINDS.map((x) => ({
+            label: x.label,
+            detail: x.detail,
+            onSelect: () => {
+              pendingOpenPcId = editor.addPostCondition(x.value);
+            },
+          })),
+          { width: 300 },
+        ),
     },
     icon('plus', 13),
     'Add post-condition',
     icon('chevronDown', 12),
   );
-  const pct = Math.min(1, len / MAX_TRAILER_BYTES);
-  return h(
-    'section',
-    { class: 'rcard rcard-trailer' },
-    h('header', { class: 'rcard-head' }, h('h3', null, 'Post-conditions'), h('span', { class: 'count-chip' }, String(g.postConditions.length))),
-    h('p', { class: 'muted small' }, 'Checked after the run. If one fails, the transaction reverts.'),
-    ...g.postConditions.map(row),
-    g.postConditions.length === 0 ? h('div', { class: 'empty-note' }, 'None yet. Cap SOL or token outflows, or pin final ownership.') : null,
-    h('div', { class: 'pc-add' }, addBtn),
+
+  const summaryText = d.compile.trailerError
+    ? 'Trailer error'
+    : count === 0
+      ? '0 attached'
+      : `${count} attached${len ? ` · ${len} B` : ''}`;
+  const summaryTone = d.compile.trailerError ? 'bad' : count > 0 ? 'ok' : 'muted';
+  const hasError = Boolean(d.compile.trailerError);
+  const openAccordion = count > 0 || hasError;
+
+  return accordion(
+    {
+      key: 'trailer',
+      title: 'Lighthouse Post-Conditions',
+      summary: summaryText,
+      summaryTone,
+      open: openAccordion,
+      forceOpen: hasError || Boolean(autoOpenId),
+    },
+    count === 0
+      ? h('p', { class: 'muted small pc-empty-note' }, 'Checked after the run; any failure reverts. Cap SOL/token outflows or pin final ownership.')
+      : h('div', { class: 'pc-list' }, ...g.postConditions.map(row)),
     h(
       'div',
-      { class: 'trailer-out' },
-      h('div', { class: 'meter-row' }, h('span', { class: 'small' }, 'Trailer size'), h('span', { class: 'mono small' }, `${len} / ${MAX_TRAILER_BYTES} B`)),
-      h('div', { class: ['meter', pct > 0.9 && 'meter-hot'] }, h('div', { class: 'meter-fill', style: { width: `${pct * 100}%` } })),
-      d.compile.trailerError ? h('div', { class: 'diag diag-error' }, icon('alert', 13), h('span', null, d.compile.trailerError)) : null,
-      bytes && len ? copyChip('trailer hex', hexEncode(bytes), { short: true }) : null,
-      bytes && len ? h('pre', { class: 'hex-block mono' }, hexEncode(bytes).replace(/(.{2})/g, '$1 ').trim()) : null,
+      { class: 'pc-foot' },
+      addBtn,
+      count > 0 ? h('span', { class: ['mono small muted', len / MAX_TRAILER_BYTES > 0.9 && 'is-crit'] }, `${len} / ${MAX_TRAILER_BYTES} B`) : null,
     ),
+    d.compile.trailerError ? h('div', { class: 'diag diag-error' }, icon('alert', 13), h('span', null, d.compile.trailerError)) : null,
+    bytes && len ? h('div', { class: 'trailer-hex-wrap' }, copyChip('trailer hex', hexEncode(bytes), { short: true })) : null,
   );
 }

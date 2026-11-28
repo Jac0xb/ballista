@@ -225,8 +225,23 @@ export function renderPreserving(container: HTMLElement, build: () => Child): vo
   }
   const scrolls = new Map<string, number>();
   container.querySelectorAll<HTMLElement>('[data-scroll-key]').forEach((el) => scrolls.set(el.dataset.scrollKey!, el.scrollTop));
+  const prevScope = container.firstElementChild instanceof HTMLElement ? container.firstElementChild.dataset.accScope : undefined;
+  const prevDetails = new Map<string, { open: boolean; forced: boolean }>();
+  container.querySelectorAll<HTMLDetailsElement>('details[data-acc-key]').forEach((el) => {
+    prevDetails.set(el.dataset.accKey!, { open: el.open, forced: el.dataset.accForceOpen === 'true' });
+  });
   const selfScroll = container.scrollTop;
   replaceChildren(container, build());
+  const nextScope = container.firstElementChild instanceof HTMLElement ? container.firstElementChild.dataset.accScope : undefined;
+  if (prevScope !== undefined && prevScope === nextScope) {
+    container.querySelectorAll<HTMLDetailsElement>('details[data-acc-key]').forEach((el) => {
+      const prev = prevDetails.get(el.dataset.accKey!);
+      if (!prev) return;
+      const nextForced = el.dataset.accForceOpen === 'true';
+      if (nextForced && !prev.forced) el.open = true;
+      else el.open = prev.open;
+    });
+  }
   container.scrollTop = selfScroll;
   container.querySelectorAll<HTMLElement>('[data-scroll-key]').forEach((el) => {
     const v = scrolls.get(el.dataset.scrollKey!);

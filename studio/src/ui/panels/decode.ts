@@ -1,4 +1,4 @@
-/** Right panel tab 2: paste raw BVM2 / TemplateAccount bytes, decode, explain, load into the flowchart. */
+/** Right panel tab 2: paste raw BVM2 / TemplateAccount / GrantAccount bytes, decode, explain, load into flowchart. */
 
 import { EMPTY_BOUND_PARAMS_HASH, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE, GRANT_FLAG_REVOKED } from '../../bvm2/constants.js';
 import { compareBytes, encodeBase58, hexEncode, sha256 } from '../../bvm2/crypto.js';
@@ -7,18 +7,29 @@ import { decodePastedTemplate, type DecodeResult } from '../../decode.js';
 import { compileGraphToBvm2 } from '../../graph/compiler.js';
 import { libraryTemplate } from '../../templates/library.js';
 import type { AppContext } from '../context.js';
-import { debounce, fmtInt, h, richText } from '../dom.js';
+import { debounce, fmtInt, h } from '../dom.js';
 import { icon } from '../icons.js';
+import { openMenu } from '../popover.js';
 import { toast } from '../toast.js';
 import { renderCapGrid, renderDisassembly, renderManifest, renderSizeMeter } from './bytecode.js';
-import { card, copyChip, renderReport } from './report.js';
+import { accordion, copyChip, renderReport } from './report.js';
 
 export function createDecodePanel(ctx: AppContext): HTMLElement {
   let result: DecodeResult | undefined;
   let thrown: string | undefined;
 
-  const input = h('textarea', { class: 'field-input field-textarea mono decode-input', rows: '6', spellcheck: false, placeholder: 'BVM2 bytecode, TemplateAccount (128 B + payload), or GrantAccount (200–328 B), hex or base64' });
-  const trailer = h('input', { class: 'field-input mono', type: 'text', spellcheck: false, placeholder: 'Optional Lighthouse trailer (hex / base64)' });
+  const input = h('textarea', {
+    class: 'field-input field-textarea mono decode-input',
+    rows: '4',
+    spellcheck: false,
+    placeholder: 'Paste BVM2 bytecode, TemplateAccount (128 B + payload), or GrantAccount (200–328 B) in hex or base64',
+  });
+  const trailer = h('input', {
+    class: 'field-input mono',
+    type: 'text',
+    spellcheck: false,
+    placeholder: 'Optional Lighthouse trailer (hex / base64)',
+  });
   const resultEl = h('div', { class: 'decode-result' });
 
   const run = () => {
@@ -44,6 +55,7 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
     const r = compileGraphToBvm2(t.build());
     return r.bytes ? hexEncode(r.bytes) : '';
   };
+
   const sampleGrantHex = () => {
     const t = libraryTemplate('vault-ai-payment-agent');
     const c = t ? compileGraphToBvm2(t.build()) : undefined;
@@ -79,6 +91,7 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
       ),
     );
   };
+
   const load = (hex: string, label: string, trailerHex = '') => {
     if (!hex) {
       toast(`${label} does not compile`, 'error');
@@ -92,7 +105,9 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
   function renderResult() {
     resultEl.replaceChildren();
     if (!input.value.trim()) {
-      resultEl.append(h('div', { class: 'empty-state' }, h('strong', null, 'Nothing decoded'), h('span', { class: 'muted small' }, 'Paste bytes or load a preset.')));
+      resultEl.append(
+        h('div', { class: 'empty-state' }, h('strong', null, 'Paste bytes to inspect'), h('span', { class: 'muted small' }, 'Decodes BVM2 programs, TemplateAccounts, and Phase 2 GrantAccounts.')),
+      );
       return;
     }
     if (thrown || !result) {
@@ -102,39 +117,58 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
     const r = result;
     const focus = undefined;
     const kindLabel =
-      r.payloadKind === 'grantAccount' ? 'GrantAccount (Phase 2)' : r.payloadKind === 'templateAccount' ? 'TemplateAccount' : 'Raw BVM2 program';
-    const chips = h(
+      r.payloadKind === 'grantAccount' ? 'GrantAccount' : r.payloadKind === 'templateAccount' ? 'TemplateAccount' : 'Raw BVM2';
+    const meta = h(
       'div',
-      { class: 'summary-pills' },
-      h('span', { class: 'pill' }, `encoding: ${r.encoding}`),
-      h('span', { class: 'pill' }, kindLabel),
-      h('span', { class: 'pill' }, `${fmtInt(r.rawBytes.length)} B`),
-      h('span', { class: ['pill', r.ok ? 'pill-ok' : 'pill-bad'] }, r.ok ? '✓ verified' : '✕ failed'),
+      { class: 'decode-meta mono' },
+      h('span', { class: ['decode-state', r.ok ? 'is-ok' : 'is-bad'] }, r.ok ? '✓ Verified' : '✕ Failed'),
+      h('span', { class: 'muted' }, ` · ${kindLabel} · ${fmtInt(r.rawBytes.length)} B · ${r.encoding}`),
     );
+
     const canLoadGraph = r.payloadKind !== 'grantAccount' && (r.ok || r.program.length > 0);
-    const primary = h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-primary',
-        disabled: !canLoadGraph,
-        title: r.payloadKind === 'grantAccount' ? 'GrantAccount holds authorization state, not BVM2 bytecode' : 'Decompile into the visual editor',
-        onClick: () => {
-          try {
-            const g = r.toGraph();
-            ctx.editor.load(g, { resetHistory: false, label: 'Load decoded template' });
-            requestAnimationFrame(() => ctx.canvas.fitView());
-            toast(`Loaded ${g.nodes.length} blocks`, 'success');
-          } catch (e) {
-            toast(`Could not decompile: ${e instanceof Error ? e.message : String(e)}`, 'error', 5000);
-          }
-        },
-      },
-      icon('blocks', 14),
-      'Load into Flowchart',
-    );
-    resultEl.append(h('div', { class: 'decode-head' }, chips, primary));
+    const loadBtn = canLoadGraph
+      ? h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            title: 'Decompile into the visual editor',
+            onClick: () => {
+              try {
+                const g = r.toGraph();
+                ctx.editor.load(g, { resetHistory: false, label: 'Load decoded template' });
+                requestAnimationFrame(() => ctx.canvas.fitView());
+                toast(`Loaded ${g.nodes.length} blocks`, 'success');
+              } catch (e) {
+                toast(`Could not decompile: ${e instanceof Error ? e.message : String(e)}`, 'error', 5000);
+              }
+            },
+          },
+          icon('blocks', 13),
+          'Load into editor',
+        )
+      : null;
+
+    resultEl.append(h('div', { class: 'decode-bar' }, meta, loadBtn));
+
     if (r.error) resultEl.append(h('div', { class: 'diag diag-error' }, icon('alert', 13), h('span', null, r.error)));
+    if (r.trailerError) resultEl.append(h('div', { class: 'diag diag-error' }, icon('alert', 13), h('span', null, `Trailer: ${r.trailerError}`)));
+    if (r.verify && !r.verify.ok) {
+      const v = r.verify;
+      resultEl.append(
+        h(
+          'div',
+          { class: 'diag diag-error' },
+          icon('alert', 13),
+          h('span', null, `Verifier rejected: ${v.error?.name ?? 'Error'} (${v.error?.code ?? '?'})${v.error?.pc !== undefined ? ` at pc ${v.error.pc}` : ''}: ${v.error?.message ?? ''}`),
+        ),
+      );
+    }
+    if (r.headerIssues.length) {
+      resultEl.append(h('div', { class: 'diag diag-error' }, icon('alert', 13), h('span', null, `Header issues: ${r.headerIssues.join(', ')}`)));
+    }
+
+    // Phase 2 GrantAccount view
     if (r.grantAccount) {
       const gh = r.grantAccount.header;
       const isPub = (gh.flags & GRANT_FLAG_PUBLIC_DELEGATE) !== 0;
@@ -149,105 +183,157 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
       const isEmptyBound = compareBytes(gh.boundParamsHash, EMPTY_BOUND_PARAMS_HASH) === 0;
       const expiryLabel =
         gh.expiryTs === 0n
-          ? 'None (no expiry)'
+          ? 'None'
           : `${gh.expiryTs.toString()} (${new Date(Number(gh.expiryTs) * 1000).toISOString().replace('.000Z', 'Z')})`;
+
       resultEl.append(
-        card(
-          'GrantAccount (Phase 2 PolicyVault)',
-          'lock',
+        h(
+          'section',
+          { class: 'grant-view' },
+          h(
+            'div',
+            { class: 'verdict-row' },
+            h('span', { class: ['verdict-pill', isRevoked ? 'verdict-unsafe' : r.grantAccount.issues.length ? 'verdict-caution' : 'verdict-vault'] }, isRevoked ? 'REVOKED' : r.grantAccount.issues.length ? 'INVALID' : 'GRANT ACCOUNT'),
+            h('span', { class: 'verdict-meta mono' }, `v${gh.version} · runs ${gh.runsUsed}/${gh.maxRuns === 0 ? '∞' : gh.maxRuns} · ${gh.stateLen} B state`),
+          ),
           h('div', { class: 'flag-row' }, ...flagChips),
-          copyChip('owner', encodeBase58(gh.owner), { short: true }),
-          copyChip('policy_template', encodeBase58(gh.policyTemplate), { short: true }),
-          copyChip('template_payload_hash', hexEncode(gh.templatePayloadHash), { short: true }),
-          copyChip('delegate', isPub ? 'PUBLIC (any permissionless caller)' : encodeBase58(gh.delegate), { short: !isPub }),
-          copyChip('bound_params_hash', isEmptyBound ? `empty (${hexEncode(gh.boundParamsHash).slice(0, 12)}…)` : hexEncode(gh.boundParamsHash), { short: !isEmptyBound }),
+          h(
+            'div',
+            { class: 'copy-stack' },
+            copyChip('owner', encodeBase58(gh.owner), { short: true }),
+            copyChip('policy_template', encodeBase58(gh.policyTemplate), { short: true }),
+            copyChip('template_payload_hash', hexEncode(gh.templatePayloadHash), { short: true }),
+            copyChip('delegate', isPub ? 'PUBLIC (permissionless)' : encodeBase58(gh.delegate), { short: !isPub }),
+            copyChip('bound_params_hash', isEmptyBound ? `empty (${hexEncode(gh.boundParamsHash).slice(0, 12)}…)` : hexEncode(gh.boundParamsHash), { short: !isEmptyBound }),
+            r.grantAccount.state.length > 0 ? copyChip(`grant.state (${r.grantAccount.state.length} B)`, hexEncode(r.grantAccount.state)) : null,
+          ),
           h(
             'div',
             { class: 'kv-grid small' },
             ...(
               [
-                ['version', `${gh.version} (disc=${gh.discriminator})`],
-                ['runs', `${gh.runsUsed} / ${gh.maxRuns === 0 ? 'unlimited' : gh.maxRuns}`],
                 ['salt · grant_id', `${gh.salt} · ${gh.grantId}`],
                 ['bump · vault_bump', `${gh.bump} · ${gh.vaultBump}`],
                 ['ready_slot', gh.readySlot === 0n ? '0 (immediate)' : fmtInt(Number(gh.readySlot))],
                 ['expiry_ts', expiryLabel],
-                ['state_len', `${gh.stateLen} B`],
               ] as [string, string | number][]
             ).map(([k, v]) => h('div', { class: 'kv' }, h('span', { class: 'kv-k mono' }, k), h('span', { class: 'kv-v mono' }, String(v)))),
           ),
-          r.grantAccount.state.length > 0 ? copyChip(`grant.state (${r.grantAccount.state.length} B)`, hexEncode(r.grantAccount.state)) : null,
           r.grantAccount.issues.length
             ? h('ul', { class: 'reason-list bad' }, ...r.grantAccount.issues.map((x) => h('li', null, x)))
             : h('div', { class: 'all-clear small' }, icon('check', 13), 'All 7 strict GrantAccount invariants pass.'),
         ),
       );
+      return;
+    }
+
+    // Build optional TemplateAccount header + verifier details to tuck into the checks accordion
+    const checkExtras: (Node | null | undefined | false)[] = [];
+    if (r.verify?.ok) {
+      checkExtras.push(
+        h(
+          'div',
+          { class: 'check-sub' },
+          h('div', { class: 'check-sub-head' }, h('span', { class: 'mono' }, 'Static verifier'), h('span', { class: 'mono tone-ok' }, 'Verified')),
+          h('p', { class: 'muted small' }, `${r.verify.instructionCount} instructions · ${r.verify.callees.length} pinned callee${r.verify.callees.length === 1 ? '' : 's'}`),
+        ),
+      );
     }
     if (r.header) {
       const hd = r.header;
-      resultEl.append(
-        card(
-          'TemplateAccount header',
-          'database',
+      checkExtras.push(
+        h(
+          'div',
+          { class: 'check-sub' },
+          h('div', { class: 'check-sub-head' }, h('span', { class: 'mono' }, 'TemplateAccount header'), h('span', { class: 'mono muted' }, `v${hd.version}`)),
           h(
             'div',
             { class: 'kv-grid small' },
             ...(
               [
-                ['version', hd.version],
                 ['state', hd.state === 1 ? 'FINALIZED (1)' : hd.state === 0 ? 'UPLOADING (0)' : String(hd.state)],
                 ['flags', `0x${hd.flags.toString(16).padStart(2, '0')}${hd.flags & 1 ? ' · immutable' : ''}`],
                 ['template_id', hd.templateId],
-                ['payload_len', fmtInt(hd.payloadLen)],
-                ['written_len', fmtInt(hd.writtenLen)],
+                ['payload_len', `${fmtInt(hd.payloadLen)} B`],
+                ['written_len', `${fmtInt(hd.writtenLen)} B`],
                 ['bump', hd.bump],
               ] as [string, string | number][]
             ).map(([k, v]) => h('div', { class: 'kv' }, h('span', { class: 'kv-k mono' }, k), h('span', { class: 'kv-v mono' }, String(v)))),
           ),
-          copyChip('payload_hash', hexEncode(hd.payloadHash), { short: true }),
-          r.headerIssues.length ? h('ul', { class: 'reason-list bad' }, ...r.headerIssues.map((x) => h('li', null, x))) : h('div', { class: 'all-clear small' }, icon('check', 13), 'Header is consistent with the payload.'),
         ),
       );
     }
-    if (r.verify) {
-      const v = r.verify;
-      resultEl.append(
-        card(
-          'Static verifier',
-          'shield',
-          v.ok
-            ? h('div', { class: 'all-clear' }, icon('check', 15), `Verified · ${v.instructionCount} instructions · ${v.callees.length} pinned callee${v.callees.length === 1 ? '' : 's'}`)
-            : h('div', { class: 'diag diag-error' }, icon('alert', 13), h('span', null, `${v.error?.name ?? 'Error'} (${v.error?.code ?? '?'})${v.error?.pc !== undefined ? ` at pc ${v.error.pc}` : ''}: ${v.error?.message ?? ''}`)),
+
+    // Calm wallet-style report (Verdict + Summary, Real Warnings, What Happens, Accordions)
+    if (r.report) {
+      resultEl.append(...renderReport(r.report, focus, { checkExtras, includePostConditions: true }));
+    }
+
+    // Deep binary artifacts tucked behind collapsed accordions
+    const techAccordions: HTMLElement[] = [];
+    if (r.program.length || r.manifest) {
+      const capHex = r.manifest ? `0x${(r.manifest.capFlags >>> 0).toString(16).padStart(8, '0')}` : '';
+      const techSummary = [r.program.length ? `${fmtInt(r.program.length)} B` : '', capHex].filter(Boolean).join(' · ');
+      techAccordions.push(
+        accordion(
+          { key: 'decode-manifest', title: 'Binary & CapabilityManifest', summary: techSummary, summaryTone: 'muted', open: false },
+          r.program.length ? renderSizeMeter(r.program.length) : null,
+          r.manifest ? renderCapGrid(r.manifest.capFlags) : null,
+          ...(r.manifest ? renderManifest(r.manifest) : []),
         ),
       );
     }
-    if (r.program.length) resultEl.append(card('Payload size', 'bytes', renderSizeMeter(r.program.length)));
-    if (r.manifest) resultEl.append(card('CapabilityManifest', 'shield', renderCapGrid(r.manifest.capFlags), ...renderManifest(r.manifest), copyChip('callee_set_hash', hexEncode(r.manifest.calleeSetHash), { short: true })));
-    if (r.trailerError) resultEl.append(h('div', { class: 'diag diag-error' }, icon('alert', 13), h('span', null, `Trailer: ${r.trailerError}`)));
-    if (r.postConditions?.length) {
-      const expls = r.report?.postConditions ?? [];
-      const rows = r.report
-        ? expls.map((e) =>
-            h(
-              'div',
-              { class: 'pc-row pc-row-readonly' },
-              h(
-                'div',
-                { class: 'pc-row-head' },
-                h('span', { class: 'slot-chip mono' }, `#${e.index}`),
-                h('span', { class: 'mini-chip mono', title: `on ${e.account}` }, e.wireKind),
-                h('span', { class: 'mini-chip mono', title: 'Encoded record size' }, `${e.recordBytes} B`),
-              ),
-              h('p', { class: 'pc-expl' }, h('span', null, ...richText(e.text))),
-            ),
-          )
-        : r.postConditions.map((p, i) => h('div', { class: 'pc-row pc-row-readonly' }, h('div', { class: 'pc-row-head' }, h('span', { class: 'slot-chip mono' }, `#${i}`), h('span', { class: 'mini-chip mono' }, p.kind), h('span', { class: 'muted small' }, `account #${p.account}`))));
-      const total = r.trailerBytes ? ` · ${r.trailerBytes.length} B` : '';
-      resultEl.append(card(`Post-conditions · ${r.postConditions.length}${total}`, 'lighthouse', ...rows));
+    if (r.disassembly) {
+      const instSummary = r.verify?.ok ? `${r.verify.instructionCount} insts` : undefined;
+      techAccordions.push(
+        accordion(
+          { key: 'decode-disasm', title: 'Disassembly', summary: instSummary, summaryTone: 'muted', open: false },
+          renderDisassembly(r.disassembly),
+        ),
+      );
     }
-    if (r.report) resultEl.append(...renderReport(r.report, focus));
-    if (r.disassembly) resultEl.append(card('Disassembly', 'code', renderDisassembly(r.disassembly)));
+    if (techAccordions.length) resultEl.append(h('div', { class: 'report-accordions' }, ...techAccordions));
   }
+
+  const samplesBtn: HTMLButtonElement = h(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn-sm',
+      onClick: () =>
+        openMenu(
+          samplesBtn,
+          [
+            {
+              label: 'Current editor graph',
+              detail: 'Compile and inspect the active template.',
+              onSelect: () => {
+                const c = ctx.editor.compile();
+                load(c.bytes ? hexEncode(c.bytes) : '', 'Current graph', c.trailerBytes?.length ? hexEncode(c.trailerBytes) : '');
+              },
+            },
+            {
+              label: 'Red-Flag Demo (hex)',
+              detail: 'Unpinned CPI, clock branch & unscanned group.',
+              onSelect: () => load(presetHex('unsafe-red-flag-demo'), 'Red-flag demo'),
+            },
+            {
+              label: 'Merkle Allowlist Inline (hex)',
+              detail: 'Compact RunInline BVM2 bytecode.',
+              onSelect: () => load(presetHex('merkle-allowlist-inline'), 'Merkle inline'),
+            },
+            {
+              label: 'Phase 2 Sample GrantAccount (hex)',
+              detail: 'PolicyVault authorization header & inline state.',
+              onSelect: () => load(sampleGrantHex(), 'Sample Grant'),
+            },
+          ],
+          { width: 290 },
+        ),
+    },
+    'Samples',
+    icon('chevronDown', 12),
+  );
 
   renderResult();
   return h(
@@ -255,30 +341,14 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
     { class: 'decode' },
     h(
       'section',
-      { class: 'rcard' },
-      h('header', { class: 'rcard-head' }, h('h3', null, 'Paste & decode')),
-      h('p', { class: 'muted small' }, 'Read a template before you sign it.'),
+      { class: 'decode-box' },
       input,
       trailer,
       h(
         'div',
-        { class: 'btn-row wrap' },
+        { class: 'btn-row' },
         h('button', { type: 'button', class: 'btn btn-primary btn-sm', onClick: run }, icon('eye', 13), 'Decode'),
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-sm',
-            onClick: () => {
-              const c = ctx.editor.compile();
-              load(c.bytes ? hexEncode(c.bytes) : '', 'Current graph', c.trailerBytes?.length ? hexEncode(c.trailerBytes) : '');
-            },
-          },
-          'Load Current',
-        ),
-        h('button', { type: 'button', class: 'btn btn-sm btn-danger-ghost', onClick: () => load(presetHex('unsafe-red-flag-demo'), 'Red-flag demo') }, 'Load Red-Flag Hex'),
-        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => load(presetHex('merkle-allowlist-inline'), 'Merkle inline') }, 'Load Merkle Inline Hex'),
-        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => load(sampleGrantHex(), 'Sample Grant') }, 'Load Sample Grant Hex'),
+        samplesBtn,
         h(
           'button',
           {

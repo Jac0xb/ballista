@@ -1,4 +1,4 @@
-/** Right panel tab 4: BVM2 bytecode — size meter, section breakdown, manifest, disassembly. */
+/** Right panel tab 4: BVM2 bytecode — compact size meter, sections, hashes, manifest & disassembly accordions. */
 
 import { CAPABILITY_BITS, INLINE_COMFORT_BYTES, MAX_TEMPLATE_PAYLOAD_LEN, MAX_WORST_CASE_VM_CU, SINGLE_TX_CREATE_BYTES } from '../../bvm2/constants.js';
 import { base64Encode, hexEncode } from '../../bvm2/crypto.js';
@@ -8,7 +8,7 @@ import { parseDisassembly } from '../disasm.js';
 import { copyText, downloadBlob, fmtInt, h, slug } from '../dom.js';
 import { icon } from '../icons.js';
 import { toast } from '../toast.js';
-import { card, copyChip, renderErrors } from './report.js';
+import { accordion, copyChip, renderErrors } from './report.js';
 
 const SECTIONS: { key: keyof Omit<SectionLayout, 'total'>; label: string }[] = [
   { key: 'header', label: 'Header' },
@@ -43,14 +43,19 @@ export function renderSizeMeter(bytes: number): HTMLElement {
   const mode = bytes <= INLINE_COMFORT_BYTES ? 'inline' : bytes <= SINGLE_TX_CREATE_BYTES ? 'single' : bytes <= MAX_TEMPLATE_PAYLOAD_LEN ? 'chunked' : 'too-large';
   const zones = [
     { id: 'inline', label: 'RunInline', range: `≤ ${INLINE_COMFORT_BYTES} B`, from: 0, to: sizePos(INLINE_COMFORT_BYTES) },
-    { id: 'single', label: '1-tx CreateTemplate', range: `≤ ${SINGLE_TX_CREATE_BYTES} B`, from: sizePos(INLINE_COMFORT_BYTES), to: sizePos(SINGLE_TX_CREATE_BYTES) },
-    { id: 'chunked', label: 'Chunked upload', range: `≤ ${fmtInt(MAX_TEMPLATE_PAYLOAD_LEN)} B`, from: sizePos(SINGLE_TX_CREATE_BYTES), to: 1 },
+    { id: 'single', label: '1-tx create', range: `≤ ${SINGLE_TX_CREATE_BYTES} B`, from: sizePos(INLINE_COMFORT_BYTES), to: sizePos(SINGLE_TX_CREATE_BYTES) },
+    { id: 'chunked', label: 'Chunked', range: `≤ ${fmtInt(MAX_TEMPLATE_PAYLOAD_LEN)} B`, from: sizePos(SINGLE_TX_CREATE_BYTES), to: 1 },
   ];
   const pos = Math.min(1, sizePos(bytes));
   return h(
     'div',
     { class: `size-meter mode-${mode}` },
-    h('div', { class: 'size-head' }, h('span', { class: 'size-num mono' }, fmtInt(bytes), h('small', null, ' B')), h('span', { class: `mode-chip mode-${mode}` }, mode === 'inline' ? 'Fits RunInline' : mode === 'single' ? 'Single-tx CreateTemplate' : mode === 'chunked' ? 'Chunked CreateTemplate' : 'Too large')),
+    h(
+      'div',
+      { class: 'size-head' },
+      h('span', { class: 'size-num mono' }, fmtInt(bytes), h('small', null, ' B')),
+      h('span', { class: `mode-chip mode-${mode}` }, mode === 'inline' ? 'Fits RunInline' : mode === 'single' ? '1-tx CreateTemplate' : mode === 'chunked' ? 'Chunked upload' : 'Too large'),
+    ),
     h(
       'div',
       { class: 'size-track' },
@@ -65,11 +70,12 @@ export function renderSizeMeter(bytes: number): HTMLElement {
 
 export function renderSections(sizes: SectionLayout): HTMLElement {
   const total = Math.max(1, sizes.total);
+  const active = SECTIONS.filter((s) => sizes[s.key] > 0);
   return h(
     'div',
     { class: 'sections' },
-    h('div', { class: 'stack-bar' }, ...SECTIONS.filter((s) => sizes[s.key] > 0).map((s) => h('div', { class: `stack-seg sec-${s.key}`, style: { width: `${(sizes[s.key] / total) * 100}%` }, title: `${s.label}: ${sizes[s.key]} B (${((sizes[s.key] / total) * 100).toFixed(1)}%)` }))),
-    h('div', { class: 'stack-legend' }, ...SECTIONS.map((s) => h('div', { class: ['leg', sizes[s.key] === 0 && 'zero'] }, h('span', { class: `leg-sw sec-${s.key}` }), h('span', { class: 'leg-name' }, s.label), h('span', { class: 'leg-val mono' }, `${sizes[s.key]} B`)))),
+    h('div', { class: 'stack-bar' }, ...active.map((s) => h('div', { class: `stack-seg sec-${s.key}`, style: { width: `${(sizes[s.key] / total) * 100}%` }, title: `${s.label}: ${sizes[s.key]} B (${((sizes[s.key] / total) * 100).toFixed(1)}%)` }))),
+    h('div', { class: 'stack-legend' }, ...active.map((s) => h('div', { class: 'leg' }, h('span', { class: `leg-sw sec-${s.key}` }), h('span', { class: 'leg-name' }, s.label), h('span', { class: 'leg-val mono' }, `${sizes[s.key]} B`)))),
   );
 }
 
@@ -205,15 +211,15 @@ export function renderBytecode(ctx: AppContext, d: Derived): HTMLElement[] {
   const actions = h(
     'div',
     { class: 'btn-row wrap' },
-    h('button', { type: 'button', class: 'btn btn-sm', onClick: async () => toast((await copyText(hexEncode(bytes))) ? 'Copied hex' : 'Copy failed', 'success', 1600) }, icon('copy', 13), 'Copy hex'),
-    h('button', { type: 'button', class: 'btn btn-sm', onClick: async () => toast((await copyText(base64Encode(bytes))) ? 'Copied base64' : 'Copy failed', 'success', 1600) }, icon('copy', 13), 'Copy base64'),
-    h('button', { type: 'button', class: 'btn btn-sm', onClick: () => downloadBlob(`${name}.bvm2`, bytes) }, icon('download', 13), '.bvm2'),
+    h('button', { type: 'button', class: 'btn btn-xs', onClick: async () => toast((await copyText(hexEncode(bytes))) ? 'Copied hex' : 'Copy failed', 'success', 1600) }, icon('copy', 12), 'Hex'),
+    h('button', { type: 'button', class: 'btn btn-xs', onClick: async () => toast((await copyText(base64Encode(bytes))) ? 'Copied base64' : 'Copy failed', 'success', 1600) }, icon('copy', 12), 'Base64'),
+    h('button', { type: 'button', class: 'btn btn-xs', onClick: () => downloadBlob(`${name}.bvm2`, bytes) }, icon('download', 12), '.bvm2'),
     c.headerBytes
       ? h(
           'button',
           {
             type: 'button',
-            class: 'btn btn-sm',
+            class: 'btn btn-xs',
             title: '128-byte TemplateAccount header + payload',
             onClick: () => {
               const all = new Uint8Array(c.headerBytes!.length + bytes.length);
@@ -222,35 +228,75 @@ export function renderBytecode(ctx: AppContext, d: Derived): HTMLElement[] {
               downloadBlob(`${name}.template-account.bin`, all);
             },
           },
-          icon('download', 13),
-          'Header + payload',
+          icon('download', 12),
+          'Account bin',
         )
       : null,
   );
+
   const out: (HTMLElement | null)[] = [
-    card('Payload size', 'bytes', renderSizeMeter(bytes.length), actions),
-    c.sizes ? card('Section breakdown', 'layout', renderSections(c.sizes)) : null,
-    c.manifest ? card('CapabilityManifest', 'shield', renderCapGrid(c.manifest.capFlags), ...renderManifest(c.manifest)) : null,
-    card('Hashes', 'lock', copyChip('payload_hash', c.payloadHashHex ?? ''), c.manifest ? copyChip('callee_set_hash', hexEncode(c.manifest.calleeSetHash)) : null),
-    card(
-      'Deterministic disassembly',
-      'code',
-      h('p', { class: 'muted small' }, 'Click a CODE line to find its block.'),
-      renderDisassembly(c.disassembly, (pc) => {
-        const id = c.pcNodeMap[pc];
-        if (id) ctx.canvas.focusNodes([id]);
-      }, c.pcNodeMap),
-    ),
+    h('section', { class: 'bc-hero' }, renderSizeMeter(bytes.length), actions),
   ];
-  if (c.warnings.length)
-    out.splice(
-      1,
-      0,
-      card(
-        `Compiler warnings · ${c.warnings.length}`,
-        'alert',
-        ...c.warnings.map((w) => h('button', { type: 'button', class: ['diag diag-warn', w.nodeId && 'clickable'], onClick: () => w.nodeId && focus([w.nodeId]) }, icon('alert', 13), h('span', null, w.message))),
+
+  if (c.warnings.length) {
+    out.push(
+      h(
+        'section',
+        { class: 'report-warnings' },
+        h('div', { class: 'section-head' }, h('span', { class: 'section-kicker mono is-warn' }, `Compiler warnings · ${c.warnings.length}`)),
+        ...c.warnings.map((w) =>
+          h('button', { type: 'button', class: ['diag diag-warn', w.nodeId && 'clickable'], onClick: () => w.nodeId && focus([w.nodeId]) }, icon('alert', 13), h('span', null, w.message)),
+        ),
       ),
     );
+  }
+
+  if (c.sizes) {
+    out.push(
+      h(
+        'section',
+        { class: 'bc-section' },
+        h('div', { class: 'section-head' }, h('span', { class: 'section-kicker mono' }, 'Sections')),
+        renderSections(c.sizes),
+      ),
+    );
+  }
+
+  out.push(
+    h(
+      'div',
+      { class: 'copy-stack' },
+      copyChip('payload_hash', c.payloadHashHex ?? '', { short: true }),
+      c.manifest ? copyChip('callee_set_hash', hexEncode(c.manifest.calleeSetHash), { short: true }) : null,
+    ),
+  );
+
+  const instCount = c.verify?.instructionCount ?? c.parsed?.instructions.length;
+  const capHex = c.manifest ? `0x${(c.manifest.capFlags >>> 0).toString(16).padStart(8, '0')}` : '';
+  const capMeta = c.manifest ? `${capHex} · ${fmtInt(c.manifest.worstCaseVmCu)} CU` : undefined;
+
+  const accordions = [
+    c.manifest
+      ? accordion(
+          { key: 'bc-manifest', title: 'CapabilityManifest', summary: capMeta, summaryTone: 'muted', open: false },
+          renderCapGrid(c.manifest.capFlags),
+          ...renderManifest(c.manifest),
+        )
+      : null,
+    accordion(
+      { key: 'bc-disasm', title: 'Disassembly', summary: instCount !== undefined ? `${instCount} insts` : undefined, summaryTone: 'muted', open: true },
+      h('p', { class: 'muted small' }, 'Click a CODE line to jump to its block.'),
+      renderDisassembly(
+        c.disassembly,
+        (pc) => {
+          const id = c.pcNodeMap[pc];
+          if (id) ctx.canvas.focusNodes([id]);
+        },
+        c.pcNodeMap,
+      ),
+    ),
+  ].filter((x): x is HTMLElement => !!x);
+
+  if (accordions.length) out.push(h('div', { class: 'report-accordions' }, ...accordions));
   return out.filter((x): x is HTMLElement => !!x);
 }

@@ -10,6 +10,7 @@ import { emptyGraph } from '../src/graph/types.js';
 import { StudioEditor } from '../src/state/editor.js';
 import { explainTemplate } from '../src/nl/explain.js';
 import { libraryTemplate, TEMPLATE_LIBRARY } from '../src/templates/library.js';
+import { checksSummary, partitionWalkthrough, partitionWarnings, reportMetaLine, reportVerdict } from '../src/ui/panels/report.js';
 import { templateFromQuery, themeFromQuery, viewFromQuery } from '../src/ui/query.js';
 
 function buildSimple(editor: StudioEditor) {
@@ -354,5 +355,59 @@ describe('Phase 2 editor state, Stack View helpers & GrantAccount decode', () =>
     const b64 = decodePastedTemplate(base64Encode(grantBytes));
     expect(b64.ok).toBe(true);
     expect(b64.payloadKind).toBe('grantAccount');
+  });
+});
+
+describe('Signing report progressive-disclosure helpers', () => {
+  it('computes calm verdict pills and compact single-line meta for clean, vault, bare, and unsafe templates', () => {
+    const topUp = explainTemplate(libraryTemplate('starter-top-up')!.build());
+    expect(reportVerdict(topUp)).toMatchObject({ label: 'READY', tone: 'ready' });
+    expect(reportMetaLine(topUp).text).toBe('200 B · RunInline · max 2,440 CU · System Program');
+
+    const vaultSwap = explainTemplate(libraryTemplate('vault-deferred-squads-swap')!.build());
+    expect(reportVerdict(vaultSwap)).toMatchObject({ label: 'VAULT ELIGIBLE', tone: 'vault' });
+    expect(reportMetaLine(vaultSwap).text).toContain('Jupiter v6');
+
+    const unsafe = explainTemplate(libraryTemplate('unsafe-red-flag-demo')!.build());
+    expect(reportVerdict(unsafe)).toMatchObject({ label: 'UNSAFE', tone: 'unsafe' });
+    expect(reportMetaLine(unsafe).text).toContain('1 unpinned');
+    expect(reportMetaLine(unsafe).text).toContain('Closable');
+
+    const bareHex = hexEncode(compileGraphToBvm2(libraryTemplate('starter-top-up')!.build()).bytes!);
+    const bare = explainTemplate(bareHex);
+    expect(reportVerdict(bare)).toMatchObject({ label: 'CAUTION', tone: 'caution' });
+    expect(reportMetaLine(bare).text).toContain('Bare bytecode');
+  });
+
+  it('separates real warnings from INFO notes and auto-expands checks ONLY on critical/high issues', () => {
+    const topUp = explainTemplate(libraryTemplate('starter-top-up')!.build());
+    const topUpWarn = partitionWarnings(topUp.warnings);
+    expect(topUpWarn.actionable).toEqual([]);
+    expect(topUpWarn.info.length).toBeGreaterThan(0);
+    expect(topUpWarn.hasHighRisk).toBe(false);
+    expect(checksSummary(topUp)).toEqual({ text: `${topUp.scorecard.length}/${topUp.scorecard.length} passed`, tone: 'ok', defaultOpen: false });
+
+    const vaultSwap = explainTemplate(libraryTemplate('vault-deferred-squads-swap')!.build());
+    expect(partitionWarnings(vaultSwap.warnings).actionable).toEqual([]);
+    expect(checksSummary(vaultSwap)).toMatchObject({ tone: 'ok', defaultOpen: false });
+
+    const unsafe = explainTemplate(libraryTemplate('unsafe-red-flag-demo')!.build());
+    const unsafeWarn = partitionWarnings(unsafe.warnings);
+    expect(unsafeWarn.actionable.length).toBeGreaterThanOrEqual(5);
+    expect(unsafeWarn.hasHighRisk).toBe(true);
+    expect(checksSummary(unsafe)).toMatchObject({ tone: 'bad', defaultOpen: true });
+  });
+
+  it('moves Accounts & Inputs out of execution steps and renumbers steps cleanly from 1', () => {
+    const squads = explainTemplate(libraryTemplate('squads-guarded-swap')!.build());
+    const { executionSteps, inputItems } = partitionWalkthrough(squads.walkthrough, { compactTrailer: true });
+    expect(inputItems.length).toBeGreaterThan(0);
+    expect(executionSteps.some((s) => s.kind === 'setup' || s.kind === 'input')).toBe(false);
+    expect(executionSteps[0]!.number).toBe('1');
+    const last = executionSteps[executionSteps.length - 1]!;
+    expect(last.kind).toBe('trailer');
+    expect(last.children).toBeUndefined();
+    // Original report walkthrough remains intact for Markdown export & tests.
+    expect(squads.walkthrough[0]!.kind).toBe('setup');
   });
 });

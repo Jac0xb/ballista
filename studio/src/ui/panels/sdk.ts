@@ -26,12 +26,12 @@ export function renderSdk(ctx: AppContext, d: Derived): HTMLElement[] {
     h(
       'div',
       { class: 'tab-toolbar' },
-      h('span', { class: 'muted small' }, h('code', null, '@jac0xb/ballista'), ` · ${code ? code.split('\n').length : 0} lines`),
+      h('span', { class: 'muted mono' }, `@jac0xb/ballista · ${code ? code.split('\n').length : 0} lines`),
       h(
         'div',
         { class: 'btn-row' },
-        h('button', { type: 'button', class: 'btn btn-sm', disabled: !code, onClick: async () => toast((await copyText(code)) ? 'Copied' : 'Copy failed', 'success', 1600) }, icon('copy', 13), 'Copy'),
-        h('button', { type: 'button', class: 'btn btn-sm', disabled: !code, onClick: () => downloadBlob(`${name}.ts`, code, 'text/typescript') }, icon('download', 13), `${name}.ts`),
+        h('button', { type: 'button', class: 'btn btn-xs', disabled: !code, onClick: async () => toast((await copyText(code)) ? 'Copied' : 'Copy failed', 'success', 1600) }, icon('copy', 12), 'Copy'),
+        h('button', { type: 'button', class: 'btn btn-xs', disabled: !code, onClick: () => downloadBlob(`${name}.ts`, code, 'text/typescript') }, icon('download', 12), '.ts'),
       ),
     ),
   );

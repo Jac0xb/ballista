@@ -3,7 +3,7 @@
 Templates that pay out SOL: a revenue split, weighted rewards, a deadline refund, and a reserve-preserving sweep. Each example shows the template and the code that runs it in TypeScript and Rust.
 
 ::: warning Batching alone is not a reason
-A plain transaction can already send multiple transfers. Templates earn their place when an amount, guard, or branch depends on live chain state—see [Expressions & branching](/guide/expressions) and [Loops & batching](/guide/loops)—or when a wallet or multisig pins a reviewed workflow via [`RunChecked`](/guide/trust-model#run-checked).
+A plain transaction can already send multiple transfers. Templates earn their place when an amount, guard, or branch depends on live chain state (see [Expressions & branching](/guide/expressions) and [Loops & batching](/guide/loops)), or when a wallet or multisig pins a reviewed workflow via [`RunChecked`](/guide/trust-model#run-checked).
 :::
 
 ## Basis-point revenue split

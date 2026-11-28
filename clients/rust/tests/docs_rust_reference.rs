@@ -210,19 +210,21 @@ fn legacy_transaction_len(payer: &Pubkey, instructions: &[Instruction]) -> usize
 fn every_upload_transaction_fits_and_a_full_one_fills_it() {
     const LIMIT: usize = 1_232;
     let creator = Pubkey::new_unique();
+    let treasury = Pubkey::new_unique();
     let size = |instruction: &Instruction| {
         legacy_transaction_len(&creator, std::slice::from_ref(instruction))
     };
 
-    let one_shot = reference::upload(creator, 1, &[7; 959]);
+    // Without trailing fee treasury: one-shot max is 926 B, FinalizeTemplate is 270 B.
+    let one_shot = reference::upload(creator, 1, &[7; 926]);
     assert_eq!(one_shot.len(), 1);
     assert_eq!(
         size(&one_shot[0]),
         LIMIT,
-        "the largest one-shot payload fills the transaction"
+        "the largest one-shot payload without treasury fills the transaction"
     );
     assert_eq!(
-        reference::upload(creator, 1, &[7; 960]).len(),
+        reference::upload(creator, 1, &[7; 927]).len(),
         3,
         "begin, a write, finalize"
     );
@@ -238,13 +240,38 @@ fn every_upload_transaction_fits_and_a_full_one_fills_it() {
     let largest = reference::upload(creator, 1, &[7; MAX_TEMPLATE_PAYLOAD_LEN]);
     assert!(largest.iter().all(|instruction| size(instruction) <= LIMIT));
 
+    // With trailing fee treasury: one-shot max is 893 B, FinalizeTemplate is 303 B.
+    let one_shot_fee = reference::upload_with_fee(creator, 1, &[7; 893], Some(treasury));
+    assert_eq!(one_shot_fee.len(), 1);
+    assert_eq!(
+        size(&one_shot_fee[0]),
+        LIMIT,
+        "the largest one-shot payload with treasury fills the transaction"
+    );
+    let chunked_fee = reference::upload_with_fee(creator, 1, &[7; 894], Some(treasury));
+    assert_eq!(chunked_fee.len(), 3, "begin, a write, finalize");
+    assert_eq!(size(&chunked_fee[2]), 303, "finalize with treasury");
+    assert!(chunked_fee
+        .iter()
+        .all(|instruction| size(instruction) <= LIMIT));
+
     let template = find_template_pda(&creator, 1).0;
     let write = |len: usize| write_template_chunk_instruction(creator, template, 0, &vec![0; len]);
     assert_eq!(size(&write(1_024)), LIMIT + 1);
     assert_eq!(size(&write(3_000)), 3_209);
     let create =
         |len: usize| ballista_sdk::create_template_instruction(creator, 1, false, &vec![0; len]);
-    assert_eq!(size(&create(960)), LIMIT + 1);
+    let create_fee = |len: usize| {
+        ballista_sdk::create_template_instruction_with_fee(
+            creator,
+            1,
+            false,
+            &vec![0; len],
+            Some(treasury),
+        )
+    };
+    assert_eq!(size(&create(927)), LIMIT + 1);
+    assert_eq!(size(&create_fee(894)), LIMIT + 1);
     assert_eq!(size(&chunked[0]), 276, "begin");
-    assert_eq!(size(&chunked[4]), 204, "finalize");
+    assert_eq!(size(&chunked[4]), 270, "finalize");
 }

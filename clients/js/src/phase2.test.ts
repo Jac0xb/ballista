@@ -99,6 +99,7 @@ import {
   buildKitRunAsGrantInstruction,
   buildKitVaultOwnerInvokeInstruction,
   fetchGrantAccount,
+  findFeeConfigAddress,
   findGrantAddress,
   findPolicyVaultAddress,
 } from './kit.js';
@@ -614,12 +615,14 @@ describe('Phase 2: PDAs, instructions 9..=13, Kit adapters, events, and errors',
       windowSeconds: 86_400n,
       allowedRecipient: addr(5),
     });
+    const [feeConfigPda] = await findFeeConfigAddress();
     const createIx = buildCreateGrantInstruction({
       programAddress: Uint8Array.from(encoder.encode(BALLISTA_ADDRESS)),
       ownerAddress: addr(1),
       payerAddress: addr(2),
       templateAddress: addr(3),
       grantAddress: Uint8Array.from(encoder.encode(grantPda)),
+      feeConfigAddress: Uint8Array.from(encoder.encode(feeConfigPda)),
       salt: 0,
       grantId: 0,
       stateLength: AI_AGENT_GRANT_STATE_LENGTH,
@@ -629,12 +632,17 @@ describe('Phase 2: PDAs, instructions 9..=13, Kit adapters, events, and errors',
       delegate: addr(4),
       boundParams,
     });
-    expect(createIx.accounts).toHaveLength(5);
+    expect(createIx.accounts).toHaveLength(6);
     expect(createIx.accounts[0]).toMatchObject({ signer: true, writable: false });
     expect(createIx.accounts[1]).toMatchObject({ signer: true, writable: true });
     expect(createIx.accounts[2]).toMatchObject({ signer: false, writable: false });
     expect(createIx.accounts[3]).toMatchObject({ signer: false, writable: true });
     expect(createIx.accounts[4]).toMatchObject({ address: SYSTEM_PROGRAM_ADDRESS_BYTES, signer: false, writable: false });
+    expect(createIx.accounts[5]).toMatchObject({
+      address: Uint8Array.from(encoder.encode(feeConfigPda)),
+      signer: false,
+      writable: false,
+    });
     expect(createIx.data.length).toBe(91); // 1B disc + 90B header, 0B zero-init initialState
     expect(createIx.data[0]).toBe(INSTRUCTION_CREATE_GRANT);
     expect(createIx.data[6]).toBe(16); // state_len
@@ -864,7 +872,9 @@ describe('Phase 2: PDAs, instructions 9..=13, Kit adapters, events, and errors',
       message: expect.stringContaining('InvalidDutchBounty'),
     });
     expect(decodeBallistaError(6051)?.name).toBe('GrantTemplateMismatch');
-    expect(decodeBallistaError(6052)).toBeUndefined();
+    expect(decodeBallistaError(6052)?.name).toBe('InvalidFeeConfig');
+    expect(decodeBallistaError(6057)?.name).toBe('InvalidFeeTreasury');
+    expect(decodeBallistaError(6058)).toBeUndefined();
   });
 
   test('flagship Phase 2 examples fit < 958 B, satisfy CAP_VAULT_ELIGIBLE, and encode bound params cleanly', () => {

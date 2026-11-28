@@ -101,6 +101,8 @@ impl Harness {
             &[TEMPLATE_SEED, self.signer.as_ref(), &id.to_le_bytes()],
             &ID,
         );
+        let (fee_config, _) =
+            Pubkey::find_program_address(&[ballista_common::template::FEE_CONFIG_SEED], &ID);
         let hash = solana_sha256_hasher::hash(&case.payload).to_bytes();
         let create = encode_create_template(id, 0, &hash, &case.payload);
         let created = self.context.process_instruction(&Instruction {
@@ -109,6 +111,7 @@ impl Harness {
                 AccountMeta::new(self.signer, true),
                 AccountMeta::new(template, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data: create,
         });
@@ -154,6 +157,8 @@ impl Harness {
             &[TEMPLATE_SEED, self.signer.as_ref(), &id.to_le_bytes()],
             &ID,
         );
+        let (fee_config, _) =
+            Pubkey::find_program_address(&[ballista_common::template::FEE_CONFIG_SEED], &ID);
         let hash = solana_sha256_hasher::hash(&payload).to_bytes();
         let created = self.context.process_instruction(&Instruction {
             program_id: ID,
@@ -161,6 +166,7 @@ impl Harness {
                 AccountMeta::new(self.signer, true),
                 AccountMeta::new(template, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data: encode_create_template(id, TEMPLATE_FLAG_IMMUTABLE, &hash, &payload),
         });
@@ -194,6 +200,7 @@ impl Harness {
                 AccountMeta::new_readonly(template, false),
                 AccountMeta::new(grant_pda, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data: encode_create_grant(
                 0,

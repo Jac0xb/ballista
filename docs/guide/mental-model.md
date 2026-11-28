@@ -65,7 +65,7 @@ Steps reference accounts in two ways:
 | `account.fixed('treasury')` | Fixed account passed once per run |
 | `account.iteration('recipient')` | Current row's account, valid inside `forEach` only |
 
-Templates can also declare up to 8 caller-sized **[account groups](/guide/accounts-and-cpis#account-groups)** forwarded to a CPI (such as Jupiter swap route pools). A template cannot read arbitrary fields from group members. Instead, it can read `expression.groupLength(group)` and run `step.guardSignerGroup` so no writable group member can drain a signer's (or vault signer's) SOL, SPL/Token-2022 accounts, or mint authorities.
+Templates can also declare up to 8 caller-sized **[account groups](/guide/accounts-and-cpis#account-groups)** forwarded to a CPI (such as Jupiter swap route pools). A template cannot read arbitrary fields from group members. Instead, it can read `expression.accountGroupLength(group)` and run `step.guardSignerGroup` so no writable group member can drain a signer's (or vault signer's) SOL, SPL/Token-2022 accounts, or mint authorities.
 
 ## Steps
 

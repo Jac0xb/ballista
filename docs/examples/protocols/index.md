@@ -1,25 +1,29 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Protocol templates
 
-Twelve flagship `BVM2` templates. Eleven work directly with live Solana protocols—Jupiter, Kamino, Orca, pump.fun, and Pyth—and the twelfth settles a trade against an off-chain Ed25519 quote. Every template reacts to a value that exists only while the transaction executes, such as the exact tokens a swap delivered or the fees a position has accrued.
+Twelve flagship `BVM2` templates. Eleven work directly with live Solana protocols (Jupiter, Kamino, Orca, pump.fun, and Pyth), and the twelfth settles a trade against an off-chain Ed25519 quote. Every template reacts to a value that exists only while the transaction executes, such as the exact tokens a swap delivered or the fees a position has accrued.
 
-Thanks to `BVM2`'s 4-byte instruction encoding and whole-buffer `readBytes`/`sliceBytes` inspection, **all 12 templates compile between 526 and 920 bytes**—every single one fits inside a single `CreateTemplate` upload transaction (959 B legacy / 957 B v0 cap). The source files live in `clients/js/examples/protocols/` and `clients/rust/examples/protocol_templates.rs`.
+Thanks to `BVM2`'s 4-byte instruction encoding and whole-buffer `readBytes`/`sliceBytes` inspection, **all {{ facts.protocolExamples }} templates compile between {{ facts.protocolMinBytes }} and {{ facts.protocolMaxBytes }} bytes**. All {{ facts.protocolExamples }} fit inside one legacy `CreateTemplate` transaction when `FeeConfig` is uninitialized (`<= 926 B`); when a fee `treasury` account is attached (`<= 893 B` legacy / `891 B` v0), 11 of 12 fit one-shot and `jupiterOracleCheckedSwap` ({{ facts.protocolSizes.jupiterOracleCheckedSwap }} B) chunks automatically via the upload planner. The source files live in `clients/js/examples/protocols/` and `clients/rust/examples/protocol_templates.rs`.
 
-**Status:** `BVM2` is a pre-release devnet/localnet build (`BLSTAm...`), unaudited, and not yet deployed to mainnet. These templates are tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against protocol programs and accounts copied from mainnet; see [What has been tested](#what-has-been-tested). Treat them as starting points and verify every offset and IDL against the current protocol before uploading.
+**Status:** Ballista (`BLSTAm...`) is unaudited, upgradeable, and not deployed to mainnet. These templates are tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against protocol programs and accounts copied from mainnet; see [What has been tested](#what-has-been-tested). Treat them as starting points and verify every offset and IDL against the current protocol before uploading.
 
 | Template | Protocol | `BVM2` Size | Decided during the run |
 | --- | --- | ---: | --- |
-| [Deposit what a swap produced](/examples/protocols/jupiter-deposit) | Jupiter → Kamino | 668 B | Exact tokens the swap delivered |
-| [Swap checked against an oracle](/examples/protocols/jupiter-oracle-swap) | Jupiter + Pyth | 920 B | Whether the fill beat Pyth's price less 1% |
-| [Sell a whole balance](/examples/protocols/token-sweep) | SPL Token → Jupiter | 548 B | Full token balance to sell and rescaled quote |
-| [Allowlisted capped swaps](/examples/protocols/daily-cap) | Jupiter + Merkle allowlist | 566 B | Whether caller and per-swap cap pass the Merkle proof and wSOL debit check |
-| [Repay what a swap produced](/examples/protocols/kamino-repay) | Jupiter → Kamino | 630 B | Exact tokens the swap delivered for repayment |
-| [Liquidate with a minimum payout](/examples/protocols/kamino-liquidate) | Kamino | 684 B | Seized collateral payout delivered to liquidator |
-| [Compound collected fees](/examples/protocols/orca-compound) | Orca | 724 B | Fees accrued and whether both exceed dust floor |
-| [Harvest positions that earned](/examples/protocols/orca-harvest) | Orca | 526 B | Which positions earned above dust floor |
-| [Buy a basket within a budget](/examples/protocols/pump-buy-basket) | pump.fun | 661 B | Running lamport cost across each bonding-curve buy |
-| [Sell all of a coin above a floor](/examples/protocols/pump-sell-all) | pump.fun | 626 B | Whole token balance and net SOL proceeds |
-| [Act only on a fresh price](/examples/protocols/pyth-gate) | Pyth → Jupiter | 528 B | Whether price is verified, fresh, tight, and in band |
-| [Settle at a signed quote](/examples/protocols/signed-quote) | Ed25519 → SPL Token | 802 B | Whether maker signed this quote for this taker before expiry |
+| [Deposit what a swap produced](/examples/protocols/jupiter-deposit) | Jupiter → Kamino | {{ facts.protocolSizes.jupiterDepositExactOutput }} B | Exact tokens the swap delivered |
+| [Swap checked against an oracle](/examples/protocols/jupiter-oracle-swap) | Jupiter + Pyth | {{ facts.protocolSizes.jupiterOracleCheckedSwap }} B | Whether the fill beat Pyth's price less 1% |
+| [Sell a whole balance](/examples/protocols/token-sweep) | SPL Token → Jupiter | {{ facts.protocolSizes.tokenSweepIntoSwap }} B | Full token balance to sell and rescaled quote |
+| [Allowlisted capped swaps](/examples/protocols/daily-cap) | Jupiter + Merkle allowlist | {{ facts.protocolSizes.jupiterDailyCapSwap }} B | Whether caller and per-swap cap pass the Merkle proof and wSOL debit check |
+| [Repay what a swap produced](/examples/protocols/kamino-repay) | Jupiter → Kamino | {{ facts.protocolSizes.kaminoRepaySwapOutput }} B | Exact tokens the swap delivered for repayment |
+| [Liquidate with a minimum payout](/examples/protocols/kamino-liquidate) | Kamino | {{ facts.protocolSizes.kaminoLiquidateWithProof }} B | Seized collateral payout delivered to liquidator |
+| [Compound collected fees](/examples/protocols/orca-compound) | Orca | {{ facts.protocolSizes.orcaCompoundFees }} B | Fees accrued and whether both exceed dust floor |
+| [Harvest positions that earned](/examples/protocols/orca-harvest) | Orca | {{ facts.protocolSizes.orcaHarvestManyPositions }} B | Which positions earned above dust floor |
+| [Buy a basket within a budget](/examples/protocols/pump-buy-basket) | pump.fun | {{ facts.protocolSizes.pumpFunBuyBasket }} B | Running lamport cost across each bonding-curve buy |
+| [Sell all of a coin above a floor](/examples/protocols/pump-sell-all) | pump.fun | {{ facts.protocolSizes.pumpFunSellAll }} B | Whole token balance and net SOL proceeds |
+| [Act only on a fresh price](/examples/protocols/pyth-gate) | Pyth → Jupiter | {{ facts.protocolSizes.pythFreshPriceGate }} B | Whether price is verified, fresh, tight, and in band |
+| [Settle at a signed quote](/examples/protocols/signed-quote) | Ed25519 → SPL Token | {{ facts.protocolSizes.signedQuoteSettlement }} B | Whether maker signed this quote for this taker before expiry |
 
 ## Key design features
 
@@ -70,7 +74,7 @@ Pyth, Orca, and pump.fun are Anchor programs: every account starts with an 8-byt
 The LiteSVM tests snapshot mainnet from one slot and cannot tell whether a protocol upgraded afterward. Before uploading any protocol template:
 
 - check every account, instruction argument, and data offset against the protocol's current IDL;
-- pin each protocol account's owner, `minDataLength`, and 8-byte Anchor `discriminator`—an owner pin alone is not a type pin (see [pins](/guide/trust-model#pins)).
+- pin each protocol account's owner, `minDataLength`, and 8-byte Anchor `discriminator` (an owner pin alone is not a type pin; see [pins](/guide/trust-model#pins)).
 :::
 
 ## Refreshing Kamino {#kamino-refreshes}
@@ -114,7 +118,7 @@ The Rust templates share program constants, offsets, discriminators, `token_acco
 
 ## Running them
 
-Upload a template once (every flagship template fits in a single `CreateTemplate` transaction). After that, each execution is one `Run` or `RunChecked` instruction. Building a run requires only the declared account names, input names, and any dynamic [account groups](/guide/accounts-and-cpis#account-groups) or batch rows.
+Upload a template once (all 12 fit in a single legacy `CreateTemplate` transaction without a fee `treasury`, and 11 of 12 fit one-shot with `treasury` attached). After that, each execution is one `Run` or `RunChecked` instruction. Building a run requires only the declared account names, input names, and any dynamic [account groups](/guide/accounts-and-cpis#account-groups) or batch rows.
 
 - **TypeScript runs** live in `clients/js/examples/protocols/run/` and use `buildKitRunInstruction` to map named bindings into declaration order.
 - **Rust templates** live in `clients/rust/examples/protocol_templates.rs` and compile to identical bytes as their TypeScript counterparts.

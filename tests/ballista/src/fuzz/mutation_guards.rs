@@ -266,12 +266,15 @@ fn verifier_rejects_a_cpi_exceeding_the_account_ceiling() {
         .account_store
         .borrow_mut()
         .insert(template, system_account(0));
+    let (fee_config, _) =
+        Pubkey::find_program_address(&[ballista_common::template::FEE_CONFIG_SEED], &BALLISTA_ID);
     let result = harness.context.process_instruction(&Instruction {
         program_id: BALLISTA_ID,
         accounts: vec![
             AccountMeta::new(CREATOR, true),
             AccountMeta::new(template, false),
             AccountMeta::new_readonly(system_program::id(), false),
+            AccountMeta::new_readonly(fee_config, false),
         ],
         data,
     });

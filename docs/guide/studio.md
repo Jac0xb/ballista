@@ -1,6 +1,6 @@
 # Ballista Studio
 
-**Ballista Studio** (`studio/`) is an offline visual workbench for `BVM2` templates, Lighthouse post-conditions, and `PolicyVault` grants. It ships as a zero-dependency static HTML/JS bundle that runs directly in any browser with no backend server.
+**Ballista Studio** (`studio/`) is an offline visual workbench for `BVM2` templates, Lighthouse post-conditions, `PolicyVault` grants, and `FeeConfig` accounts. It ships as a zero-dependency static HTML/JS bundle that runs directly in any browser with no backend server.
 
 ## What Studio gives you
 
@@ -17,7 +17,7 @@
 
    Click the **`>`** chevron at the right end of the tab bar to collapse the sidebar for full canvas space, and click the floating **`< Sign`** button on the canvas edge to bring it back.
 3. **Full 42-opcode palette and 4-way round-trip engine.** Edits convert deterministically across `StudioGraph` ⇄ `BVM2` bytecode ⇄ decompiled `StudioGraph` ⇄ `@jac0xb/ballista` TypeScript SDK code (including `buildRunAsGrantInstruction`), covering all 42 opcodes, `vaultSigner` flags, `bound_params`, `grant.state`, `Grant Meta`, and `Dutch Bounty`.
-4. **Paste-and-decode inspector (`Decode` tab).** Paste raw `BVM2` bytecode, a full 128-byte-header `TemplateAccount`, or a 200–328-byte **`GrantAccount`** in hex or base64 (or click **`Load Sample Grant Hex`**). Studio verifies all 7 strict `GrantAccount` invariants and decodes `owner`, `delegate`, `bound_params_hash`, schedule, quota, flags, and inline `state`. Bare bytecode without a 128-byte template header reports mutability as `Bare bytecode` (`CAUTION`) until `CAP_IMMUTABLE` is confirmed on chain.
+4. **Paste-and-decode inspector (`Decode` tab).** Paste raw `BVM2` bytecode, a 128-byte-header `TemplateAccount`, a 200–328-byte **`GrantAccount`**, or an 88-byte **`FeeConfig`** account in hex or base64. You can also open the **`Samples`** dropdown and select **`Sample GrantAccount (hex)`** or **`Sample FeeConfig (hex)`** (alongside `Current editor graph`, `Red-Flag Demo (hex)`, and `Merkle Allowlist Inline (hex)`). Studio checks all 7 strict `GrantAccount` invariants (`owner`, `delegate`, `bound_params_hash`, schedule, quota, flags, and inline `state`) and all 7 strict `FeeConfig` invariants (caps, non-zero `treasury`, frozen vs updatable `authority`, and formatted SOL/lamport fees). Bare bytecode without a 128-byte template header reports mutability as `Bare bytecode` (`CAUTION`) until `CAP_IMMUTABLE` is confirmed on chain.
 5. **16-template interactive library.** Covers Starter Examples, Policy Vaults & Intents, Advanced DeFi, and one Security Demo, with `VAULT ELIGIBLE` badges and Squads v4 verdicts.
 
 ## Build or open Studio

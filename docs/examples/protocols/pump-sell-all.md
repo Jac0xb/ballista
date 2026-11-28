@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Sell all of a coin above a floor
 
 <p class="protocol-line">pump.fun</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **626 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against pump.fun's bonding-curve program and live curves copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.pumpFunSellAll }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against pump.fun's bonding-curve program and live curves copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -52,7 +56,7 @@ The transaction fits without a lookup table (~707 bytes) inside the default 200,
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **626 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.pumpFunSellAll }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/pump_fun_sell_all.rs` tests ordinary and mayhem-mode curves, mid-flight balance growth (selling 100% of a doubled balance), exact `minSolOut` floor vs 1-lamport-over rollback (`receivedAtLeastMinSolOut`), graduated curves (`curveNotGraduated`), empty accounts (`hasTokensToSell`), wrong mint (`holdsTheCurvesCoin`), and delegated stranger accounts (`sellsTheSellersOwnTokens`).
 
 ::: warning Check before you upload

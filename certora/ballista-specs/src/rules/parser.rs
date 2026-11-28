@@ -1,5 +1,6 @@
-//! Zero-copy parser CVLR rules for `BVM2` `ProgramView` (48 B header + 9 sections), Phase 2
-//! `GrantAccount` (200 B header + `0..=128 B` state, all 7 strict invariants), and Lighthouse v2
+//! Zero-copy parser CVLR rules for `BVM2` `ProgramView` (48 B header + 9 sections),
+//! `GrantAccount` (200 B header + `0..=128 B` state, all 7 strict invariants),
+//! `FeeConfigAccount` (88 B header, all 7 strict invariants), and Lighthouse v2
 //! `PostConditionTrailer` (all 7 post-condition kinds).
 
 use core::mem::size_of;
@@ -14,6 +15,8 @@ use super::util::is_zero_pubkey;
 const PAYLOAD: usize = 128;
 /// Bounded `GrantAccount` buffer covering `GrantAccountHeader` (200 B) plus inline state.
 const GRANT_BUF: usize = GRANT_ACCOUNT_HEADER_LEN + 32;
+/// Bounded `FeeConfigAccount` buffer covering `FeeConfigHeader` (88 B) plus trailing bytes.
+const FEE_CONFIG_BUF: usize = 96;
 /// Bounded `PostConditionTrailer` window covering count byte + multiple records.
 const TRAILER_BUF: usize = 64;
 
@@ -95,8 +98,7 @@ pub fn rule_parsed_sections_twin_counts_only_fixed_inputs() {
     }
 }
 
-/// Proves `GrantAccount::parse` enforces all 7 strict Phase 2 header invariants on every accepted
-/// slice.
+/// Proves `GrantAccount::parse` enforces all 7 strict header invariants on every accepted slice.
 #[rule]
 pub fn rule_grant_account_parse_enforces_all_invariants() {
     let bytes: &[u8] = nondet_slice::<GRANT_BUF>();
@@ -159,12 +161,48 @@ pub fn rule_trailer_parse_reaches_valid_trailer() {
     cvlr_satisfy!(PostConditionTrailer::parse_for_accounts(bytes, 4).is_ok());
 }
 
+/// Proves 88-byte `FeeConfigAccount::parse` and `fee_config_header_mut` agree identically and
+/// enforce all 7 `FeeConfigHeader` invariants (length 88, disc 3, version 1, flags 0, reserved0
+/// zeroed, non-zero treasury, and both hard-coded fee caps).
+#[rule]
+pub fn rule_fee_config_account_parse_enforces_invariants() {
+    let bytes: &mut [u8] = nondet_slice::<FEE_CONFIG_BUF>();
+    let parsed_ok = FeeConfigAccount::parse(bytes).is_ok();
+    if let Ok(fc) = FeeConfigAccount::parse(bytes) {
+        let h = fc.header();
+        cvlr_assert!(bytes.len() == FEE_CONFIG_ACCOUNT_LEN);
+        cvlr_assert!(h.discriminator() == FEE_CONFIG_ACCOUNT_DISCRIMINATOR);
+        cvlr_assert!(h.version() == FEE_CONFIG_ACCOUNT_VERSION);
+        cvlr_assert!((h.flags() & !FEE_CONFIG_FLAGS_MASK) == 0);
+        cvlr_assert!(bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0);
+        cvlr_assert!(!is_zero_pubkey(h.treasury()));
+        cvlr_assert!(h.template_fee_lamports() <= MAX_TEMPLATE_FEE_LAMPORTS);
+        cvlr_assert!(h.grant_fee_lamports() <= MAX_GRANT_FEE_LAMPORTS);
+        cvlr_assert!(h.is_frozen() == is_zero_pubkey(h.authority()));
+    }
+    let mut_ok = fee_config_header_mut(bytes).is_ok();
+    cvlr_assert!(parsed_ok == mut_ok);
+}
+
+/// Twin (MUST FAIL): claims `FeeConfigAccount::parse` accepts an 88-byte buffer whose
+/// `template_fee_lamports` exceeds `MAX_TEMPLATE_FEE_LAMPORTS`.
+#[rule]
+pub fn rule_fee_config_account_parse_twin_accepts_over_cap_fee() {
+    let bytes: &[u8] = nondet_slice::<FEE_CONFIG_BUF>();
+    cvlr_assume!(bytes.len() == FEE_CONFIG_ACCOUNT_LEN);
+    let tpl_fee = u64::from_le_bytes([
+        bytes[72], bytes[73], bytes[74], bytes[75], bytes[76], bytes[77], bytes[78], bytes[79],
+    ]);
+    cvlr_assume!(tpl_fee > MAX_TEMPLATE_FEE_LAMPORTS);
+    cvlr_assert!(FeeConfigAccount::parse(bytes).is_ok());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bvm2_program_grant_and_trailer_parsers_round_trip() {
+    fn bvm2_program_grant_fee_config_and_trailer_parsers_round_trip() {
         let mut builder = ProgramBuilder::new();
         builder.row_input(INPUT_U64, 0);
         builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
@@ -193,6 +231,23 @@ mod tests {
         .unwrap();
         assert!(GrantAccount::parse(hdr.as_bytes()).is_ok());
 
+        let fc_hdr = FeeConfigHeader::new(
+            253,
+            [0x11; 32],
+            [0x22; 32],
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        )
+        .unwrap();
+        let mut fc_buf = fc_hdr.as_bytes().to_vec();
+        assert!(FeeConfigAccount::parse(&fc_buf).is_ok());
+        assert!(fee_config_header_mut(&mut fc_buf).is_ok());
+        fc_buf[72..80].copy_from_slice(&(MAX_TEMPLATE_FEE_LAMPORTS + 1).to_le_bytes());
+        assert_eq!(
+            FeeConfigAccount::parse(&fc_buf),
+            Err(FeeConfigAccountError::FeeExceedsCap)
+        );
+
         let conds = [PostCondition::TokenAuthorityUnchanged { account_index: 1 }];
         let trailer_bytes = encode_post_conditions(&conds).unwrap();
         assert!(PostConditionTrailer::parse_for_accounts(&trailer_bytes, 2).is_ok());
@@ -201,6 +256,7 @@ mod tests {
         rule_short_payloads_are_truncated_not_misparsed();
         rule_parsed_sections_exactly_consume_the_payload();
         rule_grant_account_parse_enforces_all_invariants();
+        rule_fee_config_account_parse_enforces_invariants();
         rule_trailer_parse_respects_count_and_account_bounds();
     }
 }

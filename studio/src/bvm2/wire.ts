@@ -19,6 +19,12 @@ import {
   CPI_ACCOUNT_RECORD_LEN,
   CPI_DESCRIPTOR_LEN,
   DATA_SEGMENT_LEN,
+  DEFAULT_GRANT_FEE_LAMPORTS,
+  DEFAULT_TEMPLATE_FEE_LAMPORTS,
+  FEE_CONFIG_ACCOUNT_DISCRIMINATOR,
+  FEE_CONFIG_ACCOUNT_LENGTH,
+  FEE_CONFIG_ACCOUNT_VERSION,
+  FEE_CONFIG_FLAGS_MASK,
   GRANT_ACCOUNT_DISCRIMINATOR,
   GRANT_ACCOUNT_HEADER_LEN,
   GRANT_ACCOUNT_VERSION,
@@ -28,7 +34,9 @@ import {
   INPUT_DESCRIPTOR_LEN,
   ITERATION_ACCOUNT_BIT,
   ALU_FLAG_IMM_RHS,
+  MAX_GRANT_FEE_LAMPORTS,
   MAX_GRANT_STATE_LEN,
+  MAX_TEMPLATE_FEE_LAMPORTS,
   MAX_TEMPLATE_PAYLOAD_LEN,
   NO_INDEX,
   OP_ACCOUNT_META,
@@ -993,13 +1001,107 @@ export function decodeGrantAccount(bytes: Uint8Array): DecodedGrantAccount {
   return { header, state, issues };
 }
 
-/** Returns true if raw bytes look like a Phase 2 `GrantAccount` (200..=328 B, disc=2, ver=1). */
+/** Returns true if raw bytes look like a `GrantAccount` (200..=328 B, disc=2, ver=1). */
 export function looksLikeGrantAccount(bytes: Uint8Array): boolean {
   return (
     bytes.length >= GRANT_ACCOUNT_HEADER_LEN &&
     bytes.length <= GRANT_ACCOUNT_HEADER_LEN + MAX_GRANT_STATE_LEN &&
     bytes[0] === GRANT_ACCOUNT_DISCRIMINATOR &&
     bytes[1] === GRANT_ACCOUNT_VERSION
+  );
+}
+
+// --- FeeConfigHeader v1 (88 B) -------------------------------------------------------------------
+
+export interface FeeConfigHeader {
+  discriminator: number;
+  version: number;
+  bump: number;
+  flags: number;
+  reserved0: Uint8Array;
+  authority: Uint8Array;
+  treasury: Uint8Array;
+  templateFeeLamports: bigint;
+  grantFeeLamports: bigint;
+}
+
+export interface DecodedFeeConfigAccount {
+  header: FeeConfigHeader;
+  frozen: boolean;
+  issues: string[];
+}
+
+export function encodeFeeConfigAccount(
+  h: Partial<FeeConfigHeader> & {
+    authority?: Uint8Array;
+    treasury?: Uint8Array;
+  } = {},
+): Uint8Array {
+  const out = new Uint8Array(FEE_CONFIG_ACCOUNT_LENGTH);
+  const v = new DataView(out.buffer);
+  out[0] = h.discriminator ?? FEE_CONFIG_ACCOUNT_DISCRIMINATOR;
+  out[1] = h.version ?? FEE_CONFIG_ACCOUNT_VERSION;
+  out[2] = h.bump ?? 255;
+  out[3] = h.flags ?? 0;
+  if (h.reserved0) out.set(h.reserved0.subarray(0, 4), 4);
+  if (h.authority) out.set(h.authority.subarray(0, 32), 8);
+  if (h.treasury) out.set(h.treasury.subarray(0, 32), 40);
+  v.setBigUint64(72, BigInt.asUintN(64, h.templateFeeLamports ?? DEFAULT_TEMPLATE_FEE_LAMPORTS), true);
+  v.setBigUint64(80, BigInt.asUintN(64, h.grantFeeLamports ?? DEFAULT_GRANT_FEE_LAMPORTS), true);
+  return out;
+}
+
+export function parseFeeConfigHeader(bytes: Uint8Array): FeeConfigHeader {
+  if (bytes.length < FEE_CONFIG_ACCOUNT_LENGTH) {
+    throw new RangeError(`FeeConfigHeader requires ${FEE_CONFIG_ACCOUNT_LENGTH} bytes (got ${bytes.length})`);
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    discriminator: bytes[0]!,
+    version: bytes[1]!,
+    bump: bytes[2]!,
+    flags: bytes[3]!,
+    reserved0: bytes.slice(4, 8),
+    authority: bytes.slice(8, 40),
+    treasury: bytes.slice(40, 72),
+    templateFeeLamports: v.getBigUint64(72, true),
+    grantFeeLamports: v.getBigUint64(80, true),
+  };
+}
+
+/** Validates all 7 strict `FeeConfigAccount::parse` invariants. */
+export function validateFeeConfigAccount(h: FeeConfigHeader, totalBytes: number): string[] {
+  const issues: string[] = [];
+  if (totalBytes !== FEE_CONFIG_ACCOUNT_LENGTH) {
+    issues.push(`AccountLengthMismatch(expected=${FEE_CONFIG_ACCOUNT_LENGTH}, actual=${totalBytes})`);
+  }
+  if (h.discriminator !== FEE_CONFIG_ACCOUNT_DISCRIMINATOR) issues.push(`InvalidDiscriminator(${h.discriminator})`);
+  if (h.version !== FEE_CONFIG_ACCOUNT_VERSION) issues.push(`UnsupportedVersion(${h.version})`);
+  if ((h.flags & ~FEE_CONFIG_FLAGS_MASK) !== 0) issues.push(`InvalidFlags(0x${h.flags.toString(16)})`);
+  if (h.reserved0.some((b) => b !== 0)) issues.push('InvalidReservedBytes');
+  if (h.treasury.every((b) => b === 0)) issues.push('InvalidTreasury');
+  if (h.templateFeeLamports > MAX_TEMPLATE_FEE_LAMPORTS) {
+    issues.push(`TemplateFeeExceedsCap(${h.templateFeeLamports} > ${MAX_TEMPLATE_FEE_LAMPORTS})`);
+  }
+  if (h.grantFeeLamports > MAX_GRANT_FEE_LAMPORTS) {
+    issues.push(`GrantFeeExceedsCap(${h.grantFeeLamports} > ${MAX_GRANT_FEE_LAMPORTS})`);
+  }
+  return issues;
+}
+
+export function decodeFeeConfigAccount(bytes: Uint8Array): DecodedFeeConfigAccount {
+  const header = parseFeeConfigHeader(bytes);
+  const issues = validateFeeConfigAccount(header, bytes.length);
+  const frozen = header.authority.every((b) => b === 0);
+  return { header, frozen, issues };
+}
+
+/** Returns true if raw bytes look like a `FeeConfig` account (88 B, disc=3, ver=1). */
+export function looksLikeFeeConfigAccount(bytes: Uint8Array): boolean {
+  return (
+    bytes.length === FEE_CONFIG_ACCOUNT_LENGTH &&
+    bytes[0] === FEE_CONFIG_ACCOUNT_DISCRIMINATOR &&
+    bytes[1] === FEE_CONFIG_ACCOUNT_VERSION
   );
 }
 

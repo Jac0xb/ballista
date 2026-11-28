@@ -4,7 +4,7 @@ import { data as facts } from '../.vitepress/theme/facts.data';
 
 # Examples
 
-Complete `BVM2` templates you can copy, grouped by what they do. Every flagship Policy Vault and protocol template compiles below the 959-byte single-transaction upload limit.
+Complete `BVM2` templates you can copy, grouped by what they do. All three Policy Vault templates fit inside one `CreateTemplate` transaction even with a protocol fee `treasury` attached (`<= 891 B` v0), and all twelve protocol templates fit inside one legacy transaction without a `treasury` (`<= 926 B`).
 
 New to Ballista? [Getting started](/guide/getting-started) walks through one template from definition to a run. To understand the building blocks, read [Expressions & branching](/guide/expressions), [Loops & batching](/guide/loops), [Guards & assertions](/guide/guardrails), [Lifecycle, `RunInline` & trailers](/guide/template-lifecycle), and [Policy vaults & grants](/guide/policy-vaults). You can also inspect and edit templates visually in [Ballista Studio](/guide/studio).
 
@@ -20,9 +20,9 @@ New to Ballista? [Getting started](/guide/getting-started) walks through one tem
 
 ## Protocol templates {#live-protocols}
 
-[Twelve flagship protocol templates](/examples/protocols/) integrate Jupiter, Kamino, Orca, pump.fun, and Pyth, or settle a trade against an off-chain Ed25519 quote. Every template fits in **{{ facts.protocolMinBytes }}–{{ facts.protocolMaxBytes }} bytes** (one upload transaction), pins Anchor discriminators and dual `[SPL Token, Token-2022]` owners, and guards forwarded account groups with `guardSignerGroup`.
+[Twelve flagship protocol templates](/examples/protocols/) integrate Jupiter, Kamino, Orca, pump.fun, and Pyth, or settle a trade against an off-chain Ed25519 quote. Every template compiles to **{{ facts.protocolMinBytes }}–{{ facts.protocolMaxBytes }} bytes**, pins Anchor discriminators and dual `[SPL Token, Token-2022]` owners, and guards forwarded account groups with `guardSignerGroup`.
 
-They run locally in LiteSVM against protocol programs and accounts copied from mainnet. Ballista is a pre-release devnet/localnet build (`BLSTAm...`), unaudited, and not yet on mainnet.
+They run locally in LiteSVM against protocol programs and accounts copied from mainnet. Ballista (`BLSTAm...`) is unaudited, upgradeable, and not on mainnet; build from source to test locally or on devnet.
 
 ## Pattern cookbook
 

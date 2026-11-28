@@ -1,8 +1,17 @@
-/** Right panel tab 2: paste raw BVM2 / TemplateAccount / GrantAccount bytes, decode, explain, load into flowchart. */
+/** Right panel tab 2: paste raw BVM2 / TemplateAccount / GrantAccount / FeeConfig bytes, decode, explain, load into flowchart. */
 
-import { EMPTY_BOUND_PARAMS_HASH, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE, GRANT_FLAG_REVOKED } from '../../bvm2/constants.js';
+import {
+  DEFAULT_GRANT_FEE_LAMPORTS,
+  DEFAULT_TEMPLATE_FEE_LAMPORTS,
+  EMPTY_BOUND_PARAMS_HASH,
+  GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+  GRANT_FLAG_PUBLIC_DELEGATE,
+  GRANT_FLAG_REVOKED,
+  MAX_GRANT_FEE_LAMPORTS,
+  MAX_TEMPLATE_FEE_LAMPORTS,
+} from '../../bvm2/constants.js';
 import { compareBytes, encodeBase58, hexEncode, sha256 } from '../../bvm2/crypto.js';
-import { encodeGrantAccount } from '../../bvm2/wire.js';
+import { encodeFeeConfigAccount, encodeGrantAccount } from '../../bvm2/wire.js';
 import { decodePastedTemplate, type DecodeResult } from '../../decode.js';
 import { compileGraphToBvm2 } from '../../graph/compiler.js';
 import { libraryTemplate } from '../../templates/library.js';
@@ -14,6 +23,13 @@ import { toast } from '../toast.js';
 import { renderCapGrid, renderDisassembly, renderManifest, renderSizeMeter } from './bytecode.js';
 import { accordion, copyChip, renderReport } from './report.js';
 
+function formatSolLamports(lamports: bigint): string {
+  const whole = lamports / 1_000_000_000n;
+  const frac = (lamports % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+  const sol = frac ? `${whole.toLocaleString('en-US')}.${frac}` : whole.toLocaleString('en-US');
+  return `${sol} SOL (${lamports.toLocaleString('en-US')} ${lamports === 1n ? 'lamport' : 'lamports'})`;
+}
+
 export function createDecodePanel(ctx: AppContext): HTMLElement {
   let result: DecodeResult | undefined;
   let thrown: string | undefined;
@@ -22,7 +38,7 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
     class: 'field-input field-textarea mono decode-input',
     rows: '4',
     spellcheck: false,
-    placeholder: 'Paste BVM2 bytecode, TemplateAccount (128 B + payload), or GrantAccount (200–328 B) in hex or base64',
+    placeholder: 'Paste BVM2 bytecode, TemplateAccount (128 B + payload), GrantAccount (200–328 B), or FeeConfig (88 B) in hex or base64',
   });
   const trailer = h('input', {
     class: 'field-input mono',
@@ -92,6 +108,21 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
     );
   };
 
+  const sampleFeeConfigHex = () => {
+    const authority = Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + 13) & 0xff);
+    const treasury = Uint8Array.from({ length: 32 }, (_, i) => (i * 11 + 19) & 0xff);
+    return hexEncode(
+      encodeFeeConfigAccount({
+        bump: 254,
+        flags: 0,
+        authority,
+        treasury,
+        templateFeeLamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+        grantFeeLamports: DEFAULT_GRANT_FEE_LAMPORTS,
+      }),
+    );
+  };
+
   const load = (hex: string, label: string, trailerHex = '') => {
     if (!hex) {
       toast(`${label} does not compile`, 'error');
@@ -106,7 +137,7 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
     resultEl.replaceChildren();
     if (!input.value.trim()) {
       resultEl.append(
-        h('div', { class: 'empty-state' }, h('strong', null, 'Paste bytes to inspect'), h('span', { class: 'muted small' }, 'Decodes BVM2 programs, TemplateAccounts, and Phase 2 GrantAccounts.')),
+        h('div', { class: 'empty-state' }, h('strong', null, 'Paste bytes to inspect'), h('span', { class: 'muted small' }, 'Decodes BVM2 programs, TemplateAccounts, GrantAccounts, and FeeConfig accounts.')),
       );
       return;
     }
@@ -117,7 +148,13 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
     const r = result;
     const focus = undefined;
     const kindLabel =
-      r.payloadKind === 'grantAccount' ? 'GrantAccount' : r.payloadKind === 'templateAccount' ? 'TemplateAccount' : 'Raw BVM2';
+      r.payloadKind === 'feeConfig'
+        ? 'FeeConfig'
+        : r.payloadKind === 'grantAccount'
+          ? 'GrantAccount'
+          : r.payloadKind === 'templateAccount'
+            ? 'TemplateAccount'
+            : 'Raw BVM2';
     const meta = h(
       'div',
       { class: 'decode-meta mono' },
@@ -125,7 +162,7 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
       h('span', { class: 'muted' }, ` · ${kindLabel} · ${fmtInt(r.rawBytes.length)} B · ${r.encoding}`),
     );
 
-    const canLoadGraph = r.payloadKind !== 'grantAccount' && (r.ok || r.program.length > 0);
+    const canLoadGraph = r.payloadKind !== 'grantAccount' && r.payloadKind !== 'feeConfig' && (r.ok || r.program.length > 0);
     const loadBtn = canLoadGraph
       ? h(
           'button',
@@ -168,7 +205,70 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
       resultEl.append(h('div', { class: 'diag diag-error' }, icon('alert', 13), h('span', null, `Header issues: ${r.headerIssues.join(', ')}`)));
     }
 
-    // Phase 2 GrantAccount view
+    // FeeConfig account view
+    if (r.feeConfig) {
+      const fh = r.feeConfig.header;
+      const isFrozen = r.feeConfig.frozen;
+      const treasuryZero = fh.treasury.every((b) => b === 0);
+      const templateCapOk = fh.templateFeeLamports <= MAX_TEMPLATE_FEE_LAMPORTS;
+      const grantCapOk = fh.grantFeeLamports <= MAX_GRANT_FEE_LAMPORTS;
+      const capsOk = templateCapOk && grantCapOk;
+      const statusChips = [
+        isFrozen ? h('span', { class: 'mini-chip pin' }, 'FROZEN') : h('span', { class: 'mini-chip' }, 'UPDATABLE'),
+        capsOk ? h('span', { class: 'mini-chip pin' }, 'CAPS RESPECTED') : h('span', { class: 'mini-chip sev-critical' }, 'CAP EXCEEDED'),
+        fh.flags === 0
+          ? h('span', { class: 'mini-chip' }, 'FLAGS 0x00')
+          : h('span', { class: 'mini-chip sev-critical' }, `FLAGS 0x${fh.flags.toString(16).padStart(2, '0')}`),
+      ];
+
+      resultEl.append(
+        h(
+          'section',
+          { class: 'grant-view' },
+          h(
+            'div',
+            { class: 'verdict-row' },
+            h(
+              'span',
+              { class: ['verdict-pill', r.feeConfig.issues.length ? 'verdict-caution' : isFrozen ? 'verdict-ready' : 'verdict-vault'] },
+              r.feeConfig.issues.length ? 'INVALID' : isFrozen ? 'FROZEN' : 'FEE CONFIG',
+            ),
+            h(
+              'span',
+              { class: 'verdict-meta mono' },
+              `v${fh.version} · bump ${fh.bump} · ${isFrozen ? 'authority frozen' : 'updatable'}`,
+            ),
+          ),
+          h('div', { class: 'flag-row' }, ...statusChips),
+          h(
+            'div',
+            { class: 'copy-stack' },
+            copyChip('authority', isFrozen ? 'FROZEN (permanently locked)' : encodeBase58(fh.authority), { short: !isFrozen }),
+            copyChip('treasury', treasuryZero ? 'INVALID (all zeros)' : encodeBase58(fh.treasury), { short: !treasuryZero }),
+          ),
+          h(
+            'div',
+            { class: 'kv-grid small' },
+            ...(
+              [
+                ['template_fee', formatSolLamports(fh.templateFeeLamports)],
+                ['grant_fee', formatSolLamports(fh.grantFeeLamports)],
+                ['template_fee cap', `≤ ${formatSolLamports(MAX_TEMPLATE_FEE_LAMPORTS)}`],
+                ['grant_fee cap', `≤ ${formatSolLamports(MAX_GRANT_FEE_LAMPORTS)}`],
+                ['caps respected', capsOk ? 'Yes (within protocol caps)' : 'No (exceeds hard cap)'],
+                ['bump · flags', `${fh.bump} · 0x${fh.flags.toString(16).padStart(2, '0')}`],
+              ] as [string, string][]
+            ).map(([k, v]) => h('div', { class: 'kv' }, h('span', { class: 'kv-k mono' }, k), h('span', { class: 'kv-v mono' }, v))),
+          ),
+          r.feeConfig.issues.length
+            ? h('ul', { class: 'reason-list bad' }, ...r.feeConfig.issues.map((x) => h('li', null, x)))
+            : h('div', { class: 'all-clear small' }, icon('check', 13), 'All 7 strict FeeConfig invariants pass (caps respected).'),
+        ),
+      );
+      return;
+    }
+
+    // GrantAccount view
     if (r.grantAccount) {
       const gh = r.grantAccount.header;
       const isPub = (gh.flags & GRANT_FLAG_PUBLIC_DELEGATE) !== 0;
@@ -323,9 +423,14 @@ export function createDecodePanel(ctx: AppContext): HTMLElement {
               onSelect: () => load(presetHex('merkle-allowlist-inline'), 'Merkle inline'),
             },
             {
-              label: 'Phase 2 Sample GrantAccount (hex)',
+              label: 'Sample GrantAccount (hex)',
               detail: 'PolicyVault authorization header & inline state.',
               onSelect: () => load(sampleGrantHex(), 'Sample Grant'),
+            },
+            {
+              label: 'Sample FeeConfig (hex)',
+              detail: 'Protocol creation fee schedule (0.01 SOL template / 0.002 SOL grant).',
+              onSelect: () => load(sampleFeeConfigHex(), 'Sample FeeConfig'),
             },
           ],
           { width: 290 },

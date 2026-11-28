@@ -96,6 +96,27 @@ pub const GRANT_EMIT_ORIGIN_LEN: usize = 64;
 /// Domain tag prefixed to sorted unique pinned CPI program IDs when hashing `callee_set_hash`.
 pub const CALLEE_SET_HASH_DOMAIN: &[u8] = b"BVM2_CALLEES";
 
+/// `FeeConfig` PDA prefix seed (`["fee_config", bump]`).
+pub const FEE_CONFIG_SEED: &[u8] = b"fee_config";
+pub const FEE_CONFIG_ACCOUNT_DISCRIMINATOR: u8 = 3;
+pub const FEE_CONFIG_ACCOUNT_VERSION: u8 = 1;
+/// Legal stored flag bits in [`FeeConfigHeader`] (v1 defines none; must be `0`).
+pub const FEE_CONFIG_FLAGS_MASK: u8 = 0;
+
+/// Recommended mainnet default template creation fee (0.01 SOL).
+pub const DEFAULT_TEMPLATE_FEE_LAMPORTS: u64 = 10_000_000;
+/// Recommended mainnet default grant creation fee (0.002 SOL).
+pub const DEFAULT_GRANT_FEE_LAMPORTS: u64 = 2_000_000;
+/// Hard protocol ceiling for `template_fee_lamports` (0.1 SOL). Cannot be exceeded even by authority.
+pub const MAX_TEMPLATE_FEE_LAMPORTS: u64 = 100_000_000;
+/// Hard protocol ceiling for `grant_fee_lamports` (0.02 SOL). Cannot be exceeded even by authority.
+pub const MAX_GRANT_FEE_LAMPORTS: u64 = 20_000_000;
+
+/// BPF Loader Upgradeable v3 `UpgradeableLoaderState::ProgramData` metadata header length:
+/// `disc: u32 LE (4)` + `slot: u64 LE (8)` + `option_tag: u8 (1)` + `upgrade_authority: [u8; 32] (32)`.
+pub const PROGRAM_DATA_HEADER_LEN: usize = 45;
+pub const UPGRADEABLE_LOADER_STATE_PROGRAM_DATA: u32 = 3;
+
 /// Deterministic 48-byte security & resource manifest embedded at bytes `80..128` of
 /// [`TemplateAccountHeader`].
 #[repr(C)]
@@ -809,6 +830,216 @@ pub fn split_grant_account_mut(
     Ok((header, state))
 }
 
+/// 88-byte zero-copy, 8-byte-aligned v1 layout of the singleton `FeeConfig` PDA account.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
+)]
+pub struct FeeConfigHeader {
+    discriminator: u8,
+    version: u8,
+    bump: u8,
+    flags: u8,
+    reserved0: [u8; 4],
+    authority: [u8; 32],
+    treasury: [u8; 32],
+    template_fee_lamports_le: [u8; 8],
+    grant_fee_lamports_le: [u8; 8],
+}
+
+pub const FEE_CONFIG_ACCOUNT_LEN: usize = size_of::<FeeConfigHeader>();
+const _: () = assert!(FEE_CONFIG_ACCOUNT_LEN == 88);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, discriminator) == 0);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, version) == 1);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, bump) == 2);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, flags) == 3);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, reserved0) == 4);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, authority) == 8);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, treasury) == 40);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, template_fee_lamports_le) == 72);
+const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, grant_fee_lamports_le) == 80);
+
+impl FeeConfigHeader {
+    /// Constructs a canonical v1 [`FeeConfigHeader`].
+    pub fn new(
+        bump: u8,
+        authority: [u8; 32],
+        treasury: [u8; 32],
+        template_fee_lamports: u64,
+        grant_fee_lamports: u64,
+    ) -> Result<Self, FeeConfigAccountError> {
+        if treasury == [0u8; 32] {
+            return Err(FeeConfigAccountError::InvalidTreasury);
+        }
+        if template_fee_lamports > MAX_TEMPLATE_FEE_LAMPORTS
+            || grant_fee_lamports > MAX_GRANT_FEE_LAMPORTS
+        {
+            return Err(FeeConfigAccountError::FeeExceedsCap);
+        }
+        Ok(Self {
+            discriminator: FEE_CONFIG_ACCOUNT_DISCRIMINATOR,
+            version: FEE_CONFIG_ACCOUNT_VERSION,
+            bump,
+            flags: 0,
+            reserved0: [0; 4],
+            authority,
+            treasury,
+            template_fee_lamports_le: template_fee_lamports.to_le_bytes(),
+            grant_fee_lamports_le: grant_fee_lamports.to_le_bytes(),
+        })
+    }
+
+    pub const fn discriminator(&self) -> u8 {
+        self.discriminator
+    }
+
+    pub const fn version(&self) -> u8 {
+        self.version
+    }
+
+    pub const fn bump(&self) -> u8 {
+        self.bump
+    }
+
+    pub const fn flags(&self) -> u8 {
+        self.flags
+    }
+
+    pub const fn authority(&self) -> &[u8; 32] {
+        &self.authority
+    }
+
+    pub const fn is_frozen(&self) -> bool {
+        let mut i = 0;
+        while i < 32 {
+            if self.authority[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    pub const fn treasury(&self) -> &[u8; 32] {
+        &self.treasury
+    }
+
+    pub const fn template_fee_lamports(&self) -> u64 {
+        u64::from_le_bytes(self.template_fee_lamports_le)
+    }
+
+    pub const fn grant_fee_lamports(&self) -> u64 {
+        u64::from_le_bytes(self.grant_fee_lamports_le)
+    }
+
+    /// Updates mutable config fields in place (callers authorize first via
+    /// `kernel::authorize_update_fee_config`).
+    pub fn update(
+        &mut self,
+        authority: [u8; 32],
+        treasury: [u8; 32],
+        template_fee_lamports: u64,
+        grant_fee_lamports: u64,
+    ) {
+        self.authority = authority;
+        self.treasury = treasury;
+        self.template_fee_lamports_le = template_fee_lamports.to_le_bytes();
+        self.grant_fee_lamports_le = grant_fee_lamports.to_le_bytes();
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        IntoBytes::as_bytes(self)
+    }
+}
+
+fn validate_fee_config_header(header: &FeeConfigHeader) -> Result<(), FeeConfigAccountError> {
+    if header.discriminator != FEE_CONFIG_ACCOUNT_DISCRIMINATOR {
+        return Err(FeeConfigAccountError::InvalidDiscriminator(
+            header.discriminator,
+        ));
+    }
+    if header.version != FEE_CONFIG_ACCOUNT_VERSION {
+        return Err(FeeConfigAccountError::UnsupportedVersion(header.version));
+    }
+    if header.flags & !FEE_CONFIG_FLAGS_MASK != 0 {
+        return Err(FeeConfigAccountError::InvalidFlags(header.flags));
+    }
+    if header.reserved0 != [0u8; 4] {
+        return Err(FeeConfigAccountError::InvalidReservedBytes);
+    }
+    if header.treasury == [0u8; 32] {
+        return Err(FeeConfigAccountError::InvalidTreasury);
+    }
+    if header.template_fee_lamports() > MAX_TEMPLATE_FEE_LAMPORTS
+        || header.grant_fee_lamports() > MAX_GRANT_FEE_LAMPORTS
+    {
+        return Err(FeeConfigAccountError::FeeExceedsCap);
+    }
+    Ok(())
+}
+
+/// Zero-copy validated view over an on-chain `FeeConfig` PDA account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeeConfigAccount<'data> {
+    header: &'data FeeConfigHeader,
+}
+
+impl<'data> FeeConfigAccount<'data> {
+    pub fn parse(data: &'data [u8]) -> Result<Self, FeeConfigAccountError> {
+        let (header, trailing) = FeeConfigHeader::ref_from_prefix(data)
+            .map_err(|_| FeeConfigAccountError::AccountTooShort(data.len()))?;
+        if !trailing.is_empty() {
+            return Err(FeeConfigAccountError::AccountLengthMismatch {
+                expected: FEE_CONFIG_ACCOUNT_LEN,
+                actual: data.len(),
+            });
+        }
+        validate_fee_config_header(header)?;
+        Ok(Self { header })
+    }
+
+    pub const fn header(&self) -> &'data FeeConfigHeader {
+        self.header
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeConfigAccountError {
+    AccountTooShort(usize),
+    AccountLengthMismatch { expected: usize, actual: usize },
+    InvalidDiscriminator(u8),
+    UnsupportedVersion(u8),
+    InvalidFlags(u8),
+    InvalidReservedBytes,
+    InvalidTreasury,
+    FeeExceedsCap,
+}
+
+impl fmt::Display for FeeConfigAccountError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl core::error::Error for FeeConfigAccountError {}
+
+/// Strictly validates a mutable `FeeConfig` byte slice and returns its zero-copy header.
+pub fn fee_config_header_mut(
+    data: &mut [u8],
+) -> Result<&mut FeeConfigHeader, FeeConfigAccountError> {
+    let data_len = data.len();
+    let (header, trailing) = FeeConfigHeader::mut_from_prefix(data)
+        .map_err(|_| FeeConfigAccountError::AccountTooShort(data_len))?;
+    if !trailing.is_empty() {
+        return Err(FeeConfigAccountError::AccountLengthMismatch {
+            expected: FEE_CONFIG_ACCOUNT_LEN,
+            actual: data_len,
+        });
+    }
+    validate_fee_config_header(header)?;
+    Ok(header)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,5 +1221,192 @@ mod tests {
             .unwrap_err(),
             GrantAccountError::InvalidFlags(GRANT_FLAG_REVOKED)
         );
+    }
+
+    #[test]
+    fn fee_config_header_layout_accessors_mutator_and_roundtrip() {
+        let authority = [0x11; 32];
+        let treasury = [0x22; 32];
+        let mut hdr = FeeConfigHeader::new(
+            253,
+            authority,
+            treasury,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        )
+        .expect("valid fee config header");
+
+        assert_eq!(hdr.discriminator(), FEE_CONFIG_ACCOUNT_DISCRIMINATOR);
+        assert_eq!(hdr.version(), FEE_CONFIG_ACCOUNT_VERSION);
+        assert_eq!(hdr.bump(), 253);
+        assert_eq!(hdr.flags(), 0);
+        assert_eq!(hdr.authority(), &authority);
+        assert!(!hdr.is_frozen());
+        assert_eq!(hdr.treasury(), &treasury);
+        assert_eq!(hdr.template_fee_lamports(), DEFAULT_TEMPLATE_FEE_LAMPORTS);
+        assert_eq!(hdr.grant_fee_lamports(), DEFAULT_GRANT_FEE_LAMPORTS);
+
+        let raw = hdr.as_bytes();
+        assert_eq!(raw.len(), 88);
+        assert_eq!(raw[0], 3);
+        assert_eq!(raw[1], 1);
+        assert_eq!(raw[2], 253);
+        assert_eq!(raw[3], 0);
+        assert_eq!(&raw[4..8], &[0; 4]);
+        assert_eq!(&raw[8..40], &authority);
+        assert_eq!(&raw[40..72], &treasury);
+        assert_eq!(&raw[72..80], &DEFAULT_TEMPLATE_FEE_LAMPORTS.to_le_bytes());
+        assert_eq!(&raw[80..88], &DEFAULT_GRANT_FEE_LAMPORTS.to_le_bytes());
+
+        let mut buf = raw.to_vec();
+        let parsed = FeeConfigAccount::parse(&buf).expect("parses");
+        assert_eq!(parsed.header(), &hdr);
+
+        // In-place update (including rotation to exact MAX caps and freezing authority).
+        let new_treasury = [0x33; 32];
+        {
+            let h_mut = fee_config_header_mut(&mut buf).expect("mut parses");
+            h_mut.update(
+                [0u8; 32],
+                new_treasury,
+                MAX_TEMPLATE_FEE_LAMPORTS,
+                MAX_GRANT_FEE_LAMPORTS,
+            );
+        }
+        hdr.update(
+            [0u8; 32],
+            new_treasury,
+            MAX_TEMPLATE_FEE_LAMPORTS,
+            MAX_GRANT_FEE_LAMPORTS,
+        );
+        let parsed2 = FeeConfigAccount::parse(&buf).expect("parses frozen max-cap config");
+        assert_eq!(parsed2.header(), &hdr);
+        assert!(parsed2.header().is_frozen());
+        assert_eq!(parsed2.header().authority(), &[0u8; 32]);
+        assert_eq!(parsed2.header().treasury(), &new_treasury);
+        assert_eq!(
+            parsed2.header().template_fee_lamports(),
+            MAX_TEMPLATE_FEE_LAMPORTS
+        );
+        assert_eq!(parsed2.header().grant_fee_lamports(), MAX_GRANT_FEE_LAMPORTS);
+
+        // Constructor accepts genesis freeze + 0 fees + exact MAX caps, rejects invalid treasury & over-cap.
+        assert!(FeeConfigHeader::new(255, [0u8; 32], treasury, 0, 0)
+            .expect("genesis frozen zero fees")
+            .is_frozen());
+        assert!(FeeConfigHeader::new(
+            1,
+            authority,
+            treasury,
+            MAX_TEMPLATE_FEE_LAMPORTS,
+            MAX_GRANT_FEE_LAMPORTS
+        )
+        .is_ok());
+        assert_eq!(
+            FeeConfigHeader::new(255, authority, [0u8; 32], 0, 0),
+            Err(FeeConfigAccountError::InvalidTreasury)
+        );
+        assert_eq!(
+            FeeConfigHeader::new(255, authority, treasury, MAX_TEMPLATE_FEE_LAMPORTS + 1, 0),
+            Err(FeeConfigAccountError::FeeExceedsCap)
+        );
+        assert_eq!(
+            FeeConfigHeader::new(255, authority, treasury, 0, MAX_GRANT_FEE_LAMPORTS + 1),
+            Err(FeeConfigAccountError::FeeExceedsCap)
+        );
+    }
+
+    #[test]
+    fn fee_config_parse_and_mut_enforce_all_seven_invariants_identically() {
+        let base = FeeConfigHeader::new(
+            250,
+            [0x11; 32],
+            [0x22; 32],
+            MAX_TEMPLATE_FEE_LAMPORTS,
+            MAX_GRANT_FEE_LAMPORTS,
+        )
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+
+        let assert_both_err = |mut data: alloc::vec::Vec<u8>, expected: FeeConfigAccountError| {
+            assert_eq!(FeeConfigAccount::parse(&data), Err(expected));
+            assert_eq!(fee_config_header_mut(&mut data), Err(expected));
+        };
+
+        // 1. Exact length == 88 (< 88 -> AccountTooShort, > 88 -> AccountLengthMismatch).
+        assert_both_err(alloc::vec![], FeeConfigAccountError::AccountTooShort(0));
+        assert_both_err(
+            base[..87].to_vec(),
+            FeeConfigAccountError::AccountTooShort(87),
+        );
+        let mut too_long = base.clone();
+        too_long.push(0);
+        assert_both_err(
+            too_long,
+            FeeConfigAccountError::AccountLengthMismatch {
+                expected: 88,
+                actual: 89,
+            },
+        );
+        let mut template_sized = base.clone();
+        template_sized.resize(128, 0);
+        assert_both_err(
+            template_sized,
+            FeeConfigAccountError::AccountLengthMismatch {
+                expected: 88,
+                actual: 128,
+            },
+        );
+
+        // 2. Discriminator == 3.
+        for bad_disc in [0u8, 1, 2, 4, 255] {
+            let mut bad = base.clone();
+            bad[0] = bad_disc;
+            assert_both_err(bad, FeeConfigAccountError::InvalidDiscriminator(bad_disc));
+        }
+
+        // 3. Version == 1.
+        for bad_ver in [0u8, 2, 3, 255] {
+            let mut bad = base.clone();
+            bad[1] = bad_ver;
+            assert_both_err(bad, FeeConfigAccountError::UnsupportedVersion(bad_ver));
+        }
+
+        // 4. Flags == 0.
+        for bad_flags in [0x01u8, 0x02, 0x80, 0xFF] {
+            let mut bad = base.clone();
+            bad[3] = bad_flags;
+            assert_both_err(bad, FeeConfigAccountError::InvalidFlags(bad_flags));
+        }
+
+        // 5. reserved0 == [0; 4] (every byte individually).
+        for offset in 4..8 {
+            let mut bad = base.clone();
+            bad[offset] = 1;
+            assert_both_err(bad, FeeConfigAccountError::InvalidReservedBytes);
+        }
+
+        // 6. treasury != [0; 32].
+        let mut zero_treasury = base.clone();
+        zero_treasury[40..72].fill(0);
+        assert_both_err(zero_treasury, FeeConfigAccountError::InvalidTreasury);
+
+        // 7. Caps: template_fee <= MAX_TEMPLATE_FEE_LAMPORTS and grant_fee <= MAX_GRANT_FEE_LAMPORTS.
+        for over_tpl in [MAX_TEMPLATE_FEE_LAMPORTS + 1, u64::MAX] {
+            let mut bad = base.clone();
+            bad[72..80].copy_from_slice(&over_tpl.to_le_bytes());
+            assert_both_err(bad, FeeConfigAccountError::FeeExceedsCap);
+        }
+        for over_grant in [MAX_GRANT_FEE_LAMPORTS + 1, u64::MAX] {
+            let mut bad = base.clone();
+            bad[80..88].copy_from_slice(&over_grant.to_le_bytes());
+            assert_both_err(bad, FeeConfigAccountError::FeeExceedsCap);
+        }
+
+        // Valid baseline passes both read-only and mutable parsers.
+        let mut ok_buf = base;
+        assert!(FeeConfigAccount::parse(&ok_buf).is_ok());
+        assert!(fee_config_header_mut(&mut ok_buf).is_ok());
     }
 }

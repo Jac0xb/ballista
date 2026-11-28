@@ -5,11 +5,13 @@
 //! slots, and CPI metas) are fully explored. All helper return structs use whole `u64` words to
 //! prevent sub-word stack-cell reconstruction loss in the Certora SBF front end.
 
+use ballista_common::instruction::{FEE_UPDATE_FLAGS_MASK, FEE_UPDATE_FLAG_FREEZE_AUTHORITY};
 use ballista_common::kernel::*;
 use ballista_common::template::*;
 use cvlr::prelude::*;
+use cvlr_pinocchio::{nondet_bytes, nondet_slice};
 
-use super::util::{is_zero_pubkey, nondet_pubkey, pick, pubkey_eq};
+use super::util::{is_zero_pubkey, nondet_pubkey, pick, pubkey_eq, slice32_eq_pubkey};
 
 // ------------------------------------------------------------------------------------------------
 // 1. Template Lifecycle & RunChecked
@@ -856,6 +858,646 @@ pub fn rule_kernel_canonical_decode_twin_accepts_unknown_opcode() {
     cvlr_assert!(verify_instruction_canonical(w0, 0, 0, 0).is_ok());
 }
 
+// ------------------------------------------------------------------------------------------------
+// 10. Protocol Creation Fees (`FeeConfig` Init, Update & Creation Fee Guards)
+// ------------------------------------------------------------------------------------------------
+
+fn program_data_header_matches(bytes: &[u8], authority: &[u8; 32]) -> bool {
+    bytes.len() >= PROGRAM_DATA_HEADER_LEN
+        && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            == UPGRADEABLE_LOADER_STATE_PROGRAM_DATA
+        && bytes[12] == 1
+        && slice32_eq_pubkey(bytes, 13, authority)
+}
+
+fn build_program_data_header(authority: &[u8; 32]) -> &'static mut [u8; PROGRAM_DATA_HEADER_LEN] {
+    let pd = nondet_bytes::<PROGRAM_DATA_HEADER_LEN>();
+    let disc = UPGRADEABLE_LOADER_STATE_PROGRAM_DATA.to_le_bytes();
+    pd[0] = disc[0];
+    pd[1] = disc[1];
+    pd[2] = disc[2];
+    pd[3] = disc[3];
+    pd[12] = 1;
+    pd[13..45].copy_from_slice(authority);
+    pd
+}
+
+/// Proves `authorize_init_fee_config` requires BPF Loader Upgradeable v3 `ProgramData` upgrade
+/// authority signature, rejects re-init with `FeeConfigAlreadyInitialized`, rejects bricking
+/// authorities (`authority == fee_config || self_program_id`), enforces hard-coded caps, validates
+/// `treasury`, and enforces the `FREEZE_AUTHORITY <=> authority == [0; 32]` biconditional.
+#[rule]
+pub fn rule_kernel_fee_config_init_requires_program_data_upgrade_authority() {
+    let upgrade_authority_is_signer: bool = nondet();
+    let upgrade_authority = nondet_pubkey();
+    let payer_is_signer: bool = nondet();
+    let payer_is_writable: bool = nondet();
+    let payer = nondet_pubkey();
+    let program_data_addr = nondet_pubkey();
+    let expected_program_data_addr = nondet_pubkey();
+    let program_data_owner = nondet_pubkey();
+    let program_data_bytes: &[u8] = nondet_slice::<64>();
+
+    let fee_config_addr = nondet_pubkey();
+    let expected_fee_config_addr = nondet_pubkey();
+    let fee_config_is_writable: bool = nondet();
+    let fee_config_owner = nondet_pubkey();
+    let fee_config_data_len: usize = nondet();
+    let self_program_id = nondet_pubkey();
+
+    let flags: u8 = nondet();
+    let new_authority = nondet_pubkey();
+    let new_treasury = nondet_pubkey();
+    let template_fee_lamports: u64 = nondet();
+    let grant_fee_lamports: u64 = nondet();
+
+    let params = InitFeeConfigAuthParams {
+        upgrade_authority_is_signer,
+        upgrade_authority_addr: &upgrade_authority,
+        payer_is_signer,
+        payer_is_writable,
+        payer_addr: &payer,
+        program_data_addr: &program_data_addr,
+        expected_program_data_addr: &expected_program_data_addr,
+        program_data_owner: &program_data_owner,
+        program_data_bytes,
+        fee_config_addr: &fee_config_addr,
+        expected_fee_config_addr: &expected_fee_config_addr,
+        fee_config_is_writable,
+        fee_config_owner: &fee_config_owner,
+        fee_config_data_len,
+        self_program_id: &self_program_id,
+        flags,
+        new_authority: &new_authority,
+        new_treasury: &new_treasury,
+        template_fee_lamports,
+        grant_fee_lamports,
+    };
+    let res = authorize_init_fee_config(&params);
+    let pd_ok = program_data_header_matches(program_data_bytes, &upgrade_authority);
+
+    if res.is_ok() {
+        cvlr_assert!(upgrade_authority_is_signer);
+        cvlr_assert!(payer_is_signer);
+        cvlr_assert!(payer_is_writable);
+        cvlr_assert!(fee_config_is_writable);
+        cvlr_assert!(pubkey_eq(&program_data_addr, &expected_program_data_addr));
+        cvlr_assert!(pubkey_eq(
+            &program_data_owner,
+            &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS
+        ));
+        cvlr_assert!(pd_ok);
+        cvlr_assert!(pubkey_eq(&fee_config_addr, &expected_fee_config_addr));
+        cvlr_assert!(!pubkey_eq(&fee_config_owner, &self_program_id));
+        cvlr_assert!(pubkey_eq(&fee_config_owner, &SYSTEM_PROGRAM_ADDRESS));
+        cvlr_assert!(fee_config_data_len == 0);
+        cvlr_assert!(!pubkey_eq(&fee_config_addr, &payer));
+        cvlr_assert!((flags & !FEE_UPDATE_FLAGS_MASK) == 0);
+        let freeze = (flags & FEE_UPDATE_FLAG_FREEZE_AUTHORITY) != 0;
+        let zero_auth = is_zero_pubkey(&new_authority);
+        cvlr_assert!(freeze == zero_auth);
+        if !zero_auth {
+            cvlr_assert!(!pubkey_eq(&new_authority, &fee_config_addr));
+            cvlr_assert!(!pubkey_eq(&new_authority, &self_program_id));
+        }
+        cvlr_assert!(template_fee_lamports <= MAX_TEMPLATE_FEE_LAMPORTS);
+        cvlr_assert!(grant_fee_lamports <= MAX_GRANT_FEE_LAMPORTS);
+        cvlr_assert!(!is_zero_pubkey(&new_treasury));
+        cvlr_assert!(!pubkey_eq(&new_treasury, &fee_config_addr));
+        cvlr_assert!(!pubkey_eq(&new_treasury, &self_program_id));
+    } else if upgrade_authority_is_signer
+        && payer_is_signer
+        && payer_is_writable
+        && fee_config_is_writable
+        && pubkey_eq(&program_data_addr, &expected_program_data_addr)
+        && pubkey_eq(&program_data_owner, &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS)
+        && pd_ok
+        && pubkey_eq(&fee_config_addr, &expected_fee_config_addr)
+        && pubkey_eq(&fee_config_owner, &self_program_id)
+    {
+        cvlr_assert!(matches!(res, Err(FeeConfigError::FeeConfigAlreadyInitialized)));
+    }
+}
+
+#[rule]
+pub fn rule_kernel_fee_config_init_reaches_acceptance() {
+    let upgrade_authority = nondet_pubkey();
+    let payer = nondet_pubkey();
+    let program_data_addr = nondet_pubkey();
+    let fee_config_addr = nondet_pubkey();
+    let self_program_id = nondet_pubkey();
+    let new_authority = nondet_pubkey();
+    let new_treasury = nondet_pubkey();
+    let template_fee: u64 = nondet();
+    let grant_fee: u64 = nondet();
+    let pd = build_program_data_header(&upgrade_authority);
+
+    let params = InitFeeConfigAuthParams {
+        upgrade_authority_is_signer: true,
+        upgrade_authority_addr: &upgrade_authority,
+        payer_is_signer: true,
+        payer_is_writable: true,
+        payer_addr: &payer,
+        program_data_addr: &program_data_addr,
+        expected_program_data_addr: &program_data_addr,
+        program_data_owner: &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+        program_data_bytes: pd,
+        fee_config_addr: &fee_config_addr,
+        expected_fee_config_addr: &fee_config_addr,
+        fee_config_is_writable: true,
+        fee_config_owner: &SYSTEM_PROGRAM_ADDRESS,
+        fee_config_data_len: 0,
+        self_program_id: &self_program_id,
+        flags: 0,
+        new_authority: &new_authority,
+        new_treasury: &new_treasury,
+        template_fee_lamports: template_fee,
+        grant_fee_lamports: grant_fee,
+    };
+    let ok = authorize_init_fee_config(&params).is_ok();
+    cvlr_satisfy!(
+        ok && template_fee == DEFAULT_TEMPLATE_FEE_LAMPORTS
+            && grant_fee == DEFAULT_GRANT_FEE_LAMPORTS
+    );
+}
+
+/// Twin (MUST FAIL): claims `authorize_init_fee_config` accepts a caller who does not match
+/// `ProgramData`'s recorded `upgrade_authority`.
+#[rule]
+pub fn rule_kernel_fee_config_init_twin_allows_wrong_upgrade_authority() {
+    let recorded_authority = nondet_pubkey();
+    let caller_authority = nondet_pubkey();
+    cvlr_assume!(!pubkey_eq(&caller_authority, &recorded_authority));
+
+    let payer = nondet_pubkey();
+    let program_data_addr = nondet_pubkey();
+    let fee_config_addr = nondet_pubkey();
+    let self_program_id = nondet_pubkey();
+    let new_authority = nondet_pubkey();
+    let new_treasury = nondet_pubkey();
+    let pd = build_program_data_header(&recorded_authority);
+
+    let params = InitFeeConfigAuthParams {
+        upgrade_authority_is_signer: true,
+        upgrade_authority_addr: &caller_authority,
+        payer_is_signer: true,
+        payer_is_writable: true,
+        payer_addr: &payer,
+        program_data_addr: &program_data_addr,
+        expected_program_data_addr: &program_data_addr,
+        program_data_owner: &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+        program_data_bytes: pd,
+        fee_config_addr: &fee_config_addr,
+        expected_fee_config_addr: &fee_config_addr,
+        fee_config_is_writable: true,
+        fee_config_owner: &SYSTEM_PROGRAM_ADDRESS,
+        fee_config_data_len: 0,
+        self_program_id: &self_program_id,
+        flags: 0,
+        new_authority: &new_authority,
+        new_treasury: &new_treasury,
+        template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+        grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+    };
+    cvlr_assert!(authorize_init_fee_config(&params).is_ok());
+}
+
+/// Proves `authorize_update_fee_config` enforces exact authority, hard-coded caps, treasury
+/// validity, non-bricking authority, freeze-flag biconditional, and 2-step freeze irreversibility
+/// (`current_authority == [0; 32]` ALWAYS returns `FeeConfigFrozen`).
+#[rule]
+pub fn rule_kernel_fee_config_update_caps_authority_and_freeze() {
+    let signer_is_signer: bool = nondet();
+    let signer = nondet_pubkey();
+    let fee_config_is_writable: bool = nondet();
+    let current_authority = nondet_pubkey();
+    let fee_config_addr = nondet_pubkey();
+    let self_program_id = nondet_pubkey();
+    let flags: u8 = nondet();
+    let new_authority = nondet_pubkey();
+    let new_treasury = nondet_pubkey();
+    let template_fee_lamports: u64 = nondet();
+    let grant_fee_lamports: u64 = nondet();
+
+    let res1 = authorize_update_fee_config(
+        signer_is_signer,
+        &signer,
+        fee_config_is_writable,
+        &current_authority,
+        &fee_config_addr,
+        &self_program_id,
+        flags,
+        &new_authority,
+        &new_treasury,
+        template_fee_lamports,
+        grant_fee_lamports,
+    );
+
+    if signer_is_signer && fee_config_is_writable && is_zero_pubkey(&current_authority) {
+        cvlr_assert!(matches!(res1, Err(FeeConfigError::FeeConfigFrozen)));
+    }
+
+    if res1.is_ok() {
+        cvlr_assert!(signer_is_signer);
+        cvlr_assert!(fee_config_is_writable);
+        cvlr_assert!(!is_zero_pubkey(&current_authority));
+        cvlr_assert!(pubkey_eq(&signer, &current_authority));
+        cvlr_assert!((flags & !FEE_UPDATE_FLAGS_MASK) == 0);
+        let freeze = (flags & FEE_UPDATE_FLAG_FREEZE_AUTHORITY) != 0;
+        let zero_new = is_zero_pubkey(&new_authority);
+        cvlr_assert!(freeze == zero_new);
+        if !zero_new {
+            cvlr_assert!(!pubkey_eq(&new_authority, &fee_config_addr));
+            cvlr_assert!(!pubkey_eq(&new_authority, &self_program_id));
+        }
+        cvlr_assert!(template_fee_lamports <= MAX_TEMPLATE_FEE_LAMPORTS);
+        cvlr_assert!(grant_fee_lamports <= MAX_GRANT_FEE_LAMPORTS);
+        cvlr_assert!(!is_zero_pubkey(&new_treasury));
+        cvlr_assert!(!pubkey_eq(&new_treasury, &fee_config_addr));
+        cvlr_assert!(!pubkey_eq(&new_treasury, &self_program_id));
+
+        // 2-step freeze irreversibility induction: any subsequent signed writable update fails.
+        if freeze {
+            let signer2 = nondet_pubkey();
+            let flags2: u8 = nondet();
+            let new_auth2 = nondet_pubkey();
+            let new_treasury2 = nondet_pubkey();
+            let tpl_fee2: u64 = nondet();
+            let grant_fee2: u64 = nondet();
+            let res2 = authorize_update_fee_config(
+                true,
+                &signer2,
+                true,
+                &new_authority,
+                &fee_config_addr,
+                &self_program_id,
+                flags2,
+                &new_auth2,
+                &new_treasury2,
+                tpl_fee2,
+                grant_fee2,
+            );
+            cvlr_assert!(matches!(res2, Err(FeeConfigError::FeeConfigFrozen)));
+        }
+    }
+}
+
+#[rule]
+pub fn rule_kernel_fee_config_update_reaches_freeze_transition() {
+    let current_authority = nondet_pubkey();
+    let fee_config_addr = nondet_pubkey();
+    let self_program_id = nondet_pubkey();
+    let new_treasury = nondet_pubkey();
+    let tpl_fee: u64 = nondet();
+    let grant_fee: u64 = nondet();
+
+    let step1 = authorize_update_fee_config(
+        true,
+        &current_authority,
+        true,
+        &current_authority,
+        &fee_config_addr,
+        &self_program_id,
+        FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+        &[0u8; 32],
+        &new_treasury,
+        tpl_fee,
+        grant_fee,
+    );
+    let signer2 = nondet_pubkey();
+    let new_auth2 = nondet_pubkey();
+    let step2 = authorize_update_fee_config(
+        true,
+        &signer2,
+        true,
+        &[0u8; 32],
+        &fee_config_addr,
+        &self_program_id,
+        0,
+        &new_auth2,
+        &new_treasury,
+        tpl_fee,
+        grant_fee,
+    );
+    cvlr_satisfy!(step1.is_ok() && matches!(step2, Err(FeeConfigError::FeeConfigFrozen)));
+}
+
+/// Twin (MUST FAIL): claims `authorize_update_fee_config` accepts `template_fee_lamports` above
+/// `MAX_TEMPLATE_FEE_LAMPORTS`.
+#[rule]
+pub fn rule_kernel_fee_config_update_twin_allows_exceeding_cap() {
+    let authority = nondet_pubkey();
+    let fee_config_addr = nondet_pubkey();
+    let self_program_id = nondet_pubkey();
+    let treasury = nondet_pubkey();
+    let tpl_fee: u64 = nondet();
+    cvlr_assume!(tpl_fee > MAX_TEMPLATE_FEE_LAMPORTS);
+
+    let res = authorize_update_fee_config(
+        true,
+        &authority,
+        true,
+        &authority,
+        &fee_config_addr,
+        &self_program_id,
+        0,
+        &authority,
+        &treasury,
+        tpl_fee,
+        0,
+    );
+    cvlr_assert!(res.is_ok());
+}
+
+/// Twin (MUST FAIL): claims a permanently frozen `FeeConfig` (`current_authority == [0; 32]`) can
+/// be unfrozen by a subsequent `UpdateFeeConfig`.
+#[rule]
+pub fn rule_kernel_fee_config_update_twin_unfreezes_frozen_config() {
+    let signer = nondet_pubkey();
+    let fee_config_addr = nondet_pubkey();
+    let self_program_id = nondet_pubkey();
+    let new_authority = nondet_pubkey();
+    let treasury = nondet_pubkey();
+
+    let res = authorize_update_fee_config(
+        true,
+        &signer,
+        true,
+        &[0u8; 32],
+        &fee_config_addr,
+        &self_program_id,
+        0,
+        &new_authority,
+        &treasury,
+        DEFAULT_TEMPLATE_FEE_LAMPORTS,
+        DEFAULT_GRANT_FEE_LAMPORTS,
+    );
+    cvlr_assert!(res.is_ok());
+}
+
+/// Models full symbolic `Address` aliasing across `fee_config`, `treasury`, `payer`, `template`,
+/// `grant`, `vault`, and `self_program_id`; proves fail-closed `resolve_fee_config_state`,
+/// zero-bypass creation fee enforcement, treasury matching/writability/non-Ballista-owner/
+/// non-aliasing guards, self-payment transfer skip, and `payer_is_writable` enforcement.
+#[rule]
+pub fn rule_kernel_creation_fee_zero_bypass_and_treasury_guards() {
+    let fee_config = nondet_pubkey();
+    let expected_fee_config = nondet_pubkey();
+    let expected_bump: u8 = nondet();
+    let fee_config_owner = nondet_pubkey();
+    let self_id = nondet_pubkey();
+    let fee_config_data: &[u8] = nondet_slice::<96>();
+
+    let state_res = resolve_fee_config_state(
+        &fee_config,
+        &expected_fee_config,
+        expected_bump,
+        &fee_config_owner,
+        &self_id,
+        fee_config_data,
+    );
+
+    if !pubkey_eq(&fee_config, &expected_fee_config) {
+        cvlr_assert!(matches!(state_res, Err(FeeConfigError::InvalidFeeConfig)));
+    } else if pubkey_eq(&fee_config_owner, &SYSTEM_PROGRAM_ADDRESS) {
+        if fee_config_data.is_empty() {
+            cvlr_assert!(matches!(state_res, Ok(FeeConfigAccountState::Uninitialized)));
+        } else {
+            cvlr_assert!(matches!(state_res, Err(FeeConfigError::InvalidFeeConfig)));
+        }
+    } else if !pubkey_eq(&fee_config_owner, &self_id) {
+        cvlr_assert!(matches!(state_res, Err(FeeConfigError::InvalidFeeConfig)));
+    }
+
+    let Ok(state) = state_res else {
+        return;
+    };
+
+    if let FeeConfigAccountState::Initialized {
+        treasury: cfg_tr,
+        template_fee_lamports,
+        grant_fee_lamports,
+    } = state
+    {
+        cvlr_assert!(pubkey_eq(&fee_config, &expected_fee_config));
+        cvlr_assert!(pubkey_eq(&fee_config_owner, &self_id));
+        cvlr_assert!(!pubkey_eq(&fee_config_owner, &SYSTEM_PROGRAM_ADDRESS));
+        cvlr_assert!(fee_config_data.len() == FEE_CONFIG_ACCOUNT_LEN);
+        cvlr_assert!(fee_config_data[2] == expected_bump);
+        cvlr_assert!(!is_zero_pubkey(&cfg_tr));
+        cvlr_assert!(!pubkey_eq(&cfg_tr, &fee_config));
+        cvlr_assert!(!pubkey_eq(&cfg_tr, &self_id));
+        cvlr_assert!(template_fee_lamports <= MAX_TEMPLATE_FEE_LAMPORTS);
+        cvlr_assert!(grant_fee_lamports <= MAX_GRANT_FEE_LAMPORTS);
+    }
+
+    let is_grant: bool = nondet();
+    let kind = if is_grant {
+        FeeKind::Grant
+    } else {
+        FeeKind::Template
+    };
+    let payer = nondet_pubkey();
+    let payer_is_writable: bool = nondet();
+    let template = nondet_pubkey();
+    let grant = nondet_pubkey();
+    let vault = nondet_pubkey();
+    let has_treasury: bool = nondet();
+    let treasury = nondet_pubkey();
+    let treasury_owner = nondet_pubkey();
+    let treasury_writable: bool = nondet();
+
+    let tr_opt = if has_treasury {
+        Some(TreasuryAccountInfo {
+            addr: &treasury,
+            owner: &treasury_owner,
+            is_writable: treasury_writable,
+        })
+    } else {
+        None
+    };
+    let forbidden_template = [&template];
+    let forbidden_grant = [&template, &grant, &vault];
+    let forbidden: &[&[u8; 32]] = if is_grant {
+        &forbidden_grant
+    } else {
+        &forbidden_template
+    };
+
+    let dec = authorize_creation_fee(
+        state,
+        kind,
+        &payer,
+        payer_is_writable,
+        &fee_config,
+        &self_id,
+        forbidden,
+        tr_opt,
+    );
+
+    match state {
+        FeeConfigAccountState::Uninitialized => {
+            cvlr_assert!(matches!(
+                dec,
+                Ok(FeePaymentDecision {
+                    lamports: 0,
+                    should_transfer: false,
+                })
+            ));
+        }
+        FeeConfigAccountState::Initialized {
+            treasury: cfg_tr,
+            template_fee_lamports,
+            grant_fee_lamports,
+        } => {
+            let (fee, max_cap) = if is_grant {
+                (grant_fee_lamports, MAX_GRANT_FEE_LAMPORTS)
+            } else {
+                (template_fee_lamports, MAX_TEMPLATE_FEE_LAMPORTS)
+            };
+            if fee == 0 {
+                cvlr_assert!(matches!(
+                    dec,
+                    Ok(FeePaymentDecision {
+                        lamports: 0,
+                        should_transfer: false,
+                    })
+                ));
+            } else if let Ok(d) = dec {
+                // Zero-bypass & cap bound.
+                cvlr_assert!(d.lamports == fee);
+                cvlr_assert!(d.lamports > 0);
+                cvlr_assert!(d.lamports <= max_cap);
+                // Treasury guards & full anti-aliasing.
+                cvlr_assert!(has_treasury);
+                cvlr_assert!(pubkey_eq(&treasury, &cfg_tr));
+                cvlr_assert!(treasury_writable);
+                cvlr_assert!(!is_zero_pubkey(&treasury));
+                cvlr_assert!(!pubkey_eq(&treasury, &fee_config));
+                cvlr_assert!(!pubkey_eq(&treasury, &self_id));
+                cvlr_assert!(!pubkey_eq(&treasury_owner, &self_id));
+                cvlr_assert!(!pubkey_eq(&treasury, &template));
+                if is_grant {
+                    cvlr_assert!(!pubkey_eq(&treasury, &grant));
+                    cvlr_assert!(!pubkey_eq(&treasury, &vault));
+                }
+                let self_pay = pubkey_eq(&treasury, &payer);
+                cvlr_assert!(d.should_transfer == !self_pay);
+                if d.should_transfer {
+                    cvlr_assert!(payer_is_writable);
+                }
+            } else {
+                let forbidden_hit = pubkey_eq(&treasury, &template)
+                    || (is_grant
+                        && (pubkey_eq(&treasury, &grant) || pubkey_eq(&treasury, &vault)));
+                let self_pay = pubkey_eq(&treasury, &payer);
+                if has_treasury
+                    && pubkey_eq(&treasury, &cfg_tr)
+                    && treasury_writable
+                    && !is_zero_pubkey(&treasury)
+                    && !pubkey_eq(&treasury, &fee_config)
+                    && !pubkey_eq(&treasury, &self_id)
+                    && !pubkey_eq(&treasury_owner, &self_id)
+                    && !forbidden_hit
+                    && !self_pay
+                    && !payer_is_writable
+                {
+                    cvlr_assert!(matches!(dec, Err(FeeConfigError::AccountNotWritable)));
+                }
+            }
+        }
+    }
+}
+
+#[rule]
+pub fn rule_kernel_creation_fee_reaches_transfer_and_self_pay() {
+    let cfg_tr = nondet_pubkey();
+    let payer = nondet_pubkey();
+    let fee_config = nondet_pubkey();
+    let self_id = nondet_pubkey();
+    let template = nondet_pubkey();
+    let grant = nondet_pubkey();
+    let vault = nondet_pubkey();
+    let tr_owner = nondet_pubkey();
+
+    let state = FeeConfigAccountState::Initialized {
+        treasury: cfg_tr,
+        template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+        grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+    };
+    let tr = TreasuryAccountInfo {
+        addr: &cfg_tr,
+        owner: &tr_owner,
+        is_writable: true,
+    };
+    let transfer_dec = authorize_creation_fee(
+        state,
+        FeeKind::Grant,
+        &payer,
+        true,
+        &fee_config,
+        &self_id,
+        &[&template, &grant, &vault],
+        Some(tr),
+    );
+    let self_pay_dec = authorize_creation_fee(
+        state,
+        FeeKind::Template,
+        &cfg_tr,
+        false,
+        &fee_config,
+        &self_id,
+        &[&template],
+        Some(tr),
+    );
+    cvlr_satisfy!(
+        matches!(
+            transfer_dec,
+            Ok(FeePaymentDecision {
+                lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+                should_transfer: true,
+            })
+        ) && matches!(
+            self_pay_dec,
+            Ok(FeePaymentDecision {
+                lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                should_transfer: false,
+            })
+        )
+    );
+}
+
+/// Twin (MUST FAIL): claims `authorize_creation_fee` accepts a treasury aliased to `template`.
+#[rule]
+pub fn rule_kernel_creation_fee_twin_allows_aliased_template_treasury() {
+    let template = nondet_pubkey();
+    let payer = nondet_pubkey();
+    let fee_config = nondet_pubkey();
+    let self_id = nondet_pubkey();
+    let tr_owner = nondet_pubkey();
+
+    let state = FeeConfigAccountState::Initialized {
+        treasury: template,
+        template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+        grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+    };
+    let res = authorize_creation_fee(
+        state,
+        FeeKind::Template,
+        &payer,
+        true,
+        &fee_config,
+        &self_id,
+        &[&template],
+        Some(TreasuryAccountInfo {
+            addr: &template,
+            owner: &tr_owner,
+            is_writable: true,
+        }),
+    );
+    cvlr_assert!(res.is_ok());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,6 +1542,57 @@ mod tests {
         );
         assert_eq!(compute_dutch_bounty(100, 200, 50, 100, 100), Some(150));
         assert_eq!(compute_dutch_bounty(201, 200, 50, 100, 100), None);
+
+        // FeeConfig Refinements B & C host smoke checks.
+        let fc = [0x55; 32];
+        let self_id = BALLISTA_PROGRAM_ADDRESS;
+        assert_eq!(
+            validate_fee_config_params(0, &fc, &other, &fc, &self_id, 0, 0),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+        assert_eq!(
+            validate_fee_config_params(0, &self_id, &other, &fc, &self_id, 0, 0),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+        let active_state = FeeConfigAccountState::Initialized {
+            treasury: other,
+            template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+        };
+        let tr = TreasuryAccountInfo {
+            addr: &other,
+            owner: &SYSTEM_PROGRAM_ADDRESS,
+            is_writable: true,
+        };
+        assert_eq!(
+            authorize_creation_fee(
+                active_state,
+                FeeKind::Template,
+                &tpl,
+                false,
+                &fc,
+                &self_id,
+                &[&grant],
+                Some(tr),
+            ),
+            Err(FeeConfigError::AccountNotWritable)
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                active_state,
+                FeeKind::Template,
+                &other,
+                false,
+                &fc,
+                &self_id,
+                &[&grant],
+                Some(tr),
+            ),
+            Ok(FeePaymentDecision {
+                lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                should_transfer: false,
+            })
+        );
     }
 
     #[test]
@@ -921,5 +1614,8 @@ mod tests {
         rule_kernel_dutch_bounty_ramp_bounds_and_monotonicity();
         rule_kernel_dutch_bounty_full_symbolic_divisor_divlu();
         rule_kernel_canonical_decode_matches_word_len();
+        rule_kernel_fee_config_init_requires_program_data_upgrade_authority();
+        rule_kernel_fee_config_update_caps_authority_and_freeze();
+        rule_kernel_creation_fee_zero_bypass_and_treasury_guards();
     }
 }

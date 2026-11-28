@@ -12,6 +12,17 @@ export const CAPABILITY_MANIFEST_LENGTH = 48;
 
 export const VAULT_SEED = new TextEncoder().encode('vault');
 export const GRANT_SEED = new TextEncoder().encode('grant');
+export const FEE_CONFIG_SEED = new TextEncoder().encode('fee_config');
+export const FEE_CONFIG_ACCOUNT_DISCRIMINATOR = 3;
+export const FEE_CONFIG_ACCOUNT_VERSION = 1;
+export const FEE_CONFIG_ACCOUNT_LENGTH = 88;
+export const FEE_CONFIG_FLAGS_MASK = 0;
+export const FEE_UPDATE_FLAG_FREEZE_AUTHORITY = 1 << 0;
+export const FEE_UPDATE_FLAGS_MASK = FEE_UPDATE_FLAG_FREEZE_AUTHORITY;
+export const DEFAULT_TEMPLATE_FEE_LAMPORTS = 10_000_000n;
+export const DEFAULT_GRANT_FEE_LAMPORTS = 2_000_000n;
+export const MAX_TEMPLATE_FEE_LAMPORTS = 100_000_000n;
+export const MAX_GRANT_FEE_LAMPORTS = 20_000_000n;
 export const GRANT_ACCOUNT_DISCRIMINATOR = 2;
 export const GRANT_ACCOUNT_VERSION = 1;
 export const GRANT_ACCOUNT_HEADER_LENGTH = 200;

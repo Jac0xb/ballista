@@ -1,14 +1,18 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Deposit what a swap produced
 
 <p class="protocol-line">Jupiter · Kamino</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **668 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Kamino programs and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.jupiterDepositExactOutput }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Kamino programs and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
 Swaps through Jupiter and deposits the exact swap output into Kamino Lend in one atomic transaction.
 
-Jupiter's `route` instruction takes an input amount, a *quoted* output amount, `slippageBps`, and `platformFeeBps`. Jupiter emits the actual fill amount only as a self-CPI event—not return data—so a calling program cannot read it with `get_return_data`. The only reliable source is the destination token account's post-swap balance delta.
+Jupiter's `route` instruction takes an input amount, a *quoted* output amount, `slippageBps`, and `platformFeeBps`. Jupiter emits the actual fill amount only as a self-CPI event, not return data, so a calling program cannot read it with `get_return_data`. The only reliable source is the destination token account's post-swap balance delta.
 
 Kamino's `deposit_reserve_liquidity_and_obligation_collateral_v2` requires `liquidity_amount` up front. A plain transaction must guess before the swap runs: guess high and the deposit reverts; guess low and dust stays uninvested.
 
@@ -60,7 +64,7 @@ A full runner, `clients/js/examples/protocols/run-jupiter-deposit.ts`, validates
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **668 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.jupiterDepositExactOutput }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/jupiter_deposit_exact_output.rs` sells 1 SOL for USDC through Jupiter and Meteora, then deposits into Kamino's farmed USDC reserve. Kamino deposited all but 1 base unit (cToken rounding).
 - **Failures.** `minimumOut` 1 unit above the fill fails at `swapMetItsFloor` (nothing deposited); missing Kamino refreshes fail with `ObligationStale`; missing farm accounts fail with `FarmAccountsMissing`; nonzero platform fees fail at `platformFeeWithinCap` before Jupiter runs; unauthorized writable signer accounts in `routeAccounts` or `farmAccounts` fail at `guardRouteAccounts` / `guardFarmAccounts`.
 

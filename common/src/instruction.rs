@@ -1,4 +1,4 @@
-//! Wire-level Ballista instruction parser (`0..=13`) and header types.
+//! Wire-level Ballista instruction parser (`0..=15`) and header types.
 
 use alloc::vec::Vec;
 use core::{fmt, mem::size_of};
@@ -26,6 +26,13 @@ pub const IX_REVOKE_GRANT: u8 = 10;
 pub const IX_CLOSE_GRANT: u8 = 11;
 pub const IX_RUN_AS_GRANT: u8 = 12;
 pub const IX_VAULT_OWNER_INVOKE: u8 = 13;
+pub const IX_INIT_FEE_CONFIG: u8 = 14;
+pub const IX_UPDATE_FEE_CONFIG: u8 = 15;
+
+/// `InitFeeConfig` / `UpdateFeeConfig` flag bit 0: explicitly opt into setting `authority = [0; 32]`
+/// (permanently freezing `FeeConfig` so `UpdateFeeConfig` always fails with `FeeConfigFrozen`).
+pub const FEE_UPDATE_FLAG_FREEZE_AUTHORITY: u8 = 1 << 0;
+pub const FEE_UPDATE_FLAGS_MASK: u8 = FEE_UPDATE_FLAG_FREEZE_AUTHORITY;
 
 /// `VaultOwnerInvoke` flag bit 0: supply explicit `(writable_mask: u64, signer_mask: u64)` instead
 /// of passthrough privileges.
@@ -294,6 +301,54 @@ impl VaultOwnerInvokeMasks {
     }
 }
 
+/// Fixed 81-byte header immediately following `IX_INIT_FEE_CONFIG` (`14`) or
+/// `IX_UPDATE_FEE_CONFIG` (`15`).
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
+)]
+pub struct FeeConfigIxHeader {
+    pub flags: u8,
+    pub authority: [u8; 32],
+    pub treasury: [u8; 32],
+    pub template_fee_lamports_le: [u8; 8],
+    pub grant_fee_lamports_le: [u8; 8],
+}
+
+pub const FEE_CONFIG_IX_HEADER_LEN: usize = size_of::<FeeConfigIxHeader>();
+const _: () = assert!(FEE_CONFIG_IX_HEADER_LEN == 81);
+const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, flags) == 0);
+const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, authority) == 1);
+const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, treasury) == 33);
+const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, template_fee_lamports_le) == 65);
+const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, grant_fee_lamports_le) == 73);
+
+impl FeeConfigIxHeader {
+    pub const fn new(
+        flags: u8,
+        authority: [u8; 32],
+        treasury: [u8; 32],
+        template_fee_lamports: u64,
+        grant_fee_lamports: u64,
+    ) -> Self {
+        Self {
+            flags,
+            authority,
+            treasury,
+            template_fee_lamports_le: template_fee_lamports.to_le_bytes(),
+            grant_fee_lamports_le: grant_fee_lamports.to_le_bytes(),
+        }
+    }
+
+    pub const fn template_fee_lamports(&self) -> u64 {
+        u64::from_le_bytes(self.template_fee_lamports_le)
+    }
+
+    pub const fn grant_fee_lamports(&self) -> u64 {
+        u64::from_le_bytes(self.grant_fee_lamports_le)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BallistaInstruction<'data> {
     CreateTemplate {
@@ -356,6 +411,20 @@ pub enum BallistaInstruction<'data> {
         flags: u8,
         explicit_masks: Option<(u64, u64)>,
         cpi_data: &'data [u8],
+    },
+    InitFeeConfig {
+        flags: u8,
+        authority: &'data [u8; 32],
+        treasury: &'data [u8; 32],
+        template_fee_lamports: u64,
+        grant_fee_lamports: u64,
+    },
+    UpdateFeeConfig {
+        flags: u8,
+        new_authority: &'data [u8; 32],
+        new_treasury: &'data [u8; 32],
+        template_fee_lamports: u64,
+        grant_fee_lamports: u64,
     },
 }
 
@@ -546,6 +615,36 @@ impl<'data> BallistaInstruction<'data> {
                     cpi_data,
                 })
             }
+            IX_INIT_FEE_CONFIG => {
+                let (header, trailing) = FeeConfigIxHeader::ref_from_prefix(remaining)
+                    .map_err(|_| InstructionError::Truncated)?;
+                require_empty(trailing)?;
+                if header.flags & !FEE_UPDATE_FLAGS_MASK != 0 {
+                    return Err(InstructionError::InvalidFlags(header.flags));
+                }
+                Ok(Self::InitFeeConfig {
+                    flags: header.flags,
+                    authority: &header.authority,
+                    treasury: &header.treasury,
+                    template_fee_lamports: header.template_fee_lamports(),
+                    grant_fee_lamports: header.grant_fee_lamports(),
+                })
+            }
+            IX_UPDATE_FEE_CONFIG => {
+                let (header, trailing) = FeeConfigIxHeader::ref_from_prefix(remaining)
+                    .map_err(|_| InstructionError::Truncated)?;
+                require_empty(trailing)?;
+                if header.flags & !FEE_UPDATE_FLAGS_MASK != 0 {
+                    return Err(InstructionError::InvalidFlags(header.flags));
+                }
+                Ok(Self::UpdateFeeConfig {
+                    flags: header.flags,
+                    new_authority: &header.authority,
+                    new_treasury: &header.treasury,
+                    template_fee_lamports: header.template_fee_lamports(),
+                    grant_fee_lamports: header.grant_fee_lamports(),
+                })
+            }
             _ => Err(InstructionError::UnknownDiscriminator(discriminator)),
         }
     }
@@ -712,6 +811,46 @@ pub fn encode_vault_owner_invoke(
     out
 }
 
+pub fn encode_init_fee_config(
+    flags: u8,
+    authority: &[u8; 32],
+    treasury: &[u8; 32],
+    template_fee_lamports: u64,
+    grant_fee_lamports: u64,
+) -> Vec<u8> {
+    let header = FeeConfigIxHeader::new(
+        flags,
+        *authority,
+        *treasury,
+        template_fee_lamports,
+        grant_fee_lamports,
+    );
+    let mut out = Vec::with_capacity(1 + FEE_CONFIG_IX_HEADER_LEN);
+    out.push(IX_INIT_FEE_CONFIG);
+    out.extend_from_slice(header.as_bytes());
+    out
+}
+
+pub fn encode_update_fee_config(
+    flags: u8,
+    new_authority: &[u8; 32],
+    new_treasury: &[u8; 32],
+    template_fee_lamports: u64,
+    grant_fee_lamports: u64,
+) -> Vec<u8> {
+    let header = FeeConfigIxHeader::new(
+        flags,
+        *new_authority,
+        *new_treasury,
+        template_fee_lamports,
+        grant_fee_lamports,
+    );
+    let mut out = Vec::with_capacity(1 + FEE_CONFIG_IX_HEADER_LEN);
+    out.push(IX_UPDATE_FEE_CONFIG);
+    out.extend_from_slice(header.as_bytes());
+    out
+}
+
 fn read_u8(data: &[u8]) -> Result<(u8, &[u8]), InstructionError> {
     let (&byte, remaining) = data.split_first().ok_or(InstructionError::Truncated)?;
     Ok((byte, remaining))
@@ -766,12 +905,13 @@ impl core::error::Error for InstructionError {}
 mod tests {
     use super::*;
     use crate::template::{
-        EMPTY_BOUND_PARAMS_HASH, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE,
-        GRANT_FLAG_REVOKED, TEMPLATE_FLAG_IMMUTABLE,
+        DEFAULT_GRANT_FEE_LAMPORTS, DEFAULT_TEMPLATE_FEE_LAMPORTS, EMPTY_BOUND_PARAMS_HASH,
+        GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE, GRANT_FLAG_REVOKED,
+        MAX_GRANT_FEE_LAMPORTS, MAX_TEMPLATE_FEE_LAMPORTS, TEMPLATE_FLAG_IMMUTABLE,
     };
 
     #[test]
-    fn round_trips_all_fourteen_instructions() {
+    fn round_trips_all_sixteen_instructions() {
         let hash = [9u8; 32];
         let create = encode_create_template(7, TEMPLATE_FLAG_IMMUTABLE, &hash, &[1, 2, 3]);
         assert_eq!(
@@ -964,6 +1104,109 @@ mod tests {
                 cpi_data: &[0xAA, 0xBB],
             })
         );
+
+        // 14: InitFeeConfig (normal & genesis freeze).
+        let authority = [0x12u8; 32];
+        let treasury = [0x34u8; 32];
+        let init_fee = encode_init_fee_config(
+            0,
+            &authority,
+            &treasury,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        );
+        assert_eq!(init_fee.len(), 82);
+        assert_eq!(init_fee[0], IX_INIT_FEE_CONFIG);
+        assert_eq!(init_fee[1], 0);
+        assert_eq!(&init_fee[2..34], &authority);
+        assert_eq!(&init_fee[34..66], &treasury);
+        assert_eq!(
+            &init_fee[66..74],
+            &DEFAULT_TEMPLATE_FEE_LAMPORTS.to_le_bytes()
+        );
+        assert_eq!(&init_fee[74..82], &DEFAULT_GRANT_FEE_LAMPORTS.to_le_bytes());
+        assert_eq!(
+            BallistaInstruction::parse(&init_fee),
+            Ok(BallistaInstruction::InitFeeConfig {
+                flags: 0,
+                authority: &authority,
+                treasury: &treasury,
+                template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+            })
+        );
+
+        let init_fee_frozen = encode_init_fee_config(
+            FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+            &[0u8; 32],
+            &treasury,
+            MAX_TEMPLATE_FEE_LAMPORTS,
+            MAX_GRANT_FEE_LAMPORTS,
+        );
+        assert_eq!(init_fee_frozen.len(), 82);
+        assert_eq!(
+            BallistaInstruction::parse(&init_fee_frozen),
+            Ok(BallistaInstruction::InitFeeConfig {
+                flags: FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+                authority: &[0u8; 32],
+                treasury: &treasury,
+                template_fee_lamports: MAX_TEMPLATE_FEE_LAMPORTS,
+                grant_fee_lamports: MAX_GRANT_FEE_LAMPORTS,
+            })
+        );
+
+        // 15: UpdateFeeConfig (normal & freeze).
+        let update_fee = encode_update_fee_config(0, &authority, &treasury, 0, 0);
+        assert_eq!(update_fee.len(), 82);
+        assert_eq!(update_fee[0], IX_UPDATE_FEE_CONFIG);
+        assert_eq!(
+            BallistaInstruction::parse(&update_fee),
+            Ok(BallistaInstruction::UpdateFeeConfig {
+                flags: 0,
+                new_authority: &authority,
+                new_treasury: &treasury,
+                template_fee_lamports: 0,
+                grant_fee_lamports: 0,
+            })
+        );
+
+        let update_fee_frozen = encode_update_fee_config(
+            FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+            &[0u8; 32],
+            &treasury,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        );
+        assert_eq!(update_fee_frozen.len(), 82);
+        assert_eq!(
+            BallistaInstruction::parse(&update_fee_frozen),
+            Ok(BallistaInstruction::UpdateFeeConfig {
+                flags: FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+                new_authority: &[0u8; 32],
+                new_treasury: &treasury,
+                template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+            })
+        );
+
+        // Semantic checks (caps, treasury, freeze/zero-authority biconditional) are deferred to kernel.
+        let over_cap_wire = encode_update_fee_config(
+            0,
+            &[0u8; 32],
+            &[0u8; 32],
+            MAX_TEMPLATE_FEE_LAMPORTS + 1,
+            MAX_GRANT_FEE_LAMPORTS + 1,
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&over_cap_wire),
+            Ok(BallistaInstruction::UpdateFeeConfig {
+                flags: 0,
+                new_authority: &[0u8; 32],
+                new_treasury: &[0u8; 32],
+                template_fee_lamports: MAX_TEMPLATE_FEE_LAMPORTS + 1,
+                grant_fee_lamports: MAX_GRANT_FEE_LAMPORTS + 1,
+            })
+        );
     }
 
     #[test]
@@ -1110,9 +1353,57 @@ mod tests {
             Err(InstructionError::Truncated)
         );
 
-        assert_eq!(
-            BallistaInstruction::parse(&[14]),
-            Err(InstructionError::UnknownDiscriminator(14))
-        );
+        // Phase 3 fee instruction framing & flag validation errors.
+        let auth = [0x11u8; 32];
+        let tr = [0x22u8; 32];
+        for (disc, encoded) in [
+            (
+                IX_INIT_FEE_CONFIG,
+                encode_init_fee_config(0, &auth, &tr, 10, 20),
+            ),
+            (
+                IX_UPDATE_FEE_CONFIG,
+                encode_update_fee_config(0, &auth, &tr, 10, 20),
+            ),
+        ] {
+            assert_eq!(encoded.len(), 82);
+            // Truncated: 1 byte, 2 bytes, 81 bytes.
+            for cut in [1usize, 2, 40, 81] {
+                assert_eq!(
+                    BallistaInstruction::parse(&encoded[..cut]),
+                    Err(InstructionError::Truncated)
+                );
+            }
+            // Trailing bytes: 83 bytes, 90 bytes.
+            let mut trailing = encoded.clone();
+            trailing.push(0);
+            assert_eq!(
+                BallistaInstruction::parse(&trailing),
+                Err(InstructionError::TrailingBytes)
+            );
+            trailing.extend_from_slice(&[0u8; 7]);
+            assert_eq!(
+                BallistaInstruction::parse(&trailing),
+                Err(InstructionError::TrailingBytes)
+            );
+            // Unknown flags (any bit outside FEE_UPDATE_FLAGS_MASK).
+            for bad_flag in [0x02u8, 0x03, 0x80, 0xFF] {
+                let mut bad = encoded.clone();
+                bad[1] = bad_flag;
+                assert_eq!(
+                    BallistaInstruction::parse(&bad),
+                    Err(InstructionError::InvalidFlags(bad_flag))
+                );
+            }
+            assert_eq!(encoded[0], disc);
+        }
+
+        // Unknown discriminators (`>= 16`).
+        for unknown in [16u8, 17, 128, 255] {
+            assert_eq!(
+                BallistaInstruction::parse(&[unknown]),
+                Err(InstructionError::UnknownDiscriminator(unknown))
+            );
+        }
     }
 }

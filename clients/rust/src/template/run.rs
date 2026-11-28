@@ -967,6 +967,12 @@ fn is_non_pc_runtime_error(name: &str) -> bool {
             | "InvalidVaultAccount"
             | "SelfReentryForbidden"
             | "GrantTemplateMismatch"
+            | "InvalidFeeConfig"
+            | "FeeConfigAlreadyInitialized"
+            | "InvalidFeeAuthority"
+            | "FeeConfigFrozen"
+            | "FeeExceedsCap"
+            | "InvalidFeeTreasury"
     )
 }
 

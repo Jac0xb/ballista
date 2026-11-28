@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Allowlisted capped swaps
 
 <p class="protocol-line">Jupiter · Stateless Merkle Allowlist</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **566 bytes** (uploads in one transaction) and is verified by the on-chain verifier, semantic suite, and TypeScript/Rust byte-identity tests; protocol LiteSVM tests run locally against mainnet snapshots.
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.jupiterDailyCapSwap }} bytes** (uploads in one transaction) and is verified by the on-chain verifier, semantic suite, and TypeScript/Rust byte-identity tests; protocol LiteSVM tests run locally against mainnet snapshots. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 **Rent:** **0 lamports** per caller. Authorization uses a stateless SHA-256 Merkle allowlist (`OP_SHA256` + `OP_VERIFY_MERKLE`).
 
@@ -23,8 +27,8 @@ The template verifies every check before calling Jupiter, then audits the actual
 
 It does not guard against:
 
-- **Multiple consecutive swaps.** Because the template keeps zero on-chain state, `callerCap` bounds each individual swap transaction rather than cumulative 24-hour volume. Pair this template with a co-signer policy (such as a Squads policy or custodial signer service) when you need rolling multi-transaction budgets without permanent on-chain rent.
-- **Swaps outside this template.** A template holds no custody over `actor`. The policy binds only transactions routed through this template (and enforced by the caller's wallet/co-signer policy).
+- **Multiple consecutive swaps.** Because this stateless template keeps zero on-chain state, `callerCap` bounds each individual swap transaction rather than cumulative 24-hour volume. When you need rolling multi-transaction budgets enforced on chain, use a Ballista [`PolicyVault`](/guide/policy-vaults) with `grantDailyLimit` (see the [AI agent payment vault](/examples/policy-vaults#ai-agent-payment-vault), which tracks rolling 24-hour spend inside 16 bytes of `grant.state`).
+- **Swaps outside this template.** A direct-run template holds no custody over `actor`. Use a [`PolicyVault`](/guide/policy-vaults) when you want funds isolated behind the policy.
 
 ## Template
 
@@ -52,11 +56,11 @@ The Run tabs pass:
 - **3 inputs:** `routeArgs` (`splitJupiterRoute(routeData).args` / `RouteQuote::split(route_data).args`), `callerCap` (`u64`), and `allowlistProof` (concatenated 32-byte sibling hashes, 0–256 bytes).
 - **1 account group:** `actionAccounts`.
 
-Use `buildMerkleTree` and `getMerkleProof` from `@jac0xb/ballista` to build the root and per-caller proofs off chain; see [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists). [Getting a Jupiter route](/examples/protocols/#jupiter-routes) explains how to request a `route` instruction from Jupiter's Swap API.
+Use `hashMerkleLeaf` and `buildMerkleTree(leaves)` from `@jac0xb/ballista` (calling `tree.proofFor(index)` for each caller's proof) to build the root and proofs off chain; see [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists). [Getting a Jupiter route](/examples/protocols/#jupiter-routes) explains how to request a `route` instruction from Jupiter's Swap API.
 
 ## What has been tested
 
-- **Compile, verify, and byte identity.** Compiles to **566 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), passes `common/src/verify.rs` and `protocol-semantics.test.ts` (confirming `ALLOWLIST_ROOT`, `guardSignerGroup`, `readBytes` tail offsets, and pinned Jupiter v6 CPI), and uploads in one transaction.
+- **Compile, verify, and byte identity.** Compiles to **{{ facts.protocolSizes.jupiterDailyCapSwap }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), passes `common/src/verify.rs` and `protocol-semantics.test.ts` (confirming `ALLOWLIST_ROOT`, `guardSignerGroup`, `readBytes` tail offsets, and pinned Jupiter v6 CPI), and uploads in one transaction.
 - **In-VM enforcement.** Rejects non-wSOL sources (`spendsWrappedSol`), foreign source owners (`sourceBelongsToTheCaller`), forged proofs or inflated `callerCap` values (`callerInAllowlist`), nonzero platform fees (`platformFeeWithinCap`), amounts above `min(callerCap, MAX_SWAP_CAP)` (`withinSwapCap`), unauthorized writable signer accounts in `actionAccounts` (`guardActionAccounts`), and routes that debit an unexpected amount (`soldWhatTheCapCharged`).
 
 [All protocol templates](/examples/protocols/) · [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists) · [What has been tested](/examples/protocols/#what-has-been-tested)

@@ -11,9 +11,9 @@ runs synchronously in the browser and in Node.
 src/bvm2/       wire format, full static verifier + CapabilityManifest, disassembler, trailer, crypto
 src/graph/      StudioGraph model, compiler, decompiler, auto-layout, SDK code generator, builder
 src/nl/         known-Solana registry, naming heuristics, natural-language explainer
-src/templates/  the 9 interactive library templates
+src/templates/  the 16 interactive library templates
 src/state/      DOM-free editor state (undo/redo, schema, trailer builder)
-src/decode.ts   paste & decode (hex / base64, raw BVM2 or full 128-byte-header TemplateAccount)
+src/decode.ts   paste & decode (hex / base64, raw BVM2, TemplateAccount, GrantAccount, or FeeConfig)
 src/ui/         the browser studio
 ```
 

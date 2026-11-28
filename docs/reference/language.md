@@ -33,9 +33,9 @@ A template declares up to 32 named inputs (fixed plus row). Narrow wire types (`
 Each declared account (fixed or batch row) enforces:
 
 - **Privileges:** `signer`, `vaultSigner` (fixed slots only; mutually exclusive with `signer` and `executable`; verified equal to `vault_pda` under `RunAsGrant`, rejected outside `RunAsGrant` with `GrantRequired`, `6045`), `executable`, and at most one mutability flag:
-  - `writable: true` — must be writable at run start; CPIs may mark it writable.
-  - `dynamicWritable: true` — accepts read-only or writable; CPIs marked `dynamicWritable: true` forward `account.is_writable()`.
-  - `strictReadonly: true` — allowed to be transaction-wide writable (for sibling instructions like `Pyth::post_update`), but blocked from being passed writable to any CPI (`StrictReadonlyViolation`, `6029`).
+  - `writable: true`: must be writable at run start; CPIs may mark it writable.
+  - `dynamicWritable: true`: accepts read-only or writable; CPIs marked `dynamicWritable: true` forward `account.is_writable()`.
+  - `strictReadonly: true`: allowed to be transaction-wide writable (for sibling instructions like `Pyth::post_update`), but blocked from being passed writable to any CPI (`StrictReadonlyViolation`, `6029`).
 - **Pins:** `address` (32 B), `owner` (32 B) or `owners: [ownerA, ownerB]` (2 distinct 32 B program IDs), `minDataLength` (`u32`), and `discriminator` (`1..=8` bytes at offset `0` or `{ offset, bytes }` within `minDataLength`).
 
 Default compiler rules (waivable per slot via `unsafeUnpinned: true`, which clears the corresponding `CAP_*` manifest flags and breaks `CAP_VAULT_ELIGIBLE`):
@@ -64,7 +64,7 @@ Reference accounts in steps with `account.fixed(name)` or `account.iteration(nam
 | `expression.pda(program, seeds, bump?)` | `pubkey` | 1..=15 seeds (`<= 32` B each); ~300 CU/bump |
 | `expression.clockSlot()` / `clockUnixTimestamp()` / `clockEpoch()` | `u64` / `i64` / `u64` | Marks register `clock_tainted` in manifest analysis |
 | `expression.loopIndex()` | `u64` | Zero-based pass index inside `forEach` or `repeat` |
-| `expression.groupLength(group)` | `u64` | Number of members supplied for `group` |
+| `expression.accountGroupLength(group)` | `u64` | Number of members supplied for `group` |
 | `expression.readBoundParam(offset, type)` | Widened scalar | `RunAsGrant` only (`OP_READ_BOUND_PARAM`); reads authenticated `bound_params` (`<= 1,024 B`); static or dynamic offset; OOB → `BoundParamsOutOfRange` (`6048`) |
 | `expression.readBoundParamBytes(offset, len)` | `bytes` | `RunAsGrant` only; zero-copy slice of `bound_params` (static or dynamic offset/len) |
 | `expression.readGrantState(offset, type)` | Widened scalar | `RunAsGrant` only (`OP_READ_GRANT_STATE`); static `off + width <= 128`; inherits `grant_state_clock_tainted`; OOB → `GrantStateOutOfBounds` (`6049`) |
@@ -96,7 +96,7 @@ All arithmetic is checked (no silent wrap or truncation):
 - **Exact wide math:** `multiplyDivide(a, b, divisor, 'down' | 'up')` (`u64` or `u128`, exact double-width product via native `mul64`), `powerOfTen(exp, 'u128' | 'u64')` (`<= 38` for `u128`, `<= 19` for `u64`), `dutchBounty(min, max, duration, readySlot?)` (overflow-free native `mul64` + `divlu`).
 - **Exact signed delta:** `signedDelta(after, before, target?)` (`u64 -> i64`, `u64 -> i128`, `i64 -> i128`, `u128 -> i128`).
 - **Unsigned bit ops (`u64` / `u128`):** `shiftLeft` (checked), `shiftRight` (floors; `>= width => 0`), `bitAnd`, `bitOr`, `bitXor`.
-- **Comparisons & logic:** `equal`, `notEqual` (any matching type), `lessThan`..`greaterThanOrEqual` (matching numeric), `and`, `or`, `not`, `select(cond, ifTrue, ifFalse)` (eager — evaluates both operands; use `select` for branchless clock logic under `CAP_NO_CLOCK_BRANCH`, and `step.if` for lazy branching).
+- **Comparisons & logic:** `equal`, `notEqual` (any matching type), `lessThan`..`greaterThanOrEqual` (matching numeric), `and`, `or`, `not`, `select(cond, ifTrue, ifFalse)` (eager: evaluates both operands; use `select` for branchless clock logic under `CAP_NO_CLOCK_BRANCH`, and `step.if` for lazy branching).
 
 ## Steps {#steps}
 

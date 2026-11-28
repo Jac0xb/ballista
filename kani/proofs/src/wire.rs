@@ -1,5 +1,5 @@
 //! BVM2 wire-format and instruction-parser Kani harnesses (`ProgramView::parse`,
-//! `ProgramView::parse_finalized`, `BallistaInstruction::parse` across all 14 variants `0..=13`,
+//! `ProgramView::parse_finalized`, `BallistaInstruction::parse` across all 16 variants `0..=15`,
 //! and `B4`/`R3` word packers + fixed/row reference accessors).
 
 use core::mem::size_of;
@@ -171,24 +171,50 @@ pub fn proof_parse_finalized_agrees_with_parse() {
     }
 }
 
-/// Proves `BallistaInstruction::parse` never panics across all 14 instruction variants (`0..=13`,
-/// including Phase 2 `CreateGrant`, `RevokeGrant`, `CloseGrant`, `RunAsGrant`, `VaultOwnerInvoke`),
-/// rejects unknown discriminators `>= 14`, and re-encodes every accepted instruction identically.
+/// Proves `BallistaInstruction::parse` never panics across all 16 instruction variants (`0..=15`,
+/// including `CreateGrant`, `RevokeGrant`, `CloseGrant`, `RunAsGrant`, `VaultOwnerInvoke`,
+/// `InitFeeConfig`, and `UpdateFeeConfig`), enforces exact 82-byte framing and flag masking on
+/// fee-config instructions, rejects unknown discriminators `>= 16`, and re-encodes every accepted
+/// instruction identically.
 #[cfg_attr(kani, kani::proof)]
 #[cfg_attr(kani, kani::unwind(113))]
-pub fn proof_ballista_instruction_parse_exact_layout_all_14_variants() {
+pub fn proof_ballista_instruction_parse_exact_layout_all_16_variants() {
     let bytes: [u8; INSTRUCTION_BOUND] = any();
     let len = any_range(0, INSTRUCTION_BOUND);
     let data = &bytes[..len];
 
     let Ok(ix) = BallistaInstruction::parse(data) else {
-        if !data.is_empty() && data[0] > IX_VAULT_OWNER_INVOKE {
+        if !data.is_empty() && data[0] > IX_UPDATE_FEE_CONFIG {
             assert_eq!(
                 BallistaInstruction::parse(data),
                 Err(InstructionError::UnknownDiscriminator(data[0]))
             );
+        } else if !data.is_empty()
+            && (data[0] == IX_INIT_FEE_CONFIG || data[0] == IX_UPDATE_FEE_CONFIG)
+        {
+            let expected_len = 1 + FEE_CONFIG_IX_HEADER_LEN;
+            if data.len() < expected_len {
+                assert_eq!(
+                    BallistaInstruction::parse(data),
+                    Err(InstructionError::Truncated)
+                );
+            } else if data.len() > expected_len {
+                assert_eq!(
+                    BallistaInstruction::parse(data),
+                    Err(InstructionError::TrailingBytes)
+                );
+            } else {
+                assert_ne!(data[1] & !FEE_UPDATE_FLAGS_MASK, 0);
+                assert_eq!(
+                    BallistaInstruction::parse(data),
+                    Err(InstructionError::InvalidFlags(data[1]))
+                );
+            }
         }
-        cover!(!data.is_empty() && data[0] > IX_VAULT_OWNER_INVOKE, "unknown disc refused");
+        cover!(
+            !data.is_empty() && data[0] > IX_UPDATE_FEE_CONFIG,
+            "unknown disc refused"
+        );
         return;
     };
 
@@ -341,6 +367,38 @@ pub fn proof_ballista_instruction_parse_exact_layout_all_14_variants() {
             put(cpi_data);
             cover!(explicit_masks.is_some(), "VaultOwnerInvoke with explicit masks parsed");
         }
+        BallistaInstruction::InitFeeConfig {
+            flags,
+            authority,
+            treasury,
+            template_fee_lamports,
+            grant_fee_lamports,
+        } => {
+            assert_eq!(data.len(), 1 + FEE_CONFIG_IX_HEADER_LEN);
+            assert_eq!(flags & !FEE_UPDATE_FLAGS_MASK, 0);
+            put(&[IX_INIT_FEE_CONFIG, flags]);
+            put(authority);
+            put(treasury);
+            put(&template_fee_lamports.to_le_bytes());
+            put(&grant_fee_lamports.to_le_bytes());
+            cover!(true, "InitFeeConfig parsed");
+        }
+        BallistaInstruction::UpdateFeeConfig {
+            flags,
+            new_authority,
+            new_treasury,
+            template_fee_lamports,
+            grant_fee_lamports,
+        } => {
+            assert_eq!(data.len(), 1 + FEE_CONFIG_IX_HEADER_LEN);
+            assert_eq!(flags & !FEE_UPDATE_FLAGS_MASK, 0);
+            put(&[IX_UPDATE_FEE_CONFIG, flags]);
+            put(new_authority);
+            put(new_treasury);
+            put(&template_fee_lamports.to_le_bytes());
+            put(&grant_fee_lamports.to_le_bytes());
+            cover!(true, "UpdateFeeConfig parsed");
+        }
     }
 
     assert_eq!(at, data.len());
@@ -471,9 +529,42 @@ mod tests {
     }
 
     #[test]
-    fn mirror_instruction_parse_all_14_variants() {
+    fn mirror_instruction_parse_all_16_variants() {
         let hash = [0x42; 32];
         let delegate = [0x77; 32];
+        let authority = [0x11; 32];
+        let treasury = [0x22; 32];
+        let init_fee = encode_init_fee_config(
+            0,
+            &authority,
+            &treasury,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        );
+        let init_fee_frozen = encode_init_fee_config(
+            FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+            &[0u8; 32],
+            &treasury,
+            0,
+            0,
+        );
+        let update_fee = encode_update_fee_config(
+            0,
+            &authority,
+            &treasury,
+            MAX_TEMPLATE_FEE_LAMPORTS,
+            MAX_GRANT_FEE_LAMPORTS,
+        );
+        let update_fee_freeze = encode_update_fee_config(
+            FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+            &[0u8; 32],
+            &treasury,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        );
+        assert_eq!(init_fee.len(), 82);
+        assert_eq!(update_fee.len(), 82);
+
         let cases = [
             encode_create_template(1, TEMPLATE_FLAG_IMMUTABLE, &hash, &[1, 2, 3]),
             encode_begin_template(2, 0, 128, &hash),
@@ -501,11 +592,48 @@ mod tests {
             encode_run_as_grant(RunFlags::HAS_TRAILER, &[10, 20], &[30, 40]),
             encode_vault_owner_invoke(&hash, 3, 254, Some((0x03, 0x01)), &[0xAA, 0xBB]),
             encode_vault_owner_invoke(&hash, 3, 254, None, &[0xCC]),
+            init_fee.clone(),
+            init_fee_frozen,
+            update_fee.clone(),
+            update_fee_freeze,
         ];
         for bytes in &cases {
             assert!(BallistaInstruction::parse(bytes).is_ok());
         }
-        run_many(0xC004, 3_000, proof_ballista_instruction_parse_exact_layout_all_14_variants);
+
+        // Exact 82-byte framing, flag masking, and discriminator boundary (> 15).
+        for base in [&init_fee, &update_fee] {
+            assert_eq!(
+                BallistaInstruction::parse(&base[..81]),
+                Err(InstructionError::Truncated)
+            );
+            let mut extra = base.clone();
+            extra.push(0);
+            assert_eq!(
+                BallistaInstruction::parse(&extra),
+                Err(InstructionError::TrailingBytes)
+            );
+            let mut bad_flags = base.clone();
+            bad_flags[1] = 0x02;
+            assert_eq!(
+                BallistaInstruction::parse(&bad_flags),
+                Err(InstructionError::InvalidFlags(0x02))
+            );
+        }
+        assert_eq!(
+            BallistaInstruction::parse(&[16]),
+            Err(InstructionError::UnknownDiscriminator(16))
+        );
+        assert_eq!(
+            BallistaInstruction::parse(&[255]),
+            Err(InstructionError::UnknownDiscriminator(255))
+        );
+
+        run_many(
+            0xC004,
+            3_000,
+            proof_ballista_instruction_parse_exact_layout_all_16_variants,
+        );
     }
 
     #[test]

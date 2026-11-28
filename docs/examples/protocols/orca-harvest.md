@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Harvest positions that earned
 
 <p class="protocol-line">Orca</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **526 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Orca's Whirlpools program and a SOL/USDC pool copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.orcaHarvestManyPositions }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Orca's Whirlpools program and a SOL/USDC pool copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -16,7 +20,7 @@ The template reads the owners of `tokenOwnerAccountA` and `tokenOwnerAccountB` o
 2. calls `update_fees_and_rewards` only if `position.liquidity > 0` (`updateIfLiquid`);
 3. calls `collect_fees` only if `fee_owed_a > dustFloor || fee_owed_b > dustFloor` (`collectIfWorthIt`).
 
-Skipping `collect_fees` on dust positions saves roughly 13,300 CU per row. A row that fails unconditionally—wrong signer (`MissingOrInvalidDelegate`, 6019), wrong pool (`ConstraintHasOne`, 2001), or another holder (`positionBelongsToTheFeeOwner`)—reverts the entire batch, so omit invalid rows before submitting.
+Skipping `collect_fees` on dust positions saves roughly 13,300 CU per row. A row that fails unconditionally (wrong signer `MissingOrInvalidDelegate` 6019, wrong pool `ConstraintHasOne` 2001, or another holder `positionBelongsToTheFeeOwner`) reverts the entire batch, so omit invalid rows before submitting.
 
 ## Template
 
@@ -46,11 +50,11 @@ The positions form a [batch](/guide/loops) of 1 to 12 rows (the row count is inf
 SPL Token delegation is not scoped to this template. Outside Ballista, a delegate can call `collect_fees` to its own accounts or transfer the position NFT. Only delegate to a trusted keeper.
 :::
 
-Whirlpools numbers custom errors from 6000 just like Ballista; inspect the transaction logs with `explainRunError` / `describeFailure` to see which program failed (see [which program failed](/guide/errors-and-events#which-program-failed)).
+Whirlpools numbers custom errors from 6000 just like Ballista; inspect the transaction logs with `explainRunError` (or `failedInvocation`) to see which program failed (see [which program failed](/guide/errors-and-events#which-program-failed)).
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **526 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts` (zero unpinned reads).
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.orcaHarvestManyPositions }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts` (zero unpinned reads).
 - **In LiteSVM.** `tests/protocols/tests/orca_harvest_many_positions.rs` tests mixed rows (both fees, one-sided Token-2022 NFT position, out-of-range, zero liquidity), `dustFloor` boundaries, delegate harvesting, 8-row default-CU fit and 10-row transaction-size limits, plus error attribution between Whirlpools and Ballista.
 - Account order and flags match Orca's Rust client (`tests/protocols/tests/orca_cpis.rs`), and an opt-in devnet test verifies offsets against live accounts.
 

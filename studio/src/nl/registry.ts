@@ -7,6 +7,7 @@
 import {
   ASSOCIATED_TOKEN_PROGRAM_ADDRESS,
   BALLISTA_PROGRAM_ID,
+  BPF_LOADER_UPGRADEABLE_ADDRESS,
   CLOCK_SYSVAR_ID,
   COMPUTE_BUDGET_PROGRAM_ADDRESS,
   ED25519_PROGRAM_ADDRESS,
@@ -37,6 +38,7 @@ export interface KnownProgram {
 export const KNOWN_PROGRAMS: readonly KnownProgram[] = [
   { address: BALLISTA_PROGRAM_ID, name: 'Ballista', short: 'Ballista', kind: 'ballista', description: 'Ballista BVM2 template runtime (devnet pre-release, upgradeable).' },
   { address: SYSTEM_PROGRAM_ADDRESS, name: 'System Program', short: 'System', kind: 'native', description: 'Native SOL transfers and account creation.' },
+  { address: BPF_LOADER_UPGRADEABLE_ADDRESS, name: 'BPF Loader Upgradeable', short: 'BPF Loader', kind: 'native', description: 'Upgradeable BPF program loader (v3).' },
   { address: TOKEN_PROGRAM_ADDRESS, name: 'SPL Token', short: 'SPL Token', kind: 'spl', description: 'Classic SPL token program.' },
   { address: TOKEN_2022_PROGRAM_ADDRESS, name: 'SPL Token-2022', short: 'Token-2022', kind: 'spl', description: 'Token extensions program.' },
   { address: ASSOCIATED_TOKEN_PROGRAM_ADDRESS, name: 'Associated Token Account Program', short: 'ATA', kind: 'spl', description: 'Creates associated token accounts.' },

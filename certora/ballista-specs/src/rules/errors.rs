@@ -1,5 +1,5 @@
-//! Error code encoding round-trip and disjointness of `BVM2` + Phase 2 runtime (`6000..=6051`,
-//! 52 codes) and verifier (`6100..=6138`, 39 codes) error ranges.
+//! Error code encoding round-trip and disjointness of `BVM2` runtime (`6000..=6057`, 58 codes)
+//! and verifier (`6100..=6138`, 39 codes) error ranges.
 
 use ballista_common::template::*;
 use cvlr::prelude::*;
@@ -27,7 +27,7 @@ pub fn rule_runtime_error_codes_stay_in_range() {
     cvlr_assert!(decoded_context == context);
     cvlr_assert!(decoded_kind >= RUNTIME_ERROR_BASE);
     cvlr_assert!(decoded_kind < RUNTIME_ERROR_BASE + RUNTIME_ERROR_NAMES.len() as u32);
-    // Runtime codes (6000..=6051) remain strictly below verifier codes (6100..=6138).
+    // Runtime codes (6000..=6057) remain strictly below verifier codes (6100..=6138).
     cvlr_assert!(decoded_kind < VERIFIER_ERROR_BASE);
 }
 
@@ -87,10 +87,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn error_ranges_match_phase2_counts_52_and_39() {
-        assert_eq!(RUNTIME_ERROR_NAMES.len(), 52);
+    fn error_ranges_match_counts_58_and_39() {
+        assert_eq!(RUNTIME_ERROR_NAMES.len(), 58);
         assert_eq!(VERIFIER_ERROR_NAMES.len(), 39);
-        assert_eq!(RUNTIME_ERROR_BASE + 51, 6051);
+        assert_eq!(RUNTIME_ERROR_BASE + 57, 6057);
+        assert_eq!(RUNTIME_ERROR_NAMES[57], "InvalidFeeTreasury");
         assert_eq!(VERIFIER_ERROR_BASE + 38, 6138);
         assert_eq!(
             TemplateError::VaultPolicyNotEligible(0x085B).code(),

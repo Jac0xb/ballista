@@ -1,4 +1,4 @@
-//! Kani bounded model checking harnesses and offline property mirrors for Ballista `BVM2` + Phase 2.
+//! Kani bounded model checking harnesses and offline property mirrors for Ballista `BVM2`.
 //!
 //! Every harness targets `ballista-common`'s isolated `#![forbid(unsafe_code)]` Security Kernel
 //! (`ballista_common::kernel`) and zero-copy wire/account/trailer parsers without any `BVM1` dead

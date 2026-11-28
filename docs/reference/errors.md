@@ -10,7 +10,7 @@ Ballista returns Solana custom program errors (`Custom(u32)`) packed as:
 code = kind | (context << 16)
 ```
 
-- Low 16 bits (`kind`): **{{ facts.runtimeErrorCount }} runtime codes** (`6000..=6051`, `0x1770..=0x17A3`) and **{{ facts.verifierErrorCount }} verifier codes** (`6100..=6138`, `0x17D4..=0x17FA`) — **{{ facts.totalErrorCount }} errors total**.
+- Low 16 bits (`kind`): **{{ facts.runtimeErrorCount }} runtime codes** (`6000..=6057`, `0x1770..=0x17A9`) and **{{ facts.verifierErrorCount }} verifier codes** (`6100..=6138`, `0x17D4..=0x17FA`), **{{ facts.totalErrorCount }} errors total**.
 - High 16 bits (`context`): locates the failure.
 
 Example: `0x00081782` (`530306`) decodes to `0x1782` (`6018`, `RequirementFailed`) at word program counter `8`.
@@ -24,22 +24,22 @@ For VM execution errors (including `BoundParamsOutOfRange`, `GrantStateOutOfBoun
 | Kind | Name | Context meaning |
 | ---: | --- | --- |
 | `6010` | `InvalidRunInputs` | `0..fixed_count` = fixed input index; `fixed + row * row_count + j` = row input `j` in `row`; `0xFFFF` = truncated group prefix, unexpected trailing bytes, or `> 1,024` input bytes |
-| `6012` | `InvalidAccountRange` | Out-of-range runtime account count or batch iteration count |
+| `6012` | `InvalidAccountRange` | Out-of-range account count (including extra accounts on lifecycle/grant/fee instructions) or batch iteration count |
 | `6023` | `AccountConstraintFailed` | Runtime account index (`0..63`, where `0` is the first runtime account after prefix accounts) |
 | `6024` | `CpiAccountLimitExceeded` | Total CPI account count that exceeded `64` (never a PC) |
 | `6031` | `InvalidPostCondition` | Invalid post-condition index (`0..15`), or `0xFFFF` for framing/length/EOF errors |
 | `6032` | `PostConditionFailed` | Failing post-condition index (`0..15`) |
 | `6138` | `VaultPolicyNotEligible` | 16-bit missing capability mask `(CAP_VAULT_ELIGIBLE_REQUIREMENTS & !cap_flags) as u16` |
 
-Lifecycle, header, and grant-setup errors (`6000`, `6001`, `6003`..`6009`, `6033`..`6044`, `6046`, `6047`, `6051`, and manifest-level `6045`) carry `context = 0`. Verifier errors (`6100..=6137`) carry the offending word `pc`, account index, input index, register index, CPI index, or table index where applicable.
+Lifecycle, header, grant-setup, and fee-config errors (`6000`, `6001`, `6003`..`6009`, `6033`..`6044`, `6046`, `6047`, `6051`..`6057`, and manifest-level `6045`) carry `context = 0`. Verifier errors (`6100..=6137`) carry the offending word `pc`, account index, input index, register index, CPI index, or table index where applicable.
 
-## Runtime codes (`6000..=6051`, 52 variants)
+## Runtime codes (`6000..=6057`)
 
-Matches `fixtures/runtime-error-names.txt` and `RUNTIME_ERROR_NAMES` in exact order:
+All **{{ facts.runtimeErrorCount }}** runtime variants match `fixtures/runtime-error-names.txt` and `RUNTIME_ERROR_NAMES` in exact order:
 
 | Code | Hex | Name | Meaning |
 | ---: | --- | --- | --- |
-| `6000` | `0x1770` | `InvalidInstructionData` | Unknown discriminator, truncated/trailing bytes, or unknown flag bits |
+| `6000` | `0x1770` | `InvalidInstructionData` | Unknown discriminator, truncated/trailing bytes, unknown flag bits, or mismatched freeze flag and zero authority |
 | `6001` | `0x1771` | `InvalidTemplateAccount` | Wrong PDA address, owner, discriminator, version, or corrupt header |
 | `6002` | `0x1772` | `InvalidTemplateProgram` | Stored or inline program failed parsing |
 | `6003` | `0x1773` | `TemplateNotUploading` | `WriteTemplateChunk`, `FinalizeTemplate`, or `CancelTemplate` on a finalized template |
@@ -71,8 +71,8 @@ Matches `fixtures/runtime-error-names.txt` and `RUNTIME_ERROR_NAMES` in exact or
 | `6029` | `0x178D` | `StrictReadonlyViolation` | Writable CPI meta aliased `template_pda`, `grant_pda` (in `RunAsGrant`), or a `STRICT_READONLY` runtime slot |
 | `6030` | `0x178E` | `SignerGroupViolation` | `OP_GUARD_SIGNER_GROUP` rejected an unauthorized writable member or unsorted/duplicate group |
 | `6031` | `0x178F` | `InvalidPostCondition` | Caller-attached post-condition trailer is malformed |
-| `6032` | `0x1790` | `PostConditionFailed` | Caller-attached Lighthouse v2 post-condition assertion failed |
-| `6033` | `0x1791` | `AccountNotWritable` | Required writable account (`creator`, `template`, `payer`, `grant_pda`, `rent_recipient`, or explicit `VaultOwnerInvoke` mask) is not writable |
+| `6032` | `0x1790` | `PostConditionFailed` | Caller-attached Lighthouse post-condition assertion failed |
+| `6033` | `0x1791` | `AccountNotWritable` | Required writable account (`creator`, `template`, `payer`, `grant_pda`, `rent_recipient`, `fee_config` on init/update, active `treasury`, or explicit `VaultOwnerInvoke` mask) is not writable |
 | `6034` | `0x1792` | `InvalidGrantAccount` | Wrong owner, invalid PDA derivation, corrupt `GrantAccountHeader`, or already initialized at `CreateGrant` |
 | `6035` | `0x1793` | `InvalidGrantOwner` | Signer does not match `grant.owner` on `RevokeGrant` or non-expirable `CloseGrant` |
 | `6036` | `0x1794` | `InvalidGrantDelegate` | `RunAsGrant` `caller` does not match `grant.delegate` (private grant) |
@@ -91,12 +91,18 @@ Matches `fixtures/runtime-error-names.txt` and `RUNTIME_ERROR_NAMES` in exact or
 | `6049` | `0x17A1` | `GrantStateOutOfBounds` | `OP_READ_GRANT_STATE` / `OP_WRITE_GRANT_STATE` exceeds `grant.state_len` |
 | `6050` | `0x17A2` | `InvalidDutchBounty` | `OP_DUTCH_BOUNTY` called with `min_bounty > max_bounty` |
 | `6051` | `0x17A3` | `GrantTemplateMismatch` | `RunAsGrant` `accounts[0]` does not match `grant.policy_template` |
+| `6052` | `0x17A4` | `InvalidFeeConfig` | Wrong `fee_config` PDA, wrong owner, System-owned with `data_len > 0`, corrupt or wrong-bump `FeeConfigHeader`, or `fee_config == payer` on `InitFeeConfig` |
+| `6053` | `0x17A5` | `FeeConfigAlreadyInitialized` | `InitFeeConfig` called when canonical `fee_config` PDA is already owned by Ballista |
+| `6054` | `0x17A6` | `InvalidFeeAuthority` | `InitFeeConfig` `program_data` PDA/owner/layout/`Option::None`/upgrade-authority mismatch, `UpdateFeeConfig` signer `!= current.authority`, or `authority == fee_config \|\| program_id` |
+| `6055` | `0x17A7` | `FeeConfigFrozen` | `UpdateFeeConfig` called when `current.authority == [0; 32]` (permanently frozen) |
+| `6056` | `0x17A8` | `FeeExceedsCap` | `template_fee_lamports > 100,000,000` (`0.1 SOL`) or `grant_fee_lamports > 20,000,000` (`0.02 SOL`) |
+| `6057` | `0x17A9` | `InvalidFeeTreasury` | `treasury == [0; 32]`, `fee_config`, or `program_id`; or on charged creation (`fee > 0`): missing treasury, address `!= config.treasury`, Ballista-owned, or aliases `template`/`grant_pda`/`vault_pda`/`fee_config` |
 
-Missing signatures return Solana's built-in `MissingRequiredSignature`, and wrong System Program or non-executable target program returns `IncorrectProgramId`.
+Missing signatures return Solana's built-in `MissingRequiredSignature`, insufficient accounts return `NotEnoughAccountKeys`, and wrong System Program or non-executable target program returns `IncorrectProgramId`.
 
-## Verifier codes (`6100..=6138`, 39 variants)
+## Verifier codes (`6100..=6138`)
 
-Raised by `CreateTemplate`, `FinalizeTemplate`, and `RunInline`. Matches `fixtures/verifier-error-names.txt` and `VERIFIER_ERROR_NAMES` in exact order:
+Raised by `CreateTemplate`, `FinalizeTemplate`, and `RunInline`. All **{{ facts.verifierErrorCount }}** variants match `fixtures/verifier-error-names.txt` and `VERIFIER_ERROR_NAMES` in exact order:
 
 | Code | Hex | Name | Meaning |
 | ---: | --- | --- | --- |

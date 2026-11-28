@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 
 import {
   BALLISTA_PROGRAM_ADDRESS,
+  BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS_BYTES,
   INSTRUCTIONS_SYSVAR_ADDRESS_BYTES,
   SYSTEM_PROGRAM_ADDRESS_BYTES,
   TOKEN_2022_PROGRAM_ADDRESS_BYTES,
@@ -22,9 +23,12 @@ import {
 } from './index.js';
 
 describe('addressBytes', () => {
-  test('the token program constants are the bytes of their addresses', () => {
+  test('the token and loader program constants are the bytes of their addresses', () => {
     expect(TOKEN_PROGRAM_ADDRESS_BYTES).toEqual(addressBytes('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'));
     expect(TOKEN_2022_PROGRAM_ADDRESS_BYTES).toEqual(addressBytes('TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'));
+    expect(BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS_BYTES).toEqual(
+      addressBytes('BPFLoaderUpgradeab1e11111111111111111111111'),
+    );
   });
 
   test('gives the 32 bytes Kit encodes, as a Uint8Array a template accepts', () => {

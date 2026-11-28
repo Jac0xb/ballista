@@ -7,26 +7,28 @@
 
 #![forbid(unsafe_code)]
 
+use crate::instruction::{FEE_UPDATE_FLAGS_MASK, FEE_UPDATE_FLAG_FREEZE_AUTHORITY};
 use crate::template::{
-    unpack_b4, unpack_r3, AccountConstraint, CapabilityManifest, CpiDescriptor, PubkeyRecord,
-    TemplateError, ACCOUNT_DYNAMIC_WRITABLE, ACCOUNT_EXECUTABLE, ACCOUNT_FLAGS_MASK,
+    unpack_b4, unpack_r3, AccountConstraint, CapabilityManifest, CpiDescriptor, FeeConfigAccount,
+    PubkeyRecord, TemplateError, ACCOUNT_DYNAMIC_WRITABLE, ACCOUNT_EXECUTABLE, ACCOUNT_FLAGS_MASK,
     ACCOUNT_SIGNER, ACCOUNT_VAULT_SIGNER, ACCOUNT_WRITABILITY_MASK, ACCOUNT_WRITABLE,
     ALU128_ABS_I128, ALU128_CAST_U64_TO_U128, ALU64_ABS_I64, ALU64_BOOL_AND, ALU64_BOOL_NOT,
-    ALU64_BOOL_OR, ALU_FLAG_IMM_RHS, ALU_SUB_MASK, BANK_BYTES, CALLEE_SET_HASH_DOMAIN,
-    CAP_ALL_PROGRAMS_PINNED, CAP_ALL_READS_DISCRIMINATED, CAP_ALL_READS_PINNED,
-    CAP_DELEGATES_SIGNER_TO_CPI, CAP_FORWARDS_UNSCANNED_GROUP, CAP_HAS_BATCH, CAP_HAS_GROUPS,
-    CAP_IMMUTABLE, CAP_NO_CLOCK, CAP_NO_CLOCK_BRANCH, CAP_NO_DYNAMIC_WRITABLE, CAP_NO_SELF_REENTRY,
-    CAP_NO_SIGNER_DELEGATION, CAP_NO_UNSCANNED_GROUPS, CAP_STRICT_READONLY_COMPLETE,
-    CAP_USES_CLOCK, CAP_USES_DUTCH_BOUNTY, CAP_USES_EMIT, CAP_USES_GRANT_STATE,
-    CAP_USES_INTROSPECTION, CAP_USES_RETURN_DATA, CAP_USES_VAULT_SIGNING, CAP_VAULT_ELIGIBLE,
-    CAP_VAULT_ELIGIBLE_REQUIREMENTS, CAP_VAULT_FEATURE_MASK, CAP_ZERO_CPI, CLOCK_EPOCH,
-    CMP_CC_MASK, CMP_FLAG_BOOL, CMP_FLAG_IMM_RHS, CMP_FLAG_SIGNED, CMP_GTE, CMP_NE, CONST_BOOL,
-    CONST_BYTES, CONST_I128, CONST_I64, CONST_PUBKEY, CONST_U128, CONST_U64,
-    CPI_ACCOUNT_FLAGS_MASK, DELTA_U128_TO_I128, DUTCH_FLAGS_MASK, DUTCH_FLAG_EXPLICIT_READY_SLOT,
-    EQ_FIXED_FLAG_BYTES, GRANT_CREATE_FLAGS_MASK, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
-    GRANT_FLAG_PUBLIC_DELEGATE, GRANT_FLAG_REVOKED, GUARD_FLAGS_MASK, IX_META_ACCT_COUNT,
-    IX_META_ACCT_FLAGS, IX_META_ACCT_KEY, IX_META_COUNT, IX_META_CURRENT_IDX, IX_META_DATA_LEN,
-    IX_META_PROGRAM, MAX_CPI_DESCRIPTORS, MAX_GRANT_STATE_LEN, MERKLE_FLAGS_MASK,
+    ALU64_BOOL_OR, ALU_FLAG_IMM_RHS, ALU_SUB_MASK, BANK_BYTES,
+    BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS, CALLEE_SET_HASH_DOMAIN, CAP_ALL_PROGRAMS_PINNED,
+    CAP_ALL_READS_DISCRIMINATED, CAP_ALL_READS_PINNED, CAP_DELEGATES_SIGNER_TO_CPI,
+    CAP_FORWARDS_UNSCANNED_GROUP, CAP_HAS_BATCH, CAP_HAS_GROUPS, CAP_IMMUTABLE, CAP_NO_CLOCK,
+    CAP_NO_CLOCK_BRANCH, CAP_NO_DYNAMIC_WRITABLE, CAP_NO_SELF_REENTRY, CAP_NO_SIGNER_DELEGATION,
+    CAP_NO_UNSCANNED_GROUPS, CAP_STRICT_READONLY_COMPLETE, CAP_USES_CLOCK, CAP_USES_DUTCH_BOUNTY,
+    CAP_USES_EMIT, CAP_USES_GRANT_STATE, CAP_USES_INTROSPECTION, CAP_USES_RETURN_DATA,
+    CAP_USES_VAULT_SIGNING, CAP_VAULT_ELIGIBLE, CAP_VAULT_ELIGIBLE_REQUIREMENTS,
+    CAP_VAULT_FEATURE_MASK, CAP_ZERO_CPI, CLOCK_EPOCH, CMP_CC_MASK, CMP_FLAG_BOOL,
+    CMP_FLAG_IMM_RHS, CMP_FLAG_SIGNED, CMP_GTE, CMP_NE, CONST_BOOL, CONST_BYTES, CONST_I128,
+    CONST_I64, CONST_PUBKEY, CONST_U128, CONST_U64, CPI_ACCOUNT_FLAGS_MASK, DELTA_U128_TO_I128,
+    DUTCH_FLAGS_MASK, DUTCH_FLAG_EXPLICIT_READY_SLOT, EQ_FIXED_FLAG_BYTES, GRANT_CREATE_FLAGS_MASK,
+    GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE, GRANT_FLAG_REVOKED,
+    GUARD_FLAGS_MASK, IX_META_ACCT_COUNT, IX_META_ACCT_FLAGS, IX_META_ACCT_KEY, IX_META_COUNT,
+    IX_META_CURRENT_IDX, IX_META_DATA_LEN, IX_META_PROGRAM, MAX_CPI_DESCRIPTORS,
+    MAX_GRANT_FEE_LAMPORTS, MAX_GRANT_STATE_LEN, MAX_TEMPLATE_FEE_LAMPORTS, MERKLE_FLAGS_MASK,
     META_GRANT_MAX_RUNS, META_GRANT_OWNER, META_LOOP_INDEX, MUL_DIV_FLAGS_MASK,
     MUL_DIV_FLAG_IS_U128, NO_INDEX, OP_ACCOUNT_META, OP_ALU_128, OP_ALU_64, OP_BREAK_IF,
     OP_BYTES_LEN, OP_CAPTURE_RETURN_DATA, OP_CLOCK, OP_CMP_128, OP_CMP_64, OP_CONST, OP_CREATE_PDA,
@@ -35,9 +37,10 @@ use crate::template::{
     OP_LOAD_INPUT, OP_MOVE, OP_MUL_DIV, OP_POW10, OP_READ_ACCOUNT, OP_READ_BOUND_PARAM,
     OP_READ_BYTES, OP_READ_GRANT_STATE, OP_REPEAT, OP_REQUIRE, OP_REVALIDATE_ACCOUNT, OP_SELECT,
     OP_SET_RETURN_DATA, OP_SHA256, OP_SIGNED_DELTA, OP_SLICE_BYTES, OP_VERIFY_MERKLE,
-    OP_WRITE_GRANT_STATE, POW10_FLAG_U64, READ_BYTES, READ_FLAG_DYN_LEN, READ_FLAG_DYN_OFFSET,
-    READ_KIND_MASK, SLICE_FLAGS_MASK, SLICE_FLAG_DYN_LEN, SLICE_FLAG_DYN_OFFSET,
-    TEMPLATE_FLAG_IMMUTABLE, TEMPLATE_STATE_FINALIZED, TEMPLATE_STATE_UPLOADING,
+    OP_WRITE_GRANT_STATE, POW10_FLAG_U64, PROGRAM_DATA_HEADER_LEN, READ_BYTES, READ_FLAG_DYN_LEN,
+    READ_FLAG_DYN_OFFSET, READ_KIND_MASK, SLICE_FLAGS_MASK, SLICE_FLAG_DYN_LEN,
+    SLICE_FLAG_DYN_OFFSET, SYSTEM_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE,
+    TEMPLATE_STATE_FINALIZED, TEMPLATE_STATE_UPLOADING, UPGRADEABLE_LOADER_STATE_PROGRAM_DATA,
 };
 
 #[inline]
@@ -840,6 +843,357 @@ pub const fn authorize_owner_invoke_account(
             })
         }
     }
+}
+
+/// Charged creation fee category (`CreateTemplate` / `FinalizeTemplate` vs `CreateGrant`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeKind {
+    Template,
+    Grant,
+}
+
+/// Fail-closed state of the singleton `FeeConfig` PDA resolved by [`resolve_fee_config_state`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeConfigAccountState {
+    Uninitialized,
+    Initialized {
+        treasury: [u8; 32],
+        template_fee_lamports: u64,
+        grant_fee_lamports: u64,
+    },
+}
+
+/// Metadata for the trailing `treasury` account passed to a charged creation instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TreasuryAccountInfo<'a> {
+    pub addr: &'a [u8; 32],
+    pub owner: &'a [u8; 32],
+    pub is_writable: bool,
+}
+
+/// Fee payment decision computed by [`authorize_creation_fee`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeePaymentDecision {
+    pub lamports: u64,
+    pub should_transfer: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeConfigError {
+    MissingRequiredSignature,
+    AccountNotWritable,
+    InvalidFlags,
+    InvalidFreezeConfig,
+    InvalidFeeConfig,
+    FeeConfigAlreadyInitialized,
+    InvalidFeeAuthority,
+    FeeConfigFrozen,
+    FeeExceedsCap,
+    InvalidFeeTreasury,
+}
+
+/// Validates `InitFeeConfig` / `UpdateFeeConfig` parameters: flags, freeze-authority biconditional,
+/// non-bricking authority address, hard-coded fee caps, and treasury address validity.
+#[inline]
+pub const fn validate_fee_config_params(
+    flags: u8,
+    authority: &[u8; 32],
+    treasury: &[u8; 32],
+    fee_config_addr: &[u8; 32],
+    self_program_id: &[u8; 32],
+    template_fee_lamports: u64,
+    grant_fee_lamports: u64,
+) -> Result<(), FeeConfigError> {
+    if (flags & !FEE_UPDATE_FLAGS_MASK) != 0 {
+        return Err(FeeConfigError::InvalidFlags);
+    }
+    let freeze = (flags & FEE_UPDATE_FLAG_FREEZE_AUTHORITY) != 0;
+    let zero_authority = is_zero_pubkey(authority);
+    if freeze != zero_authority {
+        return Err(FeeConfigError::InvalidFreezeConfig);
+    }
+    if !zero_authority
+        && (pubkey_eq(authority, fee_config_addr) || pubkey_eq(authority, self_program_id))
+    {
+        return Err(FeeConfigError::InvalidFeeAuthority);
+    }
+    if template_fee_lamports > MAX_TEMPLATE_FEE_LAMPORTS
+        || grant_fee_lamports > MAX_GRANT_FEE_LAMPORTS
+    {
+        return Err(FeeConfigError::FeeExceedsCap);
+    }
+    if is_zero_pubkey(treasury)
+        || pubkey_eq(treasury, fee_config_addr)
+        || pubkey_eq(treasury, self_program_id)
+    {
+        return Err(FeeConfigError::InvalidFeeTreasury);
+    }
+    Ok(())
+}
+
+/// Verifies that `upgrade_authority` signed and matches the active `Some(authority)` recorded in
+/// the BPF Loader Upgradeable v3 `ProgramData` account for this program.
+#[inline]
+pub const fn authorize_program_upgrade_authority(
+    upgrade_authority_is_signer: bool,
+    upgrade_authority_addr: &[u8; 32],
+    program_data_addr: &[u8; 32],
+    expected_program_data_addr: &[u8; 32],
+    program_data_owner: &[u8; 32],
+    program_data_bytes: &[u8],
+) -> Result<(), FeeConfigError> {
+    if !upgrade_authority_is_signer {
+        return Err(FeeConfigError::MissingRequiredSignature);
+    }
+    if !pubkey_eq(program_data_addr, expected_program_data_addr) {
+        return Err(FeeConfigError::InvalidFeeAuthority);
+    }
+    if !pubkey_eq(program_data_owner, &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS) {
+        return Err(FeeConfigError::InvalidFeeAuthority);
+    }
+    if program_data_bytes.len() < PROGRAM_DATA_HEADER_LEN {
+        return Err(FeeConfigError::InvalidFeeAuthority);
+    }
+    let expected_disc = UPGRADEABLE_LOADER_STATE_PROGRAM_DATA.to_le_bytes();
+    if program_data_bytes[0] != expected_disc[0]
+        || program_data_bytes[1] != expected_disc[1]
+        || program_data_bytes[2] != expected_disc[2]
+        || program_data_bytes[3] != expected_disc[3]
+    {
+        return Err(FeeConfigError::InvalidFeeAuthority);
+    }
+    if program_data_bytes[12] != 1 {
+        return Err(FeeConfigError::InvalidFeeAuthority);
+    }
+    let mut i = 0;
+    while i < 32 {
+        if program_data_bytes[13 + i] != upgrade_authority_addr[i] {
+            return Err(FeeConfigError::InvalidFeeAuthority);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Inputs to [`authorize_init_fee_config`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitFeeConfigAuthParams<'a> {
+    pub upgrade_authority_is_signer: bool,
+    pub upgrade_authority_addr: &'a [u8; 32],
+    pub payer_is_signer: bool,
+    pub payer_is_writable: bool,
+    pub payer_addr: &'a [u8; 32],
+    pub program_data_addr: &'a [u8; 32],
+    pub expected_program_data_addr: &'a [u8; 32],
+    pub program_data_owner: &'a [u8; 32],
+    pub program_data_bytes: &'a [u8],
+    pub fee_config_addr: &'a [u8; 32],
+    pub expected_fee_config_addr: &'a [u8; 32],
+    pub fee_config_is_writable: bool,
+    pub fee_config_owner: &'a [u8; 32],
+    pub fee_config_data_len: usize,
+    pub self_program_id: &'a [u8; 32],
+    pub flags: u8,
+    pub new_authority: &'a [u8; 32],
+    pub new_treasury: &'a [u8; 32],
+    pub template_fee_lamports: u64,
+    pub grant_fee_lamports: u64,
+}
+
+/// Pure authorization check for `InitFeeConfig` (`IX_INIT_FEE_CONFIG = 14`).
+#[inline]
+pub const fn authorize_init_fee_config(
+    params: &InitFeeConfigAuthParams<'_>,
+) -> Result<(), FeeConfigError> {
+    if !params.upgrade_authority_is_signer || !params.payer_is_signer {
+        return Err(FeeConfigError::MissingRequiredSignature);
+    }
+    if !params.payer_is_writable || !params.fee_config_is_writable {
+        return Err(FeeConfigError::AccountNotWritable);
+    }
+    if let Err(err) = authorize_program_upgrade_authority(
+        params.upgrade_authority_is_signer,
+        params.upgrade_authority_addr,
+        params.program_data_addr,
+        params.expected_program_data_addr,
+        params.program_data_owner,
+        params.program_data_bytes,
+    ) {
+        return Err(err);
+    }
+    if !pubkey_eq(params.fee_config_addr, params.expected_fee_config_addr) {
+        return Err(FeeConfigError::InvalidFeeConfig);
+    }
+    if pubkey_eq(params.fee_config_owner, params.self_program_id) {
+        return Err(FeeConfigError::FeeConfigAlreadyInitialized);
+    }
+    if !pubkey_eq(params.fee_config_owner, &SYSTEM_PROGRAM_ADDRESS)
+        || params.fee_config_data_len != 0
+        || pubkey_eq(params.fee_config_addr, params.payer_addr)
+    {
+        return Err(FeeConfigError::InvalidFeeConfig);
+    }
+    validate_fee_config_params(
+        params.flags,
+        params.new_authority,
+        params.new_treasury,
+        params.fee_config_addr,
+        params.self_program_id,
+        params.template_fee_lamports,
+        params.grant_fee_lamports,
+    )
+}
+
+/// Pure authorization check for `UpdateFeeConfig` (`IX_UPDATE_FEE_CONFIG = 15`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub const fn authorize_update_fee_config(
+    signer_is_signer: bool,
+    signer_addr: &[u8; 32],
+    fee_config_is_writable: bool,
+    current_authority: &[u8; 32],
+    fee_config_addr: &[u8; 32],
+    self_program_id: &[u8; 32],
+    flags: u8,
+    new_authority: &[u8; 32],
+    new_treasury: &[u8; 32],
+    template_fee_lamports: u64,
+    grant_fee_lamports: u64,
+) -> Result<(), FeeConfigError> {
+    if !signer_is_signer {
+        return Err(FeeConfigError::MissingRequiredSignature);
+    }
+    if !fee_config_is_writable {
+        return Err(FeeConfigError::AccountNotWritable);
+    }
+    if is_zero_pubkey(current_authority) {
+        return Err(FeeConfigError::FeeConfigFrozen);
+    }
+    if !pubkey_eq(signer_addr, current_authority) {
+        return Err(FeeConfigError::InvalidFeeAuthority);
+    }
+    validate_fee_config_params(
+        flags,
+        new_authority,
+        new_treasury,
+        fee_config_addr,
+        self_program_id,
+        template_fee_lamports,
+        grant_fee_lamports,
+    )
+}
+
+/// Fail-closed state resolver for the singleton `FeeConfig` PDA passed to charged creation
+/// instructions (`CreateTemplate`, `FinalizeTemplate`, `CreateGrant`).
+#[inline]
+pub fn resolve_fee_config_state(
+    fee_config_addr: &[u8; 32],
+    expected_fee_config_addr: &[u8; 32],
+    expected_bump: u8,
+    fee_config_owner: &[u8; 32],
+    self_program_id: &[u8; 32],
+    fee_config_data: &[u8],
+) -> Result<FeeConfigAccountState, FeeConfigError> {
+    if !pubkey_eq(fee_config_addr, expected_fee_config_addr) {
+        return Err(FeeConfigError::InvalidFeeConfig);
+    }
+    if pubkey_eq(fee_config_owner, &SYSTEM_PROGRAM_ADDRESS) {
+        if fee_config_data.is_empty() {
+            return Ok(FeeConfigAccountState::Uninitialized);
+        }
+        return Err(FeeConfigError::InvalidFeeConfig);
+    }
+    if pubkey_eq(fee_config_owner, self_program_id) {
+        let Ok(account) = FeeConfigAccount::parse(fee_config_data) else {
+            return Err(FeeConfigError::InvalidFeeConfig);
+        };
+        let header = account.header();
+        if header.bump() != expected_bump {
+            return Err(FeeConfigError::InvalidFeeConfig);
+        }
+        let treasury = header.treasury();
+        if pubkey_eq(treasury, fee_config_addr) || pubkey_eq(treasury, self_program_id) {
+            return Err(FeeConfigError::InvalidFeeConfig);
+        }
+        return Ok(FeeConfigAccountState::Initialized {
+            treasury: *treasury,
+            template_fee_lamports: header.template_fee_lamports(),
+            grant_fee_lamports: header.grant_fee_lamports(),
+        });
+    }
+    Err(FeeConfigError::InvalidFeeConfig)
+}
+
+/// Computes and authorizes the protocol creation fee transfer for `CreateTemplate`,
+/// `FinalizeTemplate`, or `CreateGrant`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn authorize_creation_fee(
+    state: FeeConfigAccountState,
+    kind: FeeKind,
+    payer_addr: &[u8; 32],
+    payer_is_writable: bool,
+    fee_config_addr: &[u8; 32],
+    self_program_id: &[u8; 32],
+    forbidden_aliases: &[&[u8; 32]],
+    treasury: Option<TreasuryAccountInfo<'_>>,
+) -> Result<FeePaymentDecision, FeeConfigError> {
+    let (expected_treasury, lamports, max_cap) = match state {
+        FeeConfigAccountState::Uninitialized => {
+            return Ok(FeePaymentDecision {
+                lamports: 0,
+                should_transfer: false,
+            });
+        }
+        FeeConfigAccountState::Initialized {
+            treasury,
+            template_fee_lamports,
+            grant_fee_lamports,
+        } => match kind {
+            FeeKind::Template => (treasury, template_fee_lamports, MAX_TEMPLATE_FEE_LAMPORTS),
+            FeeKind::Grant => (treasury, grant_fee_lamports, MAX_GRANT_FEE_LAMPORTS),
+        },
+    };
+    if lamports > max_cap {
+        return Err(FeeConfigError::FeeExceedsCap);
+    }
+    if lamports == 0 {
+        return Ok(FeePaymentDecision {
+            lamports: 0,
+            should_transfer: false,
+        });
+    }
+    let Some(tr) = treasury else {
+        return Err(FeeConfigError::InvalidFeeTreasury);
+    };
+    if !pubkey_eq(tr.addr, &expected_treasury) {
+        return Err(FeeConfigError::InvalidFeeTreasury);
+    }
+    if !tr.is_writable {
+        return Err(FeeConfigError::AccountNotWritable);
+    }
+    if is_zero_pubkey(tr.addr)
+        || pubkey_eq(tr.addr, fee_config_addr)
+        || pubkey_eq(tr.addr, self_program_id)
+    {
+        return Err(FeeConfigError::InvalidFeeTreasury);
+    }
+    if pubkey_eq(tr.owner, self_program_id) {
+        return Err(FeeConfigError::InvalidFeeTreasury);
+    }
+    for &forbidden in forbidden_aliases {
+        if pubkey_eq(tr.addr, forbidden) {
+            return Err(FeeConfigError::InvalidFeeTreasury);
+        }
+    }
+    let should_transfer = !pubkey_eq(tr.addr, payer_addr);
+    if should_transfer && !payer_is_writable {
+        return Err(FeeConfigError::AccountNotWritable);
+    }
+    Ok(FeePaymentDecision {
+        lamports,
+        should_transfer,
+    })
 }
 
 /// Exact `a × b` as `(high, low)` using only native 32×32→64 wrapping multiplies.
@@ -2490,5 +2844,1424 @@ mod tests {
             verify_instruction_canonical(pack_b4(OP_DUTCH_BOUNTY, 0, 0, 1), pack_b4(2, 3, 4, 0), 0, 8),
             Err(TemplateError::InvalidInstruction(8))
         );
+    }
+
+    fn make_program_data(
+        disc: u32,
+        slot: u64,
+        option_tag: u8,
+        authority: &[u8; 32],
+        elf_tail: &[u8],
+    ) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(PROGRAM_DATA_HEADER_LEN + elf_tail.len());
+        out.extend_from_slice(&disc.to_le_bytes());
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.push(option_tag);
+        out.extend_from_slice(authority);
+        out.extend_from_slice(elf_tail);
+        out
+    }
+
+    #[test]
+    fn fee_config_params_validation_enforces_flags_freeze_authority_caps_and_treasury() {
+        use crate::template::{
+            BALLISTA_PROGRAM_ADDRESS, DEFAULT_GRANT_FEE_LAMPORTS, DEFAULT_TEMPLATE_FEE_LAMPORTS,
+        };
+
+        let authority = [0x11; 32];
+        let treasury = [0x22; 32];
+        let fee_config = [0x33; 32];
+        let self_id = BALLISTA_PROGRAM_ADDRESS;
+
+        // Valid active config at 0, default, and exact MAX caps (and authority == treasury).
+        assert_eq!(
+            validate_fee_config_params(0, &authority, &treasury, &fee_config, &self_id, 0, 0),
+            Ok(())
+        );
+        assert_eq!(
+            validate_fee_config_params(
+                0,
+                &authority,
+                &treasury,
+                &fee_config,
+                &self_id,
+                DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                DEFAULT_GRANT_FEE_LAMPORTS,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_fee_config_params(
+                0,
+                &authority,
+                &authority,
+                &fee_config,
+                &self_id,
+                MAX_TEMPLATE_FEE_LAMPORTS,
+                MAX_GRANT_FEE_LAMPORTS,
+            ),
+            Ok(())
+        );
+
+        // Valid genesis freeze (flag set + zero authority), including when fee_config or self_id is zero.
+        assert_eq!(
+            validate_fee_config_params(
+                FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+                &[0u8; 32],
+                &treasury,
+                &fee_config,
+                &self_id,
+                DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                DEFAULT_GRANT_FEE_LAMPORTS,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_fee_config_params(
+                FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+                &[0u8; 32],
+                &treasury,
+                &[0u8; 32],
+                &[0u8; 32],
+                0,
+                0,
+            ),
+            Ok(())
+        );
+
+        // Unknown flags rejected.
+        for bad_flags in [0x02u8, 0x03, 0x80, 0xFF] {
+            assert_eq!(
+                validate_fee_config_params(
+                    bad_flags,
+                    &authority,
+                    &treasury,
+                    &fee_config,
+                    &self_id,
+                    0,
+                    0,
+                ),
+                Err(FeeConfigError::InvalidFlags)
+            );
+        }
+
+        // Freeze biconditional enforced in both directions.
+        assert_eq!(
+            validate_fee_config_params(
+                FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+                &authority,
+                &treasury,
+                &fee_config,
+                &self_id,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::InvalidFreezeConfig)
+        );
+        assert_eq!(
+            validate_fee_config_params(0, &[0u8; 32], &treasury, &fee_config, &self_id, 0, 0),
+            Err(FeeConfigError::InvalidFreezeConfig)
+        );
+
+        // Refinement B: prevent bricking non-zero authority to un-signable Ballista addresses.
+        assert_eq!(
+            validate_fee_config_params(0, &fee_config, &treasury, &fee_config, &self_id, 0, 0),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+        assert_eq!(
+            validate_fee_config_params(0, &self_id, &treasury, &fee_config, &self_id, 0, 0),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+
+        // Exact cap boundaries: MAX + 1 and u64::MAX rejected for both template and grant fees.
+        assert_eq!(
+            validate_fee_config_params(
+                0,
+                &authority,
+                &treasury,
+                &fee_config,
+                &self_id,
+                MAX_TEMPLATE_FEE_LAMPORTS + 1,
+                0,
+            ),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+        assert_eq!(
+            validate_fee_config_params(
+                0,
+                &authority,
+                &treasury,
+                &fee_config,
+                &self_id,
+                u64::MAX,
+                0,
+            ),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+        assert_eq!(
+            validate_fee_config_params(
+                0,
+                &authority,
+                &treasury,
+                &fee_config,
+                &self_id,
+                0,
+                MAX_GRANT_FEE_LAMPORTS + 1,
+            ),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+        assert_eq!(
+            validate_fee_config_params(
+                0,
+                &authority,
+                &treasury,
+                &fee_config,
+                &self_id,
+                0,
+                u64::MAX,
+            ),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+
+        // Invalid treasury addresses rejected.
+        assert_eq!(
+            validate_fee_config_params(0, &authority, &[0u8; 32], &fee_config, &self_id, 0, 0),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+        assert_eq!(
+            validate_fee_config_params(0, &authority, &fee_config, &fee_config, &self_id, 0, 0),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+        assert_eq!(
+            validate_fee_config_params(0, &authority, &self_id, &fee_config, &self_id, 0, 0),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+    }
+
+    #[test]
+    fn program_upgrade_authority_checks_bpf_loader_v3_layout_strictly() {
+        use crate::template::{BALLISTA_PROGRAM_ADDRESS, TOKEN_PROGRAM_ADDRESS};
+
+        let upgrade_auth = [0xAA; 32];
+        let program_data = [0xBB; 32];
+        let other = [0xCC; 32];
+        let valid_min = make_program_data(
+            UPGRADEABLE_LOADER_STATE_PROGRAM_DATA,
+            0,
+            1,
+            &upgrade_auth,
+            &[],
+        );
+        let valid_with_elf = make_program_data(
+            UPGRADEABLE_LOADER_STATE_PROGRAM_DATA,
+            345_678_901,
+            1,
+            &upgrade_auth,
+            &[0x7F, b'E', b'L', b'F'],
+        );
+
+        assert_eq!(
+            authorize_program_upgrade_authority(
+                true,
+                &upgrade_auth,
+                &program_data,
+                &program_data,
+                &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                &valid_min,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_program_upgrade_authority(
+                true,
+                &upgrade_auth,
+                &program_data,
+                &program_data,
+                &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                &valid_with_elf,
+            ),
+            Ok(())
+        );
+
+        // Non-signer -> MissingRequiredSignature.
+        assert_eq!(
+            authorize_program_upgrade_authority(
+                false,
+                &upgrade_auth,
+                &program_data,
+                &program_data,
+                &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                &valid_min,
+            ),
+            Err(FeeConfigError::MissingRequiredSignature)
+        );
+
+        // Wrong program_data PDA.
+        assert_eq!(
+            authorize_program_upgrade_authority(
+                true,
+                &upgrade_auth,
+                &other,
+                &program_data,
+                &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                &valid_min,
+            ),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+
+        // Wrong owner.
+        for bad_owner in [
+            SYSTEM_PROGRAM_ADDRESS,
+            BALLISTA_PROGRAM_ADDRESS,
+            TOKEN_PROGRAM_ADDRESS,
+        ] {
+            assert_eq!(
+                authorize_program_upgrade_authority(
+                    true,
+                    &upgrade_auth,
+                    &program_data,
+                    &program_data,
+                    &bad_owner,
+                    &valid_min,
+                ),
+                Err(FeeConfigError::InvalidFeeAuthority)
+            );
+        }
+
+        // Truncated (< 45 bytes).
+        for len in [0usize, 3, 4, 12, 13, 44] {
+            assert_eq!(
+                authorize_program_upgrade_authority(
+                    true,
+                    &upgrade_auth,
+                    &program_data,
+                    &program_data,
+                    &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                    &valid_min[..len],
+                ),
+                Err(FeeConfigError::InvalidFeeAuthority)
+            );
+        }
+
+        // Wrong enum discriminator (0=Uninitialized, 1=Buffer, 2=Program, 4=unknown).
+        for bad_disc in [0u32, 1, 2, 4, u32::MAX] {
+            let bytes = make_program_data(bad_disc, 10, 1, &upgrade_auth, &[]);
+            assert_eq!(
+                authorize_program_upgrade_authority(
+                    true,
+                    &upgrade_auth,
+                    &program_data,
+                    &program_data,
+                    &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                    &bytes,
+                ),
+                Err(FeeConfigError::InvalidFeeAuthority)
+            );
+        }
+
+        // Option::None (immutable program) and corrupt bincode option tags.
+        for bad_tag in [0u8, 2, 255] {
+            let bytes = make_program_data(
+                UPGRADEABLE_LOADER_STATE_PROGRAM_DATA,
+                10,
+                bad_tag,
+                &upgrade_auth,
+                &[],
+            );
+            assert_eq!(
+                authorize_program_upgrade_authority(
+                    true,
+                    &upgrade_auth,
+                    &program_data,
+                    &program_data,
+                    &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                    &bytes,
+                ),
+                Err(FeeConfigError::InvalidFeeAuthority)
+            );
+        }
+
+        // Authority mismatch (whole key, byte 0, byte 31).
+        assert_eq!(
+            authorize_program_upgrade_authority(
+                true,
+                &other,
+                &program_data,
+                &program_data,
+                &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                &valid_min,
+            ),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+        for flip_idx in [0usize, 15, 31] {
+            let mut wrong = upgrade_auth;
+            wrong[flip_idx] ^= 1;
+            assert_eq!(
+                authorize_program_upgrade_authority(
+                    true,
+                    &wrong,
+                    &program_data,
+                    &program_data,
+                    &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+                    &valid_min,
+                ),
+                Err(FeeConfigError::InvalidFeeAuthority)
+            );
+        }
+    }
+
+    #[test]
+    fn authorize_init_and_update_fee_config_enforce_auth_freeze_precedence_and_irreversibility() {
+        use crate::template::{
+            BALLISTA_PROGRAM_ADDRESS, DEFAULT_GRANT_FEE_LAMPORTS, DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            TOKEN_PROGRAM_ADDRESS,
+        };
+
+        let upgrade_auth = [0x11; 32];
+        let payer = [0x22; 32];
+        let program_data = [0x33; 32];
+        let fee_config = [0x44; 32];
+        let new_auth = [0x55; 32];
+        let treasury = [0x66; 32];
+        let attacker = [0x99; 32];
+        let self_id = BALLISTA_PROGRAM_ADDRESS;
+
+        let pd_bytes = make_program_data(
+            UPGRADEABLE_LOADER_STATE_PROGRAM_DATA,
+            100,
+            1,
+            &upgrade_auth,
+            &[0xDE, 0xAD],
+        );
+
+        let base = InitFeeConfigAuthParams {
+            upgrade_authority_is_signer: true,
+            upgrade_authority_addr: &upgrade_auth,
+            payer_is_signer: true,
+            payer_is_writable: true,
+            payer_addr: &payer,
+            program_data_addr: &program_data,
+            expected_program_data_addr: &program_data,
+            program_data_owner: &BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS,
+            program_data_bytes: &pd_bytes,
+            fee_config_addr: &fee_config,
+            expected_fee_config_addr: &fee_config,
+            fee_config_is_writable: true,
+            fee_config_owner: &SYSTEM_PROGRAM_ADDRESS,
+            fee_config_data_len: 0,
+            self_program_id: &self_id,
+            flags: 0,
+            new_authority: &new_auth,
+            new_treasury: &treasury,
+            template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+        };
+
+        // Valid: separate upgrade_authority & payer, single-wallet upgrade_authority == payer, and genesis freeze.
+        assert_eq!(authorize_init_fee_config(&base), Ok(()));
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                payer_addr: &upgrade_auth,
+                ..base
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                flags: FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+                new_authority: &[0u8; 32],
+                ..base
+            }),
+            Ok(())
+        );
+
+        // Signer & writability checks.
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                upgrade_authority_is_signer: false,
+                ..base
+            }),
+            Err(FeeConfigError::MissingRequiredSignature)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                payer_is_signer: false,
+                ..base
+            }),
+            Err(FeeConfigError::MissingRequiredSignature)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                payer_is_writable: false,
+                ..base
+            }),
+            Err(FeeConfigError::AccountNotWritable)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                fee_config_is_writable: false,
+                ..base
+            }),
+            Err(FeeConfigError::AccountNotWritable)
+        );
+
+        // ProgramData check failure propagates InvalidFeeAuthority.
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                upgrade_authority_addr: &attacker,
+                ..base
+            }),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+
+        // fee_config PDA, already-initialized, wrong-owner, non-empty, and fee_config == payer checks.
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                fee_config_addr: &attacker,
+                ..base
+            }),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                fee_config_owner: &self_id,
+                fee_config_data_len: 88,
+                ..base
+            }),
+            Err(FeeConfigError::FeeConfigAlreadyInitialized)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                fee_config_owner: &TOKEN_PROGRAM_ADDRESS,
+                ..base
+            }),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                fee_config_data_len: 1,
+                ..base
+            }),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                payer_addr: &fee_config,
+                ..base
+            }),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+
+        // Parameter validation checks inside init (including Refinement B).
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                new_authority: &fee_config,
+                ..base
+            }),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                new_authority: &self_id,
+                ..base
+            }),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                template_fee_lamports: MAX_TEMPLATE_FEE_LAMPORTS + 1,
+                ..base
+            }),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+        assert_eq!(
+            authorize_init_fee_config(&InitFeeConfigAuthParams {
+                new_treasury: &fee_config,
+                ..base
+            }),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+
+        // UpdateFeeConfig: live updates, authority rotation, exact caps, 0-fee, freeze transition.
+        let rotated_auth = [0x77; 32];
+        let rotated_treasury = [0x88; 32];
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                0,
+                &rotated_auth,
+                &rotated_treasury,
+                MAX_TEMPLATE_FEE_LAMPORTS,
+                MAX_GRANT_FEE_LAMPORTS,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &rotated_auth,
+                true,
+                &rotated_auth,
+                &fee_config,
+                &self_id,
+                0,
+                &rotated_auth,
+                &rotated_treasury,
+                0,
+                0,
+            ),
+            Ok(())
+        );
+
+        // Missing signature & non-writable checks run before freeze/authority checks.
+        assert_eq!(
+            authorize_update_fee_config(
+                false,
+                &attacker,
+                true,
+                &[0u8; 32],
+                &fee_config,
+                &self_id,
+                0,
+                &rotated_auth,
+                &rotated_treasury,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::MissingRequiredSignature)
+        );
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &attacker,
+                false,
+                &[0u8; 32],
+                &fee_config,
+                &self_id,
+                0,
+                &rotated_auth,
+                &rotated_treasury,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::AccountNotWritable)
+        );
+
+        // Freeze precedence: frozen config ALWAYS returns FeeConfigFrozen even for wrong signer
+        // or zero signer or invalid parameters.
+        for signer in [&new_auth, &attacker, &[0u8; 32]] {
+            assert_eq!(
+                authorize_update_fee_config(
+                    true,
+                    signer,
+                    true,
+                    &[0u8; 32],
+                    &fee_config,
+                    &self_id,
+                    0xFF,
+                    &fee_config,
+                    &[0u8; 32],
+                    u64::MAX,
+                    u64::MAX,
+                ),
+                Err(FeeConfigError::FeeConfigFrozen)
+            );
+        }
+
+        // Wrong signer on unfrozen config -> InvalidFeeAuthority.
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &attacker,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                0,
+                &rotated_auth,
+                &rotated_treasury,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+
+        // 2-step freeze irreversibility: step 1 freezes to [0; 32], step 2 always fails with FeeConfigFrozen.
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+                &[0u8; 32],
+                &rotated_treasury,
+                DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                DEFAULT_GRANT_FEE_LAMPORTS,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &[0u8; 32],
+                &fee_config,
+                &self_id,
+                0,
+                &new_auth,
+                &treasury,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::FeeConfigFrozen)
+        );
+
+        // Parameter validation checks inside update (freeze biconditional, Refinement B, caps, treasury).
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                0,
+                &[0u8; 32],
+                &treasury,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::InvalidFreezeConfig)
+        );
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+                &rotated_auth,
+                &treasury,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::InvalidFreezeConfig)
+        );
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                0,
+                &fee_config,
+                &treasury,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                0,
+                &self_id,
+                &treasury,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                0,
+                &rotated_auth,
+                &treasury,
+                0,
+                MAX_GRANT_FEE_LAMPORTS + 1,
+            ),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+        assert_eq!(
+            authorize_update_fee_config(
+                true,
+                &new_auth,
+                true,
+                &new_auth,
+                &fee_config,
+                &self_id,
+                0,
+                &rotated_auth,
+                &self_id,
+                0,
+                0,
+            ),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+    }
+
+    #[test]
+    fn resolve_fee_config_state_handles_all_six_states_fail_closed() {
+        use crate::template::{
+            FeeConfigHeader, BALLISTA_PROGRAM_ADDRESS, DEFAULT_GRANT_FEE_LAMPORTS,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS, TOKEN_PROGRAM_ADDRESS,
+        };
+
+        let fee_config = [0x44; 32];
+        let wrong_pda = [0x99; 32];
+        let authority = [0x11; 32];
+        let treasury = [0x22; 32];
+        let self_id = BALLISTA_PROGRAM_ADDRESS;
+        let expected_bump = 252;
+
+        let valid_bytes = FeeConfigHeader::new(
+            expected_bump,
+            authority,
+            treasury,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        )
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+
+        // State 1: Wrong PDA address -> InvalidFeeConfig.
+        assert_eq!(
+            resolve_fee_config_state(
+                &wrong_pda,
+                &fee_config,
+                expected_bump,
+                &SYSTEM_PROGRAM_ADDRESS,
+                &self_id,
+                &[],
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+
+        // State 2: Canonical PDA, System-owned, data_len == 0 -> Uninitialized.
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &SYSTEM_PROGRAM_ADDRESS,
+                &self_id,
+                &[],
+            ),
+            Ok(FeeConfigAccountState::Uninitialized)
+        );
+
+        // State 3: Canonical PDA, System-owned, data_len > 0 -> InvalidFeeConfig.
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &SYSTEM_PROGRAM_ADDRESS,
+                &self_id,
+                &[0],
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &SYSTEM_PROGRAM_ADDRESS,
+                &self_id,
+                &valid_bytes,
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+
+        // State 4: Canonical PDA, Ballista-owned, valid 88B header -> Initialized.
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &self_id,
+                &self_id,
+                &valid_bytes,
+            ),
+            Ok(FeeConfigAccountState::Initialized {
+                treasury,
+                template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+            })
+        );
+        // Also succeeds for frozen zero-fee config.
+        let frozen_zero = FeeConfigHeader::new(expected_bump, [0u8; 32], treasury, 0, 0)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &self_id,
+                &self_id,
+                &frozen_zero,
+            ),
+            Ok(FeeConfigAccountState::Initialized {
+                treasury,
+                template_fee_lamports: 0,
+                grant_fee_lamports: 0,
+            })
+        );
+
+        // State 5: Canonical PDA, Ballista-owned, corrupt/wrong-bump/wrong-len/bad-treasury/over-cap -> InvalidFeeConfig.
+        // Wrong bump.
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump - 1,
+                &self_id,
+                &self_id,
+                &valid_bytes,
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        // Empty / short / long.
+        assert_eq!(
+            resolve_fee_config_state(&fee_config, &fee_config, expected_bump, &self_id, &self_id, &[]),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &self_id,
+                &self_id,
+                &valid_bytes[..87],
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        let mut long_bytes = valid_bytes.clone();
+        long_bytes.push(0);
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &self_id,
+                &self_id,
+                &long_bytes,
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        // Bad discriminator, version, flags, reserved, zero treasury, over-cap fees.
+        let mut bad_disc = valid_bytes.clone();
+        bad_disc[0] = 1;
+        assert_eq!(
+            resolve_fee_config_state(&fee_config, &fee_config, expected_bump, &self_id, &self_id, &bad_disc),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        let mut bad_cap = valid_bytes.clone();
+        bad_cap[72..80].copy_from_slice(&(MAX_TEMPLATE_FEE_LAMPORTS + 1).to_le_bytes());
+        assert_eq!(
+            resolve_fee_config_state(&fee_config, &fee_config, expected_bump, &self_id, &self_id, &bad_cap),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        // Treasury == fee_config or treasury == self_id rejected even when header parses.
+        let tr_is_fc = FeeConfigHeader::new(expected_bump, authority, fee_config, 100, 100)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        assert_eq!(
+            resolve_fee_config_state(&fee_config, &fee_config, expected_bump, &self_id, &self_id, &tr_is_fc),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        let tr_is_self = FeeConfigHeader::new(expected_bump, authority, self_id, 100, 100)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        assert_eq!(
+            resolve_fee_config_state(&fee_config, &fee_config, expected_bump, &self_id, &self_id, &tr_is_self),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+
+        // State 6: Canonical PDA, other owner -> InvalidFeeConfig (both empty and valid-shaped data).
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &TOKEN_PROGRAM_ADDRESS,
+                &self_id,
+                &[],
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        assert_eq!(
+            resolve_fee_config_state(
+                &fee_config,
+                &fee_config,
+                expected_bump,
+                &TOKEN_PROGRAM_ADDRESS,
+                &self_id,
+                &valid_bytes,
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+    }
+
+    #[test]
+    fn authorize_creation_fee_enforces_zero_bypass_aliasing_self_pay_and_payer_writability() {
+        use crate::template::{
+            BALLISTA_PROGRAM_ADDRESS, DEFAULT_GRANT_FEE_LAMPORTS, DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            TOKEN_PROGRAM_ADDRESS,
+        };
+
+        let payer = [0x11; 32];
+        let treasury = [0x22; 32];
+        let fee_config = [0x33; 32];
+        let template = [0x44; 32];
+        let grant_pda = [0x55; 32];
+        let vault_pda = [0x66; 32];
+        let wrong_treasury = [0x99; 32];
+        let self_id = BALLISTA_PROGRAM_ADDRESS;
+        let forbidden: [&[u8; 32]; 3] = [&template, &grant_pda, &vault_pda];
+
+        let valid_tr = TreasuryAccountInfo {
+            addr: &treasury,
+            owner: &SYSTEM_PROGRAM_ADDRESS,
+            is_writable: true,
+        };
+        let bogus_tr = TreasuryAccountInfo {
+            addr: &template,
+            owner: &self_id,
+            is_writable: false,
+        };
+
+        // 1. Uninitialized -> 0 fee, no transfer, trailing treasury ignored, payer_is_writable not required.
+        for kind in [FeeKind::Template, FeeKind::Grant] {
+            for tr in [None, Some(valid_tr), Some(bogus_tr)] {
+                for payer_w in [false, true] {
+                    assert_eq!(
+                        authorize_creation_fee(
+                            FeeConfigAccountState::Uninitialized,
+                            kind,
+                            &payer,
+                            payer_w,
+                            &fee_config,
+                            &self_id,
+                            &forbidden,
+                            tr,
+                        ),
+                        Ok(FeePaymentDecision {
+                            lamports: 0,
+                            should_transfer: false,
+                        })
+                    );
+                }
+            }
+        }
+
+        // 2. Configured 0-fee for the requested FeeKind (even when the other FeeKind is non-zero).
+        let tpl_zero_grant_nonzero = FeeConfigAccountState::Initialized {
+            treasury,
+            template_fee_lamports: 0,
+            grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+        };
+        assert_eq!(
+            authorize_creation_fee(
+                tpl_zero_grant_nonzero,
+                FeeKind::Template,
+                &payer,
+                false,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                None,
+            ),
+            Ok(FeePaymentDecision {
+                lamports: 0,
+                should_transfer: false,
+            })
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                tpl_zero_grant_nonzero,
+                FeeKind::Template,
+                &payer,
+                false,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(bogus_tr),
+            ),
+            Ok(FeePaymentDecision {
+                lamports: 0,
+                should_transfer: false,
+            })
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                tpl_zero_grant_nonzero,
+                FeeKind::Grant,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(valid_tr),
+            ),
+            Ok(FeePaymentDecision {
+                lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+                should_transfer: true,
+            })
+        );
+
+        let tpl_nonzero_grant_zero = FeeConfigAccountState::Initialized {
+            treasury,
+            template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            grant_fee_lamports: 0,
+        };
+        assert_eq!(
+            authorize_creation_fee(
+                tpl_nonzero_grant_zero,
+                FeeKind::Grant,
+                &payer,
+                false,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                None,
+            ),
+            Ok(FeePaymentDecision {
+                lamports: 0,
+                should_transfer: false,
+            })
+        );
+
+        // 3. Direct over-cap state rejected with FeeExceedsCap.
+        let over_cap = FeeConfigAccountState::Initialized {
+            treasury,
+            template_fee_lamports: MAX_TEMPLATE_FEE_LAMPORTS + 1,
+            grant_fee_lamports: MAX_GRANT_FEE_LAMPORTS + 1,
+        };
+        assert_eq!(
+            authorize_creation_fee(
+                over_cap,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(valid_tr),
+            ),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                over_cap,
+                FeeKind::Grant,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(valid_tr),
+            ),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+
+        // 4. Live non-zero fees (exact MAX caps too).
+        let active = FeeConfigAccountState::Initialized {
+            treasury,
+            template_fee_lamports: MAX_TEMPLATE_FEE_LAMPORTS,
+            grant_fee_lamports: MAX_GRANT_FEE_LAMPORTS,
+        };
+        assert_eq!(
+            authorize_creation_fee(
+                active,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(valid_tr),
+            ),
+            Ok(FeePaymentDecision {
+                lamports: MAX_TEMPLATE_FEE_LAMPORTS,
+                should_transfer: true,
+            })
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                active,
+                FeeKind::Grant,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(TreasuryAccountInfo {
+                    addr: &treasury,
+                    owner: &TOKEN_PROGRAM_ADDRESS, // non-Ballista owner allowed
+                    is_writable: true,
+                }),
+            ),
+            Ok(FeePaymentDecision {
+                lamports: MAX_GRANT_FEE_LAMPORTS,
+                should_transfer: true,
+            })
+        );
+
+        // 5. Refinement C: non-self transfer with readonly payer returns AccountNotWritable cleanly.
+        assert_eq!(
+            authorize_creation_fee(
+                active,
+                FeeKind::Template,
+                &payer,
+                false,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(valid_tr),
+            ),
+            Err(FeeConfigError::AccountNotWritable)
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                active,
+                FeeKind::Grant,
+                &payer,
+                false,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(valid_tr),
+            ),
+            Err(FeeConfigError::AccountNotWritable)
+        );
+
+        // 6. Self-payment (treasury == payer): skips CPI (should_transfer == false) even if payer_is_writable == false,
+        //    after all treasury guards pass.
+        let self_pay_state = FeeConfigAccountState::Initialized {
+            treasury: payer,
+            template_fee_lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            grant_fee_lamports: DEFAULT_GRANT_FEE_LAMPORTS,
+        };
+        let self_pay_tr = TreasuryAccountInfo {
+            addr: &payer,
+            owner: &SYSTEM_PROGRAM_ADDRESS,
+            is_writable: true,
+        };
+        for payer_w in [false, true] {
+            assert_eq!(
+                authorize_creation_fee(
+                    self_pay_state,
+                    FeeKind::Template,
+                    &payer,
+                    payer_w,
+                    &fee_config,
+                    &self_id,
+                    &forbidden,
+                    Some(self_pay_tr),
+                ),
+                Ok(FeePaymentDecision {
+                    lamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                    should_transfer: false,
+                })
+            );
+        }
+        // Self-pay still rejects readonly treasury, Ballista-owned treasury, and aliased treasury.
+        assert_eq!(
+            authorize_creation_fee(
+                self_pay_state,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(TreasuryAccountInfo {
+                    addr: &payer,
+                    owner: &SYSTEM_PROGRAM_ADDRESS,
+                    is_writable: false,
+                }),
+            ),
+            Err(FeeConfigError::AccountNotWritable)
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                self_pay_state,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(TreasuryAccountInfo {
+                    addr: &payer,
+                    owner: &self_id,
+                    is_writable: true,
+                }),
+            ),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                self_pay_state,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &[&payer],
+                Some(self_pay_tr),
+            ),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+
+        // 7. Missing, wrong, readonly, Ballista-owned, invalid-address, and aliased treasury rejections.
+        assert_eq!(
+            authorize_creation_fee(
+                active,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                None,
+            ),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                active,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(TreasuryAccountInfo {
+                    addr: &wrong_treasury,
+                    owner: &SYSTEM_PROGRAM_ADDRESS,
+                    is_writable: true,
+                }),
+            ),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                active,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(TreasuryAccountInfo {
+                    addr: &treasury,
+                    owner: &SYSTEM_PROGRAM_ADDRESS,
+                    is_writable: false,
+                }),
+            ),
+            Err(FeeConfigError::AccountNotWritable)
+        );
+        assert_eq!(
+            authorize_creation_fee(
+                active,
+                FeeKind::Template,
+                &payer,
+                true,
+                &fee_config,
+                &self_id,
+                &forbidden,
+                Some(TreasuryAccountInfo {
+                    addr: &treasury,
+                    owner: &self_id,
+                    is_writable: true,
+                }),
+            ),
+            Err(FeeConfigError::InvalidFeeTreasury)
+        );
+
+        // Forbidden treasury addresses ([0; 32], fee_config, self_program_id) rejected even if state matches.
+        for bad_tr_addr in [[0u8; 32], fee_config, self_id] {
+            let poisoned_state = FeeConfigAccountState::Initialized {
+                treasury: bad_tr_addr,
+                template_fee_lamports: 1,
+                grant_fee_lamports: 1,
+            };
+            assert_eq!(
+                authorize_creation_fee(
+                    poisoned_state,
+                    FeeKind::Template,
+                    &payer,
+                    true,
+                    &fee_config,
+                    &self_id,
+                    &forbidden,
+                    Some(TreasuryAccountInfo {
+                        addr: &bad_tr_addr,
+                        owner: &SYSTEM_PROGRAM_ADDRESS,
+                        is_writable: true,
+                    }),
+                ),
+                Err(FeeConfigError::InvalidFeeTreasury)
+            );
+        }
+
+        // Aliasing every forbidden slot (template, grant_pda, vault_pda) rejected.
+        for &aliased in &forbidden {
+            let aliased_state = FeeConfigAccountState::Initialized {
+                treasury: *aliased,
+                template_fee_lamports: 1,
+                grant_fee_lamports: 1,
+            };
+            assert_eq!(
+                authorize_creation_fee(
+                    aliased_state,
+                    FeeKind::Grant,
+                    &payer,
+                    true,
+                    &fee_config,
+                    &self_id,
+                    &forbidden,
+                    Some(TreasuryAccountInfo {
+                        addr: aliased,
+                        owner: &SYSTEM_PROGRAM_ADDRESS,
+                        is_writable: true,
+                    }),
+                ),
+                Err(FeeConfigError::InvalidFeeTreasury)
+            );
+        }
     }
 }

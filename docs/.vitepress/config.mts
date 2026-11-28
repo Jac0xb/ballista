@@ -70,7 +70,7 @@ function numberChips(state: { tokens: MdToken[]; Token: new (type: string, tag: 
 }
 
 const summary =
-  'Compile bounded Solana workflows into verifiable BVM2 bytecode, delegate scoped authority with PolicyVaults and Grants, and check outcomes with Lighthouse post-condition trailers.';
+  'Write multi-step Solana workflows and spending rules without deploying a custom program. Run verified templates directly, delegate bounded budgets with PolicyVaults and grants, and check outcomes on chain.';
 
 const examplesSidebar = [
   {

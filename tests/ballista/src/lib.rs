@@ -20,6 +20,7 @@ mod tests {
     mod compiler_fuzz;
     mod critic_loops;
     mod phase2_vaults;
+    mod phase3_fees;
     mod property_findings;
     mod register_reuse;
 
@@ -35,9 +36,10 @@ mod tests {
             ProgramBuilder, ProgramView, Segment, TemplateAccount, ACCOUNT_EXECUTABLE,
             ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY, ACCOUNT_WRITABLE, ALU64_ADD_U64,
             ALU64_SUB_U64, BANK_W64, CLOCK_SLOT, CLOCK_UNIX_TIMESTAMP, CMP_EQ, CMP_GTE, CMP_LTE,
-            CMP_NE, DATA_REG_PUBKEY, DATA_REG_U64, INPUT_BOOL, INPUT_U64, MAX_CPI_DATA_LEN,
-            MAX_LOOPS, MAX_PDA_SEEDS, MAX_ROW_INPUTS, OP_REPEAT, PROGRAM_FLAG_EMIT_EVENT,
-            READ_I32, READ_U64, SYSTEM_PROGRAM_ADDRESS, TEMPLATE_ACCOUNT_HEADER_LEN,
+            CMP_NE, DATA_REG_PUBKEY, DATA_REG_U64, FEE_CONFIG_SEED, INPUT_BOOL, INPUT_U64,
+            MAX_CPI_DATA_LEN, MAX_LOOPS, MAX_PDA_SEEDS, MAX_ROW_INPUTS, OP_REPEAT,
+            PROGRAM_FLAG_EMIT_EVENT, READ_I32, READ_U64, SYSTEM_PROGRAM_ADDRESS,
+            TEMPLATE_ACCOUNT_HEADER_LEN,
         },
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -3515,6 +3517,10 @@ mod tests {
         )
     }
 
+    fn find_fee_config_pda() -> (Pubkey, u8) {
+        Pubkey::find_program_address(&[FEE_CONFIG_SEED], &ID)
+    }
+
     fn template_hash(payload: &[u8]) -> [u8; 32] {
         solana_sha256_hasher::hash(payload).to_bytes()
     }
@@ -3534,6 +3540,7 @@ mod tests {
         payload: &[u8],
     ) -> Instruction {
         let (template, _) = find_template_pda(&creator, template_id);
+        let (fee_config, _) = find_fee_config_pda();
         let hash = template_hash(payload);
         Instruction {
             program_id: ID,
@@ -3541,6 +3548,7 @@ mod tests {
                 AccountMeta::new(creator, true),
                 AccountMeta::new(template, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data: encode_create_template(template_id, flags, &hash, payload),
         }
@@ -3591,11 +3599,14 @@ mod tests {
     }
 
     fn finalize_template_instruction(creator: Pubkey, template: Pubkey) -> Instruction {
+        let (fee_config, _) = find_fee_config_pda();
         Instruction {
             program_id: ID,
             accounts: vec![
                 AccountMeta::new(creator, true),
                 AccountMeta::new(template, false),
+                AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data: encode_finalize_template(),
         }

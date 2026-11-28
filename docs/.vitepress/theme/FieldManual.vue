@@ -5,9 +5,18 @@ import TemplateGallery from './TemplateGallery.vue';
 
 // Each step is the SDK call that does it.
 const steps = [
-  { call: 'defineTemplate()', text: 'Declare accounts, inputs, checks, branches, and program calls.' },
-  { call: 'planTemplateUpload() / RunInline', text: 'Store a verified template once (closable or immutable), or run small bytecode inline with zero rent.' },
-  { call: 'RunChecked / PolicyVault', text: 'Pin payload hashes and capability flags, attach post-conditions, or delegate scoped authority through grants.' },
+  {
+    call: 'defineTemplate()',
+    text: 'Write accounts, inputs, checks, loops, and program calls in TypeScript or Rust.',
+  },
+  {
+    call: 'Upload once or RunInline',
+    text: 'Store a verified template once (closable or immutable) or run small bytecode inline with zero rent.',
+  },
+  {
+    call: 'Run or delegate with Grants',
+    text: 'Run directly with 0 protocol fee, attach post-conditions, or issue bounded PolicyVault grants to agents and solvers.',
+  },
 ];
 </script>
 
@@ -17,8 +26,9 @@ const steps = [
       <h1 id="cover-title">Execution, <em>composed.</em></h1>
       <div class="cover-copy">
         <p class="cover-description">
-          Compile bounded Solana workflows into verifiable <code>BVM2</code> bytecode,
-          delegate scoped authority with <code>PolicyVault</code>s and grants, and check outcomes with Lighthouse post-condition trailers.
+          Write multi-step Solana workflows and spending rules without deploying a custom program.
+          Store a verified template once or run it inline, delegate bounded budgets with
+          <code>PolicyVault</code>s and grants, and guard every run with post-execution checks.
         </p>
         <div class="cover-links">
           <a class="start-link" :href="withBase('/guide/getting-started')">Get started <span aria-hidden="true">↗</span></a>
@@ -27,8 +37,9 @@ const steps = [
           <a class="plain-link" :href="withBase('/guide/mental-model')">How it works</a>
         </div>
         <p class="cover-status">
-          <strong>Pre-release &amp; unaudited.</strong> Ballista is a devnet and localnet build, not yet on mainnet.
-          No third party has audited the program or SDKs. <AuditFund />
+          <strong>Pre-release &amp; unaudited.</strong> Ballista is upgradeable and not yet on mainnet.
+          Build from source to test locally or on devnet; no third party has audited the program or SDKs.
+          <AuditFund />
           <a :href="withBase('/guide/security#audit-status')">Details</a>
         </p>
       </div>

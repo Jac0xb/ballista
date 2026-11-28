@@ -3,10 +3,10 @@
 
 use ballista_common::instruction::{BallistaInstruction, PostConditionTrailer};
 use ballista_common::template::{
-    disassemble, GrantAccount, ProgramBuilder, ProgramView, Segment, TemplateAccount,
-    ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY, ACCOUNT_VAULT_SIGNER,
-    ACCOUNT_WRITABLE, BALLISTA_PROGRAM_ADDRESS, DATA_REG_BYTES, DATA_REG_U64, INPUT_U64, READ_U64,
-    SYSTEM_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE,
+    disassemble, FeeConfigAccount, GrantAccount, ProgramBuilder, ProgramView, Segment,
+    TemplateAccount, ACCOUNT_EXECUTABLE, ACCOUNT_SIGNER, ACCOUNT_STRICT_READONLY,
+    ACCOUNT_VAULT_SIGNER, ACCOUNT_WRITABLE, BALLISTA_PROGRAM_ADDRESS, DATA_REG_BYTES, DATA_REG_U64,
+    INPUT_U64, READ_U64, SYSTEM_PROGRAM_ADDRESS, TEMPLATE_FLAG_IMMUTABLE,
 };
 use proptest::prelude::*;
 
@@ -66,6 +66,7 @@ fn parse_and_verify(bytes: &[u8]) {
     let _ = TemplateAccount::parse(bytes);
     let _ = TemplateAccount::finalized_unchecked(bytes);
     let _ = GrantAccount::parse(bytes);
+    let _ = FeeConfigAccount::parse(bytes);
 }
 
 fn representative_vault_program() -> Vec<u8> {

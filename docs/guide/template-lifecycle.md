@@ -5,7 +5,7 @@ const fmt = (n) => n.toLocaleString('en-US');
 
 # Lifecycle, `RunInline` & post-condition trailers
 
-You can execute a `BVM2` template in two ways: upload it once to a template PDA (closable or immutable), or ship small bytecode ephemerally with zero rent via `RunInline`. On any run—stored, inline, or grant-based—callers can append a Lighthouse post-condition trailer to bound outcomes inside Frame 1.
+You can execute a `BVM2` template in two ways: upload it once to a template PDA (closable or immutable), or ship small bytecode ephemerally with zero rent via `RunInline`. On any run (stored, inline, or grant-based), callers can append a Lighthouse post-condition trailer to bound outcomes inside Frame 1.
 
 Upload snippets continue [Getting started](/guide/getting-started) and reuse its `send`, `creator`, `emptyMessage`, `compiled`, and `payload`.
 
@@ -26,15 +26,21 @@ Because a creator can close a closable template and later publish different byte
 
 ## Upload (one-shot or chunked) {#upload}
 
-`CreateTemplate` (`disc = 0`) creates the PDA, checks the hash, verifies `BVM2` bytecode, stamps `CapabilityManifest`, and finalizes the template in one instruction.
+`CreateTemplate` (`disc = 0`) creates the PDA, checks the hash, verifies `BVM2` bytecode, stamps `CapabilityManifest`, collects the creation fee (if active), and finalizes the template in one instruction.
 
-All {{ facts.protocolExamples }} protocol templates ({{ facts.protocolMinBytes }}–{{ facts.protocolMaxBytes }} B) and all three flagship Policy Vault templates ({{ facts.vaultSizes.aiAgentPaymentVault }}–{{ facts.vaultSizes.deferredSquadsSwap }} B) fit inside a single `CreateTemplate` transaction. Larger payloads (up to `10,240 B`) upload in chunks:
+All {{ facts.protocolExamples }} protocol templates ({{ facts.protocolMinBytes }}–{{ facts.protocolMaxBytes }} B) and all three flagship Policy Vault templates ({{ facts.vaultSizes.aiAgentPaymentVault }}–{{ facts.vaultSizes.deferredSquadsSwap }} B) fit inside a single legacy `CreateTemplate` transaction when no `treasury` account is needed (`<= 926 B`). When `FeeConfig` charges a non-zero fee and a `treasury` account is attached (`<= 893 B` legacy / `891 B` v0), all three Policy Vault templates and 11 of 12 protocol templates fit one-shot, while larger payloads (up to `10,240 B`) upload in chunks automatically:
 
-1. **`BeginTemplate` (`disc = 1`)** allocates `128 + payload_len` bytes in state `UPLOADING`, recording `flags`, `payload_len`, and `payload_hash`.
-2. **`WriteTemplateChunk` (`disc = 2`)** appends bytes sequentially (`offset == written_len`).
-3. **`FinalizeTemplate` (`disc = 3`)** verifies `written_len == payload_len` and `SHA-256(payload) == payload_hash`, runs `ProgramView::verify`, stamps `CapabilityManifest`, and sets state `FINALIZED`.
+1. **`BeginTemplate` (`disc = 1`)** allocates `128 + payload_len` bytes in state `UPLOADING`, recording `flags`, `payload_len`, and `payload_hash` (`0` protocol fee).
+2. **`WriteTemplateChunk` (`disc = 2`)** appends bytes sequentially (`offset == written_len`, `0` protocol fee).
+3. **`FinalizeTemplate` (`disc = 3`)** verifies `written_len == payload_len` and `SHA-256(payload) == payload_hash`, runs `ProgramView::verify`, collects the exact same `template_fee_lamports` as `CreateTemplate` (if active), stamps `CapabilityManifest`, and sets state `FINALIZED`.
 
-Each legacy or v0 transaction holds at most `1,232` bytes. With the creator as sole signer and fee payer, a legacy transaction fits up to **959 payload bytes** in `CreateTemplate` (957 B in v0) and up to **1,023 bytes** per `WriteTemplateChunk` (1,021 B in v0). See [Transaction limits](/reference/limits#transaction-ceilings).
+Each legacy or v0 transaction holds at most `1,232` bytes. With the creator as sole signer and fee payer:
+
+- **`CreateTemplate` max payload:** **926 bytes** legacy without `treasury`, or **893 bytes** legacy (**891 bytes** v0) with `treasury`.
+- **`WriteTemplateChunk` max chunk:** **1,023 bytes** legacy (**1,021 bytes** v0).
+- **`FinalizeTemplate` tx size:** **270 bytes** legacy without `treasury`, **303 bytes** legacy with `treasury`.
+
+See [Transaction limits](/reference/limits#transaction-ceilings).
 
 ::: code-group
 
@@ -56,13 +62,86 @@ If a chunked upload stops partway, the account keeps the bytes already written a
 
 :::
 
-- **Cancel an unfinished upload (`CancelTemplate`, `disc = 4`):** While `state == UPLOADING`, the creator can close the PDA and recover 100% of rent.
-- **Close a closable finalized template (`CloseTemplate`, `disc = 5`):** When `state == FINALIZED` and `immutable == false`, the creator zeroes the header, closes the PDA, and recovers 100% of rent.
+- **Cancel an unfinished upload (`CancelTemplate`, `disc = 4`):** While `state == UPLOADING`, the creator can close the PDA and recover 100% of rent with `0` protocol fee.
+- **Close a closable finalized template (`CloseTemplate`, `disc = 5`):** When `state == FINALIZED` and `immutable == false`, the creator zeroes the header, closes the PDA, and recovers 100% of rent (`0` protocol fee; any creation fee already sent to `treasury` is non-refundable).
 - **Publish a new version:** Upload under a fresh `templateId` (`findFreeTemplateId` in `@jac0xb/ballista/kit`), or close a closable template first to reuse its ID.
+
+## Protocol creation fees {#protocol-creation-fees}
+
+Ballista charges flat SOL-only creation fees on template creation (`CreateTemplate` / `FinalizeTemplate`) and grant creation (`CreateGrant`). All execution (`Run`, `RunChecked`, `RunInline`, `RunAsGrant`, `VaultOwnerInvoke`), chunk staging (`BeginTemplate`, `WriteTemplateChunk`), canceling, revoking, and closing are **permanently free (`0` protocol fee, `0 CU` added to `Run`/`RunChecked`)**.
+
+Fees live in one singleton, non-closable **`FeeConfig` PDA** (`["fee_config"]`, exact `88 B`, `discriminator = 3`):
+
+| Setting | Default | Hard protocol cap | Charged on |
+| --- | ---: | ---: | --- |
+| `template_fee_lamports` | `0.01 SOL` (`10,000,000` lamports) | `0.1 SOL` (`100,000,000` lamports) | `CreateTemplate` (`0`), `FinalizeTemplate` (`3`) |
+| `grant_fee_lamports` | `0.002 SOL` (`2,000,000` lamports) | `0.02 SOL` (`20,000,000` lamports) | `CreateGrant` (`9`) |
+
+Key behaviors:
+
+- **Zero fee when uninitialized:** Before `InitFeeConfig` (`14`) runs (such as on a fresh local validator), `CreateTemplate`, `FinalizeTemplate`, and `CreateGrant` still require the canonical `fee_config` PDA (read-only, zero write-lock contention across concurrent creators), treat it as `0` fee, and ignore any trailing `treasury` account.
+- **No chunked bypass and no fee on failed verify:** `FinalizeTemplate` charges the exact same `template_fee_lamports` as `CreateTemplate`, only *after* chunk completeness, `SHA-256`, and `ProgramView::verify` succeed. A failed creation reverts atomically with `0` fee paid.
+- **Supplying `treasury`:** Whenever the active fee is `> 0`, pass the live `FeeConfig.treasury` as the writable trailing account (`feeTreasury` in `@jac0xb/ballista/kit`, `Some(treasury)` / `.fee_treasury(treasury)` in `ballista-sdk`). Fetch it with `fetchFeeConfigAccount` (TypeScript) or `decode_fee_config_account` (Rust). If `payer == treasury`, Ballista skips the redundant net-zero transfer CPI.
+- **Upgrade-authority init and permanent freeze:** Only the program's BPF Loader Upgradeable v3 `ProgramData` upgrade authority can call `InitFeeConfig` (`14`). `FeeConfig.authority` can adjust fees within the hard caps or rotate `authority` / `treasury` via `UpdateFeeConfig` (`15`), or permanently freeze the config by setting `FEE_UPDATE_FLAG_FREEZE_AUTHORITY` with `authority = [0; 32]` (`FeeConfigFrozen`, `6055`, blocks all future updates).
+- **Treasury rent floor:** Keep `treasury` funded with at least `890,880` lamports (`Rent::minimum_balance(0)`) before activating any non-zero fee below `890,880` lamports so Solana accepts small transfers into it.
+
+::: code-group
+
+```ts [TypeScript]
+import {
+  DEFAULT_GRANT_FEE_LAMPORTS,
+  DEFAULT_TEMPLATE_FEE_LAMPORTS,
+} from '@jac0xb/ballista';
+import {
+  buildKitCreateGrantInstruction,
+  buildKitCreateTemplateInstruction,
+  buildKitInitFeeConfigInstruction,
+  buildKitUpdateFeeConfigInstruction,
+} from '@jac0xb/ballista/kit';
+
+// 1. Initialize the singleton FeeConfig PDA (signed by the program upgrade authority).
+const initIx = await buildKitInitFeeConfigInstruction({
+  upgradeAuthority,
+  authority: feeAuthority,
+  treasury,
+  templateFeeLamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+  grantFeeLamports: DEFAULT_GRANT_FEE_LAMPORTS,
+});
+
+// 2. Update fees or rotate treasury/authority later (signed by current FeeConfig.authority).
+const updateIx = await buildKitUpdateFeeConfigInstruction({
+  authority: feeAuthority,
+  newTreasury: treasury,
+  templateFeeLamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+  grantFeeLamports: DEFAULT_GRANT_FEE_LAMPORTS,
+});
+
+// 3. Pass `feeTreasury` on template and grant creations whenever the active fee is > 0.
+const createTplIx = await buildKitCreateTemplateInstruction({
+  compiled,
+  creator,
+  templateId: 7,
+  immutable: true,
+  feeTreasury: treasury,
+});
+
+const createGrantIx = await buildKitCreateGrantInstruction({
+  owner,
+  templateAddress,
+  salt: 0,
+  grantId: 0,
+  delegate,
+  feeTreasury: treasury,
+});
+```
+
+<<< @/../clients/rust/examples/docs_guides.rs#fee-config [Rust]
+
+:::
 
 ## Ephemeral runs with `RunInline` {#run-inline}
 
-`RunInline` (`disc = 8`) executes `BVM2` bytecode carried directly in the instruction data—**no template PDA, no upload transaction, and zero rent**:
+`RunInline` (`disc = 8`) executes `BVM2` bytecode carried directly in the instruction data with **no template PDA, no upload transaction, zero rent, and zero protocol fee**:
 
 ```text
 [8: u8] | [run_flags: u8] | [program_len: u16] | program_bytes[1..=4096] | run_inputs | [trailer]
@@ -91,18 +170,7 @@ const ix = buildKitRunInlineInstruction({
 });
 ```
 
-```rust [Rust]
-use ballista_sdk::{PostConditionBuilder, SYSTEM_PROGRAM_ID};
-
-let ix = compiled
-    .run_inline()
-    .account("systemProgram", SYSTEM_PROGRAM_ID)
-    .account("vault", vault)
-    .account("destination", destination)
-    .input("reserve", 2_000_000u64)
-    .post_condition(PostConditionBuilder::new().sol_max_debit(1u8, 500_000_000))
-    .instruction()?;
-```
+<<< @/../clients/rust/examples/docs_guides.rs#post-condition-trailer [Rust]
 
 :::
 
@@ -112,7 +180,7 @@ Use **stored templates (`CreateTemplate` + `RunChecked`)** when callers repeat t
 
 ## Lighthouse post-condition trailers {#post-condition-trailers}
 
-Setting `RUN_FLAG_HAS_TRAILER` (`run_flags = 0x01`) on `Run`, `RunChecked`, `RunInline`, or `RunAsGrant` lets any caller—a wallet, aggregator, or keeper—append a compact binary trailer right after `run_inputs`.
+Setting `RUN_FLAG_HAS_TRAILER` (`run_flags = 0x01`) on `Run`, `RunChecked`, `RunInline`, or `RunAsGrant` lets any caller (wallet, aggregator, or keeper) append a compact binary trailer right after `run_inputs`.
 
 Ballista snapshots pre-state **before step 0** and checks post-state **after the template finishes** (after dirty `grant.state` flushes and before `AUTO_CLOSE_ON_EXHAUST` closes `grant_pda`), all inside Frame 1 with zero extra instructions and zero rent.
 

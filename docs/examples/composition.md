@@ -98,7 +98,7 @@ For example, the split-sell-and-payout scenario in `fixtures/protocol-scenarios.
 
 ## Run another template
 
-When you need to compose with an independently deployed template—or keep separate register, bytecode, and 64-CPI budgets—a template can invoke Ballista's `Run` instruction via CPI and capture what the inner run returns.
+When you need to compose with an independently deployed template (or keep separate register, bytecode, and 64-CPI budgets), a template can invoke Ballista's `Run` instruction via CPI and capture what the inner run returns.
 
 Here the inner template swaps, requires a minimum output, and publishes the amount with `step.setReturnData`. The outer template invokes Ballista (`[INSTRUCTION_RUN, 0]` followed by encoded inner inputs), captures the bytes with `step.captureReturnData('innerReturn', { expectedProgram: account.fixed('ballista') })`, parses the `u64` via `expression.readBytes`, and deposits that exact amount.
 
@@ -126,7 +126,7 @@ The outer template, and its run:
 
 :::
 
-- **Pin an `IMMUTABLE` inner template (or use `RunChecked`).** Return data proves only that Ballista set it, not which template ran. Because `BVM2` templates are closable by default, finalize the inner template with `IMMUTABLE` before pinning its address—or call `RunChecked` (`INSTRUCTION_RUN_CHECKED`) with the inner template's expected `content_hash` so a closed-and-recreated template cannot swap out its bytecode.
+- **Pin an `IMMUTABLE` inner template (or use `RunChecked`).** Return data proves only that Ballista set it, not which template ran. Because `BVM2` templates are closable by default, finalize the inner template with `IMMUTABLE` before pinning its address, or call `RunChecked` (`INSTRUCTION_RUN_CHECKED`) with the inner template's expected `content_hash` so a closed-and-recreated template cannot swap out its bytecode.
 - **Pass the inner run's accounts in order:** the inner template account first, followed by its declared accounts in declaration order. Any signer the inner template requires must also be declared as a signer on the outer template.
 - **Capture return data immediately after the CPI.** `step.captureReturnData` calls `sol_get_return_data`, checks that `expectedProgram` matches the setter, and copies the bytes into a typed bytes register. Later CPIs overwrite the runtime return-data buffer, so capture before making another call. See [output rules](/reference/language#output).
 - **Budget the extra call frame.** The inner Ballista run executes at frame 2, so its own CPIs start at frame 3 of Solana's [5-frame call depth](/reference/limits#call-depth), and every call counts toward the transaction's [instruction trace](/reference/limits#instruction-trace). When frame depth matters, prefer [compile-time module inlining](#compile-time-module-inlining).

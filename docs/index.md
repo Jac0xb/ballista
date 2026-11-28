@@ -2,7 +2,7 @@
 layout: home
 title: Ballista — execution, composed
 titleTemplate: false
-description: Compile bounded Solana workflows into verifiable BVM2 bytecode, delegate scoped authority with PolicyVaults and grants, and check outcomes with Lighthouse post-condition trailers.
+description: Write multi-step Solana workflows and spending rules without deploying a custom program. Run verified templates directly, delegate bounded budgets with PolicyVaults and grants, and check outcomes on chain.
 ---
 
 <!-- The front page is drawn by .vitepress/theme/FieldManual.vue: the cover with its status line, the

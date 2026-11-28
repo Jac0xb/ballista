@@ -1,33 +1,36 @@
 # Wire format
 
-Binary specification of Ballista `BVM2` + Lighthouse v2 + Policy Vaults: all 14 instruction layouts (`0..=13`), `TemplateAccountHeader` v3 (128 B) + `CapabilityManifest` (48 B), `PolicyVault` PDA (0 B) + `GrantAccountHeader` v1 (200 B + `0..=128 B` state), the 10-section `BVM2` payload, the 42-opcode compact 4-byte ISA, caller-attached post-condition trailers, `BEV2` run events, 2-slice `OP_EMIT`, and deterministic disassembly.
+Binary specification of Ballista `BVM2`, Lighthouse post-condition trailers, Policy Vaults, and `FeeConfig`: all 16 instruction layouts (`0..=15`), `TemplateAccountHeader` v3 (128 B) + `CapabilityManifest` (48 B), `PolicyVault` PDA (0 B) + `GrantAccountHeader` v1 (200 B + `0..=128 B` state), `FeeConfigHeader` v1 (88 B), the 10-section `BVM2` payload, the 42-opcode compact 4-byte ISA, caller-attached post-condition trailers, `BEV2` run events, 2-slice `OP_EMIT`, and deterministic disassembly.
 
 `common/src/instruction.rs`, `common/src/template/{account,wire,trailer,disassemble}.rs`, and `common/src/kernel.rs` are the Rust sources of truth. All multi-byte integers are **little-endian**.
 
-## Instructions (`0..=13`) {#instructions}
+## Instructions (`0..=15`) {#instructions}
 
 | Disc | Constant | Accounts | Wire data after 1-byte discriminator |
 | ---: | --- | --- | --- |
-| `0` | `IX_CREATE_TEMPLATE` | `[creator(s,w), template(w), system(ro,exec)]` | `template_id: u16 \| flags: u8 \| payload_hash: [u8;32] \| payload: [u8; 1..=10240]` |
+| `0` | `IX_CREATE_TEMPLATE` | 4 or 5: `[creator(s,w), template(w), system(ro,exec), fee_config(ro), treasury?(w iff fee>0)]` | `template_id: u16 \| flags: u8 \| payload_hash: [u8;32] \| payload: [u8; 1..=10240]` |
 | `1` | `IX_BEGIN_TEMPLATE` | `[creator(s,w), template(w), system(ro,exec)]` | `template_id: u16 \| flags: u8 \| payload_len: u32 \| payload_hash: [u8;32]` (39 B exact) |
 | `2` | `IX_WRITE_TEMPLATE_CHUNK` | `[creator(s,w), template(w)]` | `offset: u32 \| bytes: [u8; 1..=10240]` |
-| `3` | `IX_FINALIZE_TEMPLATE` | `[creator(s,w), template(w)]` | empty |
-| `4` | `IX_CANCEL_TEMPLATE` | `[creator(s,w), template(w)]` | empty (`state == UPLOADING` only; refunds rent) |
-| `5` | `IX_CLOSE_TEMPLATE` | `[creator(s,w), template(w)]` | empty (`state == FINALIZED` & non-immutable only; refunds rent) |
+| `3` | `IX_FINALIZE_TEMPLATE` | 4 or 5: `[creator(s,w), template(w), system(ro,exec), fee_config(ro), treasury?(w iff fee>0)]` | empty |
+| `4` | `IX_CANCEL_TEMPLATE` | `[creator(s,w), template(w)]` | empty (`state == UPLOADING` only; refunds rent, 0 fee) |
+| `5` | `IX_CLOSE_TEMPLATE` | `[creator(s,w), template(w)]` | empty (`state == FINALIZED` & non-immutable only; refunds rent, 0 fee) |
 | `6` | `IX_RUN` | `[template(ro), ...runtime_accounts]` (`1..=64`) | `run_flags: u8 \| run_data[0..=1536]` (`run_inputs \| [trailer]`) |
 | `7` | `IX_RUN_CHECKED` | `[template(ro), ...runtime_accounts]` (`1..=64`) | `run_flags: u8 \| expected_payload_hash: [u8;32] \| required_cap_flags: u32 \| run_data[0..=1536]` |
 | `8` | `IX_RUN_INLINE` | `[...runtime_accounts]` (`0..=64`, no template account) | `run_flags: u8 \| program_len: u16 \| program_bytes[1..=4096] \| run_data[0..=1536]` |
-| `9` | `IX_CREATE_GRANT` | Exact 5: `[owner(s), payer(s,w), template(ro), grant_pda(w), system(ro,exec)]` | `CreateGrantHeader` (90 B) `\|` `initial_state` (`0` B for zero-init, or exact `state_len` B) |
+| `9` | `IX_CREATE_GRANT` | 6 or 7: `[owner(s), payer(s,w), template(ro), grant_pda(w), system(ro,exec), fee_config(ro), treasury?(w iff fee>0)]` | `CreateGrantHeader` (90 B) `\|` `initial_state` (`0` B for zero-init, or exact `state_len` B) |
 | `10` | `IX_REVOKE_GRANT` | Exact 2: `[owner(s), grant_pda(w)]` | empty (idempotently sets `GRANT_FLAG_REVOKED`) |
 | `11` | `IX_CLOSE_GRANT` | Exact 3: `[authority(s), grant_pda(w), rent_recipient(w)]` | empty (`owner` anytime, or anyone when `expiry_ts > 0 && now > expiry_ts && rent_recipient == owner`; zeroes data & refunds rent) |
 | `12` | `IX_RUN_AS_GRANT` | `[template(ro), grant_pda(w), vault_pda(ro/w), caller(s if !PUBLIC), [rent_recipient(w) iff AUTO_CLOSE], ...runtime_accounts]` (`<= 64`) | `run_flags: u8 \| bound_params_len: u16 \| bound_params[0..=1024] \| run_data[0..=1536]` |
 | `13` | `IX_VAULT_OWNER_INVOKE` | `[owner(s), vault_pda(ro/w), target_program(exec), ...cpi_accounts]` (`3..=64`) | `VaultOwnerInvokeHeader` (36 B) `\|` `[writable_mask: u64 \| signer_mask: u64 (16 B iff flags & 1 != 0)]` `\|` `cpi_data[0..=4096]` |
+| `14` | `IX_INIT_FEE_CONFIG` | Exact 5: `[upgrade_authority(s), payer(s,w), program_data(ro), fee_config(w), system(ro,exec)]` | `FeeConfigIxHeader` (81 B exact; total instruction data 82 B) |
+| `15` | `IX_UPDATE_FEE_CONFIG` | Exact 2: `[authority(s), fee_config(w)]` | `FeeConfigIxHeader` (81 B exact; total instruction data 82 B) |
 
 Flag masks (any unknown non-zero bit fails with `InvalidInstructionData`, `6000`):
 - **Creation flags (`CreateTemplate`, `BeginTemplate`):** bit `0` = `TEMPLATE_FLAG_IMMUTABLE` (`0x01`).
 - **Run flags (`Run`, `RunChecked`, `RunInline`, `RunAsGrant`):** bit `0` = `RUN_FLAG_HAS_TRAILER` (`0x01`). When clear, `run_data.len() <= 1,024` and `InputReader` must consume every byte. When set, `run_data.len() <= 1,536`, `InputReader` consumes `<= 1,024` bytes, and `run_data[consumed..]` (`1..=512` bytes) parses as a complete `PostConditionTrailer`.
 - **Grant creation flags (`CreateGrant`):** `GRANT_CREATE_FLAGS_MASK = 0x03` (`bit 0 = AUTO_CLOSE_ON_EXHAUST`, `bit 1 = PUBLIC_DELEGATE`; `bit 2 = REVOKED` forbidden at create).
 - **`VaultOwnerInvoke` flags:** `VAULT_OWNER_INVOKE_FLAGS_MASK = 0x01` (`bit 0 = VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS`: selects explicit `writable_mask` + `signer_mask` over passthrough mode).
+- **Fee config flags (`InitFeeConfig`, `UpdateFeeConfig`):** `FEE_UPDATE_FLAGS_MASK = 0x01` (`bit 0 = FEE_UPDATE_FLAG_FREEZE_AUTHORITY`: must be set **iff** `authority == [0; 32]`, permanently freezing updates).
 
 ### `CreateGrantHeader` (90 bytes after disc `9`)
 
@@ -54,13 +57,24 @@ Flag masks (any unknown non-zero bit fails with `InvalidInstructionData`, `6000`
 | `35` | `1` | `flags` | `0` = passthrough, `1` = explicit `(writable_mask: u64, signer_mask: u64)` at bytes `36..52` |
 | `36` (or `52`) | `0..=4096` | `cpi_data` | Raw instruction data forwarded verbatim to `target_program` (`target_program != BALLISTA_ID`) |
 
+### `FeeConfigIxHeader` (81 bytes after disc `14` or `15`)
+
+| Offset | Size | Field | Validation |
+| ---: | ---: | --- | --- |
+| `0` | `1` | `flags` | `flags & !0x01 == 0`; bit `0` (`FEE_UPDATE_FLAG_FREEZE_AUTHORITY`) set **iff** `authority == [0; 32]` |
+| `1` | `32` | `authority` | `[u8; 32]` (`new_authority`, rejected if equal to `fee_config` or `BALLISTA_ID`) |
+| `33` | `32` | `treasury` | `[u8; 32]` (`new_treasury`, must be `!= [0; 32]`, `!= fee_config`, `!= BALLISTA_ID`) |
+| `65` | `8` | `template_fee_lamports_le` | `u64` LE (`<= 100,000,000`) |
+| `73` | `8` | `grant_fee_lamports_le` | `u64` LE (`<= 20,000,000`) |
+
 ## On-chain accounts {#template-account}
 
-All three Ballista PDA families use disjoint constant prefix seeds:
+All four Ballista PDA families use disjoint constant prefix seeds, distinct discriminators, and disjoint sizes:
 
-- **`TemplateAccount`:** `["template", creator[32], template_id_le[2], bump]`
-- **`PolicyVault`:** `["vault", owner[32], policy_template[32], salt_le[2], vault_bump]` — System-owned, **0 bytes of data**, **0 rent lockup**; holds native SOL, ATAs, Kamino obligations, and Orca positions directly. Ballista rejects any Ballista-owned `vault_pda` (`InvalidVaultAccount`, `6046`).
-- **`GrantAccount`:** `["grant", vault_pda[32], grant_id_le[2], grant_bump]` — Ballista-owned, `200..=328` bytes, 100% closable.
+- **`TemplateAccount`:** `["template", creator[32], template_id_le[2], bump]` (`disc = 1`, `>= 129 B`).
+- **`PolicyVault`:** `["vault", owner[32], policy_template[32], salt_le[2], vault_bump]`: System-owned, **0 bytes of data**, **0 rent lockup**; holds native SOL, ATAs, Kamino obligations, and Orca positions directly. Ballista rejects any Ballista-owned `vault_pda` (`InvalidVaultAccount`, `6046`).
+- **`GrantAccount`:** `["grant", vault_pda[32], grant_id_le[2], grant_bump]` (`disc = 2`, `200..=328 B`, 100% closable).
+- **`FeeConfig`:** `["fee_config", bump]` (`disc = 3`, exact `88 B`, read-only on creation paths, permanently non-closable).
 
 ### `TemplateAccountHeader` v3 (128 bytes)
 
@@ -136,6 +150,28 @@ All three Ballista PDA families use disjoint constant prefix seeds:
 | `200` | `state_len` | `state` | `0..=128` B inline mutable policy state (zeroed on close) |
 
 `GrantAccount::parse` / `decodeGrantAccount` enforces all 7 strict invariants: header size & disc/version, valid flags & zero `reserved0`, `state_len <= 128` & exact account length, `expiry_ts >= 0`, `AUTO_CLOSE_ON_EXHAUST => max_runs > 0`, `PUBLIC_DELEGATE <=> delegate == [0; 32]`, and `max_runs > 0 => runs_used <= max_runs`.
+
+### `FeeConfigHeader` v1 (exact 88 bytes, 8-byte aligned) {#fee-config}
+
+```text
+┌─────────────────────────── fee config (PDA) ───────────────────────────┐
+│ FeeConfigHeader v1 (88 B, disc=3, ver=1, non-closable, read-only runs) │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+| Offset | Size | Field | Type / Invariant |
+| ---: | ---: | --- | --- |
+| `0` | `1` | `discriminator` | `3` (`FEE_CONFIG_ACCOUNT_DISCRIMINATOR`) |
+| `1` | `1` | `version` | `1` (`FEE_CONFIG_ACCOUNT_VERSION`) |
+| `2` | `1` | `bump` | Canonical `["fee_config"]` bump (`1..=255`) |
+| `3` | `1` | `flags` | `0` (`FEE_CONFIG_FLAGS_MASK = 0`) |
+| `4` | `4` | `reserved0` | `[0; 4]` |
+| `8` | `32` | `authority` | Update authority (EOA or Squads Vault PDA), or `[0; 32]` when permanently frozen |
+| `40` | `32` | `treasury` | SOL fee recipient (`!= [0; 32]`, `!= fee_config`, `!= BALLISTA_ID`) |
+| `72` | `8` | `template_fee_lamports_le` | `u64` LE (`<= 100,000,000`) |
+| `80` | `8` | `grant_fee_lamports_le` | `u64` LE (`<= 20,000,000`) |
+
+`FeeConfigAccount::parse` / `fee_config_header_mut` / `decodeFeeConfigAccount` enforce all 7 strict invariants identically: exact 88-byte length, `disc == 3`, `version == 1`, `flags == 0`, `reserved0 == [0; 4]`, `treasury != [0; 32]`, and both fee values within their hard caps. On creation paths, a canonical `["fee_config"]` PDA owned by System Program with `data_len == 0` resolves to `Uninitialized` (`0` fee); any other owner, non-empty System account, wrong PDA, or corrupt header fails closed with `InvalidFeeConfig` (`6052`).
 
 ## `BVM2` payload layout (10 contiguous sections) {#payload}
 
@@ -286,7 +322,7 @@ run_inputs (<= 1,024 B): group_lengths[u8; group_count] | fixed_inputs | row_inp
 trailer    (<=   512 B, iff RUN_FLAG_HAS_TRAILER): count:u8 (1..=16) | PostCondition[count]
 ```
 
-Runtime accounts follow the order: fixed accounts, batch rows, then account-group members in declaration order (starting after the 1 prefix account on `Run`/`RunChecked`, 0 prefix accounts on `RunInline`, or 4 prefix accounts — 5 when `AUTO_CLOSE_ON_EXHAUST` is set — on `RunAsGrant`). `PostCondition` records (`acct_idx` indexes `runtime_accounts`):
+Runtime accounts follow the order: fixed accounts, batch rows, then account-group members in declaration order (starting after the 1 prefix account on `Run`/`RunChecked`, 0 prefix accounts on `RunInline`, or 4 prefix accounts, or 5 when `AUTO_CLOSE_ON_EXHAUST` is set, on `RunAsGrant`). `PostCondition` records (`acct_idx` indexes `runtime_accounts`):
 
 | Kind | Constant | Layout after 1-byte kind | Size |
 | ---: | --- | --- | ---: |

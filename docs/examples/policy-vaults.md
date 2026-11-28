@@ -7,7 +7,7 @@ const fmt = (n) => n.toLocaleString('en-US');
 
 Three flagship `PolicyVault` templates showing how one unified primitive handles delegated AI agent spending, deferred Squads execution, and permissionless stop-loss intents.
 
-All three templates compile byte-for-byte identically in TypeScript and Rust, satisfy all six Strict Vault Gate requirements (`CAP_VAULT_ELIGIBLE`), and fit below the 959-byte single-transaction upload limit. See [Policy vaults & grants](/guide/policy-vaults) for the conceptual architecture, lifecycle instructions, and security boundaries.
+All three templates compile byte-for-byte identically in TypeScript and Rust, satisfy all six Strict Vault Gate requirements (`CAP_VAULT_ELIGIBLE`), and upload in one `CreateTemplate` transaction even when a protocol fee `treasury` account is attached (`<= 891 B` v0 / `893 B` legacy). See [Policy vaults & grants](/guide/policy-vaults) for the conceptual architecture, lifecycle instructions, creation fees, and security boundaries.
 
 | Example | Payload | Static WC-CU | Delegate mode | Core mechanism |
 | --- | ---: | ---: | --- | --- |
@@ -41,7 +41,6 @@ import {
   account,
   compileTemplate,
   defineTemplate,
-  encodeBoundParams,
   expression,
   grantDailyLimit,
   step,
@@ -97,44 +96,15 @@ export const compiled = compileTemplate(aiAgentPaymentVault, {
 });
 ```
 
-```rust [Rust]
-use ballista_sdk::template::prelude::*;
-
-let ai_agent_vault = Template::new()
-    .emit_event()
-    .input("amount", Type::U64)
-    .account("systemProgram", account::program(SYSTEM_PROGRAM_ID))
-    .account("vault", account::vault_signer().writable())
-    .account("recipient", account::writable())
-    .step(step::require(input("amount").gt(u64_lit(0))).label("amountIsPositive"))
-    .step(step::require(input("amount").lte(read_bound_param(0, ReadType::U64))).label("withinPerTxCap"))
-    .step(
-        step::require(account_key("recipient").eq(read_bound_param(24, ReadType::Pubkey)))
-            .label("recipientMatchesBound"),
-    )
-    .steps(grant_daily_limit(
-        input("amount"),
-        read_bound_param(8, ReadType::U64),
-        WindowSeconds::Expr(read_bound_param(16, ReadType::I64)),
-        0,
-    ))
-    .step(step::let_("vaultBefore", lamports("vault")).label("snapshotVaultBefore"))
-    .step(vault_system_transfer("systemProgram", "vault", "recipient", input("amount")).label("payFromVault"))
-    .step(
-        step::require((var("vaultBefore") - lamports("vault")).eq(input("amount")))
-            .label("exactVaultDebit"),
-    );
-
-let compiled = ai_agent_vault.compile_immutable()?;
-```
+<<< @/../clients/rust/examples/docs_guides.rs#policy-vault-daily-limit [Rust]
 
 :::
 
 ### Lifecycle flow
 
-1. **Create grant (`CreateGrant`):** `owner` passes `delegate = agentPubkey`, `stateLength = 16`, and `boundParamsHash = hashBoundParams(encodeAiAgentBoundParams(...))`.
-2. **Agent spends (`RunAsGrant`):** The agent signs `RunAsGrant` with `boundParams` and `inputs: { amount }`. Ballista checks `perTxCap`, updates the rolling window branchlessly via `OP_SELECT`, invokes `System::Transfer` signed by `vault`, and confirms the exact lamport debit.
-3. **Revoke or rescue:** `owner` can halt the agent immediately with `RevokeGrant` (`10`), reclaim grant rent with `CloseGrant` (`11`), or sweep funds out anytime with `VaultOwnerInvoke` (`13`).
+1. **Create grant (`CreateGrant`):** `owner` passes `delegate = agentPubkey`, `stateLength = 16`, `boundParamsHash = hashBoundParams(encodeAiAgentBoundParams(...))`, and `feeTreasury` if `FeeConfig` charges a non-zero grant fee (default `0.002 SOL`; `0` when uninitialized).
+2. **Agent spends (`RunAsGrant`):** The agent signs `RunAsGrant` (`0` protocol fee) with `boundParams` and `inputs: { amount }`. Ballista checks `perTxCap`, updates the rolling window branchlessly via `OP_SELECT`, invokes `System::Transfer` signed by `vault`, and confirms the exact lamport debit.
+3. **Revoke or rescue:** `owner` can halt the agent immediately with `RevokeGrant` (`10`), reclaim grant rent with `CloseGrant` (`11`), or sweep funds out anytime with `VaultOwnerInvoke` (`13`), all at `0` protocol fee.
 
 ## Deferred Squads swap ("Sign Monday, Swap Wednesday") {#deferred-squads-swap}
 

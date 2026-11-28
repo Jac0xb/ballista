@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Settle at a signed quote
 
 <p class="protocol-line">Ed25519 · Instructions sysvar · SPL Token</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **802 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against mainnet Token program/mints with Solana's Ed25519 precompile, and in Mollusk (`tests/ballista/`). Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.signedQuoteSettlement }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against mainnet Token program/mints with Solana's Ed25519 precompile, and in Mollusk (`tests/ballista/`). Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -13,7 +17,7 @@ The maker signs the quote off chain and hands it to the taker. Settling transfer
 The 128-byte quote layout (little-endian integers, 32-byte keys):
 
 - `0..8`: domain tag `BLSTQT01`
-- `8..16`: `price` (`u64`, 6 decimals—`1_000_000` = 1 quote base unit per base unit)
+- `8..16`: `price` (`u64`, 6 decimals; `1_000_000` = 1 quote base unit per base unit)
 - `16..24`: `maxAmount` (`u64`)
 - `24..32`: `expiry` (`i64` Unix timestamp)
 - `32..64`: `taker` pubkey
@@ -26,7 +30,7 @@ Using Solana's Ed25519 precompile and the Instructions sysvar, the template chec
 2. it carries one self-contained signature over 128 bytes (`quoteIsOneSelfContainedSignature`) signed by `maker` (`quoteIsBySigner`);
 3. the message begins with `BLSTQT01` (`quoteIsTagged`), has not expired (`quoteHasNotExpired`), names the signing `taker` (`quoteIsForThisTaker`), and bounds `amount <= maxAmount` (`withinTheQuotedSize`);
 4. `takerQuoteAccount` holds `quoteMint` (`paysInTheQuotedMint`), `makerBaseAccount` holds `baseMint` (`deliversTheQuotedMint`), and `makerQuoteAccount` belongs to `maker` (`paymentReachesTheMaker`);
-5. **`takerQuoteAccount != makerQuoteAccount` (`distinctQuoteAccounts`)**—added in `BVM2` to block self-transfer payment bypasses when `taker` is delegated on `makerQuoteAccount` or accounts alias.
+5. **`takerQuoteAccount != makerQuoteAccount` (`distinctQuoteAccounts`):** blocks self-transfer payment bypasses when `taker` is delegated on `makerQuoteAccount` or accounts alias.
 
 It then computes `payment = ceil(amount × price / 1_000_000)` (rounding up in the maker's favor) and runs two SPL Token transfers: `taker` pays `payment` to `maker`, and `maker` delivers `amount` to `taker`.
 
@@ -62,7 +66,7 @@ The template inspects `currentInstructionIndex − 1`. Putting nothing before th
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **802 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.signedQuoteSettlement }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM & Mollusk.** `tests/protocols/tests/signed_quote.rs` and `tests/ballista/` verify ceiling-rounded pricing, expiry/maxAmount boundaries, tampered signatures (rejected by Ed25519 precompile), misplaced instructions, wrong tags, wrong taker/mints/owner, and aliased quote accounts (`distinctQuoteAccounts`).
 - **Not tested.** Devnet and mainnet execution.
 

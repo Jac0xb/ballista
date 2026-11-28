@@ -1,4 +1,4 @@
-# Kani proof workspace for `BVM2` + Phase 2 (`PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY`).
+# Kani proof workspace for Ballista `BVM2` (`PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY` / `FeeConfig`).
 # Kept out of the root workspace so the release build, its lock file, and its dependency policy
 # stay untouched.
 #

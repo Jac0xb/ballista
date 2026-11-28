@@ -1,9 +1,11 @@
 /**
  * Holds the Getting started and Template lifecycle pages to what they promise in TypeScript.
  *
- * Under BVM2, every one of the 12 flagship protocol templates shrinks below 958 bytes and uploads in
- * a single transaction (`oneShot`). Chunked uploads and resumed uploads are also exercised with an
- * explicit chunk cap against Solana's 1,232-byte limit.
+ * Under BVM2, every one of the 12 flagship protocol templates fits within 924 bytes (the v0
+ * single-transaction upload limit with `fee_config` attached; 926 bytes legacy) and uploads in a
+ * single transaction (`oneShot`). When a `feeTreasury` account is also attached, templates over
+ * 891 bytes (v0) automatically chunk cleanly. Chunked uploads and resumed uploads are also
+ * exercised with an explicit chunk cap against Solana's 1,232-byte limit.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -63,10 +65,10 @@ const templates: [string, CompiledTemplate][] = Object.entries(protocols).map(([
 ]);
 
 describe('Getting started and Template lifecycle', () => {
-  test('all 12 protocol templates fit in a single upload transaction (< 958 bytes)', () => {
+  test('all 12 protocol templates fit in a single upload transaction (<= 924 bytes v0)', () => {
     expect(templates).toHaveLength(12);
     for (const [name, compiled] of templates) {
-      expect(compiled.bytes.length, name).toBeLessThan(958);
+      expect(compiled.bytes.length, name).toBeLessThanOrEqual(924);
     }
   });
 

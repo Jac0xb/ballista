@@ -11,9 +11,9 @@ use std::{
 use ballista_common::{
     instruction::BallistaInstruction,
     template::{
-        decode_ballista_error, disassemble, encode_error, CapabilityManifest, GrantAccount,
-        PostConditionTrailer, ProgramView, TemplateAccount, TemplateAccountHeader, TemplateError,
-        BALLISTA_PROGRAM_ADDRESS, CAP_IMMUTABLE, CAP_VAULT_ELIGIBLE,
+        decode_ballista_error, disassemble, encode_error, CapabilityManifest, FeeConfigAccount,
+        GrantAccount, PostConditionTrailer, ProgramView, TemplateAccount, TemplateAccountHeader,
+        TemplateError, BALLISTA_PROGRAM_ADDRESS, CAP_IMMUTABLE, CAP_VAULT_ELIGIBLE,
         CAP_VAULT_ELIGIBLE_REQUIREMENTS, MAX_TEMPLATE_PAYLOAD_LEN, TEMPLATE_FLAG_IMMUTABLE,
         VERIFIER_ERROR_BASE, VERIFIER_ERROR_NAMES,
     },
@@ -133,10 +133,11 @@ pub fn parse(data: &[u8]) {
     }
     let _ = TemplateAccount::finalized_program_unchecked(data);
 
-    // Same bytes as a v1 grant account.
+    // Same bytes as a v1 grant account or v1 fee config account.
     let _ = GrantAccount::parse(data);
+    let _ = FeeConfigAccount::parse(data);
 
-    // Same bytes as Ballista instruction data (`0..=13`).
+    // Same bytes as Ballista instruction data (`0..=15`).
     let _ = BallistaInstruction::parse(data);
 
     // Same bytes as a Lighthouse v2 post-condition trailer.

@@ -1,5 +1,5 @@
 /**
- * Tamper-proof AI Agent Payment Vault (Phase 2 PolicyVault + Grant).
+ * Tamper-proof AI Agent Payment Vault using a PolicyVault and scoped Grant.
  *
  * The user's wallet (owner) creates an immutable PolicyVault and issues a Grant to an AI agent's
  * delegate key. Every run cryptographically enforces:

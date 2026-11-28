@@ -10,6 +10,7 @@ export const BALLISTA_PROGRAM_ID = 'BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR
 export const TEMPLATE_SEED = 'template';
 export const VAULT_SEED = 'vault';
 export const GRANT_SEED = 'grant';
+export const FEE_CONFIG_SEED = 'fee_config';
 export const TEMPLATE_ACCOUNT_DISCRIMINATOR = 1;
 export const TEMPLATE_ACCOUNT_VERSION = 3;
 export const TEMPLATE_ACCOUNT_HEADER_LEN = 128;
@@ -18,6 +19,16 @@ export const CAPABILITY_MANIFEST_LEN = 48;
 export const GRANT_ACCOUNT_DISCRIMINATOR = 2;
 export const GRANT_ACCOUNT_VERSION = 1;
 export const GRANT_ACCOUNT_HEADER_LEN = 200;
+export const FEE_CONFIG_ACCOUNT_DISCRIMINATOR = 3;
+export const FEE_CONFIG_ACCOUNT_VERSION = 1;
+export const FEE_CONFIG_ACCOUNT_LENGTH = 88;
+export const FEE_CONFIG_FLAGS_MASK = 0;
+export const FEE_UPDATE_FLAG_FREEZE_AUTHORITY = 1 << 0;
+export const FEE_UPDATE_FLAGS_MASK = FEE_UPDATE_FLAG_FREEZE_AUTHORITY;
+export const DEFAULT_TEMPLATE_FEE_LAMPORTS = 10_000_000n;
+export const DEFAULT_GRANT_FEE_LAMPORTS = 2_000_000n;
+export const MAX_TEMPLATE_FEE_LAMPORTS = 100_000_000n;
+export const MAX_GRANT_FEE_LAMPORTS = 20_000_000n;
 export const MAX_GRANT_STATE_LEN = 128;
 export const MAX_BOUND_PARAMS_BYTES = 1_024;
 export const EMPTY_BOUND_PARAMS_HASH = Uint8Array.of(
@@ -92,7 +103,7 @@ export const CALLEE_SET_HASH_DOMAIN = 'BVM2_CALLEES';
 
 /** Execution-mode size thresholds used by the Studio byte-size meter. */
 export const INLINE_COMFORT_BYTES = 250;
-export const SINGLE_TX_CREATE_BYTES = 958;
+export const SINGLE_TX_CREATE_BYTES = 891;
 
 // --- §2 Instruction discriminators & flags ---------------------------------------------------
 
@@ -110,6 +121,8 @@ export const IX_REVOKE_GRANT = 10;
 export const IX_CLOSE_GRANT = 11;
 export const IX_RUN_AS_GRANT = 12;
 export const IX_VAULT_OWNER_INVOKE = 13;
+export const IX_INIT_FEE_CONFIG = 14;
+export const IX_UPDATE_FEE_CONFIG = 15;
 
 export const TEMPLATE_FLAG_IMMUTABLE = 1 << 0;
 export const TEMPLATE_FLAGS_MASK = TEMPLATE_FLAG_IMMUTABLE;
@@ -707,6 +720,8 @@ export const RUNTIME_ERROR_NAMES = [
   'InvalidRentRecipient', 'BoundParamsHashMismatch', 'TemplateNotVaultEligible', 'GrantRequired',
   'InvalidVaultAccount', 'SelfReentryForbidden', 'BoundParamsOutOfRange', 'GrantStateOutOfBounds',
   'InvalidDutchBounty', 'GrantTemplateMismatch',
+  'InvalidFeeConfig', 'FeeConfigAlreadyInitialized', 'InvalidFeeAuthority', 'FeeConfigFrozen',
+  'FeeExceedsCap', 'InvalidFeeTreasury',
 ] as const;
 
 export const VERIFIER_ERROR_NAMES = [
@@ -740,6 +755,7 @@ export function encodeError(kind: number, context: number): number {
 // --- Well-known Solana addresses -------------------------------------------------------------
 
 export const SYSTEM_PROGRAM_ADDRESS = '11111111111111111111111111111111';
+export const BPF_LOADER_UPGRADEABLE_ADDRESS = 'BPFLoaderUpgradeab1e11111111111111111111111';
 export const TOKEN_PROGRAM_ADDRESS = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 export const TOKEN_2022_PROGRAM_ADDRESS = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 export const ATA_PROGRAM_ADDRESS = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';

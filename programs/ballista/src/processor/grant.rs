@@ -13,8 +13,9 @@ use ballista_common::{
     instruction::RunFlags,
     kernel::{
         authorize_create_grant, authorize_grant_close, authorize_grant_revoke, authorize_grant_run,
-        authorize_owner_invoke_account, authorize_vault_owner_invoke, CpiAuthError, GrantAuthError,
-        GrantCloseError, GrantCreateError, GrantRunAuthParams, GrantRunError, VaultInvokeError,
+        authorize_owner_invoke_account, authorize_vault_owner_invoke, CpiAuthError, FeeKind,
+        GrantAuthError, GrantCloseError, GrantCreateError, GrantRunAuthParams, GrantRunError,
+        VaultInvokeError,
     },
     template::{
         split_grant_account_mut, GrantAccount, GrantAccountHeader, TemplateAccount,
@@ -43,7 +44,8 @@ use crate::{
     },
 };
 
-/// `9: CreateGrant` — `[owner(s), payer(s,w), template(ro), grant_pda(w), system(ro,exec)]`.
+/// `9: CreateGrant` — `[owner(s), payer(s,w), template(ro), grant_pda(w), system(ro,exec),
+/// fee_config(ro), treasury?(w)]`.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn create_grant(
@@ -59,8 +61,28 @@ pub fn create_grant(
     bound_params_hash: &[u8; 32],
     initial_state: &[u8],
 ) -> ProgramResult {
-    let [owner, payer, template, grant_pda, system_program] = accounts else {
-        return Err(ProgramError::NotEnoughAccountKeys);
+    let (owner, payer, template, grant_pda, system_program, fee_config, treasury) = match accounts
+    {
+        [owner, payer, template, grant_pda, system_program, fee_config] => (
+            owner,
+            payer,
+            template,
+            grant_pda,
+            system_program,
+            fee_config,
+            None,
+        ),
+        [owner, payer, template, grant_pda, system_program, fee_config, treasury] => (
+            owner,
+            payer,
+            template,
+            grant_pda,
+            system_program,
+            fee_config,
+            Some(&*treasury),
+        ),
+        _ if accounts.len() < 6 => return Err(ProgramError::NotEnoughAccountKeys),
+        _ => return Err(BallistaError::InvalidAccountRange.into()),
     };
     if !owner.is_signer() || !payer.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
@@ -115,6 +137,18 @@ pub fn create_grant(
         return Err(BallistaError::InvalidGrantAccount.into());
     }
 
+    let fee_decision = super::fee::prepare_creation_fee(
+        fee_config,
+        treasury,
+        FeeKind::Grant,
+        payer,
+        &[
+            template.address().as_array(),
+            grant_pda.address().as_array(),
+            vault_pda.as_array(),
+        ],
+    )?;
+
     let header = GrantAccountHeader::new(
         grant_bump,
         vault_bump,
@@ -142,7 +176,8 @@ pub fn create_grant(
         state_len,
         &header,
         initial_state,
-    )
+    )?;
+    super::fee::collect_creation_fee(fee_decision, payer, treasury)
 }
 
 /// Dust-tolerant `GrantAccount` PDA creation (`CreateAccount` or `Transfer` + `Allocate` + `Assign`).
@@ -834,14 +869,47 @@ mod tests {
             &[],
         );
 
+        let (fee_config_pda, fee_bump) = pda::get_fee_config_address().expect("fee_config");
         let mut owner_a = TestAccount::new(owner, SYSTEM_PROGRAM_ADDRESS, true, false, 0, &[]);
         let mut payer_a = TestAccount::new(payer, SYSTEM_PROGRAM_ADDRESS, true, true, 10_000, &[]);
         let mut sys_a = TestAccount::new_full(SYSTEM_PROGRAM_ADDRESS, [0; 32], false, false, true, 0, &[]);
         let mut grant_a = TestAccount::new(grant_pda.to_bytes(), SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
+        let mut fee_cfg_uninit =
+            TestAccount::new(fee_config_pda.to_bytes(), SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
+
+        // 0. Too few accounts (5) -> NotEnoughAccountKeys; too many (8) -> InvalidAccountRange.
+        let mut elig_tpl = TestAccount::new(elig_tpl_addr.to_bytes(), crate::ID.to_bytes(), false, false, 100, &elig_tpl_data);
+        let mut too_few = [owner_a.view(), payer_a.view(), elig_tpl.view(), grant_a.view(), sys_a.view()];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut too_few, &valid_ix),
+            Err(ProgramError::NotEnoughAccountKeys)
+        );
+        let mut extra_a = TestAccount::new([0x77; 32], SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
+        let mut too_many = [
+            owner_a.view(),
+            payer_a.view(),
+            elig_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fee_cfg_uninit.view(),
+            extra_a.view(),
+            extra_a.view(),
+        ];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut too_many, &valid_ix),
+            Err(BallistaError::InvalidAccountRange.into())
+        );
 
         // 1. Mutable (non-immutable) template -> TemplateNotVaultEligible.
         let mut mut_tpl = TestAccount::new(mut_tpl_addr.to_bytes(), crate::ID.to_bytes(), false, false, 100, &mut_tpl_data);
-        let mut accts = [owner_a.view(), payer_a.view(), mut_tpl.view(), grant_a.view(), sys_a.view()];
+        let mut accts = [
+            owner_a.view(),
+            payer_a.view(),
+            mut_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fee_cfg_uninit.view(),
+        ];
         assert_eq!(
             process_instruction(&crate::ID, &mut accts, &valid_ix),
             Err(BallistaError::TemplateNotVaultEligible.into())
@@ -849,14 +917,20 @@ mod tests {
 
         // 2. Uploading template -> TemplateNotFinalized.
         let mut up_tpl = TestAccount::new(up_tpl_addr.to_bytes(), crate::ID.to_bytes(), false, false, 100, &up_tpl_data);
-        let mut accts = [owner_a.view(), payer_a.view(), up_tpl.view(), grant_a.view(), sys_a.view()];
+        let mut accts = [
+            owner_a.view(),
+            payer_a.view(),
+            up_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fee_cfg_uninit.view(),
+        ];
         assert_eq!(
             process_instruction(&crate::ID, &mut accts, &valid_ix),
             Err(BallistaError::TemplateNotFinalized.into())
         );
 
         // 3. Invalid AUTO_CLOSE_ON_EXHAUST with max_runs = 0 -> InvalidInstructionData.
-        let mut elig_tpl = TestAccount::new(elig_tpl_addr.to_bytes(), crate::ID.to_bytes(), false, false, 100, &elig_tpl_data);
         let bad_auto = encode_create_grant(
             7,
             1,
@@ -869,7 +943,14 @@ mod tests {
             &EMPTY_BOUND_PARAMS_HASH,
             &[],
         );
-        let mut accts = [owner_a.view(), payer_a.view(), elig_tpl.view(), grant_a.view(), sys_a.view()];
+        let mut accts = [
+            owner_a.view(),
+            payer_a.view(),
+            elig_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fee_cfg_uninit.view(),
+        ];
         assert_eq!(
             process_instruction(&crate::ID, &mut accts, &bad_auto),
             Err(BallistaError::InvalidInstructionData.into())
@@ -895,7 +976,14 @@ mod tests {
 
         // 5. Wrong grant PDA address -> InvalidGrantAccount.
         let mut wrong_grant = TestAccount::new([0x99; 32], SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
-        let mut accts = [owner_a.view(), payer_a.view(), elig_tpl.view(), wrong_grant.view(), sys_a.view()];
+        let mut accts = [
+            owner_a.view(),
+            payer_a.view(),
+            elig_tpl.view(),
+            wrong_grant.view(),
+            sys_a.view(),
+            fee_cfg_uninit.view(),
+        ];
         assert_eq!(
             process_instruction(&crate::ID, &mut accts, &valid_ix),
             Err(BallistaError::InvalidGrantAccount.into())
@@ -903,7 +991,14 @@ mod tests {
 
         // 6. Missing owner signature -> MissingRequiredSignature.
         let mut unsig_owner = TestAccount::new(owner, SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
-        let mut accts = [unsig_owner.view(), payer_a.view(), elig_tpl.view(), grant_a.view(), sys_a.view()];
+        let mut accts = [
+            unsig_owner.view(),
+            payer_a.view(),
+            elig_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fee_cfg_uninit.view(),
+        ];
         assert_eq!(
             process_instruction(&crate::ID, &mut accts, &valid_ix),
             Err(ProgramError::MissingRequiredSignature)
@@ -911,10 +1006,111 @@ mod tests {
 
         // 7. Non-writable payer -> AccountNotWritable.
         let mut ro_payer = TestAccount::new(payer, SYSTEM_PROGRAM_ADDRESS, true, false, 10_000, &[]);
-        let mut accts = [owner_a.view(), ro_payer.view(), elig_tpl.view(), grant_a.view(), sys_a.view()];
+        let mut accts = [
+            owner_a.view(),
+            ro_payer.view(),
+            elig_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fee_cfg_uninit.view(),
+        ];
         assert_eq!(
             process_instruction(&crate::ID, &mut accts, &valid_ix),
             Err(BallistaError::AccountNotWritable.into())
+        );
+
+        // 8. Wrong fee_config PDA -> InvalidFeeConfig.
+        let mut wrong_fc = TestAccount::new([0xEE; 32], SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
+        let mut accts = [
+            owner_a.view(),
+            payer_a.view(),
+            elig_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            wrong_fc.view(),
+        ];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut accts, &valid_ix),
+            Err(BallistaError::InvalidFeeConfig.into())
+        );
+
+        // 9. Active grant fee requires matching writable non-aliased treasury.
+        let treasury = [0x66; 32];
+        let fc_header = FeeConfigHeader::new(
+            fee_bump,
+            [0x11; 32],
+            treasury,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        )
+        .unwrap();
+        let mut fc_live = TestAccount::new(
+            fee_config_pda.to_bytes(),
+            crate::ID.to_bytes(),
+            false,
+            false,
+            10_000,
+            fc_header.as_bytes(),
+        );
+        // Missing treasury -> InvalidFeeTreasury.
+        let mut accts = [
+            owner_a.view(),
+            payer_a.view(),
+            elig_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fc_live.view(),
+        ];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut accts, &valid_ix),
+            Err(BallistaError::InvalidFeeTreasury.into())
+        );
+        // Readonly treasury -> AccountNotWritable.
+        let mut tr_ro = TestAccount::new(treasury, SYSTEM_PROGRAM_ADDRESS, false, false, 100, &[]);
+        let mut accts = [
+            owner_a.view(),
+            payer_a.view(),
+            elig_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fc_live.view(),
+            tr_ro.view(),
+        ];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut accts, &valid_ix),
+            Err(BallistaError::AccountNotWritable.into())
+        );
+        // Treasury aliasing vault_pda -> InvalidFeeTreasury.
+        let fc_alias_vault = FeeConfigHeader::new(
+            fee_bump,
+            [0x11; 32],
+            vault_pda.to_bytes(),
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        )
+        .unwrap();
+        let mut fc_vault_tr = TestAccount::new(
+            fee_config_pda.to_bytes(),
+            crate::ID.to_bytes(),
+            false,
+            false,
+            10_000,
+            fc_alias_vault.as_bytes(),
+        );
+        let mut vault_tr =
+            TestAccount::new(vault_pda.to_bytes(), SYSTEM_PROGRAM_ADDRESS, false, true, 100, &[]);
+        let mut accts = [
+            owner_a.view(),
+            payer_a.view(),
+            elig_tpl.view(),
+            grant_a.view(),
+            sys_a.view(),
+            fc_vault_tr.view(),
+            vault_tr.view(),
+        ];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut accts, &valid_ix),
+            Err(BallistaError::InvalidFeeTreasury.into())
         );
     }
 

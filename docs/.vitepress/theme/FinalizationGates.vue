@@ -70,7 +70,7 @@ const gates = [
     <div class="gates-end gates-locked">
       <span class="gates-glyph" aria-hidden="true">🔒</span>
       <strong>Verified</strong>
-      <span>CapabilityManifest stamped — closable by default, or opt-in IMMUTABLE</span>
+      <span>CapabilityManifest stamped; closable by default, or opt-in IMMUTABLE</span>
     </div>
     <figcaption>Fail any gate and the template is rejected. Click a gate to fold it away.</figcaption>
   </figure>

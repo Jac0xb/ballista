@@ -44,12 +44,12 @@ Plain `step.invoke` (`OP_INVOKE`) never signs CPIs (`invoke_bounded(..., &[])`).
 
 ## Account groups {#account-groups}
 
-When a callee requires variable remaining accounts—such as swap pools along a Jupiter route—declare up to **8 named account groups** (`accountGroups: ['routeAccounts']`). The caller supplies each group's members after fixed accounts and batch rows, prefixed by 1 length byte per group in `run_inputs`.
+When a callee requires variable remaining accounts (such as swap pools along a Jupiter route), declare up to **8 named account groups** (`accountGroups: ['routeAccounts']`). The caller supplies each group's members after fixed accounts and batch rows, prefixed by 1 length byte per group in `run_inputs`.
 
 - An `invoke` with `accountGroup` passes its declared accounts first, then every group member in caller order.
 - Each member keeps the transaction's `is_writable` flag and is never passed as a signer.
 - Declared accounts plus group members in one CPI cannot exceed **64**, else `CpiAccountLimitExceeded` (`6024`, context = total count).
-- A template cannot read arbitrary fields from group members; it can read `expression.groupLength(group)` and enforce `step.guardSignerGroup`.
+- A template cannot read arbitrary fields from group members; it can read `expression.accountGroupLength(group)` and enforce `step.guardSignerGroup`.
 
 ### Protecting a signer against group drain (`guardSignerGroup`)
 
@@ -100,7 +100,7 @@ Solana locks at most **64 accounts per transaction** (lookup tables included). O
 
 Solana caps call depth at **5 CPI frames**. Nesting one Ballista template inside another via CPI burns an extra frame, leaving deep protocols like Jupiter → Meteora → Token right at frame 5 with no room left.
 
-Compile-time module inlining (`defineModule` / `inlineModule` / `step.inline` in TypeScript; `TemplateModule` / `inline_module` / `step::inline` in Rust) solves this by merging reusable modules into one flat `BVM2` template before bytecode emission—spending **0 extra SVM CPI frames** and **0 nested `Run` overhead**.
+Compile-time module inlining (`defineModule` / `inlineModule` / `step.inline` in TypeScript; `TemplateModule` / `inline_module` / `step::inline` in Rust) merges reusable modules into one flat `BVM2` template before bytecode emission, spending **0 extra SVM CPI frames** and **0 nested `Run` overhead**.
 
 A `TemplateModule` declares its own accounts, inputs, account groups, steps, and exported variables. When you inline it into a host template, you can:
 
@@ -132,21 +132,7 @@ const oracleSwap = defineTemplate({
 });
 ```
 
-```rust [Rust]
-use ballista_sdk::template::prelude::*;
-
-let pyth = pyth_price_adapter(None, Some(60), true);
-let jup = jupiter_route_adapter(0, 531);
-
-let oracle_swap = Template::new()
-    .step(
-        step::inline(pyth)
-            .prefix("oracle")
-            .bind_export("price", "oraclePrice"),
-    )
-    .step(step::inline(jup).prefix("swap"))
-    .step(step::require(var("oraclePrice").gt(i64(0))));
-```
+<<< @/../clients/rust/examples/docs_guides.rs#inline-module [Rust]
 
 :::
 

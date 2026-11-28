@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Swap checked against an oracle
 
 <p class="protocol-line">Jupiter · Pyth</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **920 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.jupiterOracleCheckedSwap }} bytes** (uploads in one legacy transaction without a fee `treasury`, or chunks automatically when a fee `treasury` is attached). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -12,7 +16,7 @@ Jupiter's `slippageBps` protects only against movement relative to Jupiter's own
 
 The template enforces, in order:
 
-- **Account-type and feed pins:** `priceUpdate` pins Pyth Receiver as owner, `minDataLength: 134`, and the 8-byte Anchor `PriceUpdateV2` discriminator; verification level must be `Full` (`priceIsFullyVerified`, locking the field offsets—see [reading offsets](/examples/protocols/#reading-offsets-from-an-account)); feed ID must match SOL/USD (`priceIsTheExpectedFeed`); publish time must be at most 60 seconds old (`oracleIsFresh`); and price must be positive (`oraclePriceIsPositive`).
+- **Account-type and feed pins:** `priceUpdate` pins Pyth Receiver as owner, `minDataLength: 134`, and the 8-byte Anchor `PriceUpdateV2` discriminator; verification level must be `Full` (`priceIsFullyVerified`, locking the field offsets; see [reading offsets](/examples/protocols/#reading-offsets-from-an-account)); feed ID must match SOL/USD (`priceIsTheExpectedFeed`); publish time must be at most 60 seconds old (`oracleIsFresh`); and price must be positive (`oraclePriceIsPositive`).
 - **Mint and trader ownership:** `sourceAta` and `destinationAta` use 2-owner `[SPL Token, Token-2022]` pins, must hold wrapped SOL and USDC respectively (`sourceHoldsTheSourceMint`, `destinationHoldsTheDestinationMint`), and must both belong to `trader` (`sellsTheTradersOwnTokens`, `proceedsGoToTheTrader`).
 - **In-VM `routeArgs` inspection:** validates `routeArgs` length (`routeArgsWellFormed`), reads `platformFeeBps` and caps it at `MAX_PLATFORM_FEE_BPS` (`0`, `platformFeeWithinCap`), and extracts `inAmount` from the 19-byte tail (`readInAmount`).
 - **Signer-group lockdown:** runs `step.guardSignerGroup` on `routeAccounts` allowing only `[sourceAta, destinationAta]` (`guardRouteAccounts`), blocking any route from draining another writable account of `trader`.
@@ -56,7 +60,7 @@ The Run tabs pass:
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **920 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), fits in a single `CreateTemplate` upload transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.jupiterOracleCheckedSwap }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), fits in one legacy `CreateTemplate` transaction without `treasury` (chunks automatically when `treasury` is attached), and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/oracle_checked_swap.rs` swaps 1 SOL for USDC through Jupiter and Meteora valued against Pyth's SOL/USD price, matching Jupiter's standalone fill to the last base unit.
 - **Failures.** Rejects an oracle 5% above market (`fillBeatTheOracle`), decoy token accounts (`soldTheRouteInput`), foreign source/destination owners (`sellsTheTradersOwnTokens`, `proceedsGoToTheTrader`), wrong Pyth feed (`priceIsTheExpectedFeed`), wrong mint pin, nonzero platform fees (`platformFeeWithinCap`), and unauthorized writable signer accounts in `routeAccounts` (`guardRouteAccounts`).
 - An opt-in devnet test verifies the Pyth offsets against live accounts.

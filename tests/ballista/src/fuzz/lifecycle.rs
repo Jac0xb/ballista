@@ -74,6 +74,10 @@ fn template_pda(creator: &Pubkey, id: u16) -> Pubkey {
     .0
 }
 
+fn fee_config_pda() -> Pubkey {
+    Pubkey::find_program_address(&[ballista_common::template::FEE_CONFIG_SEED], &BALLISTA_ID).0
+}
+
 struct Lifecycle<'a> {
     harness: &'a Harness,
     creators: Vec<Pubkey>,
@@ -160,6 +164,7 @@ impl Lifecycle<'_> {
         signer: Pubkey,
         template: Pubkey,
         system: bool,
+        fee_config: bool,
     ) -> Instruction {
         let mut accounts = vec![
             AccountMeta::new(signer, true),
@@ -167,6 +172,9 @@ impl Lifecycle<'_> {
         ];
         if system {
             accounts.push(AccountMeta::new_readonly(system_program::id(), false));
+        }
+        if fee_config {
+            accounts.push(AccountMeta::new_readonly(fee_config_pda(), false));
         }
         Instruction {
             program_id: BALLISTA_ID,
@@ -243,7 +251,7 @@ impl Lifecycle<'_> {
         let result = self
             .harness
             .context
-            .process_instruction(&self.instruction(data, creator, template, true));
+            .process_instruction(&self.instruction(data, creator, template, true, true));
         self.expect(
             "create",
             (creator, id),
@@ -294,7 +302,7 @@ impl Lifecycle<'_> {
         let result = self
             .harness
             .context
-            .process_instruction(&self.instruction(data, creator, template, true));
+            .process_instruction(&self.instruction(data, creator, template, true, false));
         self.expect(
             "begin",
             (creator, id),
@@ -379,7 +387,7 @@ impl Lifecycle<'_> {
         let result = self
             .harness
             .context
-            .process_instruction(&self.instruction(data, signer, template, false));
+            .process_instruction(&self.instruction(data, signer, template, false, false));
         let want = if signer == creator { want_code } else { None };
         if signer != creator && !result.program_result.is_ok() {
             self.seen.non_creator += 1
@@ -446,7 +454,8 @@ impl Lifecycle<'_> {
             encode_finalize_template(),
             signer,
             template,
-            false,
+            true,
+            true,
         ));
         let want = if signer == creator { want } else { None };
         self.expect(
@@ -517,6 +526,7 @@ impl Lifecycle<'_> {
             signer,
             template,
             false,
+            false,
         ));
         let want = if signer == creator { want } else { None };
         self.expect(
@@ -583,6 +593,7 @@ impl Lifecycle<'_> {
             encode_close_template(),
             signer,
             template,
+            false,
             false,
         ));
         let want = if signer == creator { want } else { None };

@@ -2,12 +2,12 @@ import type { CompiledTemplate, SourceMapEntry } from './compiler.js';
 import { BALLISTA_PROGRAM_ADDRESS } from './instructions.js';
 import { capabilityFlag } from './wire.js';
 
-/** First runtime error code; kinds follow `RUNTIME_ERROR_NAMES` in order (`6000..=6051`). */
+/** First runtime error code; kinds follow `RUNTIME_ERROR_NAMES` in order (`6000..=6057`). */
 export const RUNTIME_ERROR_BASE = 6000;
 /** First verifier error code; kinds follow `VERIFIER_ERROR_NAMES` in order (`6100..=6138`). */
 export const VERIFIER_ERROR_BASE = 6100;
 
-/** Runtime failures raised by the program, in code order (`6000..=6051`). Shared with Rust via `fixtures/`. */
+/** Runtime failures raised by the program, in code order (`6000..=6057`). Shared with Rust via `fixtures/`. */
 export const RUNTIME_ERROR_NAMES = [
   'InvalidInstructionData',
   'InvalidTemplateAccount',
@@ -61,6 +61,12 @@ export const RUNTIME_ERROR_NAMES = [
   'GrantStateOutOfBounds',
   'InvalidDutchBounty',
   'GrantTemplateMismatch',
+  'InvalidFeeConfig',
+  'FeeConfigAlreadyInitialized',
+  'InvalidFeeAuthority',
+  'FeeConfigFrozen',
+  'FeeExceedsCap',
+  'InvalidFeeTreasury',
 ] as const;
 
 /** Verifier failures raised at create, finalize, and runInline, in code order (`6100..=6138`). */
@@ -269,6 +275,12 @@ const NON_PC_RUNTIME_ERRORS = new Set<RuntimeErrorName>([
   'InvalidVaultAccount',
   'SelfReentryForbidden',
   'GrantTemplateMismatch',
+  'InvalidFeeConfig',
+  'FeeConfigAlreadyInitialized',
+  'InvalidFeeAuthority',
+  'FeeConfigFrozen',
+  'FeeExceedsCap',
+  'InvalidFeeTreasury',
 ]);
 
 /**

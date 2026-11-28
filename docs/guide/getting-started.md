@@ -3,7 +3,7 @@
 In this walkthrough you upload a `BVM2` template to a local Solana validator and run it in TypeScript or Rust. The template sweeps a vault: it reads the vault's live balance, checks that it sits above `reserve`, and transfers the surplus to a destination account.
 
 ::: warning Pre-release & unaudited
-Ballista is a pre-release devnet and localnet build, not yet on mainnet. No third party has audited the program or SDKs. [Security details](/guide/security#audit-status)
+Ballista (`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`) is unaudited, upgradeable, and not on mainnet. Build from this repository to test locally or on devnet. [Security details](/guide/security#audit-status)
 :::
 
 Each step appends to the same file. Pick TypeScript or Rust on any tab and the rest follow.
@@ -82,8 +82,9 @@ Compilation is deterministic: the TypeScript and Rust definitions compile to the
 Uploading creates a template PDA derived from `["template", creator, template_id_le]`, verifies the bytecode, stamps its 48-byte [`CapabilityManifest`](/guide/trust-model#capability-manifest), and finalizes it. Here `7` is the template ID (`0..=65,535`).
 
 - Templates default to **closable**: the creator can call `CloseTemplate` later to reclaim 100% of rent. Pass `immutable: true` (TypeScript) or `true` as the third argument to `create_template_instruction` (Rust) when third parties or multisigs require permanent lock-in.
-- A legacy transaction holds up to 1,232 bytes, fitting a one-shot `CreateTemplate` payload up to **959 bytes** (957 bytes in v0). Larger payloads upload in chunks via [Template lifecycle](/guide/template-lifecycle#upload).
-- For a small template like this 188-byte sweep, you can skip storage altogether and run it with zero rent via [`RunInline`](/guide/template-lifecycle#run-inline).
+- A legacy transaction holds up to 1,232 bytes, fitting a one-shot `CreateTemplate` payload up to **926 bytes** without a fee `treasury` account, or **893 bytes** (**891 bytes** in v0) when a protocol fee `treasury` is attached. Larger payloads upload in chunks via [Template lifecycle](/guide/template-lifecycle#upload).
+- Creation charges `0` protocol fee when the singleton `FeeConfig` account is uninitialized (true on a fresh local validator). When `FeeConfig` is active, template creation charges a flat SOL fee (default `0.01 SOL`) paid to `treasury`; runs are always free. See [Protocol creation fees](/guide/template-lifecycle#protocol-creation-fees).
+- For a small template like this 188-byte sweep, you can skip storage altogether and run it with zero rent and zero protocol fee via [`RunInline`](/guide/template-lifecycle#run-inline).
 
 ## 4. Run
 
@@ -98,7 +99,7 @@ Uploading creates a template PDA derived from `["template", creator, template_id
 Anyone can run a finalized template; the creator does not sign runs. The run instruction puts the read-only template account first, followed by the declared runtime accounts in order and the encoded inputs. Both SDKs bind accounts and inputs by name and validate them against `compiled`. The run leaves `vault` with exactly `2,000,000` lamports.
 
 ::: tip Production runs: prefer `RunChecked`
-When calling a stored template in production, especially a closable template or one published by someone else, use [`buildKitRunCheckedInstruction` / `compiled.run_checked(...)`](/guide/trust-model#run-checked) to pin `expectedPayloadHash` and `requiredCapFlags` on chain before step 0 runs.
+When calling a stored template in production, especially a closable template or one published by someone else, use [`buildKitRunCheckedInstruction` (TypeScript) or `compiled.run(template_address)...checked_instruction(safe_policy)` (Rust)](/guide/trust-model#run-checked) to pin `expectedPayloadHash` and `requiredCapFlags` on chain before step 0 runs.
 :::
 
 ## 5. Read a failure

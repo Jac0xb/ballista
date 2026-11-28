@@ -100,7 +100,7 @@
 #[inline] ^<alloc::vec::Vec<T> as alloc::vec::spec_from_iter::SpecFromIter<T,I>>::from_iter(_\d+)?$
 #[inline] ^<alloc::boxed::Box<T,A> as core::clone::Clone>::clone$
 
-;;;; Ballista BVM2 + Phase 2 inlining
+;;;; Ballista BVM2 inlining
 ;; Whole-program `ProgramView::verify` runs multi-bank register verification over symbolic
 ;; instruction streams; keep it out-of-line if ever referenced alongside kernel rules.
 #[inline(never)] ^ballista_common::template::verify::<impl ballista_common::template::wire::ProgramView>::verify$

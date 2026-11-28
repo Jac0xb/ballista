@@ -1,15 +1,16 @@
 # Trust & capabilities
 
-Who controls what during a Ballista run, what the on-chain verifier proves, how `CapabilityManifest` and `RunChecked` expose those guarantees to signers, and where PDA signing occurs.
+Who controls what during a Ballista run, what the on-chain verifier proves, how `CapabilityManifest` and `RunChecked` expose those guarantees to signers, how `FeeConfig` authority is bounded, and where PDA signing occurs.
 
 ## Who controls what
 
-- **The template author** defines accounts, inputs, constraints, and steps. Once finalized, bytecode never changes in place. If created `immutable: true` (mandatory for all [`PolicyVault`](/guide/policy-vaults) templates), the author can never close or replace it. If closable (the default for non-vault templates), the author can close it and upload new bytecode at the same PDA—which [`RunChecked`](#run-checked) blocks by pinning `expectedPayloadHash`.
-- **The vault owner (for `PolicyVault`s)** is one single pubkey (EOA, hardware wallet, or Squads v4 Vault PDA). **Ballista is not a multisig.** The owner funds the zero-rent `PolicyVault` PDA, creates/revokes/closes grants, and keeps the unconditional `VaultOwnerInvoke` escape hatch.
+- **The template author** defines accounts, inputs, constraints, and steps. Once finalized, bytecode never changes in place. If created `immutable: true` (mandatory for all [`PolicyVault`](/guide/policy-vaults) templates), the author can never close or replace it. If closable (the default for non-vault templates), the author can close it and upload new bytecode at the same PDA; [`RunChecked`](#run-checked) blocks that swap by pinning `expectedPayloadHash`.
+- **The vault owner (for `PolicyVault`s)** is one single pubkey (EOA, hardware wallet, or Squads v4 Vault PDA). The owner funds the zero-rent `PolicyVault` PDA, creates, revokes, or closes grants, and keeps the unconditional `VaultOwnerInvoke` escape hatch.
 - **The caller, delegate, or transaction builder** chooses runtime inputs, unconstrained accounts, account-group members, and sibling instructions. Treat callers as untrusted unless the template pins the field, commits it via `grant.bound_params_hash`, or attaches a [Lighthouse post-condition trailer](/guide/template-lifecycle#post-condition-trailers).
 - **Called programs (and their upgrade authorities)** decide what each CPI does. Ballista cannot prevent an upgradeable callee from changing behavior later; pin callees you trust and verify post-CPI outcomes.
-- **Ballista** verifies bytecode, stamps `CapabilityManifest`, enforces the Strict Vault Gate, validates constraints and post-conditions, executes steps, and signs PDAs strictly in the four places listed under [Signing](#signing).
-- **Pre-release upgrade authority:** The current devnet build (`BLSTAm...`) is upgradeable. Production mainnet releases will be audited and deployed immutable with no upgrade authority; see [Deployments](#deployments).
+- **The fee config authority (for `FeeConfig`)** can update flat SOL creation fees only within hard-coded protocol caps (`<= 0.1 SOL` per template, `<= 0.02 SOL` per grant), rotate `authority` or `treasury`, or permanently freeze `FeeConfig` (`authority = [0; 32]`). It can never charge execution fees, touch vault funds, close `FeeConfig`, or close any template or grant.
+- **Ballista** verifies bytecode, stamps `CapabilityManifest`, enforces the Strict Vault Gate, validates constraints and post-conditions, executes steps, collects active creation fees, and signs PDAs strictly in the four categories listed under [Signing](#signing).
+- **Pre-release upgrade authority:** The current build (`BLSTAm...`) is unaudited, upgradeable, and not on mainnet. Production mainnet releases will be audited and deployed immutable with no upgrade authority; see [Deployments](#deployments).
 
 ## Static verification gates {#finalization-checks}
 
@@ -71,21 +72,15 @@ If any bit in `24..=26` is set, `ProgramView::verify` rejects finalization with 
 ::: code-group
 
 ```ts [TypeScript]
-import {
-  CAP_ALL_PROGRAMS_PINNED,
-  CAP_IMMUTABLE,
-  CAP_NO_CLOCK_BRANCH,
-  CAP_NO_SELF_REENTRY,
-  CAP_NO_UNSCANNED_GROUPS,
-} from '@jac0xb/ballista';
+import { capabilityFlag } from '@jac0xb/ballista';
 import { buildKitRunCheckedInstruction } from '@jac0xb/ballista/kit';
 
 const SAFE_POLICY =
-  CAP_ALL_PROGRAMS_PINNED |
-  CAP_NO_SELF_REENTRY |
-  CAP_NO_CLOCK_BRANCH |
-  CAP_NO_UNSCANNED_GROUPS |
-  CAP_IMMUTABLE;
+  capabilityFlag.allProgramsPinned |
+  capabilityFlag.noSelfReentry |
+  capabilityFlag.noClockBranch |
+  capabilityFlag.noUnscannedGroups |
+  capabilityFlag.immutable;
 
 const ix = buildKitRunCheckedInstruction({
   compiled,
@@ -97,30 +92,11 @@ const ix = buildKitRunCheckedInstruction({
 });
 ```
 
-```rust [Rust]
-use ballista_sdk::{
-    CAP_ALL_PROGRAMS_PINNED, CAP_IMMUTABLE, CAP_NO_CLOCK_BRANCH,
-    CAP_NO_SELF_REENTRY, CAP_NO_UNSCANNED_GROUPS,
-};
-
-let safe_policy = CAP_ALL_PROGRAMS_PINNED
-    | CAP_NO_SELF_REENTRY
-    | CAP_NO_CLOCK_BRANCH
-    | CAP_NO_UNSCANNED_GROUPS
-    | CAP_IMMUTABLE;
-
-let ix = compiled
-    .run_checked(template_address, safe_policy)
-    .account("systemProgram", SYSTEM_PROGRAM_ID)
-    .account("vault", vault)
-    .account("destination", destination)
-    .input("reserve", 2_000_000u64)
-    .instruction()?;
-```
+<<< @/../clients/rust/examples/docs_guides.rs#run-checked [Rust]
 
 :::
 
-A template is **Squads-ready** when its manifest sets `CAP_ALL_PROGRAMS_PINNED`, `CAP_NO_SELF_REENTRY`, `CAP_NO_CLOCK_BRANCH`, `CAP_NO_UNSCANNED_GROUPS`, and `CAP_IMMUTABLE`. Both SDKs expose byte-identical disassembly (`inspectTemplate` / `disassembleTemplate` in TypeScript; `inspect_template` / `disassemble_template` in Rust), and [Ballista Studio](/guide/studio) generates plain-English signing reports from raw bytecode or `GrantAccount` hex.
+A template is **Squads-ready** when its manifest sets `CAP_ALL_PROGRAMS_PINNED`, `CAP_NO_SELF_REENTRY`, `CAP_NO_CLOCK_BRANCH`, `CAP_NO_UNSCANNED_GROUPS`, and `CAP_IMMUTABLE`. Both SDKs expose byte-identical disassembly (`inspectTemplate` / `disassembleTemplate` in TypeScript; `inspect_template` / `disassemble_template` in Rust), and [Ballista Studio](/guide/studio) generates plain-English signing reports from raw bytecode, `GrantAccount`, or `FeeConfig` hex.
 
 ## Privileges, `STRICT_READONLY`, and aliasing {#privileges}
 
@@ -133,12 +109,14 @@ A CPI can pass a declared account as `signer`, `vaultSigner`, `writable`, or `dy
 
 ## Signing {#signing}
 
-Ballista uses PDA signing in **exactly four places**, and nowhere else:
+Ballista uses PDA signing strictly in **four categories**, and nowhere else:
 
-1. **Creating a `TemplateAccount` PDA** (`["template", creator, template_id_le]`) in `CreateTemplate` / `BeginTemplate`.
+1. **Creating a `TemplateAccount` PDA** (`["template", creator, template_id_le]`) in `CreateTemplate` and `BeginTemplate`.
 2. **Creating a `GrantAccount` PDA** (`["grant", vault_pda, grant_id_le]`) in `CreateGrant`.
-3. **Vault-signed policy CPIs (`OP_INVOKE_VAULT_SIGNED` in `RunAsGrant`)** signing strictly with the active `PolicyVault` PDA's seeds (`["vault", owner, policy_template, salt_le, vault_bump]`), gated by `CAP_VAULT_ELIGIBLE` and valid grant authorization.
-4. **Owner escape hatch (`VaultOwnerInvoke`, `disc = 13`)** signing strictly with `vault_pda`'s seeds when `owner` signs the transaction, refusing `target_program == BALLISTA_ID` (`SelfReentryForbidden`, `6047`) and Ballista-owned vaults (`InvalidVaultAccount`, `6046`).
+3. **`PolicyVault` CPI signing** (`["vault", owner, policy_template, salt_le, vault_bump]`):
+   - in `RunAsGrant` via `OP_INVOKE_VAULT_SIGNED` (gated by `CAP_VAULT_ELIGIBLE` and valid grant authorization), and
+   - in `VaultOwnerInvoke` (`disc = 13`) when `owner` signs the transaction, refusing `target_program == BALLISTA_ID` (`SelfReentryForbidden`, `6047`) and Ballista-owned vaults (`InvalidVaultAccount`, `6046`).
+4. **Creating the singleton `FeeConfig` PDA** (`["fee_config", bump]`) in `InitFeeConfig` (`disc = 14`), authorized strictly by the BPF Loader Upgradeable v3 `ProgramData` upgrade authority.
 
 Every plain `OP_INVOKE` runs via `invoke_bounded(..., &[])` with **zero PDA signer seeds**. `assertPda` only checks address derivation and never grants signing authority.
 
@@ -156,7 +134,7 @@ Both SDK compilers refuse unpinned CPI programs and unpinned account reads by de
 
 Each production release of Ballista will deploy under its own immutable program ID with no upgrade authority. **No mainnet release exists yet.**
 
-- **Pre-release devnet / localnet program ID:** [`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`](https://explorer.solana.com/address/BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR?cluster=devnet) (unaudited, upgradeable pre-release)
+- **Pre-release program ID:** [`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`](https://explorer.solana.com/address/BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR?cluster=devnet) (unaudited, upgradeable pre-release; build from source for localnet or devnet testing)
 - **Pre-release upgrade authority:** `A9TciQEkWp1uh8ee4DpPyXgi4twSfUuNFe9sGEvjxfsQ`
 
-Because template, vault, and grant PDAs derive from the Ballista program ID, every deployment has its own isolated namespace. Both SDKs accept custom program IDs (`programAddress` in TypeScript; `*_for_program` functions in Rust).
+Because template, vault, grant, and fee-config PDAs derive from the Ballista program ID, every deployment has its own isolated namespace. Both SDKs accept custom program IDs (`programAddress` in TypeScript; `*_for_program` functions in Rust).

@@ -1,5 +1,5 @@
 /**
- * Deferred Squads Execution — "Sign Monday, Swap Wednesday" (Phase 2 PolicyVault + Grant).
+ * Deferred Squads Execution — "Sign Monday, Swap Wednesday" via a PolicyVault and single-use Grant.
  *
  * A Squads v4 multisig approves a single `CreateGrant` transaction on Monday (`owner = Squads
  * vault PDA`, `max_runs = 1`, `GRANT_FLAG_PUBLIC_DELEGATE | GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST`,

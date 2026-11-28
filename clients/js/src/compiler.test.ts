@@ -593,12 +593,15 @@ describe('Lighthouse v2 Post-Condition Trailer & Instructions (0..=8)', () => {
       programAddress: addr(9),
       creatorAddress: addr(1),
       templateAddress: addr(8),
+      feeConfigAddress: addr(10),
       templateId: 3,
       compiled,
       immutable: true,
     });
     expect(createIx.data[0]).toBe(INSTRUCTION_CREATE_TEMPLATE);
     expect(createIx.data[3]).toBe(TEMPLATE_FLAG_IMMUTABLE);
+    expect(createIx.accounts).toHaveLength(4);
+    expect(createIx.accounts[3]).toEqual({ address: addr(10), signer: false, writable: false });
   });
 });
 

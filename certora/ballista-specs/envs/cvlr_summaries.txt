@@ -54,7 +54,7 @@
 #[type(r0:ptr_heap)]
 ^std::io::error::Error::new(_\d+)?$
 
-;; Ballista BVM2 + Phase 2 summaries
+;; Ballista BVM2 summaries
 ;; `ProgramView::verify` returns `Result<CapabilityManifest, TemplateError>` (56 bytes through r1).
 #[type((*i64)(r1+0):num)]
 #[type((*i64)(r1+8):num)]

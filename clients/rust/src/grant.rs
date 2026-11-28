@@ -405,6 +405,9 @@ pub struct CreateGrantParams {
     pub delegate: Pubkey,
     /// `SHA-256(bound_params)` (defaults to [`EMPTY_BOUND_PARAMS_HASH`]).
     pub bound_params_hash: [u8; 32],
+    /// Optional protocol fee treasury account (`accounts[6]`, writable). Required when the on-chain
+    /// `FeeConfig` sets `grant_fee_lamports > 0`.
+    pub fee_treasury: Option<Pubkey>,
 }
 
 impl CreateGrantParams {
@@ -426,6 +429,7 @@ impl CreateGrantParams {
             ready_slot: 0,
             delegate,
             bound_params_hash: EMPTY_BOUND_PARAMS_HASH,
+            fee_treasury: None,
         }
     }
 
@@ -446,6 +450,7 @@ impl CreateGrantParams {
             ready_slot: 0,
             delegate: Pubkey::default(),
             bound_params_hash: EMPTY_BOUND_PARAMS_HASH,
+            fee_treasury: None,
         }
     }
 
@@ -517,6 +522,13 @@ impl CreateGrantParams {
         self
     }
 
+    /// Sets the writable protocol fee `treasury` account (`accounts[6]`) required when on-chain
+    /// `FeeConfig.grant_fee_lamports > 0`.
+    pub fn fee_treasury(mut self, treasury: Pubkey) -> Self {
+        self.fee_treasury = Some(treasury);
+        self
+    }
+
     fn validate(&self) -> Result<(), GrantError> {
         if (self.flags & !GRANT_CREATE_FLAGS_MASK) != 0 {
             return Err(GrantError::new(format!(
@@ -576,6 +588,7 @@ pub fn create_grant_for_program(
     let (vault_pda, _) =
         find_policy_vault_address(&params.owner, &params.template, params.salt, program_id);
     let (grant_pda, _) = find_grant_address(&vault_pda, params.grant_id, program_id);
+    let (fee_config, _) = crate::fee::find_fee_config_address(program_id);
     let data = encode_create_grant(
         params.salt,
         params.grant_id,
@@ -588,19 +601,23 @@ pub fn create_grant_for_program(
         &params.bound_params_hash,
         &params.initial_state,
     );
+    let mut accounts = Vec::with_capacity(6 + usize::from(params.fee_treasury.is_some()));
+    accounts.push(AccountMeta {
+        pubkey: params.owner,
+        is_signer: true,
+        is_writable: params.owner_writable,
+    });
+    accounts.push(AccountMeta::new(payer, true));
+    accounts.push(AccountMeta::new_readonly(params.template, false));
+    accounts.push(AccountMeta::new(grant_pda, false));
+    accounts.push(AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false));
+    accounts.push(AccountMeta::new_readonly(fee_config, false));
+    if let Some(treasury) = params.fee_treasury {
+        accounts.push(AccountMeta::new(treasury, false));
+    }
     Ok(Instruction {
         program_id: *program_id,
-        accounts: vec![
-            AccountMeta {
-                pubkey: params.owner,
-                is_signer: true,
-                is_writable: params.owner_writable,
-            },
-            AccountMeta::new(payer, true),
-            AccountMeta::new_readonly(params.template, false),
-            AccountMeta::new(grant_pda, false),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
-        ],
+        accounts,
         data,
     })
 }

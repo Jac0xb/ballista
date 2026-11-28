@@ -1,5 +1,5 @@
 /**
- * Permissionless Pyth Stop-Loss Intent with Linear Dutch-Auction Solver Bounty (Phase 2).
+ * Permissionless Pyth Stop-Loss Intent with Linear Dutch-Auction Solver Bounty.
  *
  * A vault owner creates a single-use `PUBLIC_DELEGATE | AUTO_CLOSE_ON_EXHAUST` grant committing
  * a stop-loss trigger price, settlement amounts, and Dutch-auction solver bounty schedule in

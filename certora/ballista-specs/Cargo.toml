@@ -3,7 +3,7 @@ name = "ballista-specs"
 version = "1.0.0"
 edition = "2021"
 license = "MIT"
-description = "Certora Solana Prover specifications for Ballista BVM2 + Phase 2 kernel and parsers"
+description = "Certora Solana Prover specifications for Ballista BVM2 kernel and parsers"
 publish = false
 
 [lib]

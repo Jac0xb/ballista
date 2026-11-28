@@ -14,7 +14,8 @@ use ballista_common::template::{
     ALU128_CAST_U64_TO_U128, ALU64_ADD_U64, ALU64_BIT_AND_U64, ALU64_BIT_OR_U64,
     ALU64_BIT_XOR_U64, ALU64_BOOL_AND, ALU64_CAST_I64_TO_U64, ALU64_REM_U64, ALU64_SHL_U64,
     ALU64_SHR_U64, BANK_W64, CMP_EQ, CMP_GTE, CMP_LT, CMP_LTE, DATA_REG_U64,
-    EMPTY_BOUND_PARAMS_HASH, GRANT_SEED, INPUT_BYTES, INPUT_U64, INSTRUCTIONS_SYSVAR_ID,
+    EMPTY_BOUND_PARAMS_HASH, FEE_CONFIG_SEED, GRANT_SEED, INPUT_BYTES, INPUT_U64,
+    INSTRUCTIONS_SYSVAR_ID,
     IX_META_ACCT_COUNT, IX_META_ACCT_FLAGS, IX_META_ACCT_KEY, IX_META_COUNT, IX_META_CURRENT_IDX,
     IX_META_DATA_LEN, IX_META_PROGRAM, MUL_DIV_FLAG_IS_U128, MUL_DIV_FLAG_ROUND_UP, READ_I32,
     READ_U64, READ_U8, TEMPLATE_FLAG_IMMUTABLE, VAULT_SEED,
@@ -633,6 +634,7 @@ fn upload(template_id: u16) -> Case {
         &[TEMPLATE_SEED, signer.as_ref(), &template_id.to_le_bytes()],
         &ID,
     );
+    let (fee_config, _) = Pubkey::find_program_address(&[FEE_CONFIG_SEED], &ID);
     let hash = solana_sha256_hasher::hash(&bytes).to_bytes();
     let data = encode_create_template(template_id, 0, &hash, &bytes);
     Case {
@@ -642,6 +644,7 @@ fn upload(template_id: u16) -> Case {
                 AccountMeta::new(signer, true),
                 AccountMeta::new(template, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data,
         },
@@ -649,6 +652,7 @@ fn upload(template_id: u16) -> Case {
             (signer, signer_account),
             (template, Account::new(0, 0, &system_program::id())),
             mollusk_svm::program::keyed_account_for_system_program(),
+            (fee_config, Account::new(0, 0, &system_program::id())),
         ],
     }
 }
@@ -932,6 +936,7 @@ fn create_grant_ai_agent_case(creator: Pubkey, template_id: u16) -> Case {
     let delegate = key(template_id * 100 + 2);
     let (vault_pda, _) = find_vault_pda(&owner, &template, 0);
     let (grant_pda, _) = find_grant_pda(&vault_pda, 0);
+    let (fee_config, _) = Pubkey::find_program_address(&[FEE_CONFIG_SEED], &ID);
     let data = encode_create_grant(
         0,
         0,
@@ -953,6 +958,7 @@ fn create_grant_ai_agent_case(creator: Pubkey, template_id: u16) -> Case {
                 AccountMeta::new_readonly(template, false),
                 AccountMeta::new(grant_pda, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data,
         },
@@ -961,6 +967,7 @@ fn create_grant_ai_agent_case(creator: Pubkey, template_id: u16) -> Case {
             (template, template_account),
             (grant_pda, Account::new(0, 0, &system_program::id())),
             mollusk_svm::program::keyed_account_for_system_program(),
+            (fee_config, Account::new(0, 0, &system_program::id())),
         ],
     }
 }

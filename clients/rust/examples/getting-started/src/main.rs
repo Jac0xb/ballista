@@ -115,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         error.get_transaction_error()
     {
         println!("{code} {:?}", compiled.explain_error(code));
-        // 202623 Some("RequirementFailed at steps[1] (aboveReserve)")
+        // 202626 Some("RequirementFailed at steps[1] (aboveReserve)")
     }
     // #endregion failure
 

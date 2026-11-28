@@ -200,7 +200,7 @@ A caller-supplied bump proves the address derives from `(seeds, bump)`, not that
 
 ## Stateless Merkle allowlists {#merkle-allowlists}
 
-Gate who can run a template—and bind per-caller limits or roles—with **zero rent and zero on-chain state** using `OP_SHA256` and `OP_VERIFY_MERKLE`. An allowlist of 10 or 1,000,000 callers costs only one 32-byte Merkle root embedded in the template.
+Gate who can run a template, and bind per-caller limits or roles, with **zero rent and zero on-chain state** using `OP_SHA256` and `OP_VERIFY_MERKLE`. An allowlist of 10 or 1,000,000 callers costs only one 32-byte Merkle root embedded in the template.
 
 ### Allowlist callers with `merkleAllowlist` {#listed-callers-only}
 
@@ -222,7 +222,7 @@ This template runs a guarded call only when the signing `caller` presents a vali
 
 ### Commit per-caller parameters in the leaf
 
-Pass `leafParts` (TypeScript) or `merkle_allowlist_parts` (Rust) to commit `(actor, callerCap)`—or a role, mint, or discount tier—into each leaf:
+Pass `leafParts` (TypeScript) or `merkle_allowlist_parts` (Rust) to commit `(actor, callerCap)` (or a role, mint, or discount tier) into each leaf:
 
 ::: code-group
 

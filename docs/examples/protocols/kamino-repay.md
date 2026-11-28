@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Repay what a swap produced
 
 <p class="protocol-line">Kamino · Jupiter</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **630 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Kamino programs and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.kaminoRepaySwapOutput }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Kamino programs and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -50,7 +54,7 @@ Before the run, **refresh Kamino in the same transaction**; see [Refreshing Kami
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **630 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.kaminoRepaySwapOutput }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/kamino_repay_swap_output.rs` sells 1 SOL through Jupiter and Meteora behind Kamino refreshes, reducing the borrower's debt by the exact swap output.
 - **Failures.** Rejects `minimumRepayment` 1 unit above the fill (`swapWorthRepaying`, rolling back the swap), foreign `borrowedAssetAta` owners (`swapPaysTheBorrower`), nonzero platform fees (`platformFeeWithinCap`), and unauthorized writable signer accounts in `routeAccounts` or `farmAccounts` (`guardRouteAccounts` / `guardFarmAccounts`).
 - **Not tested.** Devnet/mainnet execution, a reserve with an active debt farm, and Token-2022 mints (the template pins `tokenProgram` to SPL Token even though `borrowedAssetAta` accepts both owners).

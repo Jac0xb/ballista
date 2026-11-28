@@ -11,7 +11,11 @@
 //!    (`["grant", vault_pda, grant_id_le, grant_bump]`);
 //! 3. `PolicyVault` PDA signing (`["vault", owner, policy_template, salt_le, vault_bump]`) solely
 //!    in `RunAsGrant` via `OP_INVOKE_VAULT_SIGNED` (gated by `CAP_VAULT_ELIGIBLE`) and in
-//!    `VaultOwnerInvoke` (signed by `owner`, refusing `target_program == crate::ID`).
+//!    `VaultOwnerInvoke` (signed by `owner`, refusing `target_program == crate::ID`);
+//! 4. `FeeConfig` PDA creation in `InitFeeConfig` (`disc = 14`, `["fee_config", bump]`),
+//!    authorized solely by the program's BPF Loader Upgradeable v3 `ProgramData` upgrade
+//!    authority.
+//!
 //! Standard `Run` / `RunChecked` / `RunInline` and `OP_INVOKE` NEVER pass PDA signer seeds (`&[]`).
 //!
 //! Memory: a run sizes its register banks and CPI buffers once from the program header (allocating
@@ -43,8 +47,8 @@ use ballista_common::{
         BallistaInstruction, RunFlags, IX_RUN, IX_RUN_CHECKED, RUN_CHECKED_HEADER_LEN,
     },
     kernel::{
-        authorize_lifecycle_transition, authorize_run_checked, LifecycleError, LifecycleOp,
-        RunCheckedError,
+        authorize_lifecycle_transition, authorize_run_checked, FeeKind, LifecycleError,
+        LifecycleOp, RunCheckedError,
     },
     template::{
         split_template_account_mut, ProgramView, TemplateAccount, TemplateAccountError,
@@ -90,7 +94,7 @@ pub fn process_instruction(
     // Back-to-back so the decoder can price the counter read itself.
     profile::mark(profile::TAG_CALIBRATE_A);
     profile::mark(profile::TAG_CALIBRATE_B);
-    // Fast-path `Run` (6) and `RunChecked` (7) without materializing the 14-variant
+    // Fast-path `Run` (6) and `RunChecked` (7) without materializing the 16-variant
     // `BallistaInstruction` enum (which carries `CreateGrant`'s 10 fields) on the hot stack.
     match instruction_data.first().copied() {
         Some(IX_RUN) => {
@@ -215,6 +219,34 @@ fn dispatch_other_instruction(
             explicit_masks,
             cpi_data,
         ),
+        BallistaInstruction::InitFeeConfig {
+            flags,
+            authority,
+            treasury,
+            template_fee_lamports,
+            grant_fee_lamports,
+        } => processor::fee::init_fee_config(
+            accounts,
+            flags,
+            authority,
+            treasury,
+            template_fee_lamports,
+            grant_fee_lamports,
+        ),
+        BallistaInstruction::UpdateFeeConfig {
+            flags,
+            new_authority,
+            new_treasury,
+            template_fee_lamports,
+            grant_fee_lamports,
+        } => processor::fee::update_fee_config(
+            accounts,
+            flags,
+            new_authority,
+            new_treasury,
+            template_fee_lamports,
+            grant_fee_lamports,
+        ),
     }
 }
 
@@ -233,6 +265,7 @@ fn run_checked_error(error: RunCheckedError) -> ProgramError {
     }
 }
 
+#[inline(never)]
 fn create_template(
     accounts: &mut [AccountView],
     template_id: u16,
@@ -248,10 +281,24 @@ fn create_template(
         return Err(BallistaError::HashMismatch.into());
     }
 
-    let [creator, template, system_program] = accounts else {
-        return Err(ProgramError::NotEnoughAccountKeys);
+    let (creator, template, system_program, fee_config, treasury) = match accounts {
+        [creator, template, system_program, fee_config] => {
+            (creator, template, system_program, fee_config, None)
+        }
+        [creator, template, system_program, fee_config, treasury] => {
+            (creator, template, system_program, fee_config, Some(&*treasury))
+        }
+        _ if accounts.len() < 4 => return Err(ProgramError::NotEnoughAccountKeys),
+        _ => return Err(BallistaError::InvalidAccountRange.into()),
     };
     let bump = validate_create_accounts(creator, template, system_program, template_id)?;
+    let fee_decision = processor::fee::prepare_creation_fee(
+        fee_config,
+        treasury,
+        FeeKind::Template,
+        creator,
+        &[template.address().as_array()],
+    )?;
     let header = TemplateAccountHeader::new_finalized(
         creator.address().to_bytes(),
         template_id,
@@ -270,7 +317,8 @@ fn create_template(
         payload.len(),
         &header,
         Some(payload),
-    )
+    )?;
+    processor::fee::collect_creation_fee(fee_decision, creator, treasury)
 }
 
 fn begin_template(
@@ -335,11 +383,22 @@ fn write_template_chunk(
     Ok(())
 }
 
+#[inline(never)]
 fn finalize_template(accounts: &mut [AccountView]) -> ProgramResult {
-    let [creator, template] = accounts else {
-        return Err(ProgramError::NotEnoughAccountKeys);
+    let (creator, template, system_program, fee_config, treasury) = match accounts {
+        [creator, template, system_program, fee_config] => {
+            (creator, template, system_program, fee_config, None)
+        }
+        [creator, template, system_program, fee_config, treasury] => {
+            (creator, template, system_program, fee_config, Some(&*treasury))
+        }
+        _ if accounts.len() < 4 => return Err(ProgramError::NotEnoughAccountKeys),
+        _ => return Err(BallistaError::InvalidAccountRange.into()),
     };
     validate_owned_writable_template(creator, template)?;
+    if system_program.address() != &pinocchio_system::ID || !system_program.executable() {
+        return Err(ProgramError::IncorrectProgramId);
+    }
 
     let manifest = {
         let data = template.try_borrow()?;
@@ -364,6 +423,15 @@ fn finalize_template(accounts: &mut [AccountView]) -> ProgramResult {
             )
             .map_err(verifier_error)?
     };
+
+    let fee_decision = processor::fee::prepare_creation_fee(
+        fee_config,
+        treasury,
+        FeeKind::Template,
+        creator,
+        &[template.address().as_array()],
+    )?;
+    processor::fee::collect_creation_fee(fee_decision, creator, treasury)?;
 
     let mut data = template.try_borrow_mut()?;
     let (header, _) =
@@ -771,11 +839,75 @@ mod tests {
             process_instruction(&crate::ID, &mut accts, &encode_close_template()),
             Err(BallistaError::TemplateNotFinalized.into())
         );
-        // FinalizeTemplate -> succeeds and stamps manifest.
+        // FinalizeTemplate requires [creator, template, system_program, fee_config, treasury?].
+        let (fee_config_pda, _) = utils::pda::get_fee_config_address().expect("fee_config pda");
+        let mut sys_program = TestAccount::new_full(
+            ballista_common::template::SYSTEM_PROGRAM_ADDRESS,
+            [0; 32],
+            false,
+            false,
+            true,
+            0,
+            &[],
+        );
+        let mut fee_config = TestAccount::new(
+            fee_config_pda.to_bytes(),
+            ballista_common::template::SYSTEM_PROGRAM_ADDRESS,
+            false,
+            false,
+            0,
+            &[],
+        );
+        let mut bad_fee_config = TestAccount::new(
+            [0xEE; 32],
+            ballista_common::template::SYSTEM_PROGRAM_ADDRESS,
+            false,
+            false,
+            0,
+            &[],
+        );
+        let mut extra = TestAccount::new([0xDD; 32], [0; 32], false, false, 0, &[]);
         assert_eq!(
             process_instruction(&crate::ID, &mut accts, &encode_finalize_template()),
-            Ok(())
+            Err(ProgramError::NotEnoughAccountKeys)
         );
+        {
+            let mut bad_fin_accts = [
+                creator.view(),
+                template.view(),
+                sys_program.view(),
+                bad_fee_config.view(),
+            ];
+            assert_eq!(
+                process_instruction(&crate::ID, &mut bad_fin_accts, &encode_finalize_template()),
+                Err(BallistaError::InvalidFeeConfig.into())
+            );
+            let mut too_many_fin = [
+                creator.view(),
+                template.view(),
+                sys_program.view(),
+                fee_config.view(),
+                extra.view(),
+                extra.view(),
+            ];
+            assert_eq!(
+                process_instruction(&crate::ID, &mut too_many_fin, &encode_finalize_template()),
+                Err(BallistaError::InvalidAccountRange.into())
+            );
+        }
+        // FinalizeTemplate with uninitialized fee_config -> succeeds and stamps manifest.
+        {
+            let mut fin_accts = [
+                creator.view(),
+                template.view(),
+                sys_program.view(),
+                fee_config.view(),
+            ];
+            assert_eq!(
+                process_instruction(&crate::ID, &mut fin_accts, &encode_finalize_template()),
+                Ok(())
+            );
+        }
         {
             let data = accts[1].try_borrow().unwrap();
             let parsed = TemplateAccount::parse(&data).unwrap();
@@ -929,6 +1061,163 @@ mod tests {
                 &encode_run_inline(RunFlags::NONE, &payload, &7u64.to_le_bytes())
             ),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn create_and_finalize_template_enforce_fee_guards_verify_order_and_self_pay() {
+        use ballista_common::{
+            instruction::encode_create_template,
+            template::{
+                FeeConfigHeader, DEFAULT_GRANT_FEE_LAMPORTS, DEFAULT_TEMPLATE_FEE_LAMPORTS,
+                SYSTEM_PROGRAM_ADDRESS,
+            },
+        };
+
+        let creator_key = [0xCC; 32];
+        let payload = sample_program();
+        let hash = sha256(&payload);
+        let (tpl_addr, _) =
+            get_template_address(&Address::new_from_array(creator_key), 77).expect("tpl pda");
+        let (fc_addr, fc_bump) = utils::pda::get_fee_config_address().expect("fc pda");
+
+        let mut creator = TestAccount::new(creator_key, SYSTEM_PROGRAM_ADDRESS, true, true, 10_000, &[]);
+        let mut tpl_uninit =
+            TestAccount::new(tpl_addr.to_bytes(), SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
+        let mut sys =
+            TestAccount::new_full(SYSTEM_PROGRAM_ADDRESS, [0; 32], false, false, true, 0, &[]);
+        let mut fc_uninit =
+            TestAccount::new(fc_addr.to_bytes(), SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
+        let mut fc_wrong = TestAccount::new([0xEE; 32], SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
+        let mut extra = TestAccount::new([0xDD; 32], SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
+
+        let create_ix = encode_create_template(77, 0, &hash, &payload);
+        // CreateTemplate: < 4 -> NotEnoughAccountKeys, > 5 -> InvalidAccountRange.
+        let mut too_few = [creator.view(), tpl_uninit.view(), sys.view()];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut too_few, &create_ix),
+            Err(ProgramError::NotEnoughAccountKeys)
+        );
+        let mut too_many = [
+            creator.view(),
+            tpl_uninit.view(),
+            sys.view(),
+            fc_uninit.view(),
+            extra.view(),
+            extra.view(),
+        ];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut too_many, &create_ix),
+            Err(BallistaError::InvalidAccountRange.into())
+        );
+        // Wrong fee_config PDA -> InvalidFeeConfig.
+        let mut bad_fc = [creator.view(), tpl_uninit.view(), sys.view(), fc_wrong.view()];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut bad_fc, &create_ix),
+            Err(BallistaError::InvalidFeeConfig.into())
+        );
+
+        // Active fee_config with treasury == creator (self-pay) vs other treasury.
+        let other_tr = [0x99; 32];
+        let live_hdr = FeeConfigHeader::new(
+            fc_bump,
+            [0x11; 32],
+            other_tr,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        )
+        .unwrap();
+        let mut fc_live = TestAccount::new(
+            fc_addr.to_bytes(),
+            crate::ID.to_bytes(),
+            false,
+            false,
+            10_000,
+            live_hdr.as_bytes(),
+        );
+        // CreateTemplate missing treasury when fee > 0 -> InvalidFeeTreasury.
+        let mut missing_tr = [creator.view(), tpl_uninit.view(), sys.view(), fc_live.view()];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut missing_tr, &create_ix),
+            Err(BallistaError::InvalidFeeTreasury.into())
+        );
+        // CreateTemplate readonly treasury -> AccountNotWritable.
+        let mut tr_ro = TestAccount::new(other_tr, SYSTEM_PROGRAM_ADDRESS, false, false, 1_000, &[]);
+        let mut ro_tr = [
+            creator.view(),
+            tpl_uninit.view(),
+            sys.view(),
+            fc_live.view(),
+            tr_ro.view(),
+        ];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut ro_tr, &create_ix),
+            Err(BallistaError::AccountNotWritable.into())
+        );
+
+        // FinalizeTemplate: verification runs BEFORE fee preparation (incomplete upload returns
+        // InvalidChunkOffset even with active fee_config and missing treasury!).
+        let (up_addr, up_data, _) = make_stored_template(creator_key, 78, 0, false, &payload);
+        let mut up_tpl = TestAccount::new(
+            up_addr.to_bytes(),
+            crate::ID.to_bytes(),
+            false,
+            true,
+            5_000,
+            &up_data,
+        );
+        let mut fin_unwritten = [creator.view(), up_tpl.view(), sys.view(), fc_live.view()];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut fin_unwritten, &encode_finalize_template()),
+            Err(BallistaError::InvalidChunkOffset.into())
+        );
+
+        // Write full payload, then finalize with self-pay (treasury == creator) -> succeeds with 0 CPI!
+        let mut write_accts = [creator.view(), up_tpl.view()];
+        assert_eq!(
+            process_instruction(
+                &crate::ID,
+                &mut write_accts,
+                &encode_write_template_chunk(0, &payload)
+            ),
+            Ok(())
+        );
+        let self_hdr = FeeConfigHeader::new(
+            fc_bump,
+            [0x11; 32],
+            creator_key,
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        )
+        .unwrap();
+        let mut fc_self = TestAccount::new(
+            fc_addr.to_bytes(),
+            crate::ID.to_bytes(),
+            false,
+            false,
+            10_000,
+            self_hdr.as_bytes(),
+        );
+        let mut creator_tr =
+            TestAccount::new(creator_key, SYSTEM_PROGRAM_ADDRESS, true, true, 10_000, &[]);
+        let mut fin_self = [
+            creator.view(),
+            up_tpl.view(),
+            sys.view(),
+            fc_self.view(),
+            creator_tr.view(),
+        ];
+        assert_eq!(
+            process_instruction(&crate::ID, &mut fin_self, &encode_finalize_template()),
+            Ok(())
+        );
+        let finalized_data = fin_self[1].try_borrow().unwrap();
+        assert_eq!(
+            TemplateAccount::parse(&finalized_data)
+                .unwrap()
+                .header()
+                .state(),
+            TEMPLATE_STATE_FINALIZED
         );
     }
 }

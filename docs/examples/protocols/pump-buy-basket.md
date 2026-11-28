@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Buy a basket within a budget
 
 <p class="protocol-line">pump.fun</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **661 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against pump.fun's bonding-curve program and three live curves copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.pumpFunBuyBasket }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against pump.fun's bonding-curve program and three live curves copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -59,7 +63,7 @@ This template pins Token-2022 (`create_v2` coins) and calls `buy` (SOL-paired cu
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **661 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.pumpFunBuyBasket }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/pump_fun_buy_basket.rs` tests 2-, 3- (including mayhem mode), and 7-coin baskets, exact-budget boundary vs 1-lamport-over rollback (`withinBudget`), graduated-curve rejection (`curveNotGraduated`), stranger token account rejection (`tokensGoToTheBuyer`), wrong mint (`ConstraintTokenMint`), and `maxSolCost` overrun (`TooMuchSolRequired`).
 
 ::: warning Check before you upload

@@ -50,3 +50,9 @@ BoundParamsOutOfRange
 GrantStateOutOfBounds
 InvalidDutchBounty
 GrantTemplateMismatch
+InvalidFeeConfig
+FeeConfigAlreadyInitialized
+InvalidFeeAuthority
+FeeConfigFrozen
+FeeExceedsCap
+InvalidFeeTreasury

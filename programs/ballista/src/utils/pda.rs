@@ -15,7 +15,10 @@
 //! more than their bytes do. Only the bump byte changes between attempts.
 use core::mem::MaybeUninit;
 
-pub use ballista_common::template::{GRANT_SEED, TEMPLATE_SEED, VAULT_SEED};
+pub use ballista_common::template::{
+    FEE_CONFIG_SEED, GRANT_SEED, TEMPLATE_SEED, VAULT_SEED,
+};
+use ballista_common::template::BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS;
 use solana_address::Address;
 
 /// The marker every PDA preimage ends with.
@@ -237,6 +240,11 @@ const VAULT_PREIMAGE_LEN: usize = preimage_capacity(VAULT_SEED.len() + 32 + 32 +
 /// Seed bytes of a `GrantAccount` PDA (including explicit bump byte for `create_grant_address`):
 /// `["grant", vault_pda[32], grant_id_le[2], bump[1]]`.
 const GRANT_PREIMAGE_LEN: usize = preimage_capacity(GRANT_SEED.len() + 32 + 2 + 1);
+/// Seed bytes of the singleton `FeeConfig` PDA (including explicit bump byte for
+/// `create_fee_config_address`): `["fee_config", bump[1]]`.
+const FEE_CONFIG_PREIMAGE_LEN: usize = preimage_capacity(FEE_CONFIG_SEED.len() + 1);
+/// Seed bytes of the BPF Loader Upgradeable v3 `ProgramData` PDA: `[crate::ID[32], bump[1]]`.
+const PROGRAM_DATA_PREIMAGE_LEN: usize = preimage_capacity(32 + 1);
 
 /// The template PDA and its canonical bump, matching `Address::try_find_program_address` for
 /// `["template", creator, id]`. Returns `None` if no bump in `1..=255` lies off the curve
@@ -306,6 +314,37 @@ pub fn create_grant_address(vault: &[u8; 32], grant_id: u16, bump: u8) -> Option
     preimage.push_seed(&grant_id.to_le_bytes())?;
     preimage.push_seed(&[bump])?;
     preimage.create(&crate::ID)
+}
+
+/// The singleton `FeeConfig` PDA and its canonical bump, matching
+/// `Address::try_find_program_address` for `["fee_config"]`. Returns `None` if no bump in
+/// `1..=255` lies off the curve (never panics).
+#[inline(never)]
+pub fn get_fee_config_address() -> Option<(Address, u8)> {
+    let mut preimage = Preimage::<FEE_CONFIG_PREIMAGE_LEN>::new();
+    preimage.push_seed(FEE_CONFIG_SEED)?;
+    preimage.find(&crate::ID)
+}
+
+/// Derives the singleton `FeeConfig` PDA with an explicit `bump`, matching
+/// `Address::create_program_address` for `["fee_config", &[bump]]`. Returns `None` when on-curve.
+#[inline(never)]
+pub fn create_fee_config_address(bump: u8) -> Option<Address> {
+    let mut preimage = Preimage::<FEE_CONFIG_PREIMAGE_LEN>::new();
+    preimage.push_seed(FEE_CONFIG_SEED)?;
+    preimage.push_seed(&[bump])?;
+    preimage.create(&crate::ID)
+}
+
+/// The BPF Loader Upgradeable v3 `ProgramData` PDA and its canonical bump for this program,
+/// matching `Address::try_find_program_address` for `[crate::ID]` under
+/// `BPFLoaderUpgradeab1e11111111111111111111111`.
+#[inline(never)]
+pub fn get_program_data_address() -> Option<(Address, u8)> {
+    let loader_id = Address::new_from_array(BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS);
+    let mut preimage = Preimage::<PROGRAM_DATA_PREIMAGE_LEN>::new();
+    preimage.push_seed(crate::ID.as_ref())?;
+    preimage.find(&loader_id)
 }
 
 /// Alias for [`get_vault_address`].
@@ -542,5 +581,26 @@ mod tests {
         assert_eq!(try_find_program_address(&with_long, &program_id), None);
         assert_eq!(create_program_address(&with_long, &program_id), None);
         assert!(Address::create_program_address(&with_long, &program_id).is_err());
+    }
+
+    #[test]
+    fn fee_config_and_program_data_addresses_match_address_crate() {
+        let expected_fee = Address::find_program_address(&[FEE_CONFIG_SEED], &crate::ID);
+        assert_eq!(get_fee_config_address(), Some(expected_fee));
+
+        for bump in 0..=u8::MAX {
+            let expected =
+                Address::create_program_address(&[FEE_CONFIG_SEED, &[bump]], &crate::ID).ok();
+            assert_eq!(
+                create_fee_config_address(bump),
+                expected,
+                "fee_config bump {bump}"
+            );
+        }
+
+        let loader_id = Address::new_from_array(BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS);
+        let expected_program_data =
+            Address::find_program_address(&[crate::ID.as_ref()], &loader_id);
+        assert_eq!(get_program_data_address(), Some(expected_program_data));
     }
 }

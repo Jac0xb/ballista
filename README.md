@@ -1,26 +1,24 @@
 # Ballista
 
-Ballista is a programmable execution engine and outcome firewall for Solana. Instead of deploying a custom helper program for every workflow or delegation policy, you compile a bounded `BVM2` template once (or run it inline with zero rent) and let wallets, Squads multisigs, AI agents, and solvers verify what it can do before signing.
-
-**Ballista is not a multisig.** Every `PolicyVault` has one `owner`: an EOA, a hardware wallet, or a Squads v4 Vault PDA. Ballista plugs into existing wallets and multisigs to enforce on-chain rules, scoped grants, and post-execution checks. It is MIT-licensed and charges no protocol fee.
+Ballista lets you turn multi-step Solana workflows and spending rules into small, verified programs called templates. Instead of writing and auditing a custom Solana program for every workflow, you compile a template once (or run it inline with zero rent) and let wallets, Squads multisigs, AI agents, and solvers inspect what it can do before signing.
 
 [Documentation](https://ballista.sh/) · [Getting started](https://ballista.sh/guide/getting-started) · [Policy vaults](https://ballista.sh/guide/policy-vaults) · [How it works](https://ballista.sh/guide/mental-model) · [Ballista Studio](https://ballista.sh/guide/studio) · [Examples](https://ballista.sh/examples/)
 
 > [!WARNING]
-> **Pre-release, unaudited, not on mainnet.** The devnet and localnet build (`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`) is unaudited and upgradeable. Do not use it with real mainnet funds until independent audits finish and an immutable release is deployed. [Security details](https://ballista.sh/guide/security#audit-status)
+> **Pre-release, unaudited, not on mainnet.** The program (`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`) is unaudited, upgradeable, and not deployed to mainnet. Build from this repository to test locally or on devnet, and do not use it with real mainnet funds until independent audits finish and an immutable release is deployed. [Security details](https://ballista.sh/guide/security#audit-status)
 
 ## Why Ballista exists
 
-A plain Solana transaction locks its instruction data at signing time. It cannot spend whatever balance arrived, repay what a swap produced, enforce an AI agent's rolling 24-hour cap, run a Squads swap on Wednesday after Monday approval, or pay a Dutch-auction solver bounty.
+A plain Solana transaction locks its instruction data before signing. It cannot spend whatever balance arrived, repay what a swap produced, cap an AI agent's rolling 24-hour spend, run a Squads swap on Wednesday after Monday approval, or pay a Dutch-auction solver bounty.
 
-Teams usually write and audit a custom Solana program for each workflow. Ballista replaces those one-off programs with one verifiable execution runtime:
+Teams usually build and audit a one-off Solana program for each workflow. Ballista replaces that glue code with one verified runtime:
 
-- **Bounded, statically verified bytecode (`BVM2`).** A compact 4-byte-aligned ISA with 42 opcodes and four typed register banks. A linear-time verifier proves termination, type safety, and a worst-case VM compute bound (`<= 400,000 CU`) before any run. Every protocol and Policy Vault example compiles below the single-transaction upload limit.
-- **Scoped delegation (`PolicyVault` + `GrantAccount` + `VaultOwnerInvoke`).** One primitive covers AI agent spending limits, deferred Squads swaps (*"Sign Monday, Swap Wednesday"*), and permissionless stop-loss intents with native `OP_DUTCH_BOUNTY`. Every `PolicyVault` PDA is System-owned with 0 bytes of data and 0 rent. Every `GrantAccount` (200 B header + up to 128 B state) is closable, every vault policy must pass the Strict Vault Gate (`CAP_VAULT_ELIGIBLE`), and the `owner` keeps an unconditional `VaultOwnerInvoke` escape hatch.
-- **On-chain `CapabilityManifest` and `RunChecked`.** Finalization stamps a 48-byte manifest into the template header recording verified safety guarantees (`CAP_ALL_PROGRAMS_PINNED`, `CAP_ALL_READS_PINNED`, `CAP_NO_SELF_REENTRY`, `CAP_NO_CLOCK_BRANCH`, `CAP_NO_UNSCANNED_GROUPS`, `CAP_IMMUTABLE`, `CAP_VAULT_ELIGIBLE`) and a `callee_set_hash`. Callers pin payload hashes and required flags on chain with `RunChecked`.
-- **No permanent rent traps.** Stored templates default to closable (`CloseTemplate` refunds 100% of rent), with opt-in `immutable: true` when signers require permanent lock-in. Small workflows run ephemerally via zero-rent `RunInline`. Every `GrantAccount` closes on owner request, after expiry (refunding strictly to `owner`), or automatically via `AUTO_CLOSE_ON_EXHAUST`.
-- **Caller-attached Lighthouse post-condition trailers.** Wallets and routers append up to 16 post-conditions (`SOL_MIN_DELTA`, `SOL_MAX_DEBIT`, `TOKEN_MIN_DELTA`, `TOKEN_MAX_DEBIT`, `TOKEN_AUTHORITY_UNCHANGED`, `ACCOUNT_OWNER_IS`, `ACCOUNT_DATA_EQ`) to any `Run`, `RunChecked`, `RunInline`, or `RunAsGrant` inside Frame 1 with zero extra rent.
-- **Signing transparency and Ballista Studio.** Deterministic disassembly and [Ballista Studio](studio/) turn raw `BVM2` bytecode and `GrantAccount` hex into a `Flow` canvas, a wire-free `Stack` editor, and plain-English signing reports across 16 built-in templates.
+- **Verified templates (`BVM2`).** A template declares its accounts, inputs, checks, loops, and program calls in a compact 42-opcode bytecode format. A linear-time verifier proves termination, type safety, and a worst-case compute bound (`<= 400,000 CU`) before the template can run.
+- **PolicyVaults and Grants.** Delegate bounded SOL or token authority to an AI agent, keeper, or solver without handing over your wallet key. A `PolicyVault` is a zero-rent isolated pocket of funds with one owner (an EOA, hardware wallet, or Squads v4 Vault PDA). A `Grant` is a revocable, closable permission slip setting caps, expiry, delegate, and up to 128 bytes of counter state. The owner always keeps `VaultOwnerInvoke`, an unconditional escape hatch to rescue funds directly. See [Policy vaults & grants](https://ballista.sh/guide/policy-vaults).
+- **On-chain safety manifests and `RunChecked`.** Finalizing a stored template stamps a 48-byte `CapabilityManifest` recording pinned programs, read safety, immutability, and worst-case compute. Callers use `RunChecked` to enforce the exact payload hash and required safety flags on chain before step 0 runs. See [Trust & capabilities](https://ballista.sh/guide/trust-model).
+- **Post-condition trailers.** Wallets and routers can append up to 16 balance, debit, owner, authority, or data checks directly onto any run (`Run`, `RunChecked`, `RunInline`, or `RunAsGrant`) inside Frame 1, with zero extra rent. See [Post-condition trailers](https://ballista.sh/guide/template-lifecycle#post-condition-trailers).
+- **Zero-fee execution, flat SOL creation fees.** Every execution (`Run`, `RunChecked`, `RunInline`, `RunAsGrant`, `VaultOwnerInvoke`), chunk upload, cancellation, revocation, and close is permanently free (`0` protocol fee). Creating a stored template or a grant charges a small flat SOL fee when the singleton `FeeConfig` account is initialized (defaults: `0.01 SOL` per template, `0.002 SOL` per grant; hard-capped in code at `0.1 SOL` and `0.02 SOL`; `0` when uninitialized on localnet). Stored templates default to closable (`CloseTemplate` refunds 100% of account rent), and small workflows run rent-free via `RunInline`.
+- **Ballista Studio.** Inspect and edit templates visually, paste raw bytecode, `TemplateAccount`, `GrantAccount`, or `FeeConfig` hex, and read plain-English signing reports across 16 built-in templates in [Ballista Studio](studio/).
 
 ## What a template can do
 
@@ -28,10 +26,10 @@ Teams usually write and audit a custom Solana program for each workflow. Ballist
 - [Loops & batching](https://ballista.sh/guide/loops): iterate over batch rows or runtime counts with carried totals and `breakIf` early exit.
 - [Accounts, CPIs & composition](https://ballista.sh/guide/accounts-and-cpis): declare account pins, forward dynamic account groups safely, and inline reusable protocol modules with zero extra CPI frames.
 - [Guards & assertions](https://ballista.sh/guide/guardrails): enforce deadlines, oracle bands, `guardSignerGroup` anti-drain checks, `revalidateAccount`, PDA/ATA checks, and stateless Merkle allowlists.
-- [Lifecycle, `RunInline` & trailers](https://ballista.sh/guide/template-lifecycle): upload closable or immutable templates, run small bytecode inline at zero rent, and attach Lighthouse post-conditions.
+- [Lifecycle, `RunInline` & trailers](https://ballista.sh/guide/template-lifecycle): upload closable or immutable templates, run small bytecode inline at zero rent, configure protocol creation fees, and attach post-conditions.
 - [Policy vaults & grants](https://ballista.sh/guide/policy-vaults): delegate bounded SOL and token execution to AI agents, keepers, and solvers with an unconditional owner escape hatch.
 - [Trust & capabilities](https://ballista.sh/guide/trust-model): inspect verified `CapabilityManifest` flags and enforce them on chain with `RunChecked`.
-- [Ballista Studio](https://ballista.sh/guide/studio): edit templates visually, inspect raw bytecode or `GrantAccount` hex, and review plain-English signing previews.
+- [Ballista Studio](https://ballista.sh/guide/studio): edit templates visually, inspect raw bytecode, `GrantAccount`, or `FeeConfig` hex, and review plain-English signing previews.
 
 The [examples](https://ballista.sh/examples/) include three [Policy Vault templates](https://ballista.sh/examples/policy-vaults), payment and token-account recipes, composition patterns, and [twelve protocol templates](https://ballista.sh/examples/protocols/) for Jupiter, Kamino, Orca, pump.fun, Pyth, and Ed25519.
 
@@ -75,18 +73,18 @@ export const waterfallUntilTheMoneyRunsOut = defineTemplate({
 });
 ```
 
-`carry` passes `remaining` across rows with zero snapshot copies, and `when` skips transfers once funds run out. See the [Loops & batching guide](https://ballista.sh/guide/loops#waterfall-until-the-money-runs-out) for full imports, the Rust version, and the run builder. For delegated execution, see the [AI agent payment vault example](https://ballista.sh/examples/policy-vaults#ai-agent-payment-vault).
+`carry` passes `remaining` across rows with zero snapshot copies, and `when` skips transfers once funds run out. See [Loops & batching](https://ballista.sh/guide/loops#waterfall-until-the-money-runs-out) for full imports, the Rust version, and the run builder. For delegated execution, see the [AI agent payment vault example](https://ballista.sh/examples/policy-vaults#ai-agent-payment-vault).
 
 ## When to write your own program instead
 
-Ballista supports two clear authority models:
+Ballista supports two authority models:
 
 1. **Direct runs (`Run`, `RunChecked`, `RunInline`):** Non-custodial. Ballista holds no funds and never signs CPIs.
-2. **Scoped Policy Vaults (`RunAsGrant` + `VaultOwnerInvoke`):** Single-owner isolated vaults (`["vault", owner, policy_template, salt]`) gated by `CAP_VAULT_ELIGIBLE`, with up to 128 B of inline grant state and an unconditional owner escape hatch.
+2. **Scoped Policy Vaults (`RunAsGrant` + `VaultOwnerInvoke`):** Single-owner isolated vaults gated by the Strict Vault Gate, with up to 128 B of inline grant state and an unconditional owner escape hatch.
 
 Write a custom Solana program when you need:
 
-- multi-party governance or threshold custody (use Squads v4 as the vault `owner` instead);
+- multi-party governance or threshold custody (plug Squads v4 in as a vault `owner` instead);
 - pooled liquidity or shared protocol state larger than 128 B per grant;
 - more than Solana's 64-account transaction limit or 5-frame CPI depth;
 - unbounded loops or execution without a transaction submitter.
@@ -139,12 +137,12 @@ Run these commands from the repository root after `pnpm install`.
 
 ## Repository layout
 
-- `programs/ballista`: on-chain Pinocchio SBF program implementing the 14 instructions, verifier, interpreter, Lighthouse post-conditions, and Policy Vaults.
-- `common`: wire format, zero-copy parsers, linear-time verifier, deterministic disassembler, trailer codec, `GrantAccount` codec, and `#![forbid(unsafe_code)]` security kernel (`common/src/kernel.rs`).
-- `clients/js`, `clients/rust`: TypeScript (`@jac0xb/ballista`) and Rust (`ballista-sdk`) SDKs with runnable examples, Policy Vault helpers, and compile-time protocol adapters.
-- `studio`: standalone visual editor with `Flow` and `Stack` views, plain-English signing previews, `GrantAccount` decoding, and 16 built-in templates.
+- `programs/ballista`: on-chain Pinocchio SBF program implementing all 16 instructions (`0..=15`), verifier, interpreter, Lighthouse post-conditions, Policy Vaults, and `FeeConfig` creation fees.
+- `common`: wire format, zero-copy parsers (`TemplateAccount`, `GrantAccount`, `FeeConfig`), linear-time verifier, deterministic disassembler, trailer codec, and `#![forbid(unsafe_code)]` security kernel (`common/src/kernel.rs`).
+- `clients/js`, `clients/rust`: TypeScript (`@jac0xb/ballista`) and Rust (`ballista-sdk`) SDKs with runnable examples, Policy Vault helpers, fee-config builders, and compile-time protocol adapters.
+- `studio`: standalone visual editor with `Flow` and `Stack` views, plain-English signing previews, `GrantAccount` and `FeeConfig` decoding, and 16 built-in templates.
 - `tests/ballista`, `tests/protocols`: Mollusk SBF integration tests and LiteSVM protocol tests against mainnet snapshots.
-- `kani`, `certora`, `fuzz`, `fuzz-executor`: formal verification suites (see [kani/README.md](kani/README.md) and [certora/README.md](certora/README.md)) and fuzzers.
+- `kani`, `certora`, `fuzz`, `fuzz-executor`: formal verification suites (23 Kani harnesses, 66 Certora CVLR rules; see [kani/README.md](kani/README.md) and [certora/README.md](certora/README.md)) and fuzzers.
 - `benches`: compute-unit benchmarks ([benches/compute_units.md](benches/compute_units.md)) and engineering changelog ([benches/CHANGELOG.md](benches/CHANGELOG.md)).
 - `docs`: source of [ballista.sh](https://ballista.sh/).
 

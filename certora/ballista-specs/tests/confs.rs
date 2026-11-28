@@ -71,7 +71,7 @@ fn every_rule_runs_in_exactly_one_configuration() {
 
     assert_eq!(conf_count, 4, "expected 4 BVM2 conf files");
     let defined = defined_rules();
-    assert!(defined.len() >= 50, "expected >= 50 BVM2 + Phase 2 rules, found {}", defined.len());
+    assert!(defined.len() >= 66, "expected >= 66 BVM2 rules, found {}", defined.len());
 
     for rule in &defined {
         match placed.get(rule).map(Vec::as_slice) {

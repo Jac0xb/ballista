@@ -1,8 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
-import { CAP_IMMUTABLE, CAP_VAULT_ELIGIBLE, EMPTY_BOUND_PARAMS_HASH, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE } from '../src/bvm2/constants.js';
+import {
+  CAP_IMMUTABLE,
+  CAP_VAULT_ELIGIBLE,
+  DEFAULT_GRANT_FEE_LAMPORTS,
+  DEFAULT_TEMPLATE_FEE_LAMPORTS,
+  EMPTY_BOUND_PARAMS_HASH,
+  GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
+  GRANT_FLAG_PUBLIC_DELEGATE,
+  MAX_TEMPLATE_FEE_LAMPORTS,
+} from '../src/bvm2/constants.js';
 import { base64Encode, concatBytes, hexEncode, sha256, utf8Encode } from '../src/bvm2/crypto.js';
-import { encodeGrantAccount } from '../src/bvm2/wire.js';
+import { encodeFeeConfigAccount, encodeGrantAccount } from '../src/bvm2/wire.js';
 import { decodePastedTemplate } from '../src/decode.js';
 import { compileGraphToBvm2 } from '../src/graph/compiler.js';
 import { autoLayout, computeStepNumbers, graphBounds, layoutHasNoOverlap } from '../src/graph/layout.js';
@@ -355,6 +364,49 @@ describe('Phase 2 editor state, Stack View helpers & GrantAccount decode', () =>
     const b64 = decodePastedTemplate(base64Encode(grantBytes));
     expect(b64.ok).toBe(true);
     expect(b64.payloadKind).toBe('grantAccount');
+  });
+
+  it('decodes FeeConfig hex & base64 (mutable, frozen, and invalid cap) in Paste & Decode', () => {
+    const authority = new Uint8Array(32).fill(3);
+    const treasury = new Uint8Array(32).fill(4);
+    const feeBytes = encodeFeeConfigAccount({
+      bump: 254,
+      authority,
+      treasury,
+      templateFeeLamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+      grantFeeLamports: DEFAULT_GRANT_FEE_LAMPORTS,
+    });
+    const r = decodePastedTemplate(hexEncode(feeBytes));
+    expect(r.ok).toBe(true);
+    expect(r.payloadKind).toBe('feeConfig');
+    expect(r.feeConfig!.frozen).toBe(false);
+    expect(r.feeConfig!.issues).toEqual([]);
+    expect(r.feeConfig!.header).toMatchObject({
+      bump: 254,
+      templateFeeLamports: 10_000_000n,
+      grantFeeLamports: 2_000_000n,
+    });
+    expect(() => r.toGraph()).toThrow(/FeeConfig/);
+
+    const frozenB64 = decodePastedTemplate(
+      base64Encode(encodeFeeConfigAccount({ bump: 253, authority: new Uint8Array(32), treasury })),
+    );
+    expect(frozenB64.ok).toBe(true);
+    expect(frozenB64.payloadKind).toBe('feeConfig');
+    expect(frozenB64.feeConfig!.frozen).toBe(true);
+
+    const overCap = decodePastedTemplate(
+      hexEncode(
+        encodeFeeConfigAccount({
+          authority,
+          treasury,
+          templateFeeLamports: MAX_TEMPLATE_FEE_LAMPORTS + 1n,
+        }),
+      ),
+    );
+    expect(overCap.ok).toBe(false);
+    expect(overCap.payloadKind).toBe('feeConfig');
+    expect(overCap.feeConfig!.issues).toContain('TemplateFeeExceedsCap(100000001 > 100000000)');
   });
 });
 

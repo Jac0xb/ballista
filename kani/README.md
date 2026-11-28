@@ -1,20 +1,20 @@
-# Kani Formal Verification (`BVM2` + Phase 2)
+# Kani Formal Verification (`BVM2`)
 
-> **Status (`BVM2` + Phase 2 `PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY`):**
-> - **Migrated & offline-verified:** All obsolete `BVM1` harnesses (`RuntimeValue`, `RegistryEntry`, legacy `GroupFilter`) have been removed and replaced by **19** fast-terminating `#![forbid(unsafe_code)]` `#[cfg_attr(kani, kani::proof)]` harnesses targeting `ballista-common`'s isolated Security Kernel (`common/src/kernel.rs`) and zero-copy wire/account/trailer parsers.
-> - **Local host test mirrors:** **17/17** offline deterministic + randomized/exhaustive property mirrors pass under `RUSTFLAGS="-D warnings" cargo test --offline --manifest-path kani/Cargo.toml` (0 errors, 0 warnings).
+> **Status (`BVM2` — PolicyVaults, Grants, Dutch Bounties, Protocol Creation Fees, Lighthouse v2):**
+> - **Migrated & offline-verified:** **23** fast-terminating `#![forbid(unsafe_code)]` `#[cfg_attr(kani, kani::proof)]` harnesses targeting `ballista-common`'s isolated Security Kernel (`common/src/kernel.rs`) and zero-copy wire/account/trailer parsers.
+> - **Local host test mirrors:** **21/21** offline deterministic + randomized/exhaustive property mirrors pass under `RUSTFLAGS="-D warnings" cargo test --offline --manifest-path kani/Cargo.toml` (0 errors, 0 warnings).
 > - **Honest Kani CLI note:** `kani` / `cargo-kani` (`0.68.0`) is installed on the host, but first-time setup at `~/.kani/kani-0.68.0` is blocked by the sandbox (`Error: Operation not permitted (os error 1)`). Accordingly, **no `cargo kani` CBMC solver run has been executed in this environment** — run the exact host commands below outside the sandbox to execute full symbolic CBMC verification and record commit-stamped timings.
 
 ## Symbolic Account Aliasing & Dual-Mode Design
 
-Unlike the retired `BVM1` harnesses (which timed out on 16 harnesses, OOMed on input decoding, and never modeled aliased accounts), every `BVM2` + Phase 2 harness uses `sym::any_address()`:
+Every `BVM2` harness uses `sym::any_address()`:
 
-- Under **`cargo kani`**, `sym::any_address()` expands directly to unconstrained `kani::any::<[u8; 32]>()`. Any pair or subset of accounts (`template_pda`, `grant_pda`, `vault_pda`, `owner`, `rent_recipient`, `strict_ro` slots, and CPI metas) may be equal (aliased) or distinct — proving security properties under **full symbolic `Address` aliasing**.
+- Under **`cargo kani`**, `sym::any_address()` expands directly to unconstrained `kani::any::<[u8; 32]>()`. Any pair or subset of accounts (`template_pda`, `grant_pda`, `vault_pda`, `fee_config`, `treasury`, `payer`, `owner`, `rent_recipient`, `strict_ro` slots, and CPI metas) may be equal (aliased) or distinct — proving security properties under **full symbolic `Address` aliasing**.
 - Under **`cargo test --offline`**, the exact same `#[cfg_attr(kani, kani::proof)]` functions compile and execute with a seeded deterministic SplitMix64 driver (biasing address draws across an alias collision pool plus full 32-byte keys), paired with exhaustive edge-case matrices in `#[cfg(test)]`.
 
-## Migrated Harness Inventory (19 Harnesses, 17 Offline Mirrors)
+## Harness Inventory (23 Harnesses, 21 Offline Mirrors)
 
-### `kani/proofs/src/kernel.rs` (11 Security Kernel Harnesses)
+### `kani/proofs/src/kernel.rs` (14 Security Kernel Harnesses)
 
 | Harness | Invariant Verified |
 |---|---|
@@ -28,19 +28,23 @@ Unlike the retired `BVM1` harnesses (which timed out on 16 harnesses, OOMed on i
 | `proof_lifecycle_and_run_checked` | `authorize_lifecycle_transition` ALWAYS rejects `Close` on `TEMPLATE_FLAG_IMMUTABLE` or non-finalized templates and enforces `UPLOADING` for upload ops; `authorize_run_checked` enforces exact payload hash before required capability bits. |
 | `proof_dutch_bounty_bounds_and_monotonicity` | `compute_dutch_bounty` NEVER overflows (even when `ready + dur > u64::MAX`), returns `None` iff `min > max`, returns `max` on `dur == 0` or `slot - ready >= dur`, returns `min` on `slot <= ready`, satisfies `min <= b(slot1) <= b(slot2) <= max` (bounds + monotonicity), and matches `u128` reference arithmetic across normalization-shift divisor classes. |
 | `proof_mul64_divlu_algebraic` | Native 64-bit `mul64` matches exact 128-bit product `((hi as u128) << 64) \| lo == (a as u128) * (b as u128)`, and `compute_dutch_bounty`'s `divlu` wide-division path satisfies `q * dur <= span * elapsed < (q + 1) * dur`. |
-| `proof_canonical_decode_total_and_no_panic` | Pure-`match` `instruction_word_len`, `verify_instruction_canonical`, and `static_instruction_cu` never panic across arbitrary `(w0, w1, w2)` bit patterns, including Phase 2 opcodes `38..=42` and `META_GRANT_*`. |
+| `proof_canonical_decode_total_and_no_panic` | Pure-`match` `instruction_word_len`, `verify_instruction_canonical`, and `static_instruction_cu` never panic across arbitrary `(w0, w1, w2)` bit patterns, including opcodes `38..=42` and `META_GRANT_*`. |
+| `proof_fee_config_init_requires_upgrade_authority_and_enforces_caps` | `authorize_init_fee_config`, `authorize_program_upgrade_authority`, and `validate_fee_config_params` require the active BPF Loader Upgradeable v3 `ProgramData` upgrade authority signature, reject re-initialization (`FeeConfigAlreadyInitialized`), reject bricking authorities (`authority == fee_config \|\| self_program_id`), enforce hard-coded caps, validate `treasury`, and enforce `FREEZE_AUTHORITY <=> authority == [0; 32]`. |
+| `proof_fee_config_update_caps_authority_and_freeze_irreversibility` | `authorize_update_fee_config` enforces exact authority, hard-coded caps, treasury validity, non-bricking authority, freeze-flag biconditional, and 2-step induction proving a frozen `FeeConfig` (`authority == [0; 32]`) ALWAYS rejects subsequent updates with `FeeConfigFrozen`. |
+| `proof_creation_fee_zero_bypass_and_treasury_aliasing` | `resolve_fee_config_state` (over symbolic `0..=96 B` raw accounts) and `authorize_creation_fee` enforce fail-closed state resolution, zero-bypass (`Initialized` with `fee > 0` never yields `lamports == 0`), hard-cap upper bounds, full symbolic treasury anti-aliasing (`payer`, `template`, `grant`, `vault`, `fee_config`, `treasury`, `self_id`), self-pay transfer skip, and `payer_is_writable` enforcement when transferring. |
 
-### `kani/proofs/src/{wire,account,trailer}.rs` (8 Zero-Copy Parser Harnesses)
+### `kani/proofs/src/{wire,account,trailer}.rs` (9 Zero-Copy Parser Harnesses)
 
 | Module | Harness | Invariant Verified |
 |---|---|---|
 | `wire.rs` | `proof_program_view_parse_no_panic_and_sections_tile` | `ProgramView::parse` never panics, prioritizes `Truncated > InvalidMagic > UnsupportedVersion`, and tiles all 9 `BVM2` sections back-to-back from byte 48 to `data.len()`. |
 | `wire.rs` | `proof_program_view_parse_refuses_over_cap` | Payloads over `MAX_TEMPLATE_PAYLOAD_LEN` (10,240 B) fail with `PayloadTooLarge(len)`. |
 | `wire.rs` | `proof_parse_finalized_agrees_with_parse` | `ProgramView::parse_finalized` accepts every payload `parse` accepts with pointer-identical slices across all 9 sections. |
-| `wire.rs` | `proof_ballista_instruction_parse_exact_layout_all_14_variants` | `BallistaInstruction::parse` never panics across all 14 variants (`0..=13`), rejects discriminators `>= 14`, and re-encodes every accepted instruction byte-for-byte. |
+| `wire.rs` | `proof_ballista_instruction_parse_exact_layout_all_16_variants` | `BallistaInstruction::parse` never panics across all 16 variants (`0..=15`, including `InitFeeConfig` and `UpdateFeeConfig`), enforces exact 82-byte framing and flag masking on fee-config instructions, rejects discriminators `>= 16`, and re-encodes every accepted instruction byte-for-byte. |
 | `wire.rs` | `proof_word_packers_and_reference_accessors` | `pack_b4`/`unpack_b4`, `pack_r3`/`unpack_r3`, `encode_error`/`decode_error`, and fixed/row `account_constraint`/`input_descriptor` lookups round-trip without panicking. |
 | `account.rs` | `proof_template_account_parse_and_fast_path` | `TemplateAccountHeader` v3 (128 B) parsing never panics; uploading templates NEVER pass `finalized_unchecked` or `finalized_program`. |
 | `account.rs` | `proof_grant_account_parse_enforces_all_7_invariants` | `GrantAccount::parse` and `split_grant_account_mut` (200 B + `0..=128 B` state) never panic and enforce all 7 strict header invariants; `GrantAccountHeader::new` round-trips cleanly. |
+| `account.rs` | `proof_fee_config_account_parse_enforces_all_invariants` | `FeeConfigAccount::parse` and `fee_config_header_mut` (88 B) never panic over `0..=96 B`, agree identically on acceptance and errors, enforce all 7 invariants, and round-trip every header constructed by `FeeConfigHeader::new`. |
 | `trailer.rs` | `proof_post_condition_trailer_parse_no_panic_and_exact_round_trip` | `PostConditionTrailer::parse` / `parse_for_accounts` never panic across all 7 Lighthouse v2 kinds, enforce exact EOF and account bounds, and iterate over exact `count()` records. |
 
 ## Running Verification
@@ -58,14 +62,14 @@ RUSTFLAGS="-D warnings" cargo test --offline --manifest-path kani/Cargo.toml
 # One-time setup (initializes ~/.kani/kani-0.68.0):
 cargo kani setup
 
-# Run all 19 BVM2 + Phase 2 harnesses in parallel:
+# Run all 23 BVM2 harnesses in parallel:
 cd kani
 cargo kani -p ballista-kani -j
 
 # Run a single symbolic aliasing harness:
-cargo kani -p ballista-kani --harness proof_vault_cpi_blocks_grant_and_template_write_aliasing
+cargo kani -p ballista-kani --harness proof_creation_fee_zero_bypass_and_treasury_aliasing
 ```
 
 ## Archived Historical `BVM1` Summary (obsolete — NOT valid for `BVM2`)
 
-At retired `BVM1` commit `bcb85f8` (Kani 0.67, 30-minute CPU timeout per harness): 80 harnesses passed, 16 timed out, and 1 OOMed on retired `BVM1` (`RuntimeValue`, 16-byte instructions, `RegistryEntry`, zero aliasing checks). Those harnesses were deleted during the `BVM2` + Phase 2 migration.
+At retired `BVM1` commit `bcb85f8` (Kani 0.67, 30-minute CPU timeout per harness): 80 harnesses passed, 16 timed out, and 1 OOMed on retired `BVM1` (`RuntimeValue`, 16-byte instructions, `RegistryEntry`, zero aliasing checks). Those harnesses were deleted during the `BVM2` migration.

@@ -85,6 +85,11 @@ pub const INSTRUCTIONS_SYSVAR_ID: [u8; 32] = [
     0x06, 0xa7, 0xd5, 0x17, 0x18, 0x7b, 0xd1, 0x66, 0x35, 0xda, 0xd4, 0x04, 0x55, 0xfd, 0xc2, 0xc0,
     0xc1, 0x24, 0xc6, 0x8f, 0x21, 0x56, 0x75, 0xa5, 0xdb, 0xba, 0xcb, 0x5f, 0x08, 0x00, 0x00, 0x00,
 ];
+/// `BPFLoaderUpgradeab1e11111111111111111111111` (BPF Loader Upgradeable v3).
+pub const BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS: [u8; 32] = [
+    0x02, 0xa8, 0xf6, 0x91, 0x4e, 0x88, 0xa1, 0xb0, 0xe2, 0x10, 0x15, 0x3e, 0xf7, 0x63, 0xae, 0x2b,
+    0x00, 0xc2, 0xb9, 0x3d, 0x16, 0xc1, 0x24, 0xd2, 0xc0, 0x53, 0x7a, 0x10, 0x04, 0x80, 0x00, 0x00,
+];
 
 // Account constraint & CPI account flags.
 pub const ACCOUNT_SIGNER: u8 = 1 << 0;
@@ -468,13 +473,13 @@ pub const fn unpack_r3(w: u32) -> (u8, u8, u8, u8, u8) {
     )
 }
 
-/// Base of the on-chain custom error codes for runtime failures (`6000..=6051`).
+/// Base of the on-chain custom error codes for runtime failures (`6000..=6057`).
 pub const RUNTIME_ERROR_BASE: u32 = 6_000;
 /// Base of the on-chain custom error codes reserved for verifier failures (`6100..=6138`).
 pub const VERIFIER_ERROR_BASE: u32 = 6_100;
 
-/// Runtime error names in exact code order (`6000..=6051`), matching `fixtures/runtime-error-names.txt`.
-pub const RUNTIME_ERROR_NAMES: [&str; 52] = [
+/// Runtime error names in exact code order (`6000..=6057`), matching `fixtures/runtime-error-names.txt`.
+pub const RUNTIME_ERROR_NAMES: [&str; 58] = [
     "InvalidInstructionData",
     "InvalidTemplateAccount",
     "InvalidTemplateProgram",
@@ -527,6 +532,12 @@ pub const RUNTIME_ERROR_NAMES: [&str; 52] = [
     "GrantStateOutOfBounds",
     "InvalidDutchBounty",
     "GrantTemplateMismatch",
+    "InvalidFeeConfig",
+    "FeeConfigAlreadyInitialized",
+    "InvalidFeeAuthority",
+    "FeeConfigFrozen",
+    "FeeExceedsCap",
+    "InvalidFeeTreasury",
 ];
 
 /// Verifier error names in exact code order (`6100..=6138`), matching `fixtures/verifier-error-names.txt`.
@@ -1374,7 +1385,7 @@ impl fmt::Display for TemplateError {
 
 impl core::error::Error for TemplateError {}
 
-/// Packs an error kind (`6000..=6033` or `6100..=6137`) and 16-bit context into one custom error code.
+/// Packs an error kind (`6000..=6057` or `6100..=6138`) and 16-bit context into one custom error code.
 pub const fn encode_error(kind: u32, context: u16) -> u32 {
     kind | ((context as u32) << 16)
 }
@@ -1444,6 +1455,37 @@ mod tests {
             encode_base58(&INSTRUCTIONS_SYSVAR_ID),
             "Sysvar1nstructions1111111111111111111111111"
         );
+        assert_eq!(
+            encode_base58(&BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS),
+            "BPFLoaderUpgradeab1e11111111111111111111111"
+        );
+    }
+
+    #[test]
+    fn bpf_loader_upgradeable_program_address_decodes_official_base58_exact_bytes() {
+        const OFFICIAL: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
+        assert_eq!(
+            encode_base58(&BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS),
+            OFFICIAL
+        );
+
+        const ALPHABET: &[u8; 58] =
+            b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut decoded = [0u8; 32];
+        for &ch in OFFICIAL.as_bytes() {
+            let val = ALPHABET
+                .iter()
+                .position(|&b| b == ch)
+                .expect("valid base58 char") as u32;
+            let mut carry = val;
+            for byte in decoded.iter_mut().rev() {
+                carry += (*byte as u32) * 58;
+                *byte = (carry & 0xFF) as u8;
+                carry >>= 8;
+            }
+            assert_eq!(carry, 0, "base58 value must fit in 32 bytes");
+        }
+        assert_eq!(decoded, BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS);
     }
 
     #[test]
@@ -1453,6 +1495,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty())
                 .collect();
+        assert_eq!(RUNTIME_ERROR_NAMES.len(), 58);
         assert_eq!(runtime_fixture, RUNTIME_ERROR_NAMES.to_vec());
 
         let verifier_fixture: alloc::vec::Vec<&str> =
@@ -1518,7 +1561,13 @@ mod tests {
         assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 33).unwrap().name, "AccountNotWritable");
         assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 34).unwrap().name, "InvalidGrantAccount");
         assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 51).unwrap().name, "GrantTemplateMismatch");
-        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 52), None);
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 52).unwrap().name, "InvalidFeeConfig");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 53).unwrap().name, "FeeConfigAlreadyInitialized");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 54).unwrap().name, "InvalidFeeAuthority");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 55).unwrap().name, "FeeConfigFrozen");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 56).unwrap().name, "FeeExceedsCap");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 57).unwrap().name, "InvalidFeeTreasury");
+        assert_eq!(decode_ballista_error(RUNTIME_ERROR_BASE + 58), None);
         assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 37).unwrap().name, "InvalidAccountGroup");
         assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 38).unwrap().name, "VaultPolicyNotEligible");
         assert_eq!(decode_ballista_error(VERIFIER_ERROR_BASE + 39), None);

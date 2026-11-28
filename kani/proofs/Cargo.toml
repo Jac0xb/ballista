@@ -3,7 +3,7 @@ name = "ballista-kani"
 version = "1.0.0"
 edition = "2021"
 license = "MIT"
-description = "Kani bounded model checking harnesses and offline property mirrors for Ballista BVM2 + Phase 2 kernel and parsers"
+description = "Kani bounded model checking harnesses and offline property mirrors for Ballista BVM2 kernel and parsers"
 publish = false
 
 [lib]

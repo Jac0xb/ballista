@@ -10,7 +10,7 @@ How to decode Ballista error codes, separate outer vs nested failures, and parse
 
 Every Ballista custom error packs `kind | (context << 16)`:
 
-- **Low 16 bits (`kind`):** `6000..=6051` for runtime errors, `6100..=6138` for verifier errors.
+- **Low 16 bits (`kind`):** `6000..=6057` for runtime errors, `6100..=6138` for verifier errors.
 - **High 16 bits (`context`):** For VM execution errors (including `BoundParamsOutOfRange`, `GrantStateOutOfBounds`, `InvalidDutchBounty`, and opcode-level `GrantRequired`), the word program counter (`pc`) in the 4-byte-aligned code stream. For `VaultPolicyNotEligible` (`6138`), the missing `CAP_VAULT_ELIGIBLE` bitmask. For six runtime errors, an account index, fixed/row input index, CPI account total, or post-condition index (`0..15` or `0xFFFF`).
 
 ::: code-group

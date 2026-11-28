@@ -1,24 +1,33 @@
+<script setup>
+import { data as facts } from '../.vitepress/theme/facts.data';
+</script>
+
 # Security & failure modes
 
-Audit status, defense-in-depth architecture, formal verification posture, and how to recover when a run, template, or grant fails.
+Audit status, defense-in-depth architecture, formal verification posture, reproducible binary hash, and recovery steps when a run, template, grant, or fee update fails.
 
 ## Audit status {#audit-status}
 
 **Ballista is pre-release, unaudited software and is not deployed to mainnet.** No third party has audited the on-chain program, `common`, formal specifications, Ballista Studio, or either SDK. <AuditFund />
 
-- **Devnet and localnet pre-release (`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`):** Built from this repository with an active [upgrade authority](/guide/trust-model#deployments). Do not trust it with real mainnet funds.
+- **Pre-release program ID (`BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR`):** Built from this repository with an active [upgrade authority](/guide/trust-model#deployments). Build from source to test locally or on devnet, and do not trust it with real mainnet funds.
+- **Current release binary SHA-256 (`fixtures/program-sha256.txt`):** `{{ facts.programSha256 }}` (checked by `scripts/program-hash.sh`, built with Agave 4.1 / platform-tools `v1.54`).
 - **Production mainnet releases:** Mainnet deployment requires completed host/cloud formal verification runs and dual independent audits first, followed by an immutable deployment under a fresh program ID with upgrade authority revoked.
 
 ## Defense-in-depth architecture
 
-1. **Isolated zero-`unsafe` security kernel (`common/src/kernel.rs`):** Marked `#![forbid(unsafe_code)]`, this pure, allocation-free module centralizes authorization, CPI privilege ceilings, `STRICT_READONLY` and `grant_pda` writable-CPI alias checks, Strict Vault Gate (`CAP_VAULT_ELIGIBLE`), grant lifecycle authorization, `VaultOwnerInvoke` anti-self-reentry, canonical instruction decode, overflow-free 64-bit `mul64`/`divlu` arithmetic, static worst-case VM CU accounting (`<= 400,000`), and `CapabilityManifest` derivation. The verifier, on-chain program, Kani harnesses, and Certora specs all invoke this same kernel.
+1. **Isolated zero-`unsafe` security kernel (`common/src/kernel.rs`):** Marked `#![forbid(unsafe_code)]`, this pure, allocation-free module centralizes authorization, CPI privilege ceilings, `STRICT_READONLY` and `grant_pda` writable-CPI alias checks, Strict Vault Gate (`CAP_VAULT_ELIGIBLE`), grant lifecycle authorization, `VaultOwnerInvoke` anti-self-reentry, `FeeConfig` authorization and hard-cap enforcement, treasury anti-aliasing, canonical instruction decode, overflow-free 64-bit `mul64`/`divlu` arithmetic, static worst-case VM CU accounting (`<= 400,000`), and `CapabilityManifest` derivation. The verifier, on-chain program, Kani harnesses, and Certora specs all invoke this same kernel.
 2. **Linear-time static verification (`ProgramView::verify`):** Runs on every `CreateTemplate`, `FinalizeTemplate`, and `RunInline`. Checks all 10 binary sections, canonical 42-opcode encodings, typed 4-bank register flow, loop-partitioned `carry_limit_*` invariants, clock-taint propagation across `grant.state`, complete table reference coverage, static worst-case CU, and `CAP_VAULT_ELIGIBLE`.
 3. **Scoped custody (`PolicyVault` + `GrantAccount` + `VaultOwnerInvoke`):**
    - Direct runs (`Run`, `RunChecked`, `RunInline`) are strictly non-custodial with zero PDA CPI signing; vault/grant templates fail outside `RunAsGrant` with `GrantRequired` (`6045`).
    - Vault runs (`RunAsGrant`) isolate custody per `(owner, policy_template, salt)` inside a System-owned 0-byte `PolicyVault` PDA, hold a shared borrow of `grant_pda` during VM execution, and block writable CPI aliases to `template_pda`, `grant_pda`, and `STRICT_READONLY` slots.
    - `VaultOwnerInvoke` lets the single `owner` invoke any non-Ballista program signed by `vault_pda` to rescue assets regardless of template or grant state.
-4. **Caller-attached Lighthouse post-condition trailers:** Wallets and routers append up to 16 pre/post assertions (`PC_SOL_MAX_DEBIT`, `PC_TOKEN_MIN_DELTA`, `PC_TOKEN_AUTHORITY_UNCHANGED`, and more) to any run inside Frame 1 without trusting the template author.
-5. **Anti-drain and TOCTOU guards:** `OP_GUARD_SIGNER_GROUP` scans writable account-group members against external signers and `vaultSigner` slots; `OP_REVALIDATE_ACCOUNT` re-verifies owner, executable, size, and discriminator mid-run after any CPI.
+4. **Bounded, fail-closed creation fees (`FeeConfig`):**
+   - Only the BPF Loader Upgradeable v3 `ProgramData` upgrade authority can call `InitFeeConfig` (`14`). Pre-funded-tolerant initialization (`Allocate` + `Assign` + conditional `Transfer`, never `CreateAccount`) eliminates dust-griefing DoS.
+   - `FeeConfig` is permanently non-closable, read-only during creations (zero write-lock contention), fail-closed on wrong PDA or corrupt state (`InvalidFeeConfig`, `6052`), capped in code (`<= 0.1 SOL` template, `<= 0.02 SOL` grant), rejects self-bricking authorities (`authority == fee_config || program_id`), blocks treasury aliasing against `template`/`grant_pda`/`vault_pda`/`fee_config`, and can be permanently frozen (`FEE_UPDATE_FLAG_FREEZE_AUTHORITY` + `authority = [0; 32]`).
+   - All execution instructions (`Run`, `RunChecked`, `RunInline`, `RunAsGrant`, `VaultOwnerInvoke`) never touch `FeeConfig` and remain permanently 0-fee.
+5. **Caller-attached Lighthouse post-condition trailers:** Wallets and routers append up to 16 pre/post assertions (`PC_SOL_MAX_DEBIT`, `PC_TOKEN_MIN_DELTA`, `PC_TOKEN_AUTHORITY_UNCHANGED`, and more) to any run inside Frame 1 without trusting the template author.
+6. **Anti-drain and TOCTOU guards:** `OP_GUARD_SIGNER_GROUP` scans writable account-group members against external signers and `vaultSigner` slots; `OP_REVALIDATE_ACCOUNT` re-verifies owner, executable, size, and discriminator mid-run after any CPI.
 
 ## SDK compiler defaults
 
@@ -34,11 +43,11 @@ Both `compileTemplate` (TypeScript) and `Template::compile` (Rust) enforce stric
 
 ## Formal verification and testing
 
-Both formal verification suites target `common/src/kernel.rs` and the zero-copy parsers under full symbolic `Address` aliasing:
+Both formal verification suites target `common/src/kernel.rs` and the zero-copy parsers (`wire`, `account`, `trailer`) under full symbolic `Address` aliasing:
 
-- **Kani (`kani/`):** Symbolic harnesses covering the security kernel and zero-copy parsers (`wire`, `account`, `trailer`) with offline deterministic property mirrors. Host CBMC runs (`cargo kani -p ballista-kani`) are scheduled before mainnet; see [`kani/README.md`](https://github.com/Jac0xb/ballista/blob/main/kani/README.md).
-- **Certora (`certora/`):** CVLR rules partitioned across primary gating rules, candidate rules, violating twins, and probes pinned to platform-tools `v1.54` with panic assertions enabled and 4 KiB SBF stack checks. Cloud `certoraSolanaProver` runs require `CERTORAKEY` and are scheduled before mainnet; see [`certora/README.md`](https://github.com/Jac0xb/ballista/blob/main/certora/README.md).
-- **Automated testing and fuzzing:** Covers `common` unit/proptest suites, `programs/ballista` host tests, Mollusk SBF integration tests (`tests/ballista`), LiteSVM mainnet-snapshot protocol tests (`tests/protocols`), cross-compiler TypeScript/Rust byte-identity checks, Studio tests, and `fuzz` / `fuzz-executor`.
+- **Kani (`kani/`):** **23** symbolic `#[cfg_attr(kani, kani::proof)]` harnesses (14 kernel, 9 wire/account/trailer) with **21** offline deterministic SplitMix64 mirrors covering instructions `0..=15`, `FeeConfig` parsing, upgrade-authority init, hard caps, 2-step freeze irreversibility, and zero-bypass/anti-aliasing fee collection. Host CBMC runs (`cargo kani -p ballista-kani`) have not executed yet and are scheduled before mainnet; see [`kani/README.md`](https://github.com/Jac0xb/ballista/blob/main/kani/README.md).
+- **Certora (`certora/`):** **66** CVLR rules across 4 `.conf` files (`run.conf`: 37 gating, `run-candidates.conf`: 9, `run-twins.conf`: 19 violating twins, `run-blocked.conf`: 1), pinned to platform-tools `v1.54` with panic assertions enabled and 4 KiB SBF stack checks. Cloud `certoraSolanaProver` runs require `CERTORAKEY`, have not executed yet, and are scheduled before mainnet; see [`certora/README.md`](https://github.com/Jac0xb/ballista/blob/main/certora/README.md).
+- **Automated testing and fuzzing:** Covers `common` unit/proptest suites, `programs/ballista` host tests, Mollusk SBF integration tests (`tests/ballista`), LiteSVM mainnet-snapshot protocol and fee tests (`tests/protocols`), cross-compiler TypeScript/Rust byte-identity checks, Studio tests, and `fuzz` / `fuzz-executor`.
 - **Not covered by local tests:** Arbitrary external callee behavior, upgradeable callee changes, and live mainnet execution.
 
 ## Callee error attribution
@@ -70,7 +79,7 @@ Anchor programs and Ballista both start custom errors at `6000`, and callee erro
 **What happens:**
 
 - **`StrictReadonlyViolation` (`6029`):** A CPI tried to pass a writable account aliasing `template_pda`, `grant_pda` (during `RunAsGrant`), or a `STRICT_READONLY` slot.
-- **`SignerGroupViolation` (`6030`):** `GUARD_SIGNER_GROUP` found an unauthorized writable group member matching a signer's or `vaultSigner`'s key, token owner/delegate/close authority, or mint/freeze authority—or found an unsorted/duplicate group when `requireSortedUnique` was set.
+- **`SignerGroupViolation` (`6030`):** `GUARD_SIGNER_GROUP` found an unauthorized writable group member matching a signer's or `vaultSigner`'s key, token owner/delegate/close authority, or mint/freeze authority, or found an unsorted/duplicate group when `requireSortedUnique` was set.
 
 **Recover:** Inspect the caller's accounts and route accounts. Never disable `GUARD_SIGNER_GROUP` to silence an unexpected violation.
 
@@ -84,6 +93,12 @@ Anchor programs and Ballista both start custom errors at `6000`, and callee erro
 2. **Rescue vault assets unconditionally:** Call [`VaultOwnerInvoke`](/guide/policy-vaults#vaultownerinvoke) (`13`) as `owner` to withdraw native SOL, SPL/Token-2022 tokens, Kamino obligations, or Orca positions out of `vault_pda`.
 3. **Sweep expired grant rent:** After `expiry_ts`, anyone can call `CloseGrant` (`11`) to refund 100% of rent strictly to `grant.owner`.
 
+### Template or grant creation fails with a fee error (`6052..=6057`)
+
+**What happens:** `CreateTemplate`, `FinalizeTemplate`, or `CreateGrant` rejects with `InvalidFeeConfig` (`6052`), `InvalidFeeTreasury` (`6057`), or `AccountNotWritable` (`6033`). Or `InitFeeConfig`/`UpdateFeeConfig` fails with `FeeConfigAlreadyInitialized` (`6053`), `InvalidFeeAuthority` (`6054`), `FeeConfigFrozen` (`6055`), or `FeeExceedsCap` (`6056`).
+
+**Recover:** Fetch the live `FeeConfig` account (`fetchFeeConfigAccount` / `decode_fee_config_account`), confirm you are passing the canonical `["fee_config"]` PDA (read-only) and, whenever the active fee is `> 0`, the exact current `FeeConfig.treasury` as writable. If `FeeConfig.treasury` rotated mid-flight, re-fetch and retry; failed creations charge `0` fee.
+
 ### Instruction trace or call depth exceeded
 
 **What happens:** Solana caps transactions at 64 total instructions (`MaxInstructionTraceLengthExceeded`) and 5 call frames (`CallDepth`).
@@ -94,10 +109,10 @@ Anchor programs and Ballista both start custom errors at `6000`, and callee erro
 
 - **Closable finalized template (`immutable: false`):** Call `CloseTemplate` (`5`) as `creator` to reclaim 100% of rent and publish a fixed version. If the creator key is compromised, callers using `RunChecked` automatically reject a swapped template.
 - **Immutable finalized template (`immutable: true`):** Bytecode can never be modified or closed (`TemplateImmutable`, `6005`), even by a compromised creator key. Publish fixes under a new `templateId` (`findFreeTemplateId`) and migrate callers.
-- **Unfinished upload (`state == UPLOADING`):** Cancel with `CancelTemplate` (`4`) to reclaim 100% of rent.
+- **Unfinished upload (`state == UPLOADING`):** Cancel with `CancelTemplate` (`4`) to reclaim 100% of rent with `0` protocol fee.
 
 ### A called protocol changes its layout
 
-**What happens:** If a callee upgrades its struct layout or instruction ABI, discriminator pins, `minDataLength`, `revalidateAccount`, or `require` checks reject the run—or the callee itself errors.
+**What happens:** If a callee upgrades its struct layout or instruction ABI, discriminator pins, `minDataLength`, `revalidateAccount`, or `require` checks reject the run, or the callee itself errors.
 
 **Recover:** Close obsolete closable templates (or publish a new `templateId`), update offsets and discriminators against the callee's new IDL, and test on localnet before switching callers.

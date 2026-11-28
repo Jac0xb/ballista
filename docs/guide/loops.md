@@ -41,7 +41,7 @@ Pay 1 to 30 recipients individual amounts using `batch.rowInputs` and `expressio
 
 Loop-local variables reset every pass. To carry state across passes, define the variable before the loop, list it in `carry`, and update it with `step.assign`.
 
-The compiler places carried variables below `carry_limit_*` in each typed bank (`w64`, `w128`, `pk`, `bytes`) and loop-local temporaries above `carry_limit_*`. The verifier enforces that every carried register keeps its pre-loop type (and `bytes` max length does not grow), so loops pay **zero snapshot memory and zero per-pass copy overhead**—even on early exit.
+The compiler places carried variables below `carry_limit_*` in each typed bank (`w64`, `w128`, `pk`, `bytes`) and loop-local temporaries above `carry_limit_*`. The verifier enforces that every carried register keeps its pre-loop type (and `bytes` max length does not grow), so loops pay **zero snapshot memory and zero per-pass copy overhead**, even on early exit.
 
 ### Budgeted payroll
 

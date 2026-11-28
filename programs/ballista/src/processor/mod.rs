@@ -3,6 +3,13 @@ mod execute;
 #[cfg(feature = "spec-api")]
 pub mod execute;
 
+#[forbid(unsafe_code)]
+#[cfg(not(feature = "spec-api"))]
+pub(crate) mod fee;
+#[forbid(unsafe_code)]
+#[cfg(feature = "spec-api")]
+pub mod fee;
+
 #[cfg(not(feature = "spec-api"))]
 pub(crate) mod grant;
 #[cfg(feature = "spec-api")]

@@ -1,14 +1,18 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Act only on a fresh price
 
 <p class="protocol-line">Pyth · Jupiter</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **528 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.pythFreshPriceGate }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
 Reads a Pyth `PriceUpdateV2` account during execution and runs a Jupiter swap only if the price is verified, fresh, tight, and inside your band.
 
-Unlike a plain transaction—which checks prices only off chain before signing—this template enforces every oracle check atomically right before calling Jupiter:
+Unlike a plain transaction, which checks prices only off chain before signing, this template enforces every oracle check atomically right before calling Jupiter:
 
 - `priceUpdate` pins Pyth Receiver as owner, `minDataLength: 134`, and the 8-byte Anchor `PriceUpdateV2` discriminator;
 - `verification_level` is `Full` (`priceIsFullyVerified`), locking all field offsets (see [reading offsets](/examples/protocols/#reading-offsets-from-an-account));
@@ -58,7 +62,7 @@ The Run tabs pass:
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **528 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.pythFreshPriceGate }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/pyth_fresh_price_gate.rs` gates a 1 SOL → USDC Jupiter/Meteora swap on Pyth's SOL/USD feed. Boundary values (`age == maximumAge`, `price == floorPrice`, `price == ceilingPrice`) pass.
 - **Failures.** Rejects stale prices (`priceIsFresh`), out-of-band prices (`priceAboveFloor` / `priceBelowCeiling`), wrong feed IDs (`priceIsTheExpectedFeed`), mismatched exponents (`priceExponentIsExpected`), nonzero platform fees (`platformFeeWithinCap`), and unauthorized writable signer accounts in `actionAccounts` (`guardActionAccounts`).
 - An opt-in devnet test verifies the Pyth offsets against live accounts.

@@ -1071,6 +1071,8 @@ fn instructions_9_through_13_and_fluent_run_as_grant_round_trip() {
     let bp_hash = hash_bound_params(&bound_params);
 
     // IX 9: CreateGrant (separate payer, owner readonly for Squads Vault PDA compatibility)
+    let (fee_config, _) = find_fee_config_pda();
+    let treasury = Pubkey::new_unique();
     let create_params = CreateGrantParams::private(owner, template, delegate)
         .payer(payer)
         .salt(2)
@@ -1082,12 +1084,13 @@ fn instructions_9_through_13_and_fluent_run_as_grant_round_trip() {
         .ready_slot(123)
         .bound_params(&bound_params);
     let create_ix = create_grant(&create_params).unwrap();
-    assert_eq!(create_ix.accounts.len(), 5);
+    assert_eq!(create_ix.accounts.len(), 6);
     assert_eq!(create_ix.accounts[0], AccountMeta::new_readonly(owner, true));
     assert_eq!(create_ix.accounts[1], AccountMeta::new(payer, true));
     assert_eq!(create_ix.accounts[2], AccountMeta::new_readonly(template, false));
     assert_eq!(create_ix.accounts[3], AccountMeta::new(grant_pda, false));
     assert_eq!(create_ix.accounts[4], AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false));
+    assert_eq!(create_ix.accounts[5], AccountMeta::new_readonly(fee_config, false));
     assert_eq!(
         BallistaInstruction::parse(&create_ix.data).unwrap(),
         BallistaInstruction::CreateGrant {
@@ -1103,9 +1106,22 @@ fn instructions_9_through_13_and_fluent_run_as_grant_round_trip() {
             initial_state: &[0u8; 16],
         }
     );
+    let create_with_fee_ix =
+        create_grant(&create_params.clone().fee_treasury(treasury)).unwrap();
+    assert_eq!(create_with_fee_ix.accounts.len(), 7);
     assert_eq!(
-        create_grant_for_program(&create_params, &alt_program).unwrap().program_id,
-        alt_program
+        create_with_fee_ix.accounts[5],
+        AccountMeta::new_readonly(fee_config, false)
+    );
+    assert_eq!(
+        create_with_fee_ix.accounts[6],
+        AccountMeta::new(treasury, false)
+    );
+    let alt_create_ix = create_grant_for_program(&create_params, &alt_program).unwrap();
+    assert_eq!(alt_create_ix.program_id, alt_program);
+    assert_eq!(
+        alt_create_ix.accounts[5],
+        AccountMeta::new_readonly(find_fee_config_address(&alt_program).0, false)
     );
 
     // Invalid CreateGrant combinations must fail before building.
@@ -1313,7 +1329,7 @@ fn grant_events_and_full_error_tables_match_fixtures_and_explain_human_readably(
         .lines()
         .filter(|l| !l.trim().is_empty())
         .collect();
-    assert_eq!(runtime_names.len(), 52);
+    assert_eq!(runtime_names.len(), 58);
     for (idx, &name) in runtime_names.iter().enumerate() {
         let code = 6000 + idx as u32;
         let decoded = decode_ballista_error(code).unwrap_or_else(|| panic!("missing {code}"));
@@ -1392,6 +1408,12 @@ fn grant_events_and_full_error_tables_match_fixtures_and_explain_human_readably(
         (6046, "InvalidVaultAccount"),
         (6047, "SelfReentryForbidden"),
         (6051, "GrantTemplateMismatch"),
+        (6052, "InvalidFeeConfig"),
+        (6053, "FeeConfigAlreadyInitialized"),
+        (6054, "InvalidFeeAuthority"),
+        (6055, "FeeConfigFrozen"),
+        (6056, "FeeExceedsCap"),
+        (6057, "InvalidFeeTreasury"),
     ] {
         let expl =
             explain_run_error(code, &compiled, ExplainRunErrorOptions::<&str>::default()).unwrap();

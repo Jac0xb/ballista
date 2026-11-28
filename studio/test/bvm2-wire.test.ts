@@ -7,6 +7,7 @@ import {
   ACCOUNT_VAULT_SIGNER,
   ACCOUNT_WRITABLE,
   BALLISTA_PROGRAM_ID,
+  BPF_LOADER_UPGRADEABLE_ADDRESS,
   CAP_ALL_PROGRAMS_PINNED,
   CAP_IMMUTABLE,
   CAP_NO_CLOCK,
@@ -18,12 +19,24 @@ import {
   CAP_VAULT_ELIGIBLE,
   CAP_ZERO_CPI,
   CAPABILITY_BITS,
+  DEFAULT_GRANT_FEE_LAMPORTS,
+  DEFAULT_TEMPLATE_FEE_LAMPORTS,
   EMPTY_BOUND_PARAMS_HASH,
+  FEE_CONFIG_ACCOUNT_DISCRIMINATOR,
+  FEE_CONFIG_ACCOUNT_LENGTH,
+  FEE_CONFIG_ACCOUNT_VERSION,
+  FEE_CONFIG_FLAGS_MASK,
+  FEE_CONFIG_SEED,
+  FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
   GRANT_ACCOUNT_HEADER_LEN,
   GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
   GRANT_FLAG_PUBLIC_DELEGATE,
   INSTRUCTIONS_SYSVAR_ID,
+  IX_INIT_FEE_CONFIG,
+  IX_UPDATE_FEE_CONFIG,
   JUPITER_V6_PROGRAM_ADDRESS,
+  MAX_GRANT_FEE_LAMPORTS,
+  MAX_TEMPLATE_FEE_LAMPORTS,
   NO_INDEX,
   OP_IF,
   OP_INVOKE_VAULT_SIGNED,
@@ -32,6 +45,8 @@ import {
   OPCODE_NAMES,
   PROGRAM_HEADER_LEN,
   RUNTIME_ERROR_NAMES,
+  runtimeErrorCode,
+  SINGLE_TX_CREATE_BYTES,
   SYSTEM_PROGRAM_ADDRESS,
   TEMPLATE_ACCOUNT_HEADER_LEN,
   TEMPLATE_FLAG_IMMUTABLE,
@@ -62,13 +77,16 @@ import {
   type AccountConstraint,
   type CapabilityManifest,
   decodeCapabilityManifest,
+  decodeFeeConfigAccount,
   decodeGrantAccount,
   detectTemplatePayload,
   encodeCapabilityManifest,
+  encodeFeeConfigAccount,
   encodeGrantAccount,
   encodeProgram,
   encodeTemplateAccountHeader,
   instructionWordLen,
+  looksLikeFeeConfigAccount,
   packB4,
   packR3,
   packU16Pair,
@@ -186,15 +204,39 @@ describe('pure-TS crypto & encodings', () => {
 // --- constants -----------------------------------------------------------------------------------
 
 describe('constants', () => {
-  it('defines 42 opcodes, 52 runtime and 39 verifier error names, capability bits 0..=12 & 16..=26', () => {
+  it('defines 42 opcodes, 58 runtime and 39 verifier error names, capability bits 0..=12 & 16..=26, and FeeConfig constants', () => {
     expect(Object.keys(OPCODE_NAMES).map(Number)).toEqual(Array.from({ length: 42 }, (_, i) => i + 1));
-    expect(RUNTIME_ERROR_NAMES).toHaveLength(52);
+    expect(RUNTIME_ERROR_NAMES).toHaveLength(58);
     expect(RUNTIME_ERROR_NAMES[33]).toBe('AccountNotWritable');
     expect(RUNTIME_ERROR_NAMES[51]).toBe('GrantTemplateMismatch');
+    expect(RUNTIME_ERROR_NAMES[52]).toBe('InvalidFeeConfig');
+    expect(RUNTIME_ERROR_NAMES[53]).toBe('FeeConfigAlreadyInitialized');
+    expect(RUNTIME_ERROR_NAMES[54]).toBe('InvalidFeeAuthority');
+    expect(RUNTIME_ERROR_NAMES[55]).toBe('FeeConfigFrozen');
+    expect(RUNTIME_ERROR_NAMES[56]).toBe('FeeExceedsCap');
+    expect(RUNTIME_ERROR_NAMES[57]).toBe('InvalidFeeTreasury');
+    expect(runtimeErrorCode('InvalidFeeConfig')).toBe(6052);
+    expect(runtimeErrorCode('InvalidFeeTreasury')).toBe(6057);
     expect(VERIFIER_ERROR_NAMES).toHaveLength(39);
     expect(VERIFIER_ERROR_NAMES[37]).toBe('InvalidAccountGroup');
     expect(VERIFIER_ERROR_NAMES[38]).toBe('VaultPolicyNotEligible');
     expect(CAPABILITY_BITS.map((b) => b.bit)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]);
+    expect(SINGLE_TX_CREATE_BYTES).toBe(891);
+    expect(FEE_CONFIG_SEED).toBe('fee_config');
+    expect(FEE_CONFIG_ACCOUNT_DISCRIMINATOR).toBe(3);
+    expect(FEE_CONFIG_ACCOUNT_VERSION).toBe(1);
+    expect(FEE_CONFIG_ACCOUNT_LENGTH).toBe(88);
+    expect(FEE_CONFIG_FLAGS_MASK).toBe(0);
+    expect(FEE_UPDATE_FLAG_FREEZE_AUTHORITY).toBe(1);
+    expect(DEFAULT_TEMPLATE_FEE_LAMPORTS).toBe(10_000_000n);
+    expect(DEFAULT_GRANT_FEE_LAMPORTS).toBe(2_000_000n);
+    expect(MAX_TEMPLATE_FEE_LAMPORTS).toBe(100_000_000n);
+    expect(MAX_GRANT_FEE_LAMPORTS).toBe(20_000_000n);
+    expect(IX_INIT_FEE_CONFIG).toBe(14);
+    expect(IX_UPDATE_FEE_CONFIG).toBe(15);
+    expect(hexEncode(decodeAddress(BPF_LOADER_UPGRADEABLE_ADDRESS))).toBe(
+      '02a8f6914e88a1b0e210153ef763ae2b00c2b93d16c124d2c0537a1004800000',
+    );
   });
 });
 
@@ -580,5 +622,119 @@ describe('Phase 2: PolicyVault, GrantAccount & Strict Vault Gate', () => {
     expect(launderRes.error).toMatchObject({ name: 'VaultPolicyNotEligible', code: 6138 });
     expect((launderRes.error!.context ?? 0) & CAP_NO_CLOCK_BRANCH).toBeTruthy();
     void CAP_USES_GRANT_STATE;
+  });
+});
+
+// --- FeeConfig account (88 B) --------------------------------------------------------------------
+
+describe('FeeConfig account wire format', () => {
+  const authority = decodeAddress(JUPITER_V6_PROGRAM_ADDRESS);
+  const treasury = decodeAddress(TOKEN_PROGRAM_ADDRESS);
+
+  it('encodes / decodes valid mutable and frozen 88-byte FeeConfig accounts with exact offsets', () => {
+    const bytes = encodeFeeConfigAccount({
+      bump: 254,
+      authority,
+      treasury,
+      templateFeeLamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+      grantFeeLamports: DEFAULT_GRANT_FEE_LAMPORTS,
+    });
+    expect(bytes.length).toBe(FEE_CONFIG_ACCOUNT_LENGTH);
+    expect([...bytes.subarray(0, 8)]).toEqual([3, 1, 254, 0, 0, 0, 0, 0]);
+    expect(bytes.subarray(8, 40)).toEqual(authority);
+    expect(bytes.subarray(40, 72)).toEqual(treasury);
+    const dv = new DataView(bytes.buffer);
+    expect(dv.getBigUint64(72, true)).toBe(10_000_000n);
+    expect(dv.getBigUint64(80, true)).toBe(2_000_000n);
+    expect(looksLikeFeeConfigAccount(bytes)).toBe(true);
+
+    const decoded = decodeFeeConfigAccount(bytes);
+    expect(decoded.issues).toEqual([]);
+    expect(decoded.frozen).toBe(false);
+    expect(decoded.header).toMatchObject({
+      discriminator: 3,
+      version: 1,
+      bump: 254,
+      flags: 0,
+      templateFeeLamports: 10_000_000n,
+      grantFeeLamports: 2_000_000n,
+    });
+    expect(decoded.header.authority).toEqual(authority);
+    expect(decoded.header.treasury).toEqual(treasury);
+
+    // Frozen authority ([0; 32]) with exact hard-cap fees and 0-fee configurations are both valid.
+    const frozenCap = encodeFeeConfigAccount({
+      bump: 253,
+      authority: new Uint8Array(32),
+      treasury,
+      templateFeeLamports: MAX_TEMPLATE_FEE_LAMPORTS,
+      grantFeeLamports: MAX_GRANT_FEE_LAMPORTS,
+    });
+    const decodedFrozen = decodeFeeConfigAccount(frozenCap);
+    expect(decodedFrozen.issues).toEqual([]);
+    expect(decodedFrozen.frozen).toBe(true);
+    expect(decodedFrozen.header.templateFeeLamports).toBe(100_000_000n);
+    expect(decodedFrozen.header.grantFeeLamports).toBe(20_000_000n);
+
+    const zeroFees = decodeFeeConfigAccount(
+      encodeFeeConfigAccount({ authority, treasury, templateFeeLamports: 0n, grantFeeLamports: 0n }),
+    );
+    expect(zeroFees.issues).toEqual([]);
+    expect(zeroFees.header.templateFeeLamports).toBe(0n);
+    expect(zeroFees.header.grantFeeLamports).toBe(0n);
+  });
+
+  it('enforces all 7 strict FeeConfigAccount::parse invariants', () => {
+    const valid = encodeFeeConfigAccount({ bump: 254, authority, treasury });
+
+    // 1. Exact 88-byte length (< 88 throws, > 88 flags AccountLengthMismatch).
+    expect(looksLikeFeeConfigAccount(valid.subarray(0, 87))).toBe(false);
+    expect(() => decodeFeeConfigAccount(valid.subarray(0, 87))).toThrow(/88 bytes/);
+    const tooLong = concatBytes([valid, Uint8Array.of(0)]);
+    expect(looksLikeFeeConfigAccount(tooLong)).toBe(false);
+    expect(decodeFeeConfigAccount(tooLong).issues).toContain('AccountLengthMismatch(expected=88, actual=89)');
+
+    // 2. Discriminator == 3.
+    const badDisc = valid.slice();
+    badDisc[0] = 2;
+    expect(looksLikeFeeConfigAccount(badDisc)).toBe(false);
+    expect(decodeFeeConfigAccount(badDisc).issues).toContain('InvalidDiscriminator(2)');
+
+    // 3. Version == 1.
+    const badVer = valid.slice();
+    badVer[1] = 2;
+    expect(looksLikeFeeConfigAccount(badVer)).toBe(false);
+    expect(decodeFeeConfigAccount(badVer).issues).toContain('UnsupportedVersion(2)');
+
+    // 4. Flags == 0 (FEE_CONFIG_FLAGS_MASK = 0).
+    const badFlags = valid.slice();
+    badFlags[3] = 1;
+    expect(decodeFeeConfigAccount(badFlags).issues).toContain('InvalidFlags(0x1)');
+
+    // 5. Reserved bytes [4..8] == [0; 4].
+    const badRes = valid.slice();
+    badRes[7] = 1;
+    expect(decodeFeeConfigAccount(badRes).issues).toContain('InvalidReservedBytes');
+
+    // 6. Treasury != [0; 32].
+    const badTreasury = encodeFeeConfigAccount({ authority, treasury: new Uint8Array(32) });
+    expect(decodeFeeConfigAccount(badTreasury).issues).toContain('InvalidTreasury');
+
+    // 7. Template & grant fee hard caps.
+    const overTemplate = encodeFeeConfigAccount({
+      authority,
+      treasury,
+      templateFeeLamports: MAX_TEMPLATE_FEE_LAMPORTS + 1n,
+      grantFeeLamports: DEFAULT_GRANT_FEE_LAMPORTS,
+    });
+    expect(decodeFeeConfigAccount(overTemplate).issues).toContain('TemplateFeeExceedsCap(100000001 > 100000000)');
+
+    const overGrant = encodeFeeConfigAccount({
+      authority,
+      treasury,
+      templateFeeLamports: DEFAULT_TEMPLATE_FEE_LAMPORTS,
+      grantFeeLamports: MAX_GRANT_FEE_LAMPORTS + 1n,
+    });
+    expect(decodeFeeConfigAccount(overGrant).issues).toContain('GrantFeeExceedsCap(20000001 > 20000000)');
   });
 });

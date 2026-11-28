@@ -5,6 +5,7 @@ import AuditFund from './AuditFund.vue';
 import CircuitBackground from './CircuitBackground.vue';
 import FieldManual from './FieldManual.vue';
 import FinalizationGates from './FinalizationGates.vue';
+import PolicyVaultDiagram from './PolicyVaultDiagram.vue';
 import { enhanceCodeGroups, listenForCodeLang } from './codeLang';
 import { useThemeBurst } from './themeBurst';
 import './style.css';
@@ -34,5 +35,7 @@ export default {
     app.component('AuditFund', AuditFund);
     // <FinalizationGates /> draws the finalization checks on the Trust & capabilities page.
     app.component('FinalizationGates', FinalizationGates);
+    // <PolicyVaultDiagram /> draws the plain-English PolicyVault & Grant architecture diagram.
+    app.component('PolicyVaultDiagram', PolicyVaultDiagram);
   },
 };

@@ -2,7 +2,7 @@ use ballista_common::template::{encode_error, TemplateError};
 use pinocchio::error::ProgramError;
 use thiserror::Error;
 
-/// Runtime error kinds (`6000..=6051`). The on-chain code is the discriminant, optionally combined
+/// Runtime error kinds (`6000..=6057`). The on-chain code is the discriminant, optionally combined
 /// with a 16-bit context (program counter, account index, input index, or post-condition index) in
 /// the high bits via [`vm_error`].
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +152,30 @@ pub enum BallistaError {
     /// `RunAsGrant` `accounts[0]` does not match `grant.policy_template`.
     #[error("grant policy template mismatch")]
     GrantTemplateMismatch,
+    /// Wrong `fee_config` PDA, wrong owner, System-owned with `data_len > 0`, corrupt/wrong-bump
+    /// `FeeConfigHeader`, or `fee_config == payer` on `InitFeeConfig`.
+    #[error("invalid fee config account")]
+    InvalidFeeConfig,
+    /// `InitFeeConfig` called when canonical `fee_config` PDA is already owned by `crate::ID`.
+    #[error("fee config is already initialized")]
+    FeeConfigAlreadyInitialized,
+    /// `InitFeeConfig` `program_data` PDA/owner/layout/`Option::None`/authority mismatch,
+    /// `UpdateFeeConfig` signer `!= current.authority`, or non-zero `authority` aliasing
+    /// `fee_config` / `crate::ID`.
+    #[error("invalid fee authority")]
+    InvalidFeeAuthority,
+    /// `UpdateFeeConfig` called when `current.authority == [0u8; 32]`.
+    #[error("fee config authority is permanently frozen")]
+    FeeConfigFrozen,
+    /// `template_fee_lamports > MAX_TEMPLATE_FEE_LAMPORTS` (`100_000_000`) or
+    /// `grant_fee_lamports > MAX_GRANT_FEE_LAMPORTS` (`20_000_000`).
+    #[error("fee exceeds hard-coded protocol cap")]
+    FeeExceedsCap,
+    /// `treasury == [0; 32]`, `treasury == fee_config`, `treasury == crate::ID`; or on charged
+    /// creation (`fee > 0`): missing treasury, address `!= config.treasury`, owned by `crate::ID`,
+    /// or aliases `template`/`grant_pda`/`vault_pda`/`fee_config`.
+    #[error("invalid fee treasury account")]
+    InvalidFeeTreasury,
 }
 
 pub use ballista_common::template::RUNTIME_ERROR_NAMES;
@@ -241,9 +265,15 @@ mod tests {
             BallistaError::GrantStateOutOfBounds,
             BallistaError::InvalidDutchBounty,
             BallistaError::GrantTemplateMismatch,
+            BallistaError::InvalidFeeConfig,
+            BallistaError::FeeConfigAlreadyInitialized,
+            BallistaError::InvalidFeeAuthority,
+            BallistaError::FeeConfigFrozen,
+            BallistaError::FeeExceedsCap,
+            BallistaError::InvalidFeeTreasury,
         ];
         assert_eq!(variants.len(), RUNTIME_ERROR_NAMES.len());
-        assert_eq!(variants.len(), 52);
+        assert_eq!(variants.len(), 58);
         for (index, variant) in variants.iter().enumerate() {
             assert_eq!(
                 variant.code(),
@@ -275,7 +305,13 @@ mod tests {
         assert_eq!(BallistaError::AccountNotWritable.code(), 6033);
         assert_eq!(BallistaError::InvalidGrantAccount.code(), 6034);
         assert_eq!(BallistaError::GrantTemplateMismatch.code(), 6051);
-        assert!(BallistaError::GrantTemplateMismatch.code() < VERIFIER_ERROR_BASE);
+        assert_eq!(BallistaError::InvalidFeeConfig.code(), 6052);
+        assert_eq!(BallistaError::FeeConfigAlreadyInitialized.code(), 6053);
+        assert_eq!(BallistaError::InvalidFeeAuthority.code(), 6054);
+        assert_eq!(BallistaError::FeeConfigFrozen.code(), 6055);
+        assert_eq!(BallistaError::FeeExceedsCap.code(), 6056);
+        assert_eq!(BallistaError::InvalidFeeTreasury.code(), 6057);
+        assert!(BallistaError::InvalidFeeTreasury.code() < VERIFIER_ERROR_BASE);
         assert_eq!(
             vm_error(BallistaError::RequirementFailed, 7),
             ProgramError::Custom((7 << 16) | 6018)

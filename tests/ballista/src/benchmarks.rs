@@ -254,6 +254,8 @@ fn measure_every_example() {
         let payload = decode_hex(case["templateHex"].as_str().unwrap());
         let template_id = template_id as u16 + 1;
         let (template, _) = find_template_pda(&signer, template_id);
+        let (fee_config, _) =
+            Pubkey::find_program_address(&[ballista_common::template::FEE_CONFIG_SEED], &ID);
         let hash = solana_sha256_hasher::hash(&payload).to_bytes();
         let create_data = encode_create_template(template_id, 0, &hash, &payload);
         let created = run_context.process_instruction(&Instruction {
@@ -262,6 +264,7 @@ fn measure_every_example() {
                 AccountMeta::new(signer, true),
                 AccountMeta::new(template, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data: create_data,
         });

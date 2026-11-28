@@ -145,7 +145,7 @@ pub fn getting_started() -> Result<Vec<u8>, Box<dyn Error>> {
         error.get_transaction_error()
     {
         println!("{code} {:?}", compiled.explain_error(code));
-        // 202623 Some("RequirementFailed at steps[1] (aboveReserve)")
+        // 202626 Some("RequirementFailed at steps[1] (aboveReserve)")
     }
     // #endregion failure
 

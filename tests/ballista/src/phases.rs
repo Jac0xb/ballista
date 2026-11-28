@@ -173,6 +173,8 @@ impl Harness {
             &[TEMPLATE_SEED, self.signer.as_ref(), &id.to_le_bytes()],
             &ID,
         );
+        let (fee_config, _) =
+            Pubkey::find_program_address(&[ballista_common::template::FEE_CONFIG_SEED], &ID);
         let hash = solana_sha256_hasher::hash(&payload).to_bytes();
         let create = Instruction {
             program_id: ID,
@@ -180,6 +182,7 @@ impl Harness {
                 AccountMeta::new(self.signer, true),
                 AccountMeta::new(template, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data: encode_create_template(id, 0, &hash, &payload),
         };

@@ -17,16 +17,19 @@ import {
 } from '@solana/kit';
 
 import type { CompiledTemplate } from './compiler.js';
+import { decodeFeeConfigAccount, type DecodedFeeConfigAccount } from './fee.js';
 import { decodeGrantAccount, type DecodedGrantAccount } from './grant.js';
 import {
   BALLISTA_PROGRAM_ADDRESS,
   buildCloseGrantInstruction,
   buildCreateGrantInstruction,
+  buildInitFeeConfigInstruction,
   buildRevokeGrantInstruction,
   buildRunAsGrantInstruction,
   buildRunCheckedInstruction,
   buildRunInlineInstruction,
   buildRunInstruction,
+  buildUpdateFeeConfigInstruction,
   buildVaultOwnerInvokeInstruction,
   encodeBeginTemplate,
   encodeCancelTemplate,
@@ -44,12 +47,14 @@ import {
   type UploadInstruction,
 } from './instructions.js';
 import type { PostCondition } from './trailer.js';
-import { GRANT_SEED, VAULT_SEED } from './wire.js';
+import { FEE_CONFIG_SEED, GRANT_SEED, VAULT_SEED } from './wire.js';
 
+export { decodeFeeConfigAccount, type DecodedFeeConfigAccount };
 export { decodeGrantAccount, type DecodedGrantAccount };
 
 export const BALLISTA_ADDRESS = address(BALLISTA_PROGRAM_ADDRESS);
 export const SYSTEM_PROGRAM_ADDRESS = address('11111111111111111111111111111111');
+export const BPF_LOADER_UPGRADEABLE_ADDRESS = address('BPFLoaderUpgradeab1e11111111111111111111111');
 
 export interface KitAccountBinding {
   address: Address;
@@ -280,14 +285,84 @@ export async function findGrantAddress(
 
 export const getGrantAddress = findGrantAddress;
 
+/** Derives the singleton `FeeConfig` PDA (`["fee_config"]`) under `programAddress`. */
+export async function findFeeConfigAddress(
+  programAddress: Address = BALLISTA_ADDRESS,
+): Promise<readonly [Address, number]> {
+  const [feeConfigAddress, bump] = await getProgramDerivedAddress({
+    programAddress,
+    seeds: [FEE_CONFIG_SEED],
+  });
+  return [feeConfigAddress, bump];
+}
+
+export const getFeeConfigAddress = findFeeConfigAddress;
+
+/** Derives the BPF Loader Upgradeable v3 `ProgramData` PDA (`[programAddress]`) for `programAddress`. */
+export async function findProgramDataAddress(
+  programAddress: Address = BALLISTA_ADDRESS,
+): Promise<readonly [Address, number]> {
+  const [programDataAddress, bump] = await getProgramDerivedAddress({
+    programAddress: BPF_LOADER_UPGRADEABLE_ADDRESS,
+    seeds: [getAddressEncoder().encode(programAddress)],
+  });
+  return [programDataAddress, bump];
+}
+
+export const getProgramDataAddress = findProgramDataAddress;
+
 export interface GrantFetchRpc {
   getAccountInfo(
     addr: Address,
     config?: { encoding: 'base64' },
   ): {
     send(): Promise<{
-      value: { data: readonly [string, string] | Uint8Array; lamports?: bigint | number } | null;
+      value: {
+        data: readonly [string, string] | Uint8Array;
+        lamports?: bigint | number;
+        owner?: Address;
+      } | null;
     }>;
+  };
+}
+
+export interface FetchedFeeConfigAccount extends DecodedFeeConfigAccount {
+  address: Address;
+  authorityAddress: Address;
+  treasuryAddress: Address;
+  lamports?: bigint;
+}
+
+/**
+ * Fetches and decodes the on-chain `FeeConfig` singleton PDA (`null` if absent or uninitialized).
+ * When `feeConfigAddress` is omitted, derives the canonical `["fee_config"]` PDA for `BALLISTA_ADDRESS`.
+ */
+export async function fetchFeeConfigAccount(
+  rpc: GrantFetchRpc,
+  feeConfigAddress?: Address,
+): Promise<FetchedFeeConfigAccount | null> {
+  const targetAddress = feeConfigAddress ?? (await findFeeConfigAddress(BALLISTA_ADDRESS))[0];
+  const { value } = await rpc.getAccountInfo(targetAddress, { encoding: 'base64' }).send();
+  if (!value) return null;
+  let bytes: Uint8Array;
+  if (value.data instanceof Uint8Array) {
+    bytes = value.data;
+  } else {
+    const [b64] = value.data;
+    const binary = atob(b64);
+    bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  }
+  if (bytes.length === 0 && (value.owner === undefined || value.owner === SYSTEM_PROGRAM_ADDRESS)) {
+    return null;
+  }
+  const decoded = decodeFeeConfigAccount(bytes);
+  const decoder = getAddressDecoder();
+  return {
+    ...decoded,
+    address: targetAddress,
+    authorityAddress: decoder.decode(decoded.authority),
+    treasuryAddress: decoder.decode(decoded.treasury),
+    ...(value.lamports !== undefined ? { lamports: BigInt(value.lamports) } : {}),
   };
 }
 
@@ -501,11 +576,15 @@ export async function buildKitCreateGrantInstruction(input: {
   delegate?: Address;
   boundParams?: Uint8Array;
   boundParamsHash?: Uint8Array;
+  feeTreasury?: Address;
   programAddress?: Address;
 }): Promise<Instruction & InstructionWithSigners> {
   const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
   const encoder = getAddressEncoder();
-  const [vaultAddress] = await findPolicyVaultAddress(input.owner, input.templateAddress, input.salt, programAddress);
+  const [[vaultAddress], [feeConfigAddress]] = await Promise.all([
+    findPolicyVaultAddress(input.owner, input.templateAddress, input.salt, programAddress),
+    findFeeConfigAddress(programAddress),
+  ]);
   const [grantAddress] = await findGrantAddress(vaultAddress, input.grantId, programAddress);
   const payer = input.payer ?? input.owner;
   const instruction = toKitInstruction(
@@ -516,6 +595,10 @@ export async function buildKitCreateGrantInstruction(input: {
       payerAddress: Uint8Array.from(encoder.encode(payer)),
       templateAddress: Uint8Array.from(encoder.encode(input.templateAddress)),
       grantAddress: Uint8Array.from(encoder.encode(grantAddress)),
+      feeConfigAddress: Uint8Array.from(encoder.encode(feeConfigAddress)),
+      ...(input.feeTreasury !== undefined
+        ? { feeTreasuryAddress: Uint8Array.from(encoder.encode(input.feeTreasury)) }
+        : {}),
       salt: input.salt,
       grantId: input.grantId,
       flags: input.flags,
@@ -679,6 +762,89 @@ export async function buildKitVaultOwnerInvokeInstruction(input: {
   return attachPrefixSigners(instruction, signersByIndex);
 }
 
+export async function buildKitInitFeeConfigInstruction(input: {
+  upgradeAuthority: Address;
+  upgradeAuthoritySigner?: TransactionSigner;
+  upgradeAuthorityWritable?: boolean;
+  payer?: Address;
+  payerSigner?: TransactionSigner;
+  programData?: Address;
+  authority?: Address;
+  treasury: Address;
+  templateFeeLamports?: bigint | number;
+  grantFeeLamports?: bigint | number;
+  flags?: number;
+  freezeAuthority?: boolean;
+  programAddress?: Address;
+}): Promise<Instruction & InstructionWithSigners> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const payer = input.payer ?? input.upgradeAuthority;
+  const encoder = getAddressEncoder();
+  const [[feeConfigAddress], derivedProgramData] = await Promise.all([
+    findFeeConfigAddress(programAddress),
+    input.programData !== undefined
+      ? Promise.resolve(input.programData)
+      : findProgramDataAddress(programAddress).then(([addr]) => addr),
+  ]);
+  const instruction = toKitInstruction(
+    buildInitFeeConfigInstruction({
+      programAddress: Uint8Array.from(encoder.encode(programAddress)),
+      upgradeAuthorityAddress: Uint8Array.from(encoder.encode(input.upgradeAuthority)),
+      upgradeAuthorityWritable: input.upgradeAuthorityWritable,
+      payerAddress: Uint8Array.from(encoder.encode(payer)),
+      programDataAddress: Uint8Array.from(encoder.encode(derivedProgramData)),
+      feeConfigAddress: Uint8Array.from(encoder.encode(feeConfigAddress)),
+      ...(input.authority !== undefined ? { authority: Uint8Array.from(encoder.encode(input.authority)) } : {}),
+      treasury: Uint8Array.from(encoder.encode(input.treasury)),
+      templateFeeLamports: input.templateFeeLamports,
+      grantFeeLamports: input.grantFeeLamports,
+      flags: input.flags,
+      freezeAuthority: input.freezeAuthority,
+    }),
+  );
+  const signersByIndex = new Map<number, TransactionSigner>();
+  if (input.upgradeAuthoritySigner) signersByIndex.set(0, input.upgradeAuthoritySigner);
+  if (input.payerSigner) signersByIndex.set(1, input.payerSigner);
+  else if (input.payer === undefined && input.upgradeAuthoritySigner) signersByIndex.set(1, input.upgradeAuthoritySigner);
+  return attachPrefixSigners(instruction, signersByIndex);
+}
+
+export async function buildKitUpdateFeeConfigInstruction(input: {
+  authority: Address;
+  authoritySigner?: TransactionSigner;
+  authorityWritable?: boolean;
+  newAuthority?: Address;
+  newTreasury: Address;
+  templateFeeLamports: bigint | number;
+  grantFeeLamports: bigint | number;
+  flags?: number;
+  freezeAuthority?: boolean;
+  programAddress?: Address;
+}): Promise<Instruction & InstructionWithSigners> {
+  const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
+  const encoder = getAddressEncoder();
+  const [feeConfigAddress] = await findFeeConfigAddress(programAddress);
+  const instruction = toKitInstruction(
+    buildUpdateFeeConfigInstruction({
+      programAddress: Uint8Array.from(encoder.encode(programAddress)),
+      authorityAddress: Uint8Array.from(encoder.encode(input.authority)),
+      authorityWritable: input.authorityWritable,
+      feeConfigAddress: Uint8Array.from(encoder.encode(feeConfigAddress)),
+      ...(input.newAuthority !== undefined
+        ? { newAuthority: Uint8Array.from(encoder.encode(input.newAuthority)) }
+        : {}),
+      newTreasury: Uint8Array.from(encoder.encode(input.newTreasury)),
+      templateFeeLamports: input.templateFeeLamports,
+      grantFeeLamports: input.grantFeeLamports,
+      flags: input.flags,
+      freezeAuthority: input.freezeAuthority,
+    }),
+  );
+  const signersByIndex = new Map<number, TransactionSigner>();
+  if (input.authoritySigner) signersByIndex.set(0, input.authoritySigner);
+  return attachPrefixSigners(instruction, signersByIndex);
+}
+
 function attachPrefixSigners(
   instruction: Instruction,
   signersByIndex: ReadonlyMap<number, TransactionSigner>,
@@ -741,16 +907,22 @@ export async function buildKitCreateTemplateInstruction(input: {
   creator: Address;
   templateId: number;
   immutable?: boolean;
+  feeTreasury?: Address;
   programAddress?: Address;
 }): Promise<Instruction> {
   const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
-  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  const [[templateAddress], [feeConfigAddress]] = await Promise.all([
+    getTemplateAddress(input.creator, input.templateId, programAddress),
+    findFeeConfigAddress(programAddress),
+  ]);
   return {
     programAddress,
     accounts: [
       { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
       { address: templateAddress, role: AccountRole.WRITABLE },
       { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
+      { address: feeConfigAddress, role: AccountRole.READONLY },
+      ...(input.feeTreasury !== undefined ? [{ address: input.feeTreasury, role: AccountRole.WRITABLE }] : []),
     ],
     data: encodeCreateTemplate(input.compiled, input.templateId, { immutable: input.immutable }),
   };
@@ -798,15 +970,22 @@ export async function buildKitWriteTemplateChunkInstruction(input: {
 export async function buildKitFinalizeTemplateInstruction(input: {
   creator: Address;
   templateId: number;
+  feeTreasury?: Address;
   programAddress?: Address;
 }): Promise<Instruction> {
   const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
-  const [templateAddress] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  const [[templateAddress], [feeConfigAddress]] = await Promise.all([
+    getTemplateAddress(input.creator, input.templateId, programAddress),
+    findFeeConfigAddress(programAddress),
+  ]);
   return {
     programAddress,
     accounts: [
       { address: input.creator, role: AccountRole.WRITABLE_SIGNER },
       { address: templateAddress, role: AccountRole.WRITABLE },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
+      { address: feeConfigAddress, role: AccountRole.READONLY },
+      ...(input.feeTreasury !== undefined ? [{ address: input.feeTreasury, role: AccountRole.WRITABLE }] : []),
     ],
     data: encodeFinalizeTemplate(),
   };
@@ -851,19 +1030,24 @@ export async function buildKitTemplateUploadPlan(input: {
   creator: Address;
   templateId: number;
   immutable?: boolean;
+  feeTreasury?: Address;
   programAddress?: Address;
   maxInstructionDataBytes?: number;
   transactionMessage?: SizeableTransactionMessage;
 }): Promise<KitTemplateUploadPlan> {
   const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
-  const [templateAddress, bump] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  const [[templateAddress, bump], [feeConfigAddress]] = await Promise.all([
+    getTemplateAddress(input.creator, input.templateId, programAddress),
+    findFeeConfigAddress(programAddress),
+  ]);
   const immutable = input.immutable ?? false;
   let plan: TemplateUploadPlan;
 
   if (input.transactionMessage) {
     // 1B disc + 2B template_id + 1B flags + 32B payload_hash = 36B header.
+    const oneShotDataLen = input.compiled.bytes.length + 36;
     const oneShot = planTemplateUpload(input.compiled, input.templateId, {
-      maxInstructionDataBytes: input.compiled.bytes.length + 36,
+      maxInstructionDataBytes: oneShotDataLen,
       immutable,
     });
     const createInstruction = buildUploadInstruction(
@@ -871,17 +1055,30 @@ export async function buildKitTemplateUploadPlan(input: {
       programAddress,
       input.creator,
       templateAddress,
+      feeConfigAddress,
+      input.feeTreasury,
     );
-    if (measureInstructionInTransaction(input.transactionMessage, createInstruction).fits) {
+    const fitsMaxData =
+      input.maxInstructionDataBytes === undefined || oneShotDataLen <= input.maxInstructionDataBytes;
+    if (fitsMaxData && measureInstructionInTransaction(input.transactionMessage, createInstruction).fits) {
       plan = oneShot;
     } else {
-      const maxInstructionDataBytes = findLargestWriteInstructionData(
+      const largestWrite = findLargestWriteInstructionData(
         input.transactionMessage,
         programAddress,
         input.creator,
         templateAddress,
+        feeConfigAddress,
       );
-      plan = planTemplateUpload(input.compiled, input.templateId, { maxInstructionDataBytes, immutable });
+      const maxInstructionDataBytes =
+        input.maxInstructionDataBytes !== undefined
+          ? Math.min(largestWrite, input.maxInstructionDataBytes)
+          : largestWrite;
+      plan = planTemplateUpload(input.compiled, input.templateId, {
+        maxInstructionDataBytes,
+        immutable,
+        forceChunked: true,
+      });
     }
   } else {
     plan = planTemplateUpload(input.compiled, input.templateId, {
@@ -890,7 +1087,15 @@ export async function buildKitTemplateUploadPlan(input: {
     });
   }
 
-  return mapUploadPlan(plan, programAddress, input.creator, templateAddress, bump);
+  return mapUploadPlan(
+    plan,
+    programAddress,
+    input.creator,
+    templateAddress,
+    bump,
+    feeConfigAddress,
+    input.feeTreasury,
+  );
 }
 
 export async function buildKitResumeTemplateUploadPlan(input: {
@@ -898,22 +1103,40 @@ export async function buildKitResumeTemplateUploadPlan(input: {
   account: DecodedTemplateAccount | Uint8Array;
   creator: Address;
   templateId: number;
+  feeTreasury?: Address;
   programAddress?: Address;
   maxInstructionDataBytes?: number;
   transactionMessage?: SizeableTransactionMessage;
 }): Promise<KitTemplateUploadPlan> {
   const programAddress = input.programAddress ?? BALLISTA_ADDRESS;
-  const [templateAddress, bump] = await getTemplateAddress(input.creator, input.templateId, programAddress);
+  const [[templateAddress, bump], [feeConfigAddress]] = await Promise.all([
+    getTemplateAddress(input.creator, input.templateId, programAddress),
+    findFeeConfigAddress(programAddress),
+  ]);
   const maxInstructionDataBytes = input.transactionMessage
-    ? findLargestWriteInstructionData(
-        input.transactionMessage,
-        programAddress,
-        input.creator,
-        templateAddress,
-      )
+    ? (() => {
+        const largestWrite = findLargestWriteInstructionData(
+          input.transactionMessage,
+          programAddress,
+          input.creator,
+          templateAddress,
+          feeConfigAddress,
+        );
+        return input.maxInstructionDataBytes !== undefined
+          ? Math.min(largestWrite, input.maxInstructionDataBytes)
+          : largestWrite;
+      })()
     : input.maxInstructionDataBytes;
   const plan = resumeTemplateUpload(input.compiled, input.account, { maxInstructionDataBytes });
-  return mapUploadPlan(plan, programAddress, input.creator, templateAddress, bump);
+  return mapUploadPlan(
+    plan,
+    programAddress,
+    input.creator,
+    templateAddress,
+    bump,
+    feeConfigAddress,
+    input.feeTreasury,
+  );
 }
 
 export function measureTransactionMessage(transactionMessage: SizeableTransactionMessage): {
@@ -939,6 +1162,8 @@ function mapUploadPlan(
   creator: Address,
   templateAddress: Address,
   bump: number,
+  feeConfigAddress: Address,
+  feeTreasury?: Address,
 ): KitTemplateUploadPlan {
   return {
     mode: plan.mode,
@@ -948,7 +1173,14 @@ function mapUploadPlan(
     instructions: plan.instructions.map((upload) => ({
       kind: upload.kind,
       offset: upload.offset,
-      instruction: buildUploadInstruction(upload, programAddress, creator, templateAddress),
+      instruction: buildUploadInstruction(
+        upload,
+        programAddress,
+        creator,
+        templateAddress,
+        feeConfigAddress,
+        feeTreasury,
+      ),
     })),
     payloadLength: plan.payloadLength,
     payloadHash: plan.payloadHash,
@@ -960,9 +1192,21 @@ function buildUploadInstruction(
   programAddress: Address,
   creator: Address,
   templateAddress: Address,
+  feeConfigAddress: Address,
+  feeTreasury?: Address,
 ): Instruction {
+  if (upload.kind === 'create' || upload.kind === 'finalize') {
+    const accounts = [
+      { address: creator, role: AccountRole.WRITABLE_SIGNER },
+      { address: templateAddress, role: AccountRole.WRITABLE },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
+      { address: feeConfigAddress, role: AccountRole.READONLY },
+      ...(feeTreasury !== undefined ? [{ address: feeTreasury, role: AccountRole.WRITABLE }] : []),
+    ];
+    return { programAddress, accounts, data: upload.data };
+  }
   const accounts =
-    upload.kind === 'create' || upload.kind === 'begin'
+    upload.kind === 'begin'
       ? [
           { address: creator, role: AccountRole.WRITABLE_SIGNER },
           { address: templateAddress, role: AccountRole.WRITABLE },
@@ -980,6 +1224,7 @@ function findLargestWriteInstructionData(
   programAddress: Address,
   creator: Address,
   templateAddress: Address,
+  feeConfigAddress: Address,
 ): number {
   let low = 64;
   let high = getTransactionMessageSizeLimit(transactionMessage);
@@ -991,7 +1236,13 @@ function findLargestWriteInstructionData(
       offset: 0,
       data: encodeWriteTemplateChunk(0, new Uint8Array(middle - 5)),
     };
-    const instruction = buildUploadInstruction(upload, programAddress, creator, templateAddress);
+    const instruction = buildUploadInstruction(
+      upload,
+      programAddress,
+      creator,
+      templateAddress,
+      feeConfigAddress,
+    );
     if (measureInstructionInTransaction(transactionMessage, instruction).fits) {
       best = middle;
       low = middle + 1;

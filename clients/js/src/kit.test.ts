@@ -103,6 +103,7 @@ describe('Solana Kit adapter', () => {
     });
     expect(createIx.data?.[0]).toBe(INSTRUCTION_CREATE_TEMPLATE);
     expect(createIx.data?.[3]).toBe(TEMPLATE_FLAG_IMMUTABLE);
+    expect(createIx.accounts).toHaveLength(4);
 
     const closeIx = await buildKitCloseTemplateInstruction({
       creator,

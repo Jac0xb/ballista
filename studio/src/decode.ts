@@ -1,6 +1,6 @@
 /**
- * Paste & Decode pipeline: hex / base64 text → raw `BVM2` bytecode or a full 128-byte-header
- * `TemplateAccount` → parse, verify, disassemble, explain, and (lazily) decompile to a graph.
+ * Paste & Decode pipeline: hex / base64 text → raw `BVM2` bytecode, a 128-byte-header
+ * `TemplateAccount`, a `GrantAccount` (200–328 B), or a `FeeConfig` account (88 B).
  */
 
 import { disassembleTemplate } from './bvm2/disassemble.js';
@@ -9,9 +9,12 @@ import { decodePostConditionTrailer, type PostCondition } from './bvm2/trailer.j
 import { type VerifyResult, verifyProgram } from './bvm2/verify.js';
 import {
   type CapabilityManifest,
+  decodeFeeConfigAccount,
+  type DecodedFeeConfigAccount,
   decodeGrantAccount,
   type DecodedGrantAccount,
   detectTemplatePayload,
+  looksLikeFeeConfigAccount,
   looksLikeGrantAccount,
   type TemplateAccountHeader,
 } from './bvm2/wire.js';
@@ -25,11 +28,12 @@ export interface DecodeResult {
   ok: boolean;
   error?: string;
   encoding: TextEncodingKind;
-  payloadKind: 'program' | 'templateAccount' | 'grantAccount';
+  payloadKind: 'program' | 'templateAccount' | 'grantAccount' | 'feeConfig';
   rawBytes: Uint8Array;
   program: Uint8Array;
   header?: TemplateAccountHeader;
   grantAccount?: DecodedGrantAccount;
+  feeConfig?: DecodedFeeConfigAccount;
   headerIssues: string[];
   verify?: VerifyResult;
   manifest?: CapabilityManifest;
@@ -46,7 +50,7 @@ export function decodeBytesText(text: string): { bytes: Uint8Array; encoding: Te
   return parseBytesText(text);
 }
 
-/** Decodes pasted template / GrantAccount text (and an optional trailer) into a full verification + NL result. */
+/** Decodes pasted template / GrantAccount / FeeConfig text (and an optional trailer) into a full verification + NL result. */
 export function decodePastedTemplate(text: string, trailerText?: string): DecodeResult {
   const parsed = parseBytesText(text);
   const base = {
@@ -58,11 +62,29 @@ export function decodePastedTemplate(text: string, trailerText?: string): Decode
     return {
       ...base,
       ok: false,
-      error: parsed.encoding === 'empty' ? 'Paste BVM2 bytecode, a TemplateAccount, or a GrantAccount (200–328 B) as hex or base64.' : (parsed.error ?? 'Not hex or base64'),
+      error:
+        parsed.encoding === 'empty'
+          ? 'Paste BVM2 bytecode, a TemplateAccount, a GrantAccount (200–328 B), or a FeeConfig (88 B) as hex or base64.'
+          : (parsed.error ?? 'Not hex or base64'),
       payloadKind: 'program',
       program: new Uint8Array(0),
       toGraph: () => {
         throw new Error('Nothing to decompile');
+      },
+    };
+  }
+  if (looksLikeFeeConfigAccount(parsed.bytes)) {
+    const feeConfig = decodeFeeConfigAccount(parsed.bytes);
+    return {
+      ...base,
+      ok: feeConfig.issues.length === 0,
+      error: feeConfig.issues.length > 0 ? feeConfig.issues.join('; ') : undefined,
+      payloadKind: 'feeConfig',
+      program: new Uint8Array(0),
+      feeConfig,
+      headerIssues: feeConfig.issues,
+      toGraph: () => {
+        throw new Error('FeeConfig holds protocol fee parameters, not BVM2 program code');
       },
     };
   }

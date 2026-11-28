@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Liquidate with a minimum payout
 
 <p class="protocol-line">Kamino</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **684 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Kamino's program and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.kaminoLiquidateWithProof }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Kamino's program and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -18,7 +22,7 @@ Inputs:
 
 - `liquidityAmount`: maximum debt to repay in base units from `userSourceLiquidity` (Kamino caps a single liquidation, e.g. 10% in the tested market).
 - `minAcceptableReceived`: Kamino's own `min_acceptable_received_liquidity_amount` floor (compared against Kamino's internal net payout; `0` disables it).
-- `minimumBounty`: minimum actual token arrival in `userDestinationLiquidity`. This measures gross received collateral rather than net profit—set it above the repaid debt's oracle value to require profit. Unredeemed cTokens in `userDestinationCollateral` do not count toward it.
+- `minimumBounty`: minimum actual token arrival in `userDestinationLiquidity`. This measures gross received collateral rather than net profit, so set it above the repaid debt's oracle value to require profit. Unredeemed cTokens in `userDestinationCollateral` do not count toward it.
 
 ## Template
 
@@ -36,7 +40,7 @@ Inputs:
 
 The Rust template uses `token_account()` and `balance_of()` from the [shared helpers](/examples/protocols/#rust-helpers).
 
-If another liquidator heals the obligation first, Kamino fails and the run reverts. To skip cleanly instead, gate both the CPI and the bounty check with [`step.if`](/guide/expressions#structured-if-else-branching) comparing the obligation's `borrow_factor_adjusted_debt_value_sf` (offset 2208) against `unhealthy_borrow_value_sf` (offset 2256) after Kamino refreshes (untested—verify offsets against Kamino's current IDL).
+If another liquidator heals the obligation first, Kamino fails and the run reverts. To skip cleanly instead, gate both the CPI and the bounty check with [`step.if`](/guide/expressions#structured-if-else-branching) comparing the obligation's `borrow_factor_adjusted_debt_value_sf` (offset 2208) against `unhealthy_borrow_value_sf` (offset 2256) after Kamino refreshes (untested; verify offsets against Kamino's current IDL).
 
 ## Run it
 
@@ -54,7 +58,7 @@ Before the run, **refresh Kamino in the same transaction**; see [Refreshing Kami
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **684 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.kaminoLiquidateWithProof }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/kamino_liquidate_with_proof.rs` liquidates a 1 SOL / 70% LTV USDC obligation after a 12% SOL price drop, repaying 10% of the debt and receiving SOL worth more than the repaid USDC.
 - **Failures.** Rejects `minimumBounty` 1 lamport above payout (`liquidationPaidTheBounty`), foreign payout owners (`bountyGoesToTheLiquidator`, `seizedCollateralGoesToTheLiquidator`), and unauthorized writable signer accounts in `farmAccounts` (`guardFarmAccounts`).
 - **Not tested.** Devnet/mainnet execution, a repaid reserve with a debt farm, the optional health gate, and Token-2022 mints (the template pins `tokenProgram` to SPL Token even though both destination accounts accept both token owners).

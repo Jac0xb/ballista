@@ -1,8 +1,12 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Sell a whole balance
 
 <p class="protocol-line">Jupiter · SPL Token</p>
 
-**Status:** Pre-release `BVM2` build (devnet/localnet only, unaudited). Compiles to **548 bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter and Raydium programs and accounts copied from mainnet. Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.tokenSweepIntoSwap }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter and Raydium programs and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
@@ -54,7 +58,7 @@ See [Getting a Jupiter route](/examples/protocols/#jupiter-routes) for fetching 
 
 ## What has been tested
 
-- **Byte size & verification.** Compiles to **548 bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.tokenSweepIntoSwap }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
 - **In LiteSVM.** `tests/protocols/tests/token_sweep.rs` sells USDC for SOL through Jupiter and Raydium. With a route quoted for 150 USDC, live balances 3% over, 3% under, and 10× higher each swept completely and cleared the rescaled slippage floor.
 - **Failures.** Rejects balances at or below `dustFloor` (`worthSelling`), foreign source/destination owners (`sweepsTheSellersOwnBalance`, `proceedsGoToTheSeller`), routes diverting output elsewhere (`saleMetTheQuote`), extreme price impact (inside Raydium), nonzero platform fees (`platformFeeWithinCap`), and unauthorized writable signer accounts in `routeAccounts` (`guardRouteAccounts`).
 

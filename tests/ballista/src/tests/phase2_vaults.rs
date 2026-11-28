@@ -159,6 +159,7 @@ fn create_grant_ix(
 ) -> (Instruction, Pubkey, u8, Pubkey) {
     let (vault_pda, vault_bump) = find_vault_pda(&owner, &template, salt);
     let (grant_pda, _) = find_grant_pda(&vault_pda, grant_id);
+    let (fee_config, _) = find_fee_config_pda();
     let owner_meta = if owner == payer {
         AccountMeta::new(owner, true)
     } else {
@@ -173,6 +174,7 @@ fn create_grant_ix(
             AccountMeta::new_readonly(template, false),
             AccountMeta::new(grant_pda, false),
             AccountMeta::new_readonly(system_program::id(), false),
+            AccountMeta::new_readonly(fee_config, false),
         ],
         data: encode_create_grant(
             salt,

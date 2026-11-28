@@ -26,6 +26,7 @@ use solana_program::{
     pubkey::Pubkey,
 };
 
+mod fee;
 mod grant;
 mod inspect;
 mod logs;
@@ -34,30 +35,44 @@ mod trailer;
 
 pub use ballista_common;
 pub use ballista_common::instruction::{
-    RunFlags, IX_BEGIN_TEMPLATE, IX_CANCEL_TEMPLATE, IX_CLOSE_GRANT, IX_CLOSE_TEMPLATE,
-    IX_CREATE_GRANT, IX_CREATE_TEMPLATE, IX_FINALIZE_TEMPLATE, IX_REVOKE_GRANT, IX_RUN,
-    IX_RUN_AS_GRANT, IX_RUN_CHECKED, IX_RUN_INLINE, IX_VAULT_OWNER_INVOKE,
+    encode_init_fee_config, encode_update_fee_config, FeeConfigIxHeader, RunFlags,
+    FEE_CONFIG_IX_HEADER_LEN, FEE_UPDATE_FLAGS_MASK, FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
+    IX_BEGIN_TEMPLATE, IX_CANCEL_TEMPLATE, IX_CLOSE_GRANT, IX_CLOSE_TEMPLATE, IX_CREATE_GRANT,
+    IX_CREATE_TEMPLATE, IX_FINALIZE_TEMPLATE, IX_INIT_FEE_CONFIG, IX_REVOKE_GRANT, IX_RUN,
+    IX_RUN_AS_GRANT, IX_RUN_CHECKED, IX_RUN_INLINE, IX_UPDATE_FEE_CONFIG, IX_VAULT_OWNER_INVOKE,
     IX_WRITE_TEMPLATE_CHUNK, RUN_FLAG_HAS_TRAILER, VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS,
 };
 pub use ballista_common::template::{
-    decode_ballista_error, disassemble, encode_base58, encode_post_conditions, format_manifest,
-    CapabilityManifest, DecodedError, ErrorSource, GrantAccount, GrantAccountError,
+    decode_ballista_error, disassemble, encode_base58, encode_post_conditions,
+    fee_config_header_mut, format_manifest, CapabilityManifest, DecodedError, ErrorSource,
+    FeeConfigAccount, FeeConfigAccountError, FeeConfigHeader, GrantAccount, GrantAccountError,
     GrantAccountHeader, PostCondition, PostConditionError, PostConditionTrailer, ProgramBuilder,
     Segment, TemplateAccount, TemplateAccountError, TemplateAccountHeader, ACCOUNT_VAULT_SIGNER,
-    CAP_ALL_PROGRAMS_PINNED, CAP_ALL_READS_DISCRIMINATED, CAP_ALL_READS_PINNED,
-    CAP_DELEGATES_SIGNER_TO_CPI, CAP_EFFECT_MASK, CAP_FLAGS_MASK, CAP_FORWARDS_UNSCANNED_GROUP,
-    CAP_HAS_BATCH, CAP_HAS_GROUPS, CAP_IMMUTABLE, CAP_NO_CLOCK, CAP_NO_CLOCK_BRANCH,
-    CAP_NO_DYNAMIC_WRITABLE, CAP_NO_SELF_REENTRY, CAP_NO_SIGNER_DELEGATION,
+    BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS, CAP_ALL_PROGRAMS_PINNED, CAP_ALL_READS_DISCRIMINATED,
+    CAP_ALL_READS_PINNED, CAP_DELEGATES_SIGNER_TO_CPI, CAP_EFFECT_MASK, CAP_FLAGS_MASK,
+    CAP_FORWARDS_UNSCANNED_GROUP, CAP_HAS_BATCH, CAP_HAS_GROUPS, CAP_IMMUTABLE, CAP_NO_CLOCK,
+    CAP_NO_CLOCK_BRANCH, CAP_NO_DYNAMIC_WRITABLE, CAP_NO_SELF_REENTRY, CAP_NO_SIGNER_DELEGATION,
     CAP_NO_UNSCANNED_GROUPS, CAP_SAFETY_MASK, CAP_STRICT_READONLY_COMPLETE, CAP_USES_CLOCK,
     CAP_USES_DUTCH_BOUNTY, CAP_USES_EMIT, CAP_USES_GRANT_STATE, CAP_USES_INTROSPECTION,
     CAP_USES_RETURN_DATA, CAP_USES_VAULT_SIGNING, CAP_VAULT_ELIGIBLE,
-    CAP_VAULT_ELIGIBLE_REQUIREMENTS, CAP_VAULT_FEATURE_MASK, CAP_ZERO_CPI, EMPTY_BOUND_PARAMS_HASH,
-    GRANT_ACCOUNT_DISCRIMINATOR, GRANT_ACCOUNT_HEADER_LEN, GRANT_ACCOUNT_VERSION,
-    GRANT_CREATE_FLAGS_MASK, GRANT_FLAGS_MASK, GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
-    GRANT_FLAG_PUBLIC_DELEGATE, GRANT_FLAG_REVOKED, GRANT_SEED, MAX_BOUND_PARAMS_BYTES,
-    MAX_GRANT_STATE_LEN, PC_ACCOUNT_DATA_EQ, PC_ACCOUNT_OWNER_IS, PC_SOL_MAX_DEBIT,
-    PC_SOL_MIN_DELTA, PC_TOKEN_AUTHORITY_UNCHANGED, PC_TOKEN_MAX_DEBIT, PC_TOKEN_MIN_DELTA,
-    TEMPLATE_FLAG_IMMUTABLE, VAULT_SEED,
+    CAP_VAULT_ELIGIBLE_REQUIREMENTS, CAP_VAULT_FEATURE_MASK, CAP_ZERO_CPI,
+    DEFAULT_GRANT_FEE_LAMPORTS, DEFAULT_TEMPLATE_FEE_LAMPORTS, EMPTY_BOUND_PARAMS_HASH,
+    FEE_CONFIG_ACCOUNT_DISCRIMINATOR, FEE_CONFIG_ACCOUNT_LEN, FEE_CONFIG_ACCOUNT_VERSION,
+    FEE_CONFIG_FLAGS_MASK, FEE_CONFIG_SEED, GRANT_ACCOUNT_DISCRIMINATOR, GRANT_ACCOUNT_HEADER_LEN,
+    GRANT_ACCOUNT_VERSION, GRANT_CREATE_FLAGS_MASK, GRANT_FLAGS_MASK,
+    GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST, GRANT_FLAG_PUBLIC_DELEGATE, GRANT_FLAG_REVOKED, GRANT_SEED,
+    MAX_BOUND_PARAMS_BYTES, MAX_GRANT_FEE_LAMPORTS, MAX_GRANT_STATE_LEN, MAX_TEMPLATE_FEE_LAMPORTS,
+    PC_ACCOUNT_DATA_EQ, PC_ACCOUNT_OWNER_IS, PC_SOL_MAX_DEBIT, PC_SOL_MIN_DELTA,
+    PC_TOKEN_AUTHORITY_UNCHANGED, PC_TOKEN_MAX_DEBIT, PC_TOKEN_MIN_DELTA, PROGRAM_DATA_HEADER_LEN,
+    TEMPLATE_FLAG_IMMUTABLE, UPGRADEABLE_LOADER_STATE_PROGRAM_DATA, VAULT_SEED,
+};
+pub use fee::{
+    decode_fee_config_account, find_fee_config_address, find_fee_config_pda,
+    find_program_data_address, find_program_data_pda, init_fee_config,
+    init_fee_config_for_program, init_fee_config_instruction,
+    init_fee_config_instruction_for_program, update_fee_config, update_fee_config_for_program,
+    update_fee_config_instruction, update_fee_config_instruction_for_program, FeeError,
+    InitFeeConfigParams, UpdateFeeConfigParams, BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
 };
 pub use grant::{
     check_strict_vault_gate, close_grant, close_grant_for_program, close_grant_instruction,
@@ -260,7 +275,9 @@ pub(crate) fn combine_run_data(
     }
 }
 
-/// Builds a one-shot `CreateTemplate` (`IX_CREATE_TEMPLATE = 0`) instruction.
+/// Builds a one-shot `CreateTemplate` (`IX_CREATE_TEMPLATE = 0`) instruction without a trailing
+/// fee `treasury` account (valid when `FeeConfig` is uninitialized or `template_fee_lamports == 0`).
+/// Automatically derives and appends the read-only singleton `FeeConfig` PDA at index 3.
 /// When `immutable` is `true`, sets `TEMPLATE_FLAG_IMMUTABLE` so the template cannot be closed
 /// after finalization.
 pub fn create_template_instruction(
@@ -269,7 +286,14 @@ pub fn create_template_instruction(
     immutable: bool,
     payload: &[u8],
 ) -> Instruction {
-    create_template_instruction_for_program(creator, template_id, immutable, payload, &ID)
+    create_template_instruction_with_fee_for_program(
+        creator,
+        template_id,
+        immutable,
+        payload,
+        None,
+        &ID,
+    )
 }
 
 /// [`create_template_instruction`] for the deployment at `program_id`.
@@ -280,16 +304,60 @@ pub fn create_template_instruction_for_program(
     payload: &[u8],
     program_id: &Pubkey,
 ) -> Instruction {
+    create_template_instruction_with_fee_for_program(
+        creator,
+        template_id,
+        immutable,
+        payload,
+        None,
+        program_id,
+    )
+}
+
+/// Builds a one-shot `CreateTemplate` (`IX_CREATE_TEMPLATE = 0`) instruction under [`crate::ID`],
+/// appending the read-only `FeeConfig` PDA at index 3 and, when `treasury` is `Some`, a writable
+/// `treasury` account at index 4 (required whenever on-chain `template_fee_lamports > 0`).
+pub fn create_template_instruction_with_fee(
+    creator: Pubkey,
+    template_id: u16,
+    immutable: bool,
+    payload: &[u8],
+    treasury: Option<Pubkey>,
+) -> Instruction {
+    create_template_instruction_with_fee_for_program(
+        creator,
+        template_id,
+        immutable,
+        payload,
+        treasury,
+        &ID,
+    )
+}
+
+/// [`create_template_instruction_with_fee`] for the deployment at `program_id`.
+pub fn create_template_instruction_with_fee_for_program(
+    creator: Pubkey,
+    template_id: u16,
+    immutable: bool,
+    payload: &[u8],
+    treasury: Option<Pubkey>,
+    program_id: &Pubkey,
+) -> Instruction {
     let (template, _) = find_template_pda_for_program(&creator, template_id, program_id);
+    let (fee_config, _) = find_fee_config_address(program_id);
     let hash = template_hash(payload);
     let data = encode_create_template(template_id, template_flags(immutable), &hash, payload);
+    let mut accounts = Vec::with_capacity(4 + usize::from(treasury.is_some()));
+    accounts.push(AccountMeta::new(creator, true));
+    accounts.push(AccountMeta::new(template, false));
+    accounts.push(AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false));
+    accounts.push(AccountMeta::new_readonly(fee_config, false));
+    if let Some(treasury) = treasury {
+        accounts.push(AccountMeta::new(treasury, false));
+    }
     Instruction {
         program_id: *program_id,
-        accounts: vec![
-            AccountMeta::new(creator, true),
-            AccountMeta::new(template, false),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
-        ],
+        accounts,
         data,
     }
 }
@@ -367,9 +435,12 @@ pub fn write_template_chunk_instruction_for_program(
     }
 }
 
-/// Builds a `FinalizeTemplate` (`IX_FINALIZE_TEMPLATE = 3`) instruction.
+/// Builds a `FinalizeTemplate` (`IX_FINALIZE_TEMPLATE = 3`) instruction without a trailing fee
+/// `treasury` account (valid when `FeeConfig` is uninitialized or `template_fee_lamports == 0`).
+/// Marks `creator` writable and appends `SYSTEM_PROGRAM_ID` (index 2) and read-only `FeeConfig`
+/// PDA (index 3).
 pub fn finalize_template_instruction(creator: Pubkey, template: Pubkey) -> Instruction {
-    finalize_template_instruction_for_program(creator, template, &ID)
+    finalize_template_instruction_with_fee_for_program(creator, template, None, &ID)
 }
 
 /// [`finalize_template_instruction`] for the deployment at `program_id`.
@@ -378,12 +449,39 @@ pub fn finalize_template_instruction_for_program(
     template: Pubkey,
     program_id: &Pubkey,
 ) -> Instruction {
+    finalize_template_instruction_with_fee_for_program(creator, template, None, program_id)
+}
+
+/// Builds a `FinalizeTemplate` (`IX_FINALIZE_TEMPLATE = 3`) instruction under [`crate::ID`],
+/// appending `SYSTEM_PROGRAM_ID` (index 2), read-only `FeeConfig` PDA (index 3), and an optional
+/// writable `treasury` account at index 4 (required whenever on-chain `template_fee_lamports > 0`).
+pub fn finalize_template_instruction_with_fee(
+    creator: Pubkey,
+    template: Pubkey,
+    treasury: Option<Pubkey>,
+) -> Instruction {
+    finalize_template_instruction_with_fee_for_program(creator, template, treasury, &ID)
+}
+
+/// [`finalize_template_instruction_with_fee`] for the deployment at `program_id`.
+pub fn finalize_template_instruction_with_fee_for_program(
+    creator: Pubkey,
+    template: Pubkey,
+    treasury: Option<Pubkey>,
+    program_id: &Pubkey,
+) -> Instruction {
+    let (fee_config, _) = find_fee_config_address(program_id);
+    let mut accounts = Vec::with_capacity(4 + usize::from(treasury.is_some()));
+    accounts.push(AccountMeta::new(creator, true));
+    accounts.push(AccountMeta::new(template, false));
+    accounts.push(AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false));
+    accounts.push(AccountMeta::new_readonly(fee_config, false));
+    if let Some(treasury) = treasury {
+        accounts.push(AccountMeta::new(treasury, false));
+    }
     Instruction {
         program_id: *program_id,
-        accounts: vec![
-            AccountMeta::new(creator, true),
-            AccountMeta::new(template, false),
-        ],
+        accounts,
         data: encode_finalize_template(),
     }
 }
@@ -642,13 +740,24 @@ mod tests {
     };
 
     #[test]
-    fn instruction_codecs_round_trip_all_nine_bvm2_instructions() {
+    fn instruction_codecs_round_trip_all_template_run_and_fee_instructions() {
         let creator = Pubkey::new_unique();
+        let treasury = Pubkey::new_unique();
         let (template, _) = find_template_pda(&creator, 9);
+        let (fee_config, _) = find_fee_config_pda();
         let payload = [0xAA, 0xBB, 0xCC];
         let hash = template_hash(&payload);
 
         let create = create_template_instruction(creator, 9, true, &payload);
+        assert_eq!(
+            create.accounts,
+            vec![
+                AccountMeta::new(creator, true),
+                AccountMeta::new(template, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(fee_config, false),
+            ]
+        );
         assert_eq!(
             BallistaInstruction::parse(&create.data).unwrap(),
             BallistaInstruction::CreateTemplate {
@@ -657,6 +766,20 @@ mod tests {
                 payload_hash: &hash,
                 payload: &payload,
             }
+        );
+
+        let create_fee =
+            create_template_instruction_with_fee(creator, 9, true, &payload, Some(treasury));
+        assert_eq!(create_fee.data, create.data);
+        assert_eq!(
+            create_fee.accounts,
+            vec![
+                AccountMeta::new(creator, true),
+                AccountMeta::new(template, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(fee_config, false),
+                AccountMeta::new(treasury, false),
+            ]
         );
 
         let begin = begin_template_instruction(creator, 9, false, 10, [7; 32]);
@@ -681,8 +804,31 @@ mod tests {
 
         let finalize = finalize_template_instruction(creator, template);
         assert_eq!(
+            finalize.accounts,
+            vec![
+                AccountMeta::new(creator, true),
+                AccountMeta::new(template, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(fee_config, false),
+            ]
+        );
+        assert_eq!(
             BallistaInstruction::parse(&finalize.data).unwrap(),
             BallistaInstruction::FinalizeTemplate
+        );
+
+        let finalize_fee =
+            finalize_template_instruction_with_fee(creator, template, Some(treasury));
+        assert_eq!(finalize_fee.data, finalize.data);
+        assert_eq!(
+            finalize_fee.accounts,
+            vec![
+                AccountMeta::new(creator, true),
+                AccountMeta::new(template, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(fee_config, false),
+                AccountMeta::new(treasury, false),
+            ]
         );
 
         let cancel = cancel_template_instruction(creator, template);
@@ -755,11 +901,34 @@ mod tests {
         assert_ne!(template, other_template);
         let metas = vec![AccountMeta::new(Pubkey::new_unique(), true)];
         let hash = [0x11; 32];
-        let builders: [(Instruction, Instruction, Instruction); 9] = [
+        let treasury = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let init_fee = InitFeeConfigParams::new(creator, authority, treasury);
+        let update_fee = UpdateFeeConfigParams::new(authority, treasury, 1_000_000, 500_000);
+        let builders: [(Instruction, Instruction, Instruction); 13] = [
             (
                 create_template_instruction(creator, 3, true, &[1, 2]),
                 create_template_instruction_for_program(creator, 3, true, &[1, 2], &ID),
                 create_template_instruction_for_program(creator, 3, true, &[1, 2], &other),
+            ),
+            (
+                create_template_instruction_with_fee(creator, 3, true, &[1, 2], Some(treasury)),
+                create_template_instruction_with_fee_for_program(
+                    creator,
+                    3,
+                    true,
+                    &[1, 2],
+                    Some(treasury),
+                    &ID,
+                ),
+                create_template_instruction_with_fee_for_program(
+                    creator,
+                    3,
+                    true,
+                    &[1, 2],
+                    Some(treasury),
+                    &other,
+                ),
             ),
             (
                 begin_template_instruction(creator, 3, false, 9, [4; 32]),
@@ -781,6 +950,21 @@ mod tests {
                 finalize_template_instruction(creator, template),
                 finalize_template_instruction_for_program(creator, template, &ID),
                 finalize_template_instruction_for_program(creator, other_template, &other),
+            ),
+            (
+                finalize_template_instruction_with_fee(creator, template, Some(treasury)),
+                finalize_template_instruction_with_fee_for_program(
+                    creator,
+                    template,
+                    Some(treasury),
+                    &ID,
+                ),
+                finalize_template_instruction_with_fee_for_program(
+                    creator,
+                    other_template,
+                    Some(treasury),
+                    &other,
+                ),
             ),
             (
                 cancel_template_instruction(creator, template),
@@ -820,6 +1004,16 @@ mod tests {
                 run_inline_instruction(metas.clone(), &[1, 2], &[7]),
                 run_inline_instruction_for_program(metas.clone(), &[1, 2], &[7], &ID),
                 run_inline_instruction_for_program(metas.clone(), &[1, 2], &[7], &other),
+            ),
+            (
+                init_fee_config(&init_fee).unwrap(),
+                init_fee_config_for_program(&init_fee, &ID).unwrap(),
+                init_fee_config_for_program(&init_fee, &other).unwrap(),
+            ),
+            (
+                update_fee_config(&update_fee).unwrap(),
+                update_fee_config_for_program(&update_fee, &ID).unwrap(),
+                update_fee_config_for_program(&update_fee, &other).unwrap(),
             ),
         ];
         for (default, with_id, elsewhere) in builders {
@@ -949,11 +1143,15 @@ mod tests {
             solana_program::sysvar::instructions::ID
         );
         assert_eq!(ED25519_PROGRAM_ID, solana_program::ed25519_program::ID);
+        assert_eq!(
+            BPF_LOADER_UPGRADEABLE_PROGRAM_ID.to_bytes(),
+            BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS
+        );
     }
 
     #[test]
     fn error_codes_decode_full_bvm2_runtime_and_verifier_tables() {
-        // Runtime 6000..=6051
+        // Runtime 6000..=6057
         assert_eq!(decode_ballista_error(6000).unwrap().name, "InvalidInstructionData");
         assert_eq!(decode_ballista_error(6005).unwrap().name, "TemplateImmutable");
         assert_eq!(decode_ballista_error(6009).unwrap().name, "CapabilityMismatch");
@@ -975,7 +1173,13 @@ mod tests {
         assert_eq!(decode_ballista_error(6047).unwrap().name, "SelfReentryForbidden");
         assert_eq!(decode_ballista_error(6050).unwrap().name, "InvalidDutchBounty");
         assert_eq!(decode_ballista_error(6051).unwrap().name, "GrantTemplateMismatch");
-        assert!(decode_ballista_error(6052).is_none());
+        assert_eq!(decode_ballista_error(6052).unwrap().name, "InvalidFeeConfig");
+        assert_eq!(decode_ballista_error(6053).unwrap().name, "FeeConfigAlreadyInitialized");
+        assert_eq!(decode_ballista_error(6054).unwrap().name, "InvalidFeeAuthority");
+        assert_eq!(decode_ballista_error(6055).unwrap().name, "FeeConfigFrozen");
+        assert_eq!(decode_ballista_error(6056).unwrap().name, "FeeExceedsCap");
+        assert_eq!(decode_ballista_error(6057).unwrap().name, "InvalidFeeTreasury");
+        assert!(decode_ballista_error(6058).is_none());
 
         // Verifier 6100..=6138
         assert_eq!(decode_ballista_error(6100).unwrap().name, "Truncated");

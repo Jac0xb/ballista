@@ -9,16 +9,22 @@ import {
 } from './trailer.js';
 import {
   CAP_FLAGS_MASK,
+  DEFAULT_GRANT_FEE_LAMPORTS,
+  DEFAULT_TEMPLATE_FEE_LAMPORTS,
   EMPTY_BOUND_PARAMS_HASH,
+  FEE_UPDATE_FLAGS_MASK,
+  FEE_UPDATE_FLAG_FREEZE_AUTHORITY,
   GRANT_CREATE_FLAGS_MASK,
   GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST,
   GRANT_FLAG_PUBLIC_DELEGATE,
   MAX_BOUND_PARAMS_BYTES,
   MAX_CPI_DATA_LENGTH,
+  MAX_GRANT_FEE_LAMPORTS,
   MAX_GRANT_STATE_LENGTH,
   MAX_INLINE_PAYLOAD_LENGTH,
   MAX_INPUT_BYTES,
   MAX_RUNTIME_ACCOUNTS,
+  MAX_TEMPLATE_FEE_LAMPORTS,
   MAX_TEMPLATE_PAYLOAD_LENGTH,
   RUN_FLAG_HAS_TRAILER,
   TEMPLATE_ACCOUNT_DISCRIMINATOR,
@@ -49,6 +55,8 @@ export const INSTRUCTION_REVOKE_GRANT = 10;
 export const INSTRUCTION_CLOSE_GRANT = 11;
 export const INSTRUCTION_RUN_AS_GRANT = 12;
 export const INSTRUCTION_VAULT_OWNER_INVOKE = 13;
+export const INSTRUCTION_INIT_FEE_CONFIG = 14;
+export const INSTRUCTION_UPDATE_FEE_CONFIG = 15;
 
 export interface UploadInstruction {
   kind: 'create' | 'begin' | 'write' | 'finalize';
@@ -177,19 +185,30 @@ export function buildCreateTemplateInstruction(input: {
   programAddress: Uint8Array;
   creatorAddress: Uint8Array;
   templateAddress: Uint8Array;
+  feeConfigAddress: Uint8Array;
+  feeTreasuryAddress?: Uint8Array;
   templateId: number;
   immutable?: boolean;
 }): InstructionDescriptor {
   assertAddress(input.programAddress, 'program address');
   assertAddress(input.creatorAddress, 'creator address');
   assertAddress(input.templateAddress, 'template address');
+  assertAddress(input.feeConfigAddress, 'fee config address');
+  if (input.feeTreasuryAddress !== undefined) {
+    assertAddress(input.feeTreasuryAddress, 'fee treasury address');
+  }
+  const accounts: InstructionAccountDescriptor[] = [
+    { address: input.creatorAddress.slice(), signer: true, writable: true },
+    { address: input.templateAddress.slice(), signer: false, writable: true },
+    { address: SYSTEM_PROGRAM_ADDRESS_BYTES.slice(), signer: false, writable: false },
+    { address: input.feeConfigAddress.slice(), signer: false, writable: false },
+  ];
+  if (input.feeTreasuryAddress !== undefined) {
+    accounts.push({ address: input.feeTreasuryAddress.slice(), signer: false, writable: true });
+  }
   return {
     programAddress: input.programAddress.slice(),
-    accounts: [
-      { address: input.creatorAddress.slice(), signer: true, writable: true },
-      { address: input.templateAddress.slice(), signer: false, writable: true },
-      { address: SYSTEM_PROGRAM_ADDRESS_BYTES.slice(), signer: false, writable: false },
-    ],
+    accounts,
     data: encodeCreateTemplate(input.compiled, input.templateId, { immutable: input.immutable }),
   };
 }
@@ -240,16 +259,28 @@ export function buildFinalizeTemplateInstruction(input: {
   programAddress: Uint8Array;
   creatorAddress: Uint8Array;
   templateAddress: Uint8Array;
+  feeConfigAddress: Uint8Array;
+  feeTreasuryAddress?: Uint8Array;
 }): InstructionDescriptor {
   assertAddress(input.programAddress, 'program address');
   assertAddress(input.creatorAddress, 'creator address');
   assertAddress(input.templateAddress, 'template address');
+  assertAddress(input.feeConfigAddress, 'fee config address');
+  if (input.feeTreasuryAddress !== undefined) {
+    assertAddress(input.feeTreasuryAddress, 'fee treasury address');
+  }
+  const accounts: InstructionAccountDescriptor[] = [
+    { address: input.creatorAddress.slice(), signer: true, writable: true },
+    { address: input.templateAddress.slice(), signer: false, writable: true },
+    { address: SYSTEM_PROGRAM_ADDRESS_BYTES.slice(), signer: false, writable: false },
+    { address: input.feeConfigAddress.slice(), signer: false, writable: false },
+  ];
+  if (input.feeTreasuryAddress !== undefined) {
+    accounts.push({ address: input.feeTreasuryAddress.slice(), signer: false, writable: true });
+  }
   return {
     programAddress: input.programAddress.slice(),
-    accounts: [
-      { address: input.creatorAddress.slice(), signer: true, writable: true },
-      { address: input.templateAddress.slice(), signer: false, writable: true },
-    ],
+    accounts,
     data: encodeFinalizeTemplate(),
   };
 }
@@ -293,14 +324,14 @@ export function buildCloseTemplateInstruction(input: {
 export function planTemplateUpload(
   compiled: CompiledTemplate,
   templateId: number,
-  options: { maxInstructionDataBytes?: number; immutable?: boolean } = {},
+  options: { maxInstructionDataBytes?: number; immutable?: boolean; forceChunked?: boolean } = {},
 ): TemplateUploadPlan {
   validateTemplateId(templateId);
   const immutable = options.immutable ?? false;
   const maxInstructionDataBytes = options.maxInstructionDataBytes ?? 3_500;
   if (maxInstructionDataBytes < 64) throw new RangeError('Instruction data limit is too small');
   const oneShot = encodeCreateTemplate(compiled, templateId, { immutable });
-  if (oneShot.length <= maxInstructionDataBytes) {
+  if (!options.forceChunked && oneShot.length <= maxInstructionDataBytes) {
     return {
       mode: 'oneShot',
       instructions: [{ kind: 'create', data: oneShot }],
@@ -733,11 +764,13 @@ export function buildCreateGrantInstruction(
   input: CreateGrantDataInput & {
     programAddress: Uint8Array;
     ownerAddress: Uint8Array;
-    /** Rent payer (`signer, writable`). Defaults to `ownerAddress` (single-wallet UX). */
+    /** Rent and fee payer (`signer, writable`). Defaults to `ownerAddress` (single-wallet UX). */
     payerAddress?: Uint8Array;
     ownerWritable?: boolean;
     templateAddress: Uint8Array;
     grantAddress: Uint8Array;
+    feeConfigAddress: Uint8Array;
+    feeTreasuryAddress?: Uint8Array;
   },
 ): InstructionDescriptor {
   const payerAddress = input.payerAddress ?? input.ownerAddress;
@@ -746,15 +779,24 @@ export function buildCreateGrantInstruction(
   assertAddress(payerAddress, 'payer address');
   assertAddress(input.templateAddress, 'template address');
   assertAddress(input.grantAddress, 'grant address');
+  assertAddress(input.feeConfigAddress, 'fee config address');
+  if (input.feeTreasuryAddress !== undefined) {
+    assertAddress(input.feeTreasuryAddress, 'fee treasury address');
+  }
+  const accounts: InstructionAccountDescriptor[] = [
+    { address: input.ownerAddress.slice(), signer: true, writable: input.ownerWritable ?? false },
+    { address: payerAddress.slice(), signer: true, writable: true },
+    { address: input.templateAddress.slice(), signer: false, writable: false },
+    { address: input.grantAddress.slice(), signer: false, writable: true },
+    { address: SYSTEM_PROGRAM_ADDRESS_BYTES.slice(), signer: false, writable: false },
+    { address: input.feeConfigAddress.slice(), signer: false, writable: false },
+  ];
+  if (input.feeTreasuryAddress !== undefined) {
+    accounts.push({ address: input.feeTreasuryAddress.slice(), signer: false, writable: true });
+  }
   return {
     programAddress: input.programAddress.slice(),
-    accounts: [
-      { address: input.ownerAddress.slice(), signer: true, writable: input.ownerWritable ?? false },
-      { address: payerAddress.slice(), signer: true, writable: true },
-      { address: input.templateAddress.slice(), signer: false, writable: false },
-      { address: input.grantAddress.slice(), signer: false, writable: true },
-      { address: SYSTEM_PROGRAM_ADDRESS_BYTES.slice(), signer: false, writable: false },
-    ],
+    accounts,
     data: encodeCreateGrant(input),
   };
 }
@@ -974,6 +1016,239 @@ export function buildVaultOwnerInvokeInstruction(
       })),
     ],
     data: encodeVaultOwnerInvoke(input),
+  };
+}
+
+// ------------------------------------------------ Protocol Creation Fee Instructions (14..=15)
+
+export interface InitFeeConfigDataInput {
+  /** Raw flags (`FEE_UPDATE_FLAG_FREEZE_AUTHORITY`). Merged with `freezeAuthority`. */
+  flags?: number;
+  /** Permanently freezes `FeeConfig` (`authority = [0; 32]`). Default `false`. */
+  freezeAuthority?: boolean;
+  /** Update authority (`[0; 32]` iff `freezeAuthority` is set). Defaults to 32 zero bytes when frozen. */
+  authority?: Uint8Array;
+  /** Non-zero 32-byte SOL fee recipient address. */
+  treasury: Uint8Array;
+  /** Template creation fee in lamports (`0..=100_000_000`). Defaults to `DEFAULT_TEMPLATE_FEE_LAMPORTS`. */
+  templateFeeLamports?: bigint | number;
+  /** Grant creation fee in lamports (`0..=20_000_000`). Defaults to `DEFAULT_GRANT_FEE_LAMPORTS`. */
+  grantFeeLamports?: bigint | number;
+}
+
+export interface UpdateFeeConfigDataInput {
+  /** Raw flags (`FEE_UPDATE_FLAG_FREEZE_AUTHORITY`). Merged with `freezeAuthority`. */
+  flags?: number;
+  /** Permanently freezes `FeeConfig` (`newAuthority = [0; 32]`). Default `false`. */
+  freezeAuthority?: boolean;
+  /** New update authority (`[0; 32]` iff `freezeAuthority` is set). Defaults to 32 zero bytes when frozen. */
+  newAuthority?: Uint8Array;
+  /** New non-zero 32-byte SOL fee recipient address. */
+  newTreasury: Uint8Array;
+  /** New template creation fee in lamports (`0..=100_000_000`). */
+  templateFeeLamports: bigint | number;
+  /** New grant creation fee in lamports (`0..=20_000_000`). */
+  grantFeeLamports: bigint | number;
+}
+
+function validateFeeLamports(value: bigint | number, max: bigint, label: string): bigint {
+  if (typeof value === 'number' && !Number.isInteger(value)) {
+    throw new RangeError(`${label} must be an integer`);
+  }
+  const big = BigInt(value);
+  if (big < 0n || big > max) {
+    throw new RangeError(`${label} (${big}) must be between 0 and ${max} lamports`);
+  }
+  return big;
+}
+
+function resolveFeeConfigData(input: {
+  flags?: number;
+  freezeAuthority?: boolean;
+  authority?: Uint8Array;
+  treasury: Uint8Array;
+  templateFeeLamports: bigint | number;
+  grantFeeLamports: bigint | number;
+  authorityLabel: string;
+  treasuryLabel: string;
+}): {
+  flags: number;
+  frozen: boolean;
+  authority: Uint8Array;
+  treasury: Uint8Array;
+  templateFeeLamports: bigint;
+  grantFeeLamports: bigint;
+} {
+  let flags = input.flags ?? 0;
+  if (input.freezeAuthority) flags |= FEE_UPDATE_FLAG_FREEZE_AUTHORITY;
+  if (!Number.isInteger(flags) || (flags & ~FEE_UPDATE_FLAGS_MASK) !== 0) {
+    throw new RangeError(`Invalid FeeConfig flags: 0x${flags.toString(16)}`);
+  }
+  const frozen = (flags & FEE_UPDATE_FLAG_FREEZE_AUTHORITY) !== 0;
+
+  const authority = input.authority ?? (frozen ? new Uint8Array(32) : undefined);
+  if (!authority) {
+    throw new TypeError(`${input.authorityLabel} is required unless freezeAuthority is true`);
+  }
+  assertAddress(authority, input.authorityLabel);
+  if (frozen !== isZero32(authority)) {
+    throw new TypeError(
+      `${input.authorityLabel} must be all zeroes if and only if FEE_UPDATE_FLAG_FREEZE_AUTHORITY is set`,
+    );
+  }
+
+  assertAddress(input.treasury, input.treasuryLabel);
+  if (isZero32(input.treasury)) {
+    throw new TypeError(`${input.treasuryLabel} cannot be the zero address`);
+  }
+
+  const templateFeeLamports = validateFeeLamports(
+    input.templateFeeLamports,
+    MAX_TEMPLATE_FEE_LAMPORTS,
+    'templateFeeLamports',
+  );
+  const grantFeeLamports = validateFeeLamports(
+    input.grantFeeLamports,
+    MAX_GRANT_FEE_LAMPORTS,
+    'grantFeeLamports',
+  );
+
+  return { flags, frozen, authority, treasury: input.treasury, templateFeeLamports, grantFeeLamports };
+}
+
+function encodeFeeConfigWire(
+  discriminator: typeof INSTRUCTION_INIT_FEE_CONFIG | typeof INSTRUCTION_UPDATE_FEE_CONFIG,
+  resolved: ReturnType<typeof resolveFeeConfigData>,
+): Uint8Array {
+  const writer = new Writer();
+  writer.u8(discriminator);
+  writer.u8(resolved.flags);
+  writer.raw(resolved.authority);
+  writer.raw(resolved.treasury);
+  writer.bigint(resolved.templateFeeLamports, 8);
+  writer.bigint(resolved.grantFeeLamports, 8);
+  return writer.finish();
+}
+
+function assertFeeConfigAccountConstraints(
+  resolved: ReturnType<typeof resolveFeeConfigData>,
+  feeConfigAddress: Uint8Array,
+  programAddress: Uint8Array,
+): void {
+  if (equalBytes(resolved.treasury, feeConfigAddress) || equalBytes(resolved.treasury, programAddress)) {
+    throw new TypeError('FeeConfig treasury cannot equal feeConfigAddress or programAddress');
+  }
+  if (!resolved.frozen && (equalBytes(resolved.authority, feeConfigAddress) || equalBytes(resolved.authority, programAddress))) {
+    throw new TypeError('FeeConfig authority cannot equal feeConfigAddress or programAddress');
+  }
+}
+
+/** Encodes `InitFeeConfig` (`disc = 14`, exact 82 bytes). */
+export function encodeInitFeeConfig(input: InitFeeConfigDataInput): Uint8Array {
+  const resolved = resolveFeeConfigData({
+    flags: input.flags,
+    freezeAuthority: input.freezeAuthority,
+    authority: input.authority,
+    treasury: input.treasury,
+    templateFeeLamports: input.templateFeeLamports ?? DEFAULT_TEMPLATE_FEE_LAMPORTS,
+    grantFeeLamports: input.grantFeeLamports ?? DEFAULT_GRANT_FEE_LAMPORTS,
+    authorityLabel: 'authority',
+    treasuryLabel: 'treasury',
+  });
+  return encodeFeeConfigWire(INSTRUCTION_INIT_FEE_CONFIG, resolved);
+}
+
+/** Encodes `UpdateFeeConfig` (`disc = 15`, exact 82 bytes). */
+export function encodeUpdateFeeConfig(input: UpdateFeeConfigDataInput): Uint8Array {
+  const resolved = resolveFeeConfigData({
+    flags: input.flags,
+    freezeAuthority: input.freezeAuthority,
+    authority: input.newAuthority,
+    treasury: input.newTreasury,
+    templateFeeLamports: input.templateFeeLamports,
+    grantFeeLamports: input.grantFeeLamports,
+    authorityLabel: 'newAuthority',
+    treasuryLabel: 'newTreasury',
+  });
+  return encodeFeeConfigWire(INSTRUCTION_UPDATE_FEE_CONFIG, resolved);
+}
+
+export function buildInitFeeConfigInstruction(
+  input: InitFeeConfigDataInput & {
+    programAddress: Uint8Array;
+    upgradeAuthorityAddress: Uint8Array;
+    /** Defaults to `true` when `upgradeAuthorityAddress` equals `payerAddress`, else `false`. */
+    upgradeAuthorityWritable?: boolean;
+    /** Rent payer (`signer, writable`). Defaults to `upgradeAuthorityAddress`. */
+    payerAddress?: Uint8Array;
+    programDataAddress: Uint8Array;
+    feeConfigAddress: Uint8Array;
+  },
+): InstructionDescriptor {
+  const payerAddress = input.payerAddress ?? input.upgradeAuthorityAddress;
+  assertAddress(input.programAddress, 'program address');
+  assertAddress(input.upgradeAuthorityAddress, 'upgrade authority address');
+  assertAddress(payerAddress, 'payer address');
+  assertAddress(input.programDataAddress, 'program data address');
+  assertAddress(input.feeConfigAddress, 'fee config address');
+  if (equalBytes(input.feeConfigAddress, payerAddress)) {
+    throw new TypeError('feeConfigAddress cannot equal payerAddress');
+  }
+  const resolved = resolveFeeConfigData({
+    flags: input.flags,
+    freezeAuthority: input.freezeAuthority,
+    authority: input.authority,
+    treasury: input.treasury,
+    templateFeeLamports: input.templateFeeLamports ?? DEFAULT_TEMPLATE_FEE_LAMPORTS,
+    grantFeeLamports: input.grantFeeLamports ?? DEFAULT_GRANT_FEE_LAMPORTS,
+    authorityLabel: 'authority',
+    treasuryLabel: 'treasury',
+  });
+  assertFeeConfigAccountConstraints(resolved, input.feeConfigAddress, input.programAddress);
+  const upgradeAuthorityWritable =
+    input.upgradeAuthorityWritable ?? equalBytes(input.upgradeAuthorityAddress, payerAddress);
+  return {
+    programAddress: input.programAddress.slice(),
+    accounts: [
+      { address: input.upgradeAuthorityAddress.slice(), signer: true, writable: upgradeAuthorityWritable },
+      { address: payerAddress.slice(), signer: true, writable: true },
+      { address: input.programDataAddress.slice(), signer: false, writable: false },
+      { address: input.feeConfigAddress.slice(), signer: false, writable: true },
+      { address: SYSTEM_PROGRAM_ADDRESS_BYTES.slice(), signer: false, writable: false },
+    ],
+    data: encodeFeeConfigWire(INSTRUCTION_INIT_FEE_CONFIG, resolved),
+  };
+}
+
+export function buildUpdateFeeConfigInstruction(
+  input: UpdateFeeConfigDataInput & {
+    programAddress: Uint8Array;
+    authorityAddress: Uint8Array;
+    authorityWritable?: boolean;
+    feeConfigAddress: Uint8Array;
+  },
+): InstructionDescriptor {
+  assertAddress(input.programAddress, 'program address');
+  assertAddress(input.authorityAddress, 'authority address');
+  assertAddress(input.feeConfigAddress, 'fee config address');
+  const resolved = resolveFeeConfigData({
+    flags: input.flags,
+    freezeAuthority: input.freezeAuthority,
+    authority: input.newAuthority,
+    treasury: input.newTreasury,
+    templateFeeLamports: input.templateFeeLamports,
+    grantFeeLamports: input.grantFeeLamports,
+    authorityLabel: 'newAuthority',
+    treasuryLabel: 'newTreasury',
+  });
+  assertFeeConfigAccountConstraints(resolved, input.feeConfigAddress, input.programAddress);
+  return {
+    programAddress: input.programAddress.slice(),
+    accounts: [
+      { address: input.authorityAddress.slice(), signer: true, writable: input.authorityWritable ?? false },
+      { address: input.feeConfigAddress.slice(), signer: false, writable: true },
+    ],
+    data: encodeFeeConfigWire(INSTRUCTION_UPDATE_FEE_CONFIG, resolved),
   };
 }
 

@@ -45,6 +45,11 @@ export const ED25519_PROGRAM_ADDRESS_BYTES = Uint8Array.of(
   3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255, 5, 112, 116, 73, 39, 244, 138,
   100, 252, 202, 112, 68, 128, 0, 0, 0,
 );
+/** `BPFLoaderUpgradeab1e11111111111111111111111`, BPF Loader Upgradeable v3. */
+export const BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS_BYTES = Uint8Array.of(
+  0x02, 0xa8, 0xf6, 0x91, 0x4e, 0x88, 0xa1, 0xb0, 0xe2, 0x10, 0x15, 0x3e, 0xf7, 0x63, 0xae, 0x2b,
+  0x00, 0xc2, 0xb9, 0x3d, 0x16, 0xc1, 0x24, 0xd2, 0xc0, 0x53, 0x7a, 0x10, 0x04, 0x80, 0x00, 0x00,
+);
 
 /** Converts a base58 Solana address to its 32 raw bytes. */
 export function addressBytes(address: string): Uint8Array<ArrayBuffer> {

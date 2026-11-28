@@ -137,6 +137,8 @@ impl Harness {
             &[b"template", creator.as_ref(), &template_id.to_le_bytes()],
             &BALLISTA_ID,
         );
+        let (fee_config, _) =
+            Pubkey::find_program_address(&[ballista_common::template::FEE_CONFIG_SEED], &BALLISTA_ID);
         let hash = solana_sha256_hasher::hash(payload).to_bytes();
         let data = encode_create_template(template_id, flags, &hash, payload);
         let instruction = Instruction {
@@ -145,6 +147,7 @@ impl Harness {
                 AccountMeta::new(*creator, true),
                 AccountMeta::new(template, false),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(fee_config, false),
             ],
             data,
         };
@@ -155,6 +158,9 @@ impl Harness {
                 Account::new(10_000_000_000, 0, &system_program::id()),
             );
             store.insert(template, Account::new(0, 0, &system_program::id()));
+            store
+                .entry(fee_config)
+                .or_insert_with(|| Account::new(0, 0, &system_program::id()));
         }
         let result = self.context.process_instruction(&instruction);
         if !result.program_result.is_ok() {

@@ -45,7 +45,7 @@ const budgeted = compileTemplate(
 );
 
 describe('error decoding', () => {
-  test('splits all 52 runtime (6000..=6051) and 39 verifier (6100..=6138) codes into kind and context', () => {
+  test('splits all 58 runtime (6000..=6057) and 39 verifier (6100..=6138) codes into kind and context', () => {
     expect(decodeBallistaError(6000)).toMatchObject({ name: 'InvalidInstructionData', source: 'runtime' });
     expect(decodeBallistaError(6001)).toMatchObject({ name: 'InvalidTemplateAccount', source: 'runtime' });
     expect(decodeBallistaError(6005)).toMatchObject({ name: 'TemplateImmutable', source: 'runtime' });
@@ -74,7 +74,13 @@ describe('error decoding', () => {
     expect(decodeBallistaError((7 << 16) | 6049)).toMatchObject({ name: 'GrantStateOutOfBounds', context: 7, source: 'runtime' });
     expect(decodeBallistaError((9 << 16) | 6050)).toMatchObject({ name: 'InvalidDutchBounty', context: 9, source: 'runtime' });
     expect(decodeBallistaError(6051)).toMatchObject({ name: 'GrantTemplateMismatch', source: 'runtime' });
-    expect(decodeBallistaError(6052)).toBeUndefined();
+    expect(decodeBallistaError(6052)).toMatchObject({ name: 'InvalidFeeConfig', source: 'runtime' });
+    expect(decodeBallistaError(6053)).toMatchObject({ name: 'FeeConfigAlreadyInitialized', source: 'runtime' });
+    expect(decodeBallistaError(6054)).toMatchObject({ name: 'InvalidFeeAuthority', source: 'runtime' });
+    expect(decodeBallistaError(6055)).toMatchObject({ name: 'FeeConfigFrozen', source: 'runtime' });
+    expect(decodeBallistaError(6056)).toMatchObject({ name: 'FeeExceedsCap', source: 'runtime' });
+    expect(decodeBallistaError(6057)).toMatchObject({ name: 'InvalidFeeTreasury', source: 'runtime' });
+    expect(decodeBallistaError(6058)).toBeUndefined();
     expect(decodeBallistaError(6099)).toBeUndefined();
 
     expect(decodeBallistaError((3 << 16) | 6115)).toMatchObject({ name: 'InvalidCpi', context: 3, source: 'verifier' });

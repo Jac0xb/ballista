@@ -118,7 +118,7 @@ There are no strings, floats, maps, or dynamic structs. Read fixed-layout fields
 
 ## Structured `if` / `else` branching
 
-Use `step.if(condition, thenSteps, elseSteps?)` when a whole block of steps—or an expression that would overflow on the opposite branch—should run only when a condition holds. Skipped branches execute zero instructions and spend zero compute.
+Use `step.if(condition, thenSteps, elseSteps?)` when a whole block of steps (or an expression that would overflow on the opposite branch) should run only when a condition holds. Skipped branches execute zero instructions and spend zero compute.
 
 For example, [Swap checked against an oracle](/examples/protocols/jupiter-oracle-swap) branches on the sign of `scale` so only one `powerOfTen` executes:
 

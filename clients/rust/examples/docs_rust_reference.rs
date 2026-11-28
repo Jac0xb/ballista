@@ -156,8 +156,10 @@ pub fn upload(creator: Pubkey, id: u16, payload: &[u8]) -> Vec<Instruction> {
     };
 
     // The most a legacy transaction holds when the creator signs it, pays the fee, and it carries
-    // only this instruction. A v0 transaction holds 2 bytes less of each.
-    const ONE_SHOT_LEN: usize = 959;
+    // only this instruction (without a trailing protocol fee `treasury` account; with `treasury`
+    // attached via `*_with_fee`, the one-shot ceiling is 893 bytes). A v0 transaction holds 2
+    // bytes less of each.
+    const ONE_SHOT_LEN: usize = 926;
     const CHUNK_LEN: usize = 1_023;
 
     if payload.len() <= ONE_SHOT_LEN {
@@ -175,6 +177,42 @@ pub fn upload(creator: Pubkey, id: u16, payload: &[u8]) -> Vec<Instruction> {
     instructions
 }
 // #endregion upload
+
+/// Upload helper that attaches an optional protocol fee `treasury` account to `CreateTemplate` /
+/// `FinalizeTemplate` (one-shot legacy ceiling: 926 B without treasury, 893 B with treasury).
+pub fn upload_with_fee(
+    creator: Pubkey,
+    id: u16,
+    payload: &[u8],
+    treasury: Option<Pubkey>,
+) -> Vec<Instruction> {
+    use ballista_sdk::{
+        begin_template_instruction, create_template_instruction_with_fee,
+        finalize_template_instruction_with_fee, find_template_pda, template_hash,
+        write_template_chunk_instruction,
+    };
+
+    let one_shot_len = if treasury.is_some() { 893 } else { 926 };
+    const CHUNK_LEN: usize = 1_023;
+
+    if payload.len() <= one_shot_len {
+        return vec![create_template_instruction_with_fee(
+            creator, id, false, payload, treasury,
+        )];
+    }
+    let (template, _) = find_template_pda(&creator, id);
+    let (length, hash) = (payload.len() as u32, template_hash(payload));
+    let mut instructions = vec![begin_template_instruction(creator, id, false, length, hash)];
+    for (index, chunk) in payload.chunks(CHUNK_LEN).enumerate() {
+        let offset = (index * CHUNK_LEN) as u32;
+        let write = write_template_chunk_instruction(creator, template, offset, chunk);
+        instructions.push(write);
+    }
+    instructions.push(finalize_template_instruction_with_fee(
+        creator, template, treasury,
+    ));
+    instructions
+}
 
 // #region run
 /// A run of the payroll template above: `amount` to each recipient, within `budget`.

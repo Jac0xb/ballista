@@ -2,7 +2,7 @@
 //! 1. Every `pub fn rule_*` defined in `src/rules/*.rs` sits in **exact 1** `.conf` file, and
 //!    every rule named in a `.conf` file is defined in `src/rules/*.rs`.
 //! 2. Every `.conf` file enables `"-solanaAssertOnPanic true"`, enforces `"-solanaStackSize 4096"`,
-//!    and pins `"cargo_tools_version": "v1.54"`.
+//!    and pins `"cargo_tools_version": "v1.53"`.
 //! 3. Report-only diagnostic probes sit strictly in confs marked `--report-only` in CI.
 //!
 //! Run: `cargo test -p ballista-specs --features rt --test confs`
@@ -89,7 +89,7 @@ fn every_rule_runs_in_exactly_one_configuration() {
 }
 
 #[test]
-fn every_conf_enables_assert_on_panic_4k_stack_and_v154() {
+fn every_conf_enables_assert_on_panic_4k_stack_and_v153() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
     for entry in fs::read_dir(directory).expect("crate directory") {
         let path = entry.expect("entry").path();
@@ -107,8 +107,8 @@ fn every_conf_enables_assert_on_panic_4k_stack_and_v154() {
             "{name} must enforce -solanaStackSize 4096"
         );
         assert!(
-            text.contains("\"cargo_tools_version\": \"v1.54\""),
-            "{name} must pin cargo_tools_version v1.54"
+            text.contains("\"cargo_tools_version\": \"v1.53\""),
+            "{name} must pin cargo_tools_version v1.53"
         );
     }
 }

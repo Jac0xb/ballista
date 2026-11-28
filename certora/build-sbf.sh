@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the specification binary with Certora's platform tools (v1.54) and fails if the compiler
+# Builds the specification binary with Certora's platform tools (v1.53) and fails if the compiler
 # reports an SBF stack frame over 4 KiB.
 #
 # SBPF version 0 gives every function a fixed 4 KiB frame. Certora's LLVM reports a function that
@@ -16,7 +16,7 @@ trap 'rm -f "$log"' EXIT
 # Drop fingerprints of this workspace's own crates so frames are always re-checked; deps stay cached.
 rm -rf ../target/sbpf-solana-solana/release/.fingerprint/{ballista-common,ballista-specs,cvlr-pinocchio}-*
 
-cargo certora-sbf --tools-version v1.54 "$@" 2>&1 | tee "$log"
+cargo certora-sbf --tools-version v1.53 "$@" 2>&1 | tee "$log"
 
 if grep -q "overflows the maximum allowed frame space" "$log"; then
   echo >&2

@@ -46,7 +46,7 @@ jobs:
       - run: cargo test --features rt
         working-directory: certora
       - run: cargo install cargo-certora-sbf --version "$CARGO_CERTORA_SBF_VERSION" --locked
-      # The binary the prover checks, built with Certora's platform tools (v1.54); fails on any SBF
+      # The binary the prover checks, built with Certora's platform tools (v1.53); fails on any SBF
       # stack frame over 4 KiB, which cargo certora-sbf reports but does not fail on.
       - run: ./build-sbf.sh
         working-directory: certora
@@ -86,7 +86,7 @@ jobs:
       - run: pip install "certora-cli==$CERTORA_CLI_VERSION"
       - run: cargo install cargo-certora-sbf --version "$CARGO_CERTORA_SBF_VERSION" --locked
       - name: Install Certora's platform tools
-        run: cargo certora-sbf --tools-version v1.54 --no-build
+        run: cargo certora-sbf --tools-version v1.53 --no-build
         working-directory: certora/ballista-specs
       # The prover exits non-zero when a rule is violated, which is the point for a twin, so its
       # status is not the verdict; check-results.py below reads every rule's result from the log.

@@ -7,13 +7,13 @@
 >   - `cargo check --offline --manifest-path certora/Cargo.toml -p ballista-specs --features certora` — **PASS (0 warnings)**
 >   - `cargo test --offline --manifest-path certora/Cargo.toml --features rt` — **12/12 passed (0 warnings)** (`6` unit/RT rule tests + `4` `.conf` invariant tests + `2` `cvlr-pinocchio` tests)
 >   - `cargo +1.89.0-sbpf-solana-v1.54 build --offline --release --manifest-path certora/Cargo.toml -p ballista-specs --features certora --target sbpf-solana-solana` — **PASS (0 warnings, zero 4 KiB SBF stack frame overflows)**
-> - **Honest cloud prover note:** `certoraSolanaProver` (`8.20.3`) is installed locally, but **no Certora cloud proving jobs have been submitted yet** (cloud verification requires `CERTORAKEY` and network access outside the offline sandbox). Run the exact `v1.54` commands below to verify on Certora Cloud and record report URLs here.
+> - **Honest cloud prover note:** `certoraSolanaProver` (`8.20.3`) is installed locally, but **no Certora cloud proving jobs have been submitted yet** (cloud verification requires `CERTORAKEY` and network access outside the offline sandbox). Run the exact `v1.53` commands below to verify on Certora Cloud and record report URLs here.
 
 ## Architecture & Guarantees for Certora
 
 1. **Isolated `#![forbid(unsafe_code)] common/src/kernel.rs`:** Every security authorization decision (`authorize_lifecycle_transition`, `authorize_run_checked`, `authorize_cpi_account_flags_ex`, `authorize_vault_cpi_signer`, `check_writable_cpi_target_masked`, `check_writable_vault_cpi_target_masked`, `authorize_vault_cpi`, `check_strict_vault_gate`, `authorize_create_grant`, `authorize_grant_run`, `authorize_grant_revoke`, `authorize_grant_close`, `authorize_vault_owner_invoke`, `authorize_owner_invoke_account`, `authorize_program_upgrade_authority`, `authorize_init_fee_config`, `authorize_update_fee_config`, `resolve_fee_config_state`, `authorize_creation_fee`, `validate_fee_config_params`, `mul64`, `compute_dutch_bounty`, `instruction_word_len`, `verify_instruction_canonical`, and `check_account_constraint_ex`) is verified directly with zero `unsafe`, zero `RuntimeValue` stack-copy artifacts, and zero `OPERAND_FIELDS` global byte tables.
 2. **Full Symbolic `Address` Aliasing:** Every pubkey in `rules/kernel.rs` and `rules/account_constraint.rs` is generated via `nondet_pubkey()` (`CVT_nondet_pubkey`), allowing ANY subset of accounts (`template_pda`, `grant_pda`, `vault_pda`, `fee_config`, `treasury`, `payer`, `owner`, `rent_recipient`, `strict_ro` slots, and CPI metas) to alias arbitrarily.
-3. **Platform Tools `v1.54` + `-solanaAssertOnPanic true` + 4 KiB SBPF v0 Stack Bound:** Every `.conf` file under `certora/ballista-specs/` pins `"cargo_tools_version": "v1.54"`, `"-solanaAssertOnPanic true"`, and `"-solanaStackSize 4096"` (enforced automatically by `tests/confs.rs`).
+3. **Platform Tools `v1.53` + `-solanaAssertOnPanic true` + 4 KiB SBPF v0 Stack Bound:** Every `.conf` file under `certora/ballista-specs/` pins `"cargo_tools_version": "v1.53"`, `"-solanaAssertOnPanic true"`, and `"-solanaStackSize 4096"` (enforced automatically by `tests/confs.rs`).
 4. **Reachability & Violating Twins:** Every major safety rule is paired with a `cvlr_satisfy!` reachability check and a deliberately broken twin in `run-twins.conf` that MUST fail with a `(sat)` counterexample.
 
 ## Configuration & Rule Partition (66 Total Rules)
@@ -35,10 +35,10 @@ RUSTFLAGS="-D warnings" cargo check --offline --manifest-path certora/Cargo.toml
 RUSTFLAGS="-D warnings" cargo test --offline --manifest-path certora/Cargo.toml --features rt
 ```
 
-### 2. SBF `v1.54` Build & 4 KiB Stack Frame Check
+### 2. SBF `v1.53` Build & 4 KiB Stack Frame Check
 
 ```bash
-# Using Certora platform tools v1.54 (checks every frame <= 4 KiB):
+# Using Certora platform tools v1.53 (checks every frame <= 4 KiB):
 certora/build-sbf.sh
 
 # Or offline check with local Solana v1.54 toolchain:
@@ -48,7 +48,7 @@ RUSTC=$(rustup which --toolchain 1.89.0-sbpf-solana-v1.54 rustc) \
     --target sbpf-solana-solana
 ```
 
-### 3. Full Certora Solana Prover Verification (`v1.54` + `-solanaAssertOnPanic true`, requires `CERTORAKEY`)
+### 3. Full Certora Solana Prover Verification (`v1.53` + `-solanaAssertOnPanic true`, requires `CERTORAKEY`)
 
 ```bash
 cd certora/ballista-specs
@@ -71,7 +71,7 @@ python3 ../check-results.py run-blocked.conf blocked.log --report-only
 | Crate | Purpose |
 |---|---|
 | `cvlr-pinocchio` | Nondeterministic Pinocchio account & pubkey (`CVT_nondet_pubkey`) helpers for Certora SBF and `--features rt` host tests. |
-| `ballista-specs` | 66 CVLR specifications (`rules/{kernel,errors,parser,account_constraint,util}.rs`), `.conf` suites (`v1.54` + `-solanaAssertOnPanic true`), and `tests/confs.rs` bookkeeping invariants. |
+| `ballista-specs` | 66 CVLR specifications (`rules/{kernel,errors,parser,account_constraint,util}.rs`), `.conf` suites (`v1.53` + `-solanaAssertOnPanic true`), and `tests/confs.rs` bookkeeping invariants. |
 
 ## Archived Historical `BVM1` Record (obsolete — NOT valid for `BVM2`)
 

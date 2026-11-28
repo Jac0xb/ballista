@@ -5,7 +5,7 @@
 # Offline host check & tests:
 #   cargo check --offline --manifest-path certora/Cargo.toml
 #   cargo test --offline --manifest-path certora/Cargo.toml --features rt
-# SBF prover binary build (platform tools v1.54):
+# SBF prover binary build (Certora platform tools v1.53):
 #   certora/build-sbf.sh
 [workspace]
 resolver = "2"

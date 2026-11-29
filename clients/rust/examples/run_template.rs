@@ -39,8 +39,16 @@ fn main() {
 
     // A failed run returns a custom error whose low 16 bits name the failure and whose high 16
     // bits locate it: the program counter for VM failures, the account index for constraint
-    // failures, or the input index for decoding failures.
-    for code in [(7u32 << 16) | 6015, (3 << 16) | 6020, 6008, (2 << 16) | 6115, 1] {
+    // failures, the input index for decoding failures, or the post-condition index for trailer
+    // failures.
+    for code in [
+        (7u32 << 16) | 6018,
+        (3 << 16) | 6023,
+        6010,
+        (1 << 16) | 6032,
+        (2 << 16) | 6115,
+        1,
+    ] {
         match decode_ballista_error(code) {
             Some(decoded) => {
                 let where_ = match (decoded.source, decoded.name) {
@@ -48,6 +56,8 @@ fn main() {
                     (_, "AccountConstraintFailed") => "runtime account index",
                     (_, "InvalidRunInputs") => "input index",
                     (_, "InvalidAccountRange") => "accounts or rows supplied",
+                    (_, "CpiAccountLimitExceeded") => "accounts in the call",
+                    (_, "InvalidPostCondition" | "PostConditionFailed") => "post-condition index",
                     _ => "program counter",
                 };
                 println!(

@@ -1,27 +1,14 @@
-//! The TypeScript and Rust template compilers, side by side: each document the compiler fuzzer
-//! writes (`clients/js/src/compiler-differential.test.ts`) is built with the Rust builders and
-//! compiled with `ballista_sdk::template`. Where TypeScript compiles it, Rust must give the same
-//! bytes; where TypeScript refuses it, Rust must refuse it too.
-//!
-//! The committed fixture is a small slice (`COMPILER_DIFF_SEEDS=4 COMPILER_DIFF_GROUP_DOCUMENTS=10`).
-//! For a full run, write a corpus and point at it:
-//!
-//!     COMPILER_DIFF_OUT=/tmp/corpus.json COMPILER_DIFF_SEEDS=2000 \
-//!       pnpm --dir clients/js exec vitest run compiler-differential -t differential
-//!     COMPILER_DIFF_CORPUS=/tmp/corpus.json cargo test -p ballista-sdk --test template_differential
-//!
-//! A document the Rust builders cannot express (an unknown key, a number out of a builder's
-//! range) is counted, not compared: TypeScript must refuse every such document.
-//!
-//! Refusal messages are compared but not required to match: Rust's name the Rust API.
-//! `COMPILER_DIFF_MESSAGES=<path>` writes the ones that differ.
+//! The TypeScript and Rust `BVM2` template compilers, side by side: each document the compiler
+//! fuzzer writes (`clients/js/src/compiler-differential.test.ts`) is built with the Rust builders
+//! and compiled with `ballista_sdk::template`. Where TypeScript compiles it, Rust must give the
+//! exact same bytes; where TypeScript refuses it, Rust must refuse it too.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use ballista_sdk::template::prelude::Pubkey;
 use ballista_sdk::template::{
     account, data, expr, step, Account, AccountField, AccountRef, Batch, DataPart, Encoding, Expr,
-    GroupFilter, Offset, ReadType, Step, Template, Type,
+    Length, MerkleMode, Offset, ReadType, Step, Template, Type,
 };
 
 const COMMITTED: &str = include_str!("fixtures/compiler-differential.json");
@@ -210,7 +197,6 @@ impl Json {
         }
     }
 
-    /// An object with only these keys, as TypeScript's strict schemas require.
     fn only(&self, keys: &[&str]) -> Built<&Json> {
         for (name, _) in self.fields()? {
             if !keys.contains(&name.as_str()) {
@@ -250,7 +236,6 @@ impl Json {
         }
     }
 
-    /// A `{ "$bigint": "-12" }`: its sign (true for negative) and magnitude.
     fn big(&self) -> Built<(bool, u128)> {
         let digits = self.only(&["$bigint"])?.field("$bigint")?.text()?;
         let (negative, magnitude) = digits
@@ -296,6 +281,10 @@ fn value_type(node: &Json) -> Built<Type> {
     }
     Ok(match kind {
         "bool" => Type::Bool,
+        "u8" => Type::U8,
+        "u16" => Type::U16,
+        "u32" => Type::U32,
+        "i32" => Type::I32,
         "u64" => Type::U64,
         "i64" => Type::I64,
         "u128" => Type::U128,
@@ -309,17 +298,6 @@ fn value_type(node: &Json) -> Built<Type> {
     })
 }
 
-fn field_type(name: &str) -> Built<Type> {
-    Ok(match name {
-        "bool" => Type::Bool,
-        "u64" => Type::U64,
-        "i64" => Type::I64,
-        "u128" => Type::U128,
-        "pubkey" => Type::Pubkey,
-        other => return Err(format!("registry field type {other}")),
-    })
-}
-
 fn read_type(node: &Json) -> Built<ReadType> {
     Ok(match node.text()? {
         "bool" => ReadType::Bool,
@@ -330,6 +308,7 @@ fn read_type(node: &Json) -> Built<ReadType> {
         "u64" => ReadType::U64,
         "i64" => ReadType::I64,
         "u128" => ReadType::U128,
+        "i128" => ReadType::I128,
         "pubkey" => ReadType::Pubkey,
         other => return Err(format!("read type {other}")),
     })
@@ -341,6 +320,20 @@ fn reference(node: &Json) -> Built<AccountRef> {
         "account" => Ok(account::fixed(name)),
         "iterationAccount" => Ok(account::iteration(name)),
         other => Err(format!("account reference {other}")),
+    }
+}
+
+fn offset_arg(node: &Json) -> Built<Offset> {
+    match node {
+        Json::Number(_) => Ok(Offset::Static(node.integer()?)),
+        _ => Ok(Offset::Dynamic(expression(node)?)),
+    }
+}
+
+fn length_arg(node: &Json) -> Built<Length> {
+    match node {
+        Json::Number(_) => Ok(Length::Static(node.integer()?)),
+        _ => Ok(Length::Dynamic(expression(node)?)),
     }
 }
 
@@ -364,6 +357,19 @@ fn literal(node: &Json) -> Built<Expr> {
             (false, magnitude) => expr::u128(magnitude),
             _ => return Err("negative u128".into()),
         },
+        "i128" => {
+            let (negative, magnitude) = value.big()?;
+            let signed = if negative {
+                if magnitude == (i128::MAX as u128) + 1 {
+                    i128::MIN
+                } else {
+                    -(i128::try_from(magnitude).map_err(|_| "i128 range")?)
+                }
+            } else {
+                i128::try_from(magnitude).map_err(|_| "i128 range")?
+            };
+            expr::i128(signed)
+        }
         "pubkey" => expr::pubkey(value.key32()?),
         "bytes" => expr::bytes(value.bytes()?),
         other => return Err(format!("literal type {other}")),
@@ -374,30 +380,6 @@ fn boxed(node: &Json, key: &str) -> Built<Expr> {
     expression(node.field(key)?)
 }
 
-fn group_filter(node: &Json) -> Built<GroupFilter> {
-    let node = node.only(&["programs", "minDataLength", "match", "exceptKeys"])?;
-    let mut filter = GroupFilter::new();
-    for program in node.field("programs")?.items()? {
-        filter = filter.program(program.key32()?);
-    }
-    if let Some(length) = node.get("minDataLength") {
-        filter = filter.min_data_length(length.integer()?);
-    }
-    for segment in node.field("match")?.items()? {
-        let segment = segment.only(&["offset", "equals"])?;
-        filter = filter.equals(
-            segment.field("offset")?.integer()?,
-            boxed(segment, "equals")?,
-        );
-    }
-    if let Some(keys) = node.get("exceptKeys") {
-        for key in keys.items()? {
-            filter = filter.except_key(expression(key)?);
-        }
-    }
-    Ok(filter)
-}
-
 fn expression(node: &Json) -> Built<Expr> {
     let kind = node.field("kind")?.text()?;
     let shape: &[&str] = match kind {
@@ -405,14 +387,20 @@ fn expression(node: &Json) -> Built<Expr> {
         "literal" => &["kind", "value"],
         "accountField" => &["kind", "account", "field"],
         "accountData" => &["kind", "account", "offset", "type"],
+        "readBytes" => &["kind", "value", "offset", "type"],
+        "sliceBytes" => &["kind", "value", "offset", "length"],
         "returnData" => &["kind", "offset", "type"],
         "clock" => &["kind", "field"],
         "loopIndex" => &["kind"],
+        "accountGroupLength" => &["kind", "group"],
         "pda" => &["kind", "program", "seeds", "bump"],
+        "sha256" => &["kind", "parts"],
+        "verifyMerkle" => &["kind", "leaf", "root", "proof", "mode"],
         "binary" => &["kind", "op", "left", "right"],
         "multiplyDivide" => &["kind", "left", "right", "divisor", "rounding"],
-        "powerOfTen" => &["kind", "exponent"],
-        "not" | "bytesLength" => &["kind", "value"],
+        "powerOfTen" => &["kind", "exponent", "outputType"],
+        "signedDelta" => &["kind", "after", "before", "target"],
+        "not" | "neg" | "abs" | "bytesLength" => &["kind", "value"],
         "select" => &["kind", "condition", "ifTrue", "ifFalse"],
         "cast" => &["kind", "to", "value"],
         "instructionCount" | "currentInstructionIndex" => &["kind", "sysvar"],
@@ -421,9 +409,11 @@ fn expression(node: &Json) -> Built<Expr> {
         "instructionData" => &["kind", "sysvar", "index", "offset", "type"],
         "instructionDataBytes" => &["kind", "sysvar", "index", "offset", "length"],
         "accountDataBytes" => &["kind", "account", "offset", "length"],
-        "registry" => &["kind", "account", "field"],
-        "groupLength" => &["kind", "group"],
-        "groupAny" | "groupCount" => &["kind", "group", "filter"],
+        "grantMeta" => &["kind", "field"],
+        "readBoundParam" => &["kind", "offset", "type"],
+        "readBoundParamBytes" => &["kind", "offset", "length"],
+        "readGrantState" => &["kind", "offset", "type"],
+        "dutchBounty" => &["kind", "min", "max", "duration", "readySlot"],
         other => return Err(format!("expression kind {other}")),
     };
     node.only(shape)?;
@@ -441,21 +431,25 @@ fn expression(node: &Json) -> Built<Expr> {
                 "lamports" => AccountField::Lamports,
                 "dataLength" => AccountField::DataLength,
                 "isEmpty" => AccountField::IsEmpty,
+                "isWritable" => AccountField::IsWritable,
                 other => return Err(format!("account field {other}")),
             },
         ),
-        "accountData" => {
-            let offset = node.field("offset")?;
-            let offset = match offset {
-                Json::Number(_) => Offset::Static(offset.integer()?),
-                _ => Offset::Dynamic(expression(offset)?),
-            };
-            expr::account_data(
-                reference(node.field("account")?)?,
-                offset,
-                read_type(node.field("type")?)?,
-            )
-        }
+        "accountData" => expr::account_data(
+            reference(node.field("account")?)?,
+            offset_arg(node.field("offset")?)?,
+            read_type(node.field("type")?)?,
+        ),
+        "readBytes" => expr::read_bytes(
+            boxed(node, "value")?,
+            offset_arg(node.field("offset")?)?,
+            read_type(node.field("type")?)?,
+        ),
+        "sliceBytes" => expr::slice_bytes(
+            boxed(node, "value")?,
+            offset_arg(node.field("offset")?)?,
+            length_arg(node.field("length")?)?,
+        ),
         "returnData" => expr::return_data_at(
             read_type(node.field("type")?)?,
             node.field("offset")?.integer()?,
@@ -463,9 +457,11 @@ fn expression(node: &Json) -> Built<Expr> {
         "clock" => match node.field("field")?.text()? {
             "slot" => expr::clock_slot(),
             "unixTimestamp" => expr::clock_unix_timestamp(),
+            "epoch" => expr::clock_epoch(),
             other => return Err(format!("clock field {other}")),
         },
         "loopIndex" => expr::loop_index(),
+        "accountGroupLength" => expr::account_group_length(node.field("group")?.text()?),
         "pda" => {
             let program = reference(node.field("program")?)?;
             let seeds = node
@@ -478,6 +474,20 @@ fn expression(node: &Json) -> Built<Expr> {
                 Some(bump) => expr::pda_with_bump(program, seeds, expression(bump)?),
                 None => expr::pda(program, seeds),
             }
+        }
+        "sha256" => expr::sha256(parts(node, "parts")?),
+        "verifyMerkle" => {
+            let mode = match node.get("mode").map(Json::text).transpose()? {
+                None | Some("sorted") => MerkleMode::Sorted,
+                Some("positional") => MerkleMode::Positional,
+                Some(other) => return Err(format!("merkle mode {other}")),
+            };
+            expr::verify_merkle_with_mode(
+                boxed(node, "leaf")?,
+                boxed(node, "root")?,
+                boxed(node, "proof")?,
+                mode,
+            )
         }
         "binary" => {
             let (left, right) = (boxed(node, "left")?, boxed(node, "right")?);
@@ -517,23 +527,32 @@ fn expression(node: &Json) -> Built<Expr> {
                 other => return Err(format!("rounding {other}")),
             }
         }
-        "powerOfTen" => expr::power_of_ten(boxed(node, "exponent")?),
+        "powerOfTen" => match node.get("outputType").map(Json::text).transpose()? {
+            None | Some("u128") => expr::power_of_ten(boxed(node, "exponent")?),
+            Some("u64") => expr::power_of_ten_u64(boxed(node, "exponent")?),
+            Some(other) => return Err(format!("powerOfTen outputType {other}")),
+        },
+        "signedDelta" => match node.field("target")?.text()? {
+            "i64" => expr::signed_delta_i64(boxed(node, "after")?, boxed(node, "before")?),
+            "i128" => expr::signed_delta_i128(boxed(node, "after")?, boxed(node, "before")?),
+            other => return Err(format!("signedDelta target {other}")),
+        },
         "not" => expr::not(boxed(node, "value")?),
+        "neg" => expr::neg(boxed(node, "value")?),
+        "abs" => expr::abs(boxed(node, "value")?),
         "bytesLength" => expr::bytes_length(boxed(node, "value")?),
         "select" => expr::select(
             boxed(node, "condition")?,
             boxed(node, "ifTrue")?,
             boxed(node, "ifFalse")?,
         ),
-        "cast" => expr::cast(
-            match node.field("to")?.text()? {
-                "u64" => Type::U64,
-                "i64" => Type::I64,
-                "u128" => Type::U128,
-                other => return Err(format!("cast to {other}")),
-            },
-            boxed(node, "value")?,
-        ),
+        "cast" => match node.field("to")?.text()? {
+            "u64" => expr::cast(Type::U64, boxed(node, "value")?),
+            "i64" => expr::cast(Type::I64, boxed(node, "value")?),
+            "u128" => expr::cast(Type::U128, boxed(node, "value")?),
+            "i128" => expr::cast_i128(boxed(node, "value")?),
+            other => return Err(format!("cast to {other}")),
+        },
         "instructionCount" => expr::instruction_count(reference(node.field("sysvar")?)?),
         "currentInstructionIndex" => {
             expr::current_instruction_index(reference(node.field("sysvar")?)?)
@@ -566,23 +585,44 @@ fn expression(node: &Json) -> Built<Expr> {
             reference(node.field("sysvar")?)?,
             boxed(node, "index")?,
             boxed(node, "offset")?,
-            node.field("length")?.integer::<u32>()? as usize,
+            length_arg(node.field("length")?)?,
         ),
         "accountDataBytes" => expr::account_data_bytes(
             reference(node.field("account")?)?,
-            boxed(node, "offset")?,
-            node.field("length")?.integer::<u32>()? as usize,
+            offset_arg(node.field("offset")?)?,
+            length_arg(node.field("length")?)?,
         ),
-        "registry" => expr::registry(node.field("account")?.text()?, node.field("field")?.text()?),
-        "groupLength" => expr::group_length(node.field("group")?.text()?),
-        "groupAny" => expr::group_any(
-            node.field("group")?.text()?,
-            group_filter(node.field("filter")?)?,
+        "grantMeta" => match node.field("field")?.text()? {
+            "owner" => expr::grant_owner(),
+            "delegate" => expr::grant_delegate(),
+            "caller" => expr::grant_caller(),
+            "readySlot" => expr::grant_ready_slot(),
+            "expiryTs" => expr::grant_expiry_ts(),
+            "runsUsed" => expr::grant_runs_used(),
+            "maxRuns" => expr::grant_max_runs(),
+            other => return Err(format!("grantMeta field {other}")),
+        },
+        "readBoundParam" => expr::read_bound_param(
+            offset_arg(node.field("offset")?)?,
+            read_type(node.field("type")?)?,
         ),
-        "groupCount" => expr::group_count(
-            node.field("group")?.text()?,
-            group_filter(node.field("filter")?)?,
+        "readBoundParamBytes" => expr::read_bound_param_bytes(
+            offset_arg(node.field("offset")?)?,
+            length_arg(node.field("length")?)?,
         ),
+        "readGrantState" => expr::read_grant_state(
+            node.field("offset")?.integer()?,
+            read_type(node.field("type")?)?,
+        ),
+        "dutchBounty" => {
+            let min = boxed(node, "min")?;
+            let max = boxed(node, "max")?;
+            let duration = boxed(node, "duration")?;
+            match node.get("readySlot") {
+                Some(ready) => expr::dutch_bounty_with_ready_slot(min, max, duration, expression(ready)?),
+                None => expr::dutch_bounty(min, max, duration),
+            }
+        }
         _ => unreachable!(),
     })
 }
@@ -598,9 +638,11 @@ fn part(node: &Json) -> Built<DataPart> {
                 "u8" => Encoding::U8,
                 "u16" => Encoding::U16,
                 "u32" => Encoding::U32,
+                "i32" => Encoding::I32,
                 "u64" => Encoding::U64,
                 "i64" => Encoding::I64,
                 "u128" => Encoding::U128,
+                "i128" => Encoding::I128,
                 "pubkey" => Encoding::Pubkey,
                 "bool" => Encoding::Bool,
                 "bytes" => Encoding::Bytes,
@@ -623,9 +665,21 @@ fn steps(node: &Json) -> Built<Vec<Step>> {
 fn one_step(node: &Json) -> Built<Step> {
     let kind = node.field("kind")?.text()?;
     let shape: &[&str] = match kind {
-        "require" => &["kind", "condition", "label"],
+        "require" | "breakIf" => &["kind", "condition", "label"],
         "let" | "assign" => &["kind", "name", "value", "label"],
-        "invoke" => &[
+        "if" => &["kind", "condition", "then", "else", "label"],
+        "revalidateAccount" => &["kind", "account", "label"],
+        "captureReturnData" => &["kind", "name", "expectedProgram", "label"],
+        "guardSignerGroup" => &[
+            "kind",
+            "group",
+            "signer",
+            "allowed",
+            "requireSortedUnique",
+            "allowSignerWritable",
+            "label",
+        ],
+        "invoke" | "invokeVaultSigned" => &[
             "kind",
             "program",
             "accounts",
@@ -635,8 +689,8 @@ fn one_step(node: &Json) -> Built<Step> {
             "programAddress",
             "label",
         ],
+        "writeGrantState" => &["kind", "offset", "type", "value", "label"],
         "emit" | "setReturnData" => &["kind", "parts", "label"],
-        "setRegistry" => &["kind", "account", "field", "value", "label"],
         "forEach" => &["kind", "steps", "carry", "label"],
         "repeat" => &["kind", "count", "max", "steps", "carry", "label"],
         other => return Err(format!("step kind {other}")),
@@ -658,23 +712,76 @@ fn one_step(node: &Json) -> Built<Step> {
     };
     let built: Step = match kind {
         "require" => step::require(boxed(node, "condition")?),
+        "breakIf" => step::break_if(boxed(node, "condition")?),
         "let" => step::let_(name()?, boxed(node, "value")?),
         "assign" => step::assign(name()?, boxed(node, "value")?),
+        "if" => {
+            let cond = boxed(node, "condition")?;
+            let then_steps = steps(node.field("then")?)?;
+            match node.get("else") {
+                Some(else_node) => step::if_else(cond, then_steps, steps(else_node)?),
+                None => step::if_(cond, then_steps),
+            }
+        }
+        "revalidateAccount" => step::revalidate_account(reference(node.field("account")?)?),
+        "captureReturnData" => match node.get("expectedProgram") {
+            Some(prog) => step::capture_return_data_from(name()?, reference(prog)?),
+            None => step::capture_return_data(name()?),
+        },
+        "guardSignerGroup" => {
+            let mut guard = step::guard_signer_group(
+                node.field("group")?.text()?,
+                reference(node.field("signer")?)?,
+            );
+            if let Some(allowed) = node.get("allowed") {
+                for acct in allowed.items()? {
+                    guard = guard.allow(reference(acct)?);
+                }
+            }
+            if node.optional_flag("requireSortedUnique")? {
+                guard = guard.require_sorted_unique();
+            }
+            if node.optional_flag("allowSignerWritable")? {
+                guard = guard.allow_signer_writable();
+            }
+            return Ok(match label {
+                Some(label) => guard.label(label).into(),
+                None => guard.into(),
+            });
+        }
         "emit" => step::emit(parts(node, "parts")?),
         "setReturnData" => step::set_return_data(parts(node, "parts")?),
-        "setRegistry" => step::set_registry(
-            node.field("account")?.text()?,
-            node.field("field")?.text()?,
+        "writeGrantState" => step::write_grant_state(
+            node.field("offset")?.integer()?,
+            read_type(node.field("type")?)?,
             boxed(node, "value")?,
         ),
-        "invoke" => {
-            let mut invoke = step::invoke(reference(node.field("program")?)?);
+        "invoke" | "invokeVaultSigned" => {
+            let program = reference(node.field("program")?)?;
+            let mut invoke = if kind == "invokeVaultSigned" {
+                step::invoke_vault_signed(program)
+            } else {
+                step::invoke(program)
+            };
             for entry in node.field("accounts")?.items()? {
-                let entry = entry.only(&["account", "signer", "writable"])?;
-                invoke = invoke.account(
-                    reference(entry.field("account")?)?,
-                    entry.optional_flag("signer")?,
-                    entry.optional_flag("writable")?,
+                let entry = entry.only(&[
+                    "account",
+                    "signer",
+                    "vaultSigner",
+                    "writable",
+                    "dynamicWritable",
+                ])?;
+                let acct = reference(entry.field("account")?)?;
+                let signer = entry.optional_flag("signer")?;
+                let vault_signer = entry.optional_flag("vaultSigner")?;
+                let writable = entry.optional_flag("writable")?;
+                let dynamic = entry.optional_flag("dynamicWritable")?;
+                invoke = invoke.account_with_vault_signer(
+                    acct,
+                    signer,
+                    vault_signer,
+                    writable,
+                    dynamic,
                 );
             }
             invoke = invoke.data_parts(parts(node, "data")?);
@@ -711,38 +818,33 @@ fn one_step(node: &Json) -> Built<Step> {
 fn constraint(node: &Json) -> Built<Account> {
     let node = node.only(&[
         "signer",
+        "vaultSigner",
         "writable",
+        "dynamicWritable",
+        "strictReadonly",
         "executable",
         "address",
         "owner",
+        "owners",
         "minDataLength",
+        "discriminator",
         "unsafeUnpinned",
-        "registry",
     ])?;
-    let writable = node.optional_flag("writable")?;
-    let mut built = match node.get("registry") {
-        Some(registry) => {
-            let registry = registry.only(&["name", "key", "payer"])?;
-            if !writable {
-                // `account::registry` is always writable.
-                return Err("a registry account that is not writable".into());
-            }
-            let mut built = account::registry(
-                registry.field("name")?.text()?,
-                registry.field("payer")?.text()?,
-            );
-            if let Some(key) = registry.get("key") {
-                built = built.key(expression(key)?);
-            }
-            built
-        }
-        None => Account::new(),
-    };
+    let mut built = Account::new();
     if node.optional_flag("signer")? {
         built = built.signer();
     }
-    if writable {
+    if node.optional_flag("vaultSigner")? {
+        built = built.vault_signer();
+    }
+    if node.optional_flag("writable")? {
         built = built.writable();
+    }
+    if node.optional_flag("dynamicWritable")? {
+        built = built.dynamic_writable();
+    }
+    if node.optional_flag("strictReadonly")? {
+        built = built.strict_readonly();
     }
     if node.optional_flag("executable")? {
         built = built.executable();
@@ -753,8 +855,29 @@ fn constraint(node: &Json) -> Built<Account> {
     if let Some(owner) = node.get("owner") {
         built = built.owner(owner.key32()?);
     }
+    if let Some(owners) = node.get("owners") {
+        let keys: Vec<Pubkey> = owners
+            .items()?
+            .iter()
+            .map(Json::key32)
+            .collect::<Built<_>>()?;
+        built = built.owners(keys);
+    }
     if let Some(length) = node.get("minDataLength") {
         built = built.min_data_length(length.integer()?);
+    }
+    if let Some(disc) = node.get("discriminator") {
+        if disc.get("$bytes").is_some() {
+            built = built.discriminator(disc.bytes()?);
+        } else {
+            let disc = disc.only(&["offset", "bytes"])?;
+            let offset: u16 = disc
+                .get("offset")
+                .map(Json::integer)
+                .transpose()?
+                .unwrap_or(0);
+            built = built.discriminator_at(offset, disc.field("bytes")?.bytes()?);
+        }
     }
     if node.optional_flag("unsafeUnpinned")? {
         built = built.unsafe_unpinned();
@@ -766,7 +889,6 @@ fn template(node: &Json) -> Built<Template> {
     let node = node.only(&[
         "version",
         "inputs",
-        "registries",
         "accounts",
         "batch",
         "emitEvent",
@@ -774,7 +896,7 @@ fn template(node: &Json) -> Built<Template> {
         "steps",
     ])?;
     if let Some(version) = node.get("version") {
-        if version.integer::<i64>()? != 1 {
+        if version.integer::<i64>()? != 2 {
             return Err("version".into());
         }
     }
@@ -782,16 +904,6 @@ fn template(node: &Json) -> Built<Template> {
     if let Some(inputs) = node.get("inputs") {
         for (name, definition) in inputs.fields()? {
             built = built.input(name, value_type(definition)?);
-        }
-    }
-    if let Some(registries) = node.get("registries") {
-        for (name, layout) in registries.fields()? {
-            let fields = layout
-                .fields()?
-                .iter()
-                .map(|(field, ty)| Ok((field.clone(), field_type(ty.text()?)?)))
-                .collect::<Built<Vec<_>>>()?;
-            built = built.registry(name, fields);
         }
     }
     for (name, definition) in node.field("accounts")?.fields()? {
@@ -838,13 +950,8 @@ struct Tally {
     same_bytes: usize,
     both_refuse: usize,
     same_message: usize,
-    /// Refused by both, with different messages (written to `COMPILER_DIFF_MESSAGES`).
     other_messages: Vec<String>,
     unbuildable: usize,
-    /// Rust compiles it and TypeScript refuses it for its open finding `proto-name`.
-    known: usize,
-    groups_compared: usize,
-    hazards_compared: usize,
     mismatches: Vec<String>,
 }
 
@@ -864,7 +971,9 @@ fn compare(corpus: &str) -> Tally {
             Err(why) => {
                 tally.unbuildable += 1;
                 if expected.is_some() {
-                    tally.mismatches.push(format!("{name}: TypeScript compiles it, the Rust builders cannot express it: {why}"));
+                    tally.mismatches.push(format!(
+                        "{name}: TypeScript compiles it, the Rust builders cannot express it: {why}"
+                    ));
                 }
                 continue;
             }
@@ -878,18 +987,6 @@ fn compare(corpus: &str) -> Tally {
                 continue;
             }
         };
-        if entry
-            .get("groups")
-            .is_some_and(|groups| matches!(groups, Json::Bool(true)))
-        {
-            tally.groups_compared += 1;
-        }
-        if entry
-            .get("hazard")
-            .is_some_and(|hazard| matches!(hazard, Json::Bool(true)))
-        {
-            tally.hazards_compared += 1;
-        }
         match (outcome, expected) {
             (Ok(compiled), Some(expected)) => {
                 let actual = hex(&compiled.bytes);
@@ -921,14 +1018,6 @@ fn compare(corpus: &str) -> Tally {
                     ));
                 }
             }
-            // Open TypeScript finding `proto-name`: a declaration named `__proto__` vanishes.
-            (Ok(_), None)
-                if message
-                    .as_deref()
-                    .is_some_and(|message| message.contains("__proto__")) =>
-            {
-                tally.known += 1
-            }
             (Ok(_), None) => tally.mismatches.push(format!(
                 "{name}: Rust compiles it, TypeScript refuses it: {}",
                 message.unwrap_or_default()
@@ -943,7 +1032,6 @@ fn compare(corpus: &str) -> Tally {
 }
 
 fn run(corpus: String) -> Tally {
-    // Deeply nested documents recurse in both the reader and the compiler.
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || compare(&corpus))
@@ -962,25 +1050,15 @@ fn the_rust_compiler_gives_the_typescript_bytes_for_fuzzer_documents() {
     };
     let tally = run(corpus);
     eprintln!(
-        "{} documents: {} same bytes, {} refused by both ({} with the same message), {} not expressible, \
-         {} TypeScript proto-name refusals, {} with groups and {} with a carried alias compared, {} mismatches",
+        "{} documents: {} same bytes, {} refused by both ({} with the same message), {} not expressible, {} mismatches",
         tally.documents,
         tally.same_bytes,
         tally.both_refuse,
         tally.same_message,
         tally.unbuildable,
-        tally.known,
-        tally.groups_compared,
-        tally.hazards_compared,
         tally.mismatches.len()
     );
-    if let Ok(path) = std::env::var("COMPILER_DIFF_MESSAGES") {
-        std::fs::write(path, tally.other_messages.join("\n")).unwrap();
-    }
-    if let Ok(path) = std::env::var("COMPILER_DIFF_REPORT") {
-        std::fs::write(path, tally.mismatches.join("\n")).unwrap();
-    }
-    assert!(tally.same_bytes > 0, "nothing compiled");
+    assert!(tally.same_bytes >= 60, "expected >= 60 compiled BVM2 docs");
     assert!(
         tally.mismatches.is_empty(),
         "{} mismatches:\n{}",

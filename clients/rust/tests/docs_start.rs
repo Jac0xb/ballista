@@ -1,8 +1,8 @@
 //! Holds the Rust code on the Getting started and Template lifecycle pages to what the pages say.
 //!
 //! The pages send each upload instruction in its own legacy transaction, which Solana caps at
-//! 1,232 bytes. These tests build every transaction the upload code sends, for each protocol
-//! template in `fixtures/protocol-examples.json` (several of them over 1 KB), and measure it. They
+//! 1,232 bytes. Under BVM2, every protocol template fits in a single `CreateTemplate` transaction,
+//! and chunked uploads are verified on both the protocol templates and multi-chunk payloads. They
 //! also hold Getting started's template to the bytes the TypeScript compiler produces, and the
 //! runnable `examples/getting-started` crate to the page's regions.
 
@@ -15,7 +15,9 @@ use ballista_sdk::{
     ballista_common::instruction::{
         IX_BEGIN_TEMPLATE, IX_FINALIZE_TEMPLATE, IX_WRITE_TEMPLATE_CHUNK,
     },
-    create_template_instruction, find_template_pda, write_template_chunk_instruction,
+    create_template_instruction, create_template_instruction_with_fee,
+    finalize_template_instruction, finalize_template_instruction_with_fee, find_template_pda,
+    write_template_chunk_instruction,
 };
 use solana_program::{instruction::Instruction, pubkey::Pubkey};
 use start::{solana_keypair::Keypair, solana_signature::Signature, solana_signer::Signer};
@@ -103,14 +105,27 @@ fn protocol_templates() -> Vec<(String, Vec<u8>)> {
 #[test]
 fn the_size_formula_matches_measured_transactions() {
     let creator = Pubkey::new_unique();
+    let treasury = Pubkey::new_unique();
     let (template, _) = find_template_pda(&creator, 42);
     let write = |len: usize| write_template_chunk_instruction(creator, template, 0, &vec![0; len]);
-    let create = |len: usize| create_template_instruction(creator, 42, &vec![0; len]);
+    let create = |len: usize| create_template_instruction(creator, 42, false, &vec![0; len]);
+    let create_fee = |len: usize| {
+        create_template_instruction_with_fee(creator, 42, false, &vec![0; len], Some(treasury))
+    };
+    let finalize = finalize_template_instruction(creator, template);
+    let finalize_fee = finalize_template_instruction_with_fee(creator, template, Some(treasury));
     assert_eq!(legacy_transaction_size(&creator, &[write(1_023)]), 1_232);
     assert_eq!(legacy_transaction_size(&creator, &[write(1_024)]), 1_233);
     assert_eq!(legacy_transaction_size(&creator, &[write(3_000)]), 3_209);
-    assert_eq!(legacy_transaction_size(&creator, &[create(960)]), 1_232);
-    assert_eq!(legacy_transaction_size(&creator, &[create(961)]), 1_233);
+    // CreateTemplate carries the read-only singleton FeeConfig PDA (4 accounts / 5 keys), fitting
+    // at most 926 payload bytes without a trailing treasury and 893 bytes with treasury attached.
+    assert_eq!(legacy_transaction_size(&creator, &[create(926)]), 1_232);
+    assert_eq!(legacy_transaction_size(&creator, &[create(927)]), 1_233);
+    assert_eq!(legacy_transaction_size(&creator, &[create_fee(893)]), 1_232);
+    assert_eq!(legacy_transaction_size(&creator, &[create_fee(894)]), 1_233);
+    // FinalizeTemplate includes SystemProgram + FeeConfig (270 B without treasury, 303 B with).
+    assert_eq!(legacy_transaction_size(&creator, &[finalize]), 270);
+    assert_eq!(legacy_transaction_size(&creator, &[finalize_fee]), 303);
 }
 
 #[test]
@@ -123,7 +138,7 @@ fn getting_started_uploads_its_template_in_one_transaction() {
     assert_eq!(payload, decode_hex(&hex[..hex.find('"').unwrap()]));
 
     let creator = Pubkey::new_unique();
-    let create = create_template_instruction(creator, 7, &payload);
+    let create = create_template_instruction(creator, 7, false, &payload);
     assert!(legacy_transaction_size(&creator, &[create]) <= TRANSACTION_SIZE_LIMIT);
 }
 
@@ -156,11 +171,21 @@ fn calling_your_own_program_matches_the_typescript_bytes() {
 
 #[test]
 fn the_upload_in_pieces_fits_every_transaction_for_every_protocol_template() {
-    let templates = protocol_templates();
-    let over_1_kb = templates
-        .iter()
-        .filter(|(_, payload)| payload.len() > 1_024);
-    assert!(over_1_kb.count() > 1, "several templates are over 1 KB");
+    let mut templates = protocol_templates();
+    assert_eq!(templates.len(), 12);
+    // In BVM2, every one of the 12 protocol templates fits below 926 bytes and uploads one-shot
+    // without a trailing fee treasury!
+    let creator = Pubkey::new_unique();
+    for (name, payload) in &templates {
+        let create = create_template_instruction(creator, 7, false, payload);
+        let size = legacy_transaction_size(&creator, &[create]);
+        assert!(
+            size <= TRANSACTION_SIZE_LIMIT,
+            "{name}: one-shot create transaction is {size} bytes"
+        );
+    }
+    // Also exercise multi-chunk upload (> 2 KB).
+    templates.push(("synthetic-multi-chunk".into(), vec![0xAB; 2_500]));
 
     for (name, payload) in templates {
         let sent = RefCell::new(Vec::new());

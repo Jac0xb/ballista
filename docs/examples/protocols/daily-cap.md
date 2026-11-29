@@ -1,55 +1,34 @@
-# Cap a caller's daily swaps
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
 
-<p class="protocol-line">Jupiter · Registry</p>
+# Allowlisted capped swaps
 
-**Status:** Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora
-and Raydium programs and accounts copied from mainnet; not yet run on devnet or mainnet.
+<p class="protocol-line">Jupiter · Stateless Merkle Allowlist</p>
 
-**Cost:** Ballista's own work took 9,644 of the tested transaction's 82,728
-[compute units](/reference/glossary#compute-units) when it created the caller's entry, and 7,909 of
-71,942 after; the protocols took the rest. The first run also pays the entry's rent, below.
-Ballista charges no fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.jupiterDailyCapSwap }} bytes** (uploads in one transaction) and is verified by the on-chain verifier, semantic suite, and TypeScript/Rust byte-identity tests; protocol LiteSVM tests run locally against mainnet snapshots. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
+
+**Rent:** **0 lamports** per caller. Authorization uses a stateless SHA-256 Merkle allowlist (`OP_SHA256` + `OP_VERIFY_MERKLE`).
 
 ## What it does
 
-Sells SOL through Jupiter, and limits each caller to 1.728 SOL at once, refilling daily. A caller
-who spends it all can spend it again as it refills, so about 3.456 SOL can move in any 24 hours.
+Sells wrapped SOL (wSOL) through Jupiter while enforcing a per-caller swap cap committed in an immutable 32-byte Merkle root (`ALLOWLIST_ROOT`), bounded by a hard global ceiling (`MAX_SWAP_CAP = 1.728 SOL` per swap).
 
-A daily limit has to remember earlier sales, and a run's values are gone when it ends. So the
-template keeps each caller's total in a [registry](/guide/registries) entry: an account that
-Ballista owns and only this template's runs can change. Each caller has their own entry, picked by
-their address, and must sign, so no caller can use another's.
+Instead of opening a rent-bearing per-caller account on chain, the template author builds an off-chain sorted-pair SHA-256 Merkle tree whose leaves hash `BVM2CAP1 || actor_pubkey || caller_cap_u64` and embeds the 32-byte root as a constant. At run time, each authorized caller submits their `callerCap` and 32-byte-per-level `allowlistProof` (up to 8 levels / 256 callers by default, easily raised up to 16 levels / 65,536 callers).
 
-The entry holds `spent`, in lamports (billionths of a SOL), and `lastSpend`, the time of the last
-sale. The [`rateLimit`](/reference/language#registries) helper lowers `spent` by 20,000 lamports
-for each second since `lastSpend`, but not below zero. It then adds `inAmount`, the amount the
-route sells, and fails at `withinRateLimit` if the total is over the cap of 1,728,000,000. At that
-rate the cap refills in a day, continuously rather than at midnight. The cap and the rate are
-constants, so the caller can't change them.
+The template verifies every check before calling Jupiter, then audits the actual wSOL balance drop afterward:
 
-Because the cap counts lamports, the route must sell wrapped SOL (wSOL), SOL held in a token
-account. The Swap API wraps SOL before `route` and unwraps it after. The template:
-
-1. requires `sourceAta`, the route's source token account, to hold wSOL (`spendsWrappedSol`).
-   `inAmount` is in the smallest units of whatever the route sells, so otherwise 150 USDC would
-   count as 0.15 SOL;
-2. requires `sourceAta` to belong to the caller (`sourceBelongsToTheCaller`);
-3. charges `inAmount` to the entry, or fails at `withinRateLimit`;
-4. requires the route's `platformFeeBps` to be at most `MAX_PLATFORM_FEE_BPS`, a constant that is 0
-   (`platformFeeWithinCap`);
-5. calls `route` with that same `inAmount`;
-6. requires exactly `inAmount` to have left `sourceAta` (`soldWhatTheCapCharged`), since Jupiter
-   doesn't require its steps to move the source account it is given. Without this check, a second
-   wSOL account of the caller's at `sourceAta` passed the first two checks while the route sold
-   150 USDC, charged as 0.15 SOL.
+1. **wSOL source & ownership:** requires `sourceAta` to hold wrapped SOL (`spendsWrappedSol`) and belong to the signing `actor` (`sourceBelongsToTheCaller`). `sourceAta` accepts either SPL Token or Token-2022 via a 2-owner pin.
+2. **Stateless Merkle membership:** hashes `(ALLOWLIST_LEAF_DOMAIN, actor, callerCap)` and verifies `allowlistProof` against `ALLOWLIST_ROOT` via `merkleAllowlist` (`callerInAllowlist`). Zero on-chain storage, zero rent.
+3. **In-VM `routeArgs` inspection:** measures `routeArgs`, requires at least the 23-byte minimum Jupiter `route` length (`routeArgsWellFormed`), reads `platformFeeBps` from the last byte and caps it at `MAX_PLATFORM_FEE_BPS` (`0`, `platformFeeWithinCap`), and reads `inAmount` from the 19-byte tail (`readInAmount`).
+4. **Per-swap cap enforcement:** requires `inAmount <= min(callerCap, MAX_SWAP_CAP)` (`withinSwapCap`).
+5. **Signer-group lockdown:** runs `step.guardSignerGroup` on `actionAccounts` allowing only `[sourceAta, destinationAta]` (`guardActionAccounts`), blocking any route from smuggling another writable account owned by or delegated to `actor`.
+6. **Exact debit verification:** snapshots `sourceAta`'s balance before calling `route`, then requires `sourceBefore - inAmount == sourceAfter` (`soldWhatTheCapCharged`) so a route cannot claim a tiny `inAmount` while spending elsewhere.
 
 It does not guard against:
 
-- **Spending the caller's other token accounts.** The caller signs `route`, and Jupiter passes that
-  authority to every step, so a further step could spend another of the caller's token accounts
-  without the cap counting it.
-- **Swaps outside this template.** The cap counts only this template's runs. The caller can still
-  swap through Jupiter directly.
+- **Multiple consecutive swaps.** Because this stateless template keeps zero on-chain state, `callerCap` bounds each individual swap transaction rather than cumulative 24-hour volume. When you need rolling multi-transaction budgets enforced on chain, use a Ballista [`PolicyVault`](/guide/policy-vaults) with `grantDailyLimit` (see the [AI agent payment vault](/examples/policy-vaults#ai-agent-payment-vault), which tracks rolling 24-hour spend inside 16 bytes of `grant.state`).
+- **Swaps outside this template.** A direct-run template holds no custody over `actor`. Use a [`PolicyVault`](/guide/policy-vaults) when you want funds isolated behind the policy.
 
 ## Template
 
@@ -65,50 +44,23 @@ It does not guard against:
 
 :::
 
-The Rust template takes its program addresses, `token_account()`, `balance_of()` and
-`jupiter_route_data()` from the [shared helpers](/examples/protocols/#rust-helpers).
-
-The Rust template writes out the steps that `rateLimit` returns.
+The Rust template uses `token_account()`, `balance_of()`, and `check_route_platform_fee()` from the [shared Rust helpers](/examples/protocols/#rust-helpers).
 
 ## Run it
 
-`route` starts its account list with the token program, the signer, and the signer's source and
-destination token accounts. The template passes the first three itself; the rest of the route's
-accounts, from the destination token account on, arrive as the `actionAccounts`
-[account group](/guide/accounts-and-cpis#account-groups).
+Jupiter's `route` starts with four fixed accounts: `tokenProgram`, signer (`actor`), `sourceAta`, and `destinationAta`. The template passes all four itself; pass the rest of Jupiter's route accounts (from index 4 onward) in `actionAccounts`.
 
-The Run tabs pass the six declared accounts, `actionProgram` (Jupiter), `tokenProgram`, `actor`,
-`sourceAta` (the actor's wSOL account), `spend` (the actor's entry) and `systemProgram`, then the
-inputs `routePlan`, `inAmount`, `quotedOutAmount`, `slippageBps` and `platformFeeBps`, then the
-group. `splitJupiterRoute` (TypeScript) and `RouteQuote::split` (Rust) split the Swap API's `route`
-data into `routePlan` and the four numbers after it. `findRegistryEntryAddress` (TypeScript) and
-`find_registry_entry_address` (Rust) find the entry from the template's address, registry index 0
-and the actor's address.
+The Run tabs pass:
 
-The actor's first run creates the entry, with no separate instruction, and the actor pays its
-[rent](/reference/glossary#rent), the lamports Solana requires an account to hold for its size:
-1,097,280 lamports, about 0.0011 SOL, on mainnet, for this 88-byte entry. Nothing closes an entry,
-so the rent isn't returned.
+- **5 declared accounts:** `actionProgram` (Jupiter v6), `tokenProgram`, `actor` (signer, writable), `sourceAta` (actor's wSOL account), and `destinationAta`.
+- **3 inputs:** `routeArgs` (`splitJupiterRoute(routeData).args` / `RouteQuote::split(route_data).args`), `callerCap` (`u64`), and `allowlistProof` (concatenated 32-byte sibling hashes, 0–256 bytes).
+- **1 account group:** `actionAccounts`.
 
-[Getting a Jupiter route](/examples/protocols/#jupiter-routes) says how to request the route from
-Jupiter's Swap API and what to keep from its response.
+Use `hashMerkleLeaf` and `buildMerkleTree(leaves)` from `@jac0xb/ballista` (calling `tree.proofFor(index)` for each caller's proof) to build the root and proofs off chain; see [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists). [Getting a Jupiter route](/examples/protocols/#jupiter-routes) explains how to request a `route` instruction from Jupiter's Swap API.
 
 ## What has been tested
 
-- **In LiteSVM.** `tests/protocols/tests/jupiter_daily_cap.rs` sells 1 SOL for USDC
-  through Jupiter and a Meteora pool, in place of `route` in the transaction Jupiter's API built.
-  The first run creates the caller's entry and buys the same USDC as that transaction alone. A
-  second sale fails at `withinRateLimit` before Jupiter is called, and still fails 13,599 seconds
-  later. At 13,600 seconds it lands, and `spent` ends exactly at the cap. Another caller, with the
-  first's limit spent, still sells, on an entry of their own.
-- **Size.** The transaction is 807 bytes, 109 more than Jupiter's own, and the template 1,014
-  bytes.
-- **Failures.** Each of these fails, and the whole transaction reverts, so no entry is created or
-  changed: a route selling 150 USDC through a Raydium pool (`spendsWrappedSol`, before Jupiter is
-  called); the same route with a second wSOL account of the caller's at `sourceAta`
-  (`soldWhatTheCapCharged`, after the route); a caller passing another caller's entry, before or
-  after it exists (`InvalidRegistryEntry`, before the first step); a route that charges a platform
-  fee (`platformFeeWithinCap`, before Jupiter is called).
-- **Not tested.** Neither gap above has a test.
+- **Compile, verify, and byte identity.** Compiles to **{{ facts.protocolSizes.jupiterDailyCapSwap }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), passes `common/src/verify.rs` and `protocol-semantics.test.ts` (confirming `ALLOWLIST_ROOT`, `guardSignerGroup`, `readBytes` tail offsets, and pinned Jupiter v6 CPI), and uploads in one transaction.
+- **In-VM enforcement.** Rejects non-wSOL sources (`spendsWrappedSol`), foreign source owners (`sourceBelongsToTheCaller`), forged proofs or inflated `callerCap` values (`callerInAllowlist`), nonzero platform fees (`platformFeeWithinCap`), amounts above `min(callerCap, MAX_SWAP_CAP)` (`withinSwapCap`), unauthorized writable signer accounts in `actionAccounts` (`guardActionAccounts`), and routes that debit an unexpected amount (`soldWhatTheCapCharged`).
 
-[All protocol templates](/examples/protocols/) · [What has been tested](/examples/protocols/#what-has-been-tested)
+[All protocol templates](/examples/protocols/) · [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists) · [What has been tested](/examples/protocols/#what-has-been-tested)

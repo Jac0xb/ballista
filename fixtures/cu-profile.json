@@ -1,66 +1,66 @@
 {
   "32-byte bytes input": {
-    "computeUnits": 43,
+    "computeUnits": 29,
     "group": "Inputs",
     "note": "decoded before execution"
   },
   "Account data read": {
-    "computeUnits": 90,
+    "computeUnits": 93,
     "group": "Instructions",
     "note": "u64 at a fixed offset"
   },
   "Account data read, dynamic offset": {
-    "computeUnits": 96,
+    "computeUnits": 99,
     "group": "Instructions",
     "note": "offset from a register"
   },
   "Account emptiness read": {
-    "computeUnits": 58,
+    "computeUnits": 51,
     "group": "Instructions",
     "note": "bool header field"
   },
   "Account key read": {
-    "computeUnits": 71,
+    "computeUnits": 58,
     "group": "Instructions",
-    "note": "32 bytes into a register"
+    "note": "32 bytes into a pk register"
   },
   "Account lamports read": {
-    "computeUnits": 52,
+    "computeUnits": 49,
     "group": "Instructions",
     "note": "u64 header field"
   },
   "Account length read": {
-    "computeUnits": 54,
+    "computeUnits": 48,
     "group": "Instructions",
     "note": "u64 header field"
   },
   "Account passed to an invocation": {
-    "computeUnits": 110,
+    "computeUnits": 199,
     "group": "Invocations",
     "note": "resolved and given a meta"
   },
   "Account pinned to an address": {
-    "computeUnits": 67,
+    "computeUnits": 85,
     "group": "Accounts",
     "note": "32-byte comparison"
   },
   "Account pinned to an owner": {
-    "computeUnits": 67,
+    "computeUnits": 87,
     "group": "Accounts",
     "note": "32-byte comparison"
   },
   "Account with a minimum length": {
-    "computeUnits": 50,
+    "computeUnits": 70,
     "group": "Accounts",
     "note": "length comparison"
   },
   "Assertion": {
-    "computeUnits": 30,
+    "computeUnits": 24,
     "group": "Instructions",
     "note": "reads a bool register and continues"
   },
   "Boolean and": {
-    "computeUnits": 61,
+    "computeUnits": 71,
     "group": "Instructions",
     "note": "bool && bool"
   },
@@ -70,92 +70,167 @@
     "note": "measured across 1,000 extra bytes"
   },
   "Cast": {
-    "computeUnits": 55,
+    "computeUnits": 133,
     "group": "Instructions",
     "note": "u64 to u128"
   },
   "Checked add": {
-    "computeUnits": 83,
+    "computeUnits": 76,
     "group": "Instructions",
-    "note": "u64 + u64"
+    "note": "u64 + u64 (untagged bank)"
   },
   "Clock slot": {
-    "computeUnits": 159,
+    "computeUnits": 209,
     "group": "Instructions",
     "note": "sysvar read"
   },
   "Clock timestamp": {
-    "computeUnits": 161,
+    "computeUnits": 212,
     "group": "Instructions",
     "note": "sysvar read"
   },
+  "CloseGrant (owner)": {
+    "computeUnits": 1226,
+    "group": "Run",
+    "note": "zeroes 216B grant account and refunds rent"
+  },
   "Comparison": {
-    "computeUnits": 66,
+    "computeUnits": 84,
     "group": "Instructions",
     "note": "u64 < u64"
   },
   "Constant": {
-    "computeUnits": 33,
+    "computeUnits": 37,
     "group": "Instructions",
     "note": "const u64"
   },
+  "CreateGrant (16B state)": {
+    "computeUnits": 5017,
+    "group": "Run",
+    "note": "derives vault & grant PDAs, creates 216B grant account"
+  },
   "Cross-program invocation": {
-    "computeUnits": 1579,
+    "computeUnits": 1698,
     "group": "Invocations",
     "note": "System transfer, 2 accounts, 12 bytes"
   },
   "Declared register, per iteration": {
     "computeUnits": 0.0,
     "group": "Batches",
-    "note": "restored from the pre-loop snapshot whether or not the body writes it"
+    "note": "zero-snapshot carry_limit_* partitioning (0 CU/iter)"
+  },
+  "Dutch bounty (linear ramp)": {
+    "computeUnits": 366,
+    "group": "Instructions",
+    "note": "OP_DUTCH_BOUNTY midpoint mul64+divlu + clock read"
   },
   "Fixed cost of any run": {
-    "computeUnits": 595,
+    "computeUnits": 642,
     "group": "Run",
     "note": "parse, validate, allocate, one assertion"
   },
   "Fixed invocation account, per iteration": {
-    "computeUnits": 39,
+    "computeUnits": 49,
     "group": "Batches",
     "note": "resolved again every row"
   },
+  "Guard signer group, per token member": {
+    "computeUnits": 105,
+    "group": "Instructions",
+    "note": "checks owner, delegate, close_authority + account overhead"
+  },
   "Iteration with one invocation": {
-    "computeUnits": 1516,
+    "computeUnits": 1484,
     "group": "Batches",
     "note": "the shape a payroll run repeats"
   },
   "Iteration, three instructions": {
-    "computeUnits": 305,
+    "computeUnits": 320,
     "group": "Batches",
     "note": "one account read, compare, assert"
   },
-  "Move": {
-    "computeUnits": 47,
+  "Merkle proof (depth 4, sorted)": {
+    "computeUnits": 948,
     "group": "Instructions",
-    "note": "copy a register"
+    "note": "4 sorted SHA-256 levels + require"
+  },
+  "Move": {
+    "computeUnits": 33,
+    "group": "Instructions",
+    "note": "copy a w64 register"
   },
   "PDA derivation": {
-    "computeUnits": 1300,
+    "computeUnits": 1212,
     "group": "Instructions",
     "note": "one literal seed, bump search"
   },
   "PDA derivation, supplied bump": {
-    "computeUnits": 769,
+    "computeUnits": 661,
     "group": "Instructions",
     "note": "one literal seed, no search"
   },
+  "Post-condition trailer (1 SOL check)": {
+    "computeUnits": 351,
+    "group": "Run",
+    "note": "pre-snapshot + post-check over 1 runtime account"
+  },
+  "Read bound param (u64)": {
+    "computeUnits": 194,
+    "group": "Instructions",
+    "note": "u64 at a fixed offset in bound_params"
+  },
+  "Read grant state (u64)": {
+    "computeUnits": 180,
+    "group": "Instructions",
+    "note": "u64 from inline grant.state buffer"
+  },
+  "RunAsGrant, empty vault template": {
+    "computeUnits": 2545,
+    "group": "Run",
+    "note": "validates grant + vault PDAs, runs one assertion"
+  },
+  "RunInline, empty template": {
+    "computeUnits": 2205,
+    "group": "Run",
+    "note": "zero-rent ephemeral parse, verify, and execute"
+  },
+  "SHA-256 (32-byte input)": {
+    "computeUnits": 360,
+    "group": "Instructions",
+    "note": "sol_sha256 syscall into pk bank"
+  },
+  "Structured if/else branch": {
+    "computeUnits": 46,
+    "group": "Instructions",
+    "note": "IF + ELSE skip + ENDIF overhead"
+  },
   "Unconstrained account": {
-    "computeUnits": 50,
+    "computeUnits": 67,
     "group": "Accounts",
     "note": "declared and supplied, nothing checked"
   },
+  "Vault-signed invocation": {
+    "computeUnits": 1984,
+    "group": "Invocations",
+    "note": "System transfer signed by PolicyVault PDA"
+  },
+  "VaultOwnerInvoke (System transfer)": {
+    "computeUnits": 2190,
+    "group": "Run",
+    "note": "owner escape hatch signing CPI with PolicyVault PDA"
+  },
+  "Write grant state (u64)": {
+    "computeUnits": 194,
+    "group": "Instructions",
+    "note": "u64 into inline grant.state buffer"
+  },
   "pubkey input": {
-    "computeUnits": 46,
+    "computeUnits": 19,
     "group": "Inputs",
     "note": "decoded before execution"
   },
   "u64 input": {
-    "computeUnits": 25,
+    "computeUnits": 21,
     "group": "Inputs",
     "note": "decoded before execution"
   }

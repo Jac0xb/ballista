@@ -135,7 +135,8 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> String {
     compare!(
         accounts,
         inputs,
-        instructions,
+        consts_u64,
+        code,
         cpis,
         cpi_accounts,
         data_segments,
@@ -150,9 +151,8 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> String {
     "no table differs".into()
 }
 
-/// Templates the pages show without a run: the expressions page's inputs, and the registries
-/// page's counter.
-const WITHOUT_A_RUN: [&str; 2] = ["named-inputs", "count-runs"];
+/// Templates the pages show without a run: the expressions page's inputs.
+const WITHOUT_A_RUN: [&str; 1] = ["named-inputs"];
 
 #[test]
 fn every_rust_template_matches_the_typescript_compiler_byte_for_byte() {
@@ -170,7 +170,14 @@ fn every_rust_template_matches_the_typescript_compiler_byte_for_byte() {
             failures.push(format!("{name}: {}", first_difference(&expected, &actual)));
             continue;
         }
-        ProgramView::parse(&actual).unwrap().verify().unwrap();
+        ProgramView::parse(&actual)
+            .unwrap()
+            .verify(
+                &ballista_sdk::ID.to_bytes(),
+                0,
+                Some(&|data| solana_sha256_hasher::hashv(data).to_bytes()),
+            )
+            .unwrap();
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
@@ -193,7 +200,7 @@ fn every_rust_run_matches_the_typescript_run() {
         let expected = expected(name);
         let instruction = run(expected.rows);
 
-        let mut data = vec![IX_RUN];
+        let mut data = vec![IX_RUN, 0];
         data.extend_from_slice(&expected.run_data);
         if instruction.data != data {
             failures.push(format!(

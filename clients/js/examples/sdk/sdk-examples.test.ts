@@ -103,7 +103,7 @@ describe('a template that reports back', () => {
 
 describe('decoding an error code', () => {
   test('gives the values the page shows', () => {
-    expect(decoded).toEqual({ code: 464_767, kind: 6015, name: 'RequirementFailed', context: 7, source: 'runtime' });
+    expect(decoded).toEqual({ code: 530_306, kind: 6018, name: 'RequirementFailed', context: 8, source: 'runtime' });
     expect(explained).toBe('RequirementFailed at steps[2] (withinBudget)');
   });
 });
@@ -111,7 +111,7 @@ describe('decoding an error code', () => {
 describe('simulating a run', () => {
   const treasury = key(100);
   const withinBudget = payroll.sourceMap.find((entry) => entry.label === 'withinBudget')!.pc;
-  const overBudget = (withinBudget << 16) | 6015;
+  const overBudget = (withinBudget << 16) | 6018;
 
   test('names the step when Ballista refuses it, from the bigint Kit returns', async () => {
     const { rpc, requests } = standInRpc({
@@ -162,11 +162,12 @@ describe('simulating a run', () => {
   });
 
   test('reads the run event, the emit outputs and the return data of a run that succeeds', async () => {
-    const event = new Uint8Array(47);
-    event.set(new TextEncoder().encode('BEV1'));
-    event.set([1, 3, 3], 4);
-    event[7] = 0b111;
-    event.set(getAddressEncoder().encode(key(200)), 15);
+    const templateBytes = Uint8Array.from(getAddressEncoder().encode(key(200)));
+    const event = new Uint8Array(48);
+    event.set(new TextEncoder().encode('BEV2'));
+    event.set([2, 0, 3, 3], 4);
+    new DataView(event.buffer).setBigUint64(8, 0b111n, true);
+    event.set(templateBytes, 16);
     const paid = new Uint8Array(12);
     paid.set(new TextEncoder().encode('PAID'));
     new DataView(paid.buffer).setBigUint64(4, 150_000n, true);
@@ -178,7 +179,7 @@ describe('simulating a run', () => {
         logs: [
           `Program ${BALLISTA_PROGRAM_ADDRESS} invoke [1]`,
           ...Array.from({ length: 3 }, () => [`Program ${SYSTEM} invoke [2]`, `Program ${SYSTEM} success`]).flat(),
-          `Program data: ${base64(paid)}`,
+          `Program data: ${base64(templateBytes)} ${base64(paid)}`,
           `Program data: ${base64(event)}`,
           `Program return: ${BALLISTA_PROGRAM_ADDRESS} ${base64(total)}`,
           `Program ${BALLISTA_PROGRAM_ADDRESS} consumed 9000 of 200000 compute units`,
@@ -191,8 +192,24 @@ describe('simulating a run', () => {
 
     expect(whyItFails(simulation, payroll)).toBeUndefined();
     expect(runOutputs(simulation)).toEqual({
-      events: [{ version: 1, iterations: 3, expanded: 3, executed: 0b111n, templateAddress: key(200) }],
-      emits: [paid],
+      events: [
+        {
+          version: 2,
+          origin: 'stored',
+          iterations: 3,
+          expanded: 3,
+          executed: 0b111n,
+          originId: templateBytes,
+          templateAddress: key(200),
+        },
+      ],
+      emits: [
+        {
+          origin: 'stored',
+          templateAddress: key(200),
+          data: paid,
+        },
+      ],
     });
     expect(returnedU64(simulation)).toBe(150_000n);
   });
@@ -344,7 +361,7 @@ describe('the Jupiter deposit runner', () => {
   });
 
   test('names the step when Ballista refused the route', () => {
-    const code = (floor << 16) | 6015;
+    const code = (floor << 16) | 6018;
     const logs = [
       `Program ${BALLISTA_PROGRAM_ADDRESS} invoke [1]`,
       `Program ${BALLISTA_PROGRAM_ADDRESS} failed: custom program error: 0x${code.toString(16)}`,

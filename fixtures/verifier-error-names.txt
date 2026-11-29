@@ -14,12 +14,16 @@ InvalidAccountConstraint
 InvalidInput
 InvalidInstruction
 InvalidCpi
+InvalidCpiAccount
 InvalidDataSegment
+InvalidConst
+InvalidPubkey
 InvalidRegister
 RegisterNotInitialized
 TypeMismatch
 InvalidBlobRange
 ExcessiveCpiExpansion
+ExcessiveComputeUnits
 InvalidFlags
 InvalidCarry
 ReadOutOfBounds
@@ -28,7 +32,8 @@ InvalidReturnData
 InvalidMinIterations
 TooManyAccountGroups
 InvalidLoop
+InvalidBranch
 InvalidOutput
 InvalidIntrospection
-InvalidRegistry
 InvalidAccountGroup
+VaultPolicyNotEligible

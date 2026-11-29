@@ -106,7 +106,7 @@ pub fn getting_started() -> Result<Vec<u8>, Box<dyn Error>> {
 
     // The creator uploads the template and pays the rent for its account.
     let creator = funded_signer()?;
-    let create = create_template_instruction(creator.pubkey(), 7, &compiled.bytes);
+    let create = create_template_instruction(creator.pubkey(), 7, false, &compiled.bytes);
     send(&creator, &[create])?;
     // A template's address comes from its creator's address and its template ID.
     let (template, _) = find_template_pda(&creator.pubkey(), 7);
@@ -145,7 +145,7 @@ pub fn getting_started() -> Result<Vec<u8>, Box<dyn Error>> {
         error.get_transaction_error()
     {
         println!("{code} {:?}", compiled.explain_error(code));
-        // 202623 Some("RequirementFailed at steps[1] (aboveReserve)")
+        // 202626 Some("RequirementFailed at steps[1] (aboveReserve)")
     }
     // #endregion failure
 
@@ -173,7 +173,7 @@ pub fn chunked_upload(
     let creator_key = creator.pubkey();
     let (template, _) = find_template_pda(&creator_key, 42);
     let (length, hash) = (payload.len() as u32, template_hash(&payload));
-    let begin = begin_template_instruction(creator_key, 42, length, hash);
+    let begin = begin_template_instruction(creator_key, 42, false, length, hash);
     send(&creator, &[begin])?;
     for (index, chunk) in payload.chunks(CHUNK).enumerate() {
         let offset = (index * CHUNK) as u32;

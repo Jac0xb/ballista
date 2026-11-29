@@ -1,9 +1,10 @@
 //! The `step`, `data` and `account` modules: the TypeScript SDK's `step.*`, `data.*` and
-//! `account.*`.
+//! `account.*` for `BVM2`.
 
 /// Steps: the TypeScript SDK's `step.*`. Every step takes a label with `.label(...)`.
 pub mod step {
     use super::super::model::*;
+    use super::super::modules::{InlineModuleOptions, TemplateModule};
 
     /// Fails the run unless `condition`, a `bool`, holds. `require(a.and(b))` checks `a` and `b`
     /// as two requirements, which costs no `and` instruction.
@@ -14,8 +15,7 @@ pub mod step {
         })
     }
 
-    /// Binds `name` to `value`, computed once, here. `let` is a Rust keyword, hence the
-    /// underscore.
+    /// Binds `name` to `value`, computed once, here.
     pub fn let_(name: impl Into<String>, value: impl Into<Expr>) -> Step {
         Step(StepNode::Let {
             name: name.into(),
@@ -24,13 +24,13 @@ pub mod step {
         })
     }
 
-    /// Binds `name` to `value` before a later step changes it: the same as [`let_`], named for
-    /// reading balances before an invocation and comparing after.
+    /// Binds `name` to `value` before a later step changes it: the same as [`let_`].
     pub fn snapshot(name: impl Into<String>, value: impl Into<Expr>) -> Step {
         let_(name, value)
     }
 
-    /// Rewrites a variable the enclosing loop carries.
+    /// Reassigns a carried variable inside a loop or an outer variable inside an `if` / `else`
+    /// branch.
     pub fn assign(name: impl Into<String>, value: impl Into<Expr>) -> Step {
         Step(StepNode::Assign {
             name: name.into(),
@@ -39,23 +39,107 @@ pub mod step {
         })
     }
 
-    /// Invokes the program in account `program`. Add its accounts and data with the builder:
-    ///
-    /// ```
-    /// use ballista_sdk::template::prelude::*;
-    /// use ballista_sdk::TOKEN_PROGRAM_ID;
-    ///
-    /// let transfer = step::invoke("tokenProgram")
-    ///     .program_address(TOKEN_PROGRAM_ID)
-    ///     .writable("source")
-    ///     .writable("destination")
-    ///     .signer("authority")
-    ///     .data(data::literal([3]))
-    ///     .data(data::u64(input("amount")));
-    /// ```
+    /// Structured conditional branch (`OP_IF` / `OP_ENDIF`) with no `else` arm. Max nesting depth 4.
+    pub fn if_<S: Into<Step>>(
+        condition: impl Into<Expr>,
+        then_steps: impl IntoIterator<Item = S>,
+    ) -> Step {
+        Step(StepNode::If {
+            condition: condition.into(),
+            then_steps: then_steps.into_iter().map(Into::into).collect(),
+            else_steps: None,
+            label: None,
+        })
+    }
+
+    /// Structured conditional branch (`OP_IF` / `OP_ELSE` / `OP_ENDIF`). Max nesting depth 4.
+    pub fn if_else<S1: Into<Step>, S2: Into<Step>>(
+        condition: impl Into<Expr>,
+        then_steps: impl IntoIterator<Item = S1>,
+        else_steps: impl IntoIterator<Item = S2>,
+    ) -> Step {
+        let else_vec: Vec<Step> = else_steps.into_iter().map(Into::into).collect();
+        Step(StepNode::If {
+            condition: condition.into(),
+            then_steps: then_steps.into_iter().map(Into::into).collect(),
+            else_steps: (!else_vec.is_empty()).then_some(else_vec),
+            label: None,
+        })
+    }
+
+    /// Fluent builder for an `if` / `else` branch.
+    pub fn if_branch(condition: impl Into<Expr>) -> IfBranch {
+        IfBranch {
+            condition: condition.into(),
+            then_steps: Vec::new(),
+            else_steps: None,
+            label: None,
+        }
+    }
+
+    /// Early loop exit (`OP_BREAK_IF`): exits the enclosing `for_each` or `repeat` loop when
+    /// `condition` (`bool`) is true.
+    pub fn break_if(condition: impl Into<Expr>) -> Step {
+        Step(StepNode::BreakIf {
+            condition: condition.into(),
+            label: None,
+        })
+    }
+
+    /// Re-verifies `account`'s declared owner(s), minimum data length, and discriminator pin
+    /// (`OP_REVALIDATE_ACCOUNT`), e.g., after a CPI creates or mutates an account.
+    pub fn revalidate_account(account: impl Into<AccountRef>) -> Step {
+        Step(StepNode::RevalidateAccount {
+            account: account.into(),
+            label: None,
+        })
+    }
+
+    /// Captures the last invoked program's Solana return data into `bytes` variable `name`
+    /// (`OP_CAPTURE_RETURN_DATA`). Requires a prior unconditional `invoke`.
+    pub fn capture_return_data(name: impl Into<String>) -> Step {
+        Step(StepNode::CaptureReturnData {
+            name: name.into(),
+            expected_program: None,
+            label: None,
+        })
+    }
+
+    /// Captures return data into `bytes` variable `name`, requiring that it was produced by the
+    /// executable account `expected_program` (`OP_CAPTURE_RETURN_DATA`).
+    pub fn capture_return_data_from(
+        name: impl Into<String>,
+        expected_program: impl Into<AccountRef>,
+    ) -> Step {
+        Step(StepNode::CaptureReturnData {
+            name: name.into(),
+            expected_program: Some(expected_program.into()),
+            label: None,
+        })
+    }
+
+    /// Guards forwarded account group `group` against draining `signer`'s SOL or SPL Token /
+    /// Token-2022 accounts (`OP_GUARD_SIGNER_GROUP`). Chain `.allow(...)`, `.allowed(...)`,
+    /// `.require_sorted_unique()`, `.allow_signer_writable()`, `.label(...)`.
+    pub fn guard_signer_group(
+        group: impl Into<String>,
+        signer: impl Into<AccountRef>,
+    ) -> GuardSignerGroup {
+        GuardSignerGroup {
+            group: group.into(),
+            signer: signer.into(),
+            allowed: Vec::new(),
+            require_sorted_unique: false,
+            allow_signer_writable: false,
+            label: None,
+        }
+    }
+
+    /// Invokes the program in account `program` (`OP_INVOKE`).
     pub fn invoke(program: impl Into<AccountRef>) -> Invoke {
         Invoke {
             program: program.into(),
+            vault_signed: false,
             accounts: Vec::new(),
             data: Vec::new(),
             when: None,
@@ -65,8 +149,35 @@ pub mod step {
         }
     }
 
-    /// Logs the parts, encoded as invocation data is, as one `Program data:` field. The first part
-    /// is a literal tag of at least 4 bytes that does not start with `BEV`, the run event's.
+    /// Invokes the program in account `program` signed by the active `RunAsGrant` `PolicyVault`
+    /// PDA (`OP_INVOKE_VAULT_SIGNED`). Requires at least one CPI account passed via
+    /// `.vault_signer(...)`, `.writable_vault_signer(...)`, or `.dynamic_writable_vault_signer(...)`.
+    pub fn invoke_vault_signed(program: impl Into<AccountRef>) -> Invoke {
+        Invoke {
+            program: program.into(),
+            vault_signed: true,
+            accounts: Vec::new(),
+            data: Vec::new(),
+            when: None,
+            account_group: None,
+            program_address: None,
+            label: None,
+        }
+    }
+
+    /// Writes a scalar or pubkey expression to `grant.state` at byte `offset` (`0..128`)
+    /// (`OP_WRITE_GRANT_STATE`, `RunAsGrant` only).
+    pub fn write_grant_state(offset: u16, ty: ReadType, value: impl Into<Expr>) -> Step {
+        Step(StepNode::WriteGrantState {
+            offset: i64::from(offset),
+            ty,
+            value: value.into(),
+            label: None,
+        })
+    }
+
+    /// Logs the parts as a template-attributed 2-slice `OP_EMIT` (`[origin, payload]`). The first
+    /// part must be a literal tag of at least 4 bytes that does not start with `BEV`.
     pub fn emit(parts: impl IntoIterator<Item = DataPart>) -> Step {
         Step(StepNode::Emit {
             parts: parts.into_iter().collect(),
@@ -74,25 +185,11 @@ pub mod step {
         })
     }
 
-    /// Sets the parts, encoded as invocation data is, as the run's return data: once, outside
-    /// every loop, after the last invocation.
+    /// Sets the parts as the run's return data: once per execution path, outside every loop, after
+    /// the last invocation.
     pub fn set_return_data(parts: impl IntoIterator<Item = DataPart>) -> Step {
         Step(StepNode::SetReturnData {
             parts: parts.into_iter().collect(),
-            label: None,
-        })
-    }
-
-    /// Writes `value` into a field of the registry entry in fixed account `account`.
-    pub fn set_registry(
-        account: impl Into<String>,
-        field: impl Into<String>,
-        value: impl Into<Expr>,
-    ) -> Step {
-        Step(StepNode::SetRegistry {
-            account: account.into(),
-            field: field.into(),
-            value: value.into(),
             label: None,
         })
     }
@@ -118,9 +215,19 @@ pub mod step {
             label: None,
         }
     }
+
+    /// Compile-time inlining of a reusable [`TemplateModule`] (expanded before bytecode emission,
+    /// consuming 0 extra SVM CPI frames).
+    pub fn inline(module: TemplateModule, options: InlineModuleOptions) -> Step {
+        Step(StepNode::Inline {
+            module,
+            options,
+            label: None,
+        })
+    }
 }
 
-/// Invocation data, logs and return data: the TypeScript SDK's `data.*`.
+/// Invocation data, `sha256` inputs, emitted logs, and return data: the TypeScript SDK's `data.*`.
 pub mod data {
     use super::super::model::*;
 
@@ -134,7 +241,6 @@ pub mod data {
         DataPart(DataNode::Encoded(encoding, value.into()))
     }
 
-    /// A `u64` or `u128` value as one little-endian byte; a larger value fails the run.
     pub fn u8(value: impl Into<Expr>) -> DataPart {
         encode(Encoding::U8, value)
     }
@@ -147,6 +253,10 @@ pub mod data {
         encode(Encoding::U32, value)
     }
 
+    pub fn i32(value: impl Into<Expr>) -> DataPart {
+        encode(Encoding::I32, value)
+    }
+
     pub fn u64(value: impl Into<Expr>) -> DataPart {
         encode(Encoding::U64, value)
     }
@@ -157,6 +267,10 @@ pub mod data {
 
     pub fn u128(value: impl Into<Expr>) -> DataPart {
         encode(Encoding::U128, value)
+    }
+
+    pub fn i128(value: impl Into<Expr>) -> DataPart {
+        encode(Encoding::I128, value)
     }
 
     pub fn pubkey(value: impl Into<Expr>) -> DataPart {
@@ -189,7 +303,7 @@ pub mod account {
         AccountRef::Iteration(name.into())
     }
 
-    /// Any account, read-only, not a signer: the TypeScript SDK's `{}`.
+    /// Any account, read-only, not a signer: `{}`.
     pub fn readonly() -> Account {
         Account::new()
     }
@@ -199,9 +313,24 @@ pub mod account {
         Account::new().signer()
     }
 
+    /// A fixed `PolicyVault` PDA authority slot: `{ vaultSigner: true }`.
+    pub fn vault_signer() -> Account {
+        Account::new().vault_signer()
+    }
+
     /// A writable account: `{ writable: true }`.
     pub fn writable() -> Account {
         Account::new().writable()
+    }
+
+    /// An account whose writability is caller-chosen at runtime: `{ dynamicWritable: true }`.
+    pub fn dynamic_writable() -> Account {
+        Account::new().dynamic_writable()
+    }
+
+    /// An account guaranteed read-only at runtime: `{ strictReadonly: true }`.
+    pub fn strict_readonly() -> Account {
+        Account::new().strict_readonly()
     }
 
     /// An executable account: `{ executable: true }`. Pin it with `.address(...)`, or opt out with
@@ -215,22 +344,8 @@ pub mod account {
         Account::new().executable().address(address)
     }
 
-    /// The System program, pinned: a template with registry accounts declares it.
+    /// The System program, pinned.
     pub fn system_program() -> Account {
         program(Pubkey::new_from_array([0; 32]))
-    }
-
-    /// An account holding an entry of `registry`, opened (and created on first use, with
-    /// `payer`'s lamports) before the first step. `payer` is a fixed account declared signer and
-    /// writable. Key the entry with `.key(expr)`; without a key the account holds the registry's
-    /// one template-wide entry.
-    pub fn registry(registry: impl Into<String>, payer: impl Into<String>) -> Account {
-        let mut account = Account::new().writable();
-        account.registry = Some(RegistrySpec {
-            name: registry.into(),
-            key: None,
-            payer: payer.into(),
-        });
-        account
     }
 }

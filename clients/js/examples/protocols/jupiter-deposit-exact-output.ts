@@ -4,6 +4,7 @@
  */
 // #region template
 import {
+  TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   compileTemplate,
@@ -14,6 +15,8 @@ import {
 } from '@jac0xb/ballista';
 import {
   JUPITER_ROUTE,
+  JUPITER_ROUTE_MAX_ARGS_LENGTH,
+  JUPITER_ROUTE_MIN_ARGS_LENGTH,
   JUPITER_V6,
   KAMINO_DEPOSIT,
   KAMINO_LEND,
@@ -26,18 +29,13 @@ import {
 /** The route's platform fee account and rate are chosen by whoever builds the run: cap the rate. */
 export const MAX_PLATFORM_FEE_BPS = 0n;
 
+const routeArgs = expression.input('routeArgs');
+const routeLen = expression.variable('routeLen');
+
 export const jupiterDepositExactOutput = defineTemplate({
   inputs: {
-    /** `route_plan` as the Swap API encoded it: the bytes between the discriminator and `in_amount`. */
-    routePlan: { type: 'bytes', maxLength: 512 },
-    /** The route's `in_amount`. */
-    inAmount: { type: 'u64' },
-    /** The quote's `quoted_out_amount`. */
-    quotedOutAmount: { type: 'u64' },
-    /** The quote's `slippage_bps`. */
-    slippageBps: { type: 'u64' },
-    /** The quote's `platform_fee_bps`, at most `MAX_PLATFORM_FEE_BPS`. */
-    platformFeeBps: { type: 'u64' },
+    /** Complete Jupiter `route` args after the 8-byte discriminator. */
+    routeArgs: { type: 'bytes', maxLength: JUPITER_ROUTE_MAX_ARGS_LENGTH },
     /** Below this the route is not worth depositing and the run fails instead. */
     minimumOut: { type: 'u64' },
   },
@@ -47,15 +45,10 @@ export const jupiterDepositExactOutput = defineTemplate({
     tokenProgram: { executable: true, address: TOKEN_PROGRAM_ADDRESS_BYTES },
     instructionsSysvar: { address: addressBytes(SYSVAR_INSTRUCTIONS) },
     owner: { signer: true, writable: true },
-    /** What the route sells from. */
     sourceAta: { writable: true },
-    /**
-     * The route's destination, and the account the deposit draws from. Kamino debits it with
-     * `owner`'s authority, so another wallet's account fails the deposit.
-     */
     destinationAta: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
     obligation: { writable: true },
@@ -67,24 +60,38 @@ export const jupiterDepositExactOutput = defineTemplate({
     reserveCollateralMint: { writable: true },
     reserveDestinationDepositCollateral: { writable: true },
   },
-  /**
-   * `routeAccounts`: Jupiter's own list, whose length depends on the route. `farmAccounts`:
-   * Kamino's v2 tail, the farm pair and the Farms program. It is a group because the pair is
-   * writable when the reserve has a farm and the Kamino program, read-only, when it doesn't, and a
-   * declared account has one fixed writable flag.
-   */
   accountGroups: ['routeAccounts', 'farmAccounts'],
   steps: [
+    step.let('routeLen', expression.bytesLength(routeArgs), 'measureRouteArgs'),
+    step.require(
+      expression.greaterThanOrEqual(routeLen, expression.u64(JUPITER_ROUTE_MIN_ARGS_LENGTH)),
+      'routeArgsWellFormed',
+    ),
+    step.let(
+      'platformFeeBps',
+      expression.readBytes(routeArgs, expression.subtract(routeLen, expression.u64(1)), 'u8'),
+      'readPlatformFeeBps',
+    ),
+    step.require(
+      expression.lessThanOrEqual(expression.variable('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
+      'platformFeeWithinCap',
+    ),
+    step.guardSignerGroup({
+      group: 'routeAccounts',
+      signer: account.fixed('owner'),
+      allowed: [account.fixed('sourceAta'), account.fixed('destinationAta')],
+      allowSignerWritable: true,
+      label: 'guardRouteAccounts',
+    }),
+    step.guardSignerGroup({
+      group: 'farmAccounts',
+      signer: account.fixed('owner'),
+      label: 'guardFarmAccounts',
+    }),
     step.snapshot(
       'balanceBefore',
       expression.accountData(account.fixed('destinationAta'), TOKEN_ACCOUNT_AMOUNT_OFFSET, 'u64'),
       'readBalanceBeforeSwap',
-    ),
-
-    // The fee account sits in the route's own accounts: any nonzero rate pays whoever chose it.
-    step.require(
-      expression.lessThanOrEqual(expression.input('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
-      'platformFeeWithinCap',
     ),
     step.invoke({
       program: account.fixed('jupiter'),
@@ -95,17 +102,9 @@ export const jupiterDepositExactOutput = defineTemplate({
         { account: account.fixed('destinationAta'), signer: false, writable: true },
       ],
       accountGroup: 'routeAccounts',
-      data: [
-        data.literal(JUPITER_ROUTE),
-        data.encode('bytes', expression.input('routePlan')),
-        data.encode('u64', expression.input('inAmount')),
-        data.encode('u64', expression.input('quotedOutAmount')),
-        data.encode('u16', expression.input('slippageBps')),
-        data.encode('u8', expression.input('platformFeeBps')),
-      ],
+      data: [data.literal(JUPITER_ROUTE), data.encode('bytes', routeArgs)],
       label: 'swap',
     }),
-
     step.let(
       'received',
       expression.subtract(
@@ -114,13 +113,10 @@ export const jupiterDepositExactOutput = defineTemplate({
       ),
       'measureSwapOutput',
     ),
-
     step.require(
       expression.greaterThanOrEqual(expression.variable('received'), expression.input('minimumOut')),
       'swapMetItsFloor',
     ),
-
-    // Kamino's v2 deposit: v1 refuses calls from other programs (`CpiDisabled`).
     step.invoke({
       program: account.fixed('kamino'),
       accounts: [
@@ -133,21 +129,14 @@ export const jupiterDepositExactOutput = defineTemplate({
         { account: account.fixed('reserveLiquiditySupply'), signer: false, writable: true },
         { account: account.fixed('reserveCollateralMint'), signer: false, writable: true },
         { account: account.fixed('reserveDestinationDepositCollateral'), signer: false, writable: true },
-        // The deposit draws from the account the swap paid into.
         { account: account.fixed('destinationAta'), signer: false, writable: true },
-        // `placeholder_user_destination_collateral`, never used: the Kamino program means "none".
         { account: account.fixed('kamino'), signer: false, writable: false },
-        // `collateral_token_program`, then `liquidity_token_program`.
         { account: account.fixed('tokenProgram'), signer: false, writable: false },
         { account: account.fixed('tokenProgram'), signer: false, writable: false },
         { account: account.fixed('instructionsSysvar'), signer: false, writable: false },
       ],
       accountGroup: 'farmAccounts',
-      data: [
-        data.literal(KAMINO_DEPOSIT),
-        // Exactly what the swap produced, measured a moment ago.
-        data.encode('u64', expression.variable('received')),
-      ],
+      data: [data.literal(KAMINO_DEPOSIT), data.encode('u64', expression.variable('received'))],
       label: 'depositSwapOutput',
     }),
   ],

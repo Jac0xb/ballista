@@ -1,18 +1,67 @@
-# Loops over rows and counts
+# Loops & batching
 
-In these loops each row decides what to do from what it reads during the run: pay creditors in
-order, collect only funded token accounts, process only due entries, split by weight. The last
-example repeats a call a number of times read during the run.
+`BVM2` supports two bounded loop forms, up to **8 non-nested loops** per template:
 
-Row loops run over a [batch](/guide/batching): `step.forEach` runs once per row, with
-`account.iteration('name')` as the row's account and `expression.rowInput('name')` as its value.
-The caller fixes how many rows run; each row can still act on what earlier rows spent, and `when`
-skips one call. Calls to other protocols use marked stand-ins.
+- **`step.forEach`** iterates over a caller-supplied **batch** of rows (`1..=16` accounts and `0..=8` row inputs per row).
+- **`step.repeat`** repeats a block a runtime `u64` count of times up to a static `max` (`1..=255`).
 
-## Waterfall until the money runs out
+Both loop kinds support **carried variables** with zero per-pass runtime snapshot copies (via static `carry_limit_*` register partitioning) and **`step.breakIf`** for early exit. External protocol calls in the examples below use marked stand-ins so every snippet compiles as written.
 
-Pay creditors from a treasury in priority order, the first row first. Each payment is capped by
-what is left, and what is left is known only when the transaction executes.
+## How batch rows work
+
+A template declares at most one `batch`: a row of **1 to 16 accounts** (`MAX_BATCH_STRIDE = 16`) plus up to **8 row inputs** repeated once per item.
+
+The caller passes batch rows after fixed accounts and before any [account group](/guide/accounts-and-cpis#account-groups) members, and row inputs after fixed inputs. Ballista infers the row count from the trailing accounts: it must divide evenly by `stride` and sit between `minIterations` and `maxIterations`, with `fixed + stride * maxIterations <= 64`.
+
+Row-input limits:
+
+- Fixed + row input declarations `<= 32` (at most `8` row inputs).
+- Total decoded values `fixed + maxIterations * rowInputs <= 256`.
+- Total encoded `run_inputs` `<= 1,024` bytes (excluding any Lighthouse post-condition trailer).
+
+Decoding failures report `InvalidRunInputs` (`6010`) with the exact fixed or row input index. `explainRunError` decodes both the row number and input name.
+
+## Variable payroll {#variable-payroll}
+
+Pay 1 to 30 recipients individual amounts using `batch.rowInputs` and `expression.rowInput('amount')`:
+
+::: code-group
+
+<<< @/../clients/js/examples/docs/row-amounts.ts#template [TypeScript · Template]
+
+<<< @/../clients/js/examples/docs/row-amounts.ts#run [TypeScript · Run]
+
+<<< @/../clients/rust/examples/docs_templates.rs#row-amounts [Rust · Template]
+
+<<< @/../clients/rust/examples/docs_runs.rs#row-amounts [Rust · Run]
+
+:::
+
+## Carrying state across rows {#carry-a-total-across-rows}
+
+Loop-local variables reset every pass. To carry state across passes, define the variable before the loop, list it in `carry`, and update it with `step.assign`.
+
+The compiler places carried variables below `carry_limit_*` in each typed bank (`w64`, `w128`, `pk`, `bytes`) and loop-local temporaries above `carry_limit_*`. The verifier enforces that every carried register keeps its pre-loop type (and `bytes` max length does not grow), so loops pay **zero snapshot memory and zero per-pass copy overhead**, even on early exit.
+
+### Budgeted payroll
+
+Track a running total across rows and revert if total payout exceeds `budget`:
+
+::: code-group
+
+<<< @/../clients/js/examples/docs/budgeted-payroll.ts#template [TypeScript · Template]
+
+<<< @/../clients/js/examples/docs/budgeted-payroll.ts#run [TypeScript · Run]
+
+<<< @/../clients/rust/examples/docs_templates.rs#budgeted-payroll [Rust · Template]
+
+<<< @/../clients/rust/examples/docs_runs.rs#budgeted-payroll [Rust · Run]
+
+:::
+
+### Waterfall until the money runs out {#waterfall-until-the-money-runs-out}
+
+Pay creditors from a treasury in priority order, capping each payment by what remains above `reserve`:
 
 ::: code-group
 
@@ -26,18 +75,48 @@ what is left, and what is left is known only when the transaction executes.
 
 :::
 
-Each row is one creditor account, writable because it receives
-[lamports](/reference/glossary#lamports). `remaining` starts as the treasury's balance minus a
-reserve. Each row pays the smaller of `remaining` and that creditor's `owed` amount, then
-subtracts the payment. [`carry`](/guide/batching#carry-a-total-across-rows) passes `remaining`
-from row to row, so row four sees what rows one to three paid, while `pay` starts fresh on every
-row. Once the money runs out, `pay` is zero and `when` skips the transfer, so the later creditors
-get nothing and the transaction still succeeds.
+`carry` passes `remaining` from row to row while `pay` starts fresh each pass. Once `remaining` reaches zero, `when` skips the remaining transfers. You can also exit the loop immediately with `step.breakIf`.
 
-## Consolidate only the funded accounts
+## Early exit with `step.breakIf` {#early-exit-with-step-breakif}
 
-Move the whole balance of each token account in the batch into one vault, and skip the accounts
-that are empty.
+`step.breakIf(condition)` exits the enclosing `forEach` or `repeat` loop immediately when `condition` evaluates to `true`, including from inside a nested `step.if` block:
+
+::: code-group
+
+<<< @/../clients/js/examples/docs/guides.ts#loop-break-if [TypeScript]
+
+```rust [Rust]
+step::for_each()
+    .step(step::break_if(var("remaining").eq(u64(0))))
+    // ... pay creditor and update carried `remaining`
+    .carry("remaining")
+```
+
+:::
+
+Because carried registers stay partitioned below `carry_limit_*`, early exit leaves every carried variable intact with zero restore cost.
+
+## Stride-two rows {#stride-two-rows}
+
+Each row below carries two accounts: a recipient wallet and its [ATA](/reference/glossary#ata).
+
+::: code-group
+
+<<< @/../clients/js/examples/docs/assert-create-then-transfer.ts#template [TypeScript · Template]
+
+<<< @/../clients/js/examples/docs/assert-create-then-transfer.ts#run [TypeScript · Run]
+
+<<< @/../clients/rust/examples/docs_templates.rs#assert-create-then-transfer [Rust · Template]
+
+<<< @/../clients/rust/examples/docs_runs.rs#assert-create-then-transfer [Rust · Run]
+
+:::
+
+## More batch patterns
+
+### Consolidate only the funded accounts {#consolidate-only-the-funded-accounts}
+
+Move the entire balance of each funded token account into one vault, skipping empty ones cleanly.
 
 ::: code-group
 
@@ -51,16 +130,9 @@ that are empty.
 
 :::
 
-Each row reads its own account's balance (the `u64` at offset 64 of an SPL Token account) and
-transfers all of it, and `when` skips the transfer when the balance is zero. Sending one plain
-Transfer instruction per account needs every amount before signing, and the whole transaction
-fails at the first account that turns out to be empty.
+### Crank only the ripe entries {#crank-only-the-ripe-entries}
 
-## Crank only the ripe entries
-
-A crank is a transaction that processes the items waiting in a protocol's queue. Keepers (bots
-that do routine maintenance for a protocol) send them. This template settles only the entries
-whose deadline has passed.
+Settle only queue entries whose deadline has passed against the network clock at execution time.
 
 ::: code-group
 
@@ -74,16 +146,9 @@ whose deadline has passed.
 
 :::
 
-Each row is one queue entry. The template reads the entry's deadline, a Unix timestamp at
-`DEADLINE_OFFSET`, and compares it with the network's clock when the transaction executes. For
-each entry that is due, `step.invoke` makes a [CPI](/reference/glossary#cpi) into the protocol.
-The keeper can pass the whole queue and let the run decide. Filtering the queue before sending
-would compare the deadlines with a time that has already passed when the transaction runs.
+### Distribute a runtime pot pro rata {#distribute-a-runtime-pot-pro-rata}
 
-## Distribute a runtime pot pro rata
-
-Split a vault's balance above a reserve (the pot) among holders, each in proportion to a weight
-the caller passes.
+Split a vault's live surplus above `reserve` across holders by caller-supplied basis-point weights.
 
 ::: code-group
 
@@ -97,17 +162,9 @@ the caller passes.
 
 :::
 
-`weightBps` is each holder's share in basis points (hundredths of a percent, so 10,000 is 100%).
-The caller chooses the weights, and the template reads the pot when the transaction executes.
-Computing the shares off chain would divide a balance that may have changed by then. Each share
-is rounded down, and whatever the rounding leaves over stays in the vault.
+## Counted loops (`step.repeat`) {#crank-once-per-waiting-entry}
 
-## Crank once per waiting entry
-
-`step.repeat(count, steps, { max })` is a count loop: it runs its steps `count` times, and it has
-no rows. This template reads how many entries wait in a queue when the transaction executes, and
-cranks the queue that many times, up to eight. A plain transaction fixes its number of crank
-instructions when it is signed.
+`step.repeat(count, steps, { max })` runs its body `count` times without batch rows. Here the template reads the live queue length and cranks up to 8 times.
 
 ::: code-group
 
@@ -121,11 +178,12 @@ instructions when it is signed.
 
 :::
 
-- The count is a `u64`, read once, when the loop starts. A count of 0 skips the loop.
-- `max`, from 1 to 255, is the most times the loop may run. A run whose count is above it fails
-  with `LoopCountExceeded` (6022), so this template caps the count with `min`.
-- Finalization counts the loop's calls at `max`, here 8 of the 64 a run may make.
-  [Rules and limits](/guide/batching#rules-and-limits) covers that count and Solana's instruction
-  trace, which can run out first.
-- `carry` and `expression.loopIndex()` (the pass number, from 0) work as they do in `forEach`.
-  There are no rows, so `account.iteration` and `expression.rowInput` are rejected inside.
+- `count` is a `u64` evaluated once before the first pass (`0` skips the loop).
+- `max` (`1..=255`) bounds the loop statically. Exceeding `max` at runtime fails with `LoopCountExceeded` (`6025`), so cap `count` with `min` when appropriate.
+- Verification counts `max` passes toward both the 64-CPI ceiling and the `400,000` worst-case VM CU ceiling.
+- `carry`, `step.breakIf`, and `expression.loopIndex()` (`0..count`) work identically in `forEach` and `repeat`. `account.iteration` and `expression.rowInput` are forbidden inside `repeat`.
+
+## Rules and limits
+
+- **Verified statically:** Up to 8 non-nested loops (`forEach` + `repeat`), else `InvalidLoop` (`6133`). Worst-case expanded CPIs `<= 64` and static worst-case VM CU `<= 400,000`.
+- **Capped by Solana:** Transaction account lock limit (`64` accounts total) and instruction trace (`64` instructions including nested CPIs) often bind before Ballista's limits. See [Limits](/reference/limits#transaction-ceilings).

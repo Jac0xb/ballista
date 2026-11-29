@@ -1,6 +1,7 @@
 /** Sell a token account's whole balance through Jupiter: docs/examples/protocols/token-sweep.md. */
 // #region template
 import {
+  TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   compileTemplate,
@@ -11,6 +12,9 @@ import {
 } from '@jac0xb/ballista';
 import {
   JUPITER_ROUTE,
+  JUPITER_ROUTE_MAX_ARGS_LENGTH,
+  JUPITER_ROUTE_MIN_ARGS_LENGTH,
+  JUPITER_ROUTE_TAIL_LENGTH,
   JUPITER_V6,
   TOKEN_ACCOUNT_AMOUNT_OFFSET,
   TOKEN_ACCOUNT_LENGTH,
@@ -24,18 +28,13 @@ const balanceOf = (name: string) =>
 /** The route's platform fee account and rate are chosen by whoever builds the run: cap the rate. */
 export const MAX_PLATFORM_FEE_BPS = 0n;
 
+const routeArgs = expression.input('routeArgs');
+const planLen = expression.variable('planLen');
+
 export const tokenSweepIntoSwap = defineTemplate({
   inputs: {
-    /** `route_plan` as the Swap API encoded it: the bytes between the discriminator and `in_amount`. */
-    routePlan: { type: 'bytes', maxLength: 512 },
-    /** The `in_amount` the route was quoted for. */
-    quotedInAmount: { type: 'u64' },
-    /** The quote's `quoted_out_amount` for that input. */
-    quotedOutAmount: { type: 'u64' },
-    /** The quote's `slippage_bps`. */
-    slippageBps: { type: 'u64' },
-    /** The quote's `platform_fee_bps`. */
-    platformFeeBps: { type: 'u64' },
+    /** Complete Jupiter `route` args after the 8-byte discriminator (sliced & rescaled on-chain). */
+    routeArgs: { type: 'bytes', maxLength: JUPITER_ROUTE_MAX_ARGS_LENGTH },
     /** Do not sell less than this. */
     dustFloor: { type: 'u64' },
   },
@@ -45,68 +44,87 @@ export const tokenSweepIntoSwap = defineTemplate({
     seller: { signer: true, writable: true },
     sourceAta: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
     destinationAta: {
       writable: true,
-      owner: TOKEN_PROGRAM_ADDRESS_BYTES,
+      owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
       minDataLength: TOKEN_ACCOUNT_LENGTH,
     },
   },
   accountGroups: ['routeAccounts'],
   steps: [
-    // Both ends of the sale are the seller's: the step that pays the proceeds can name any account
-    // of the output mint, so the one measured must be the seller's.
+    step.let('sellerKey', expression.accountKey('seller')),
     step.require(
       expression.equal(
         expression.accountData(account.fixed('sourceAta'), TOKEN_ACCOUNT_OWNER_OFFSET, 'pubkey'),
-        expression.accountField(account.fixed('seller'), 'key'),
+        expression.variable('sellerKey'),
       ),
       'sweepsTheSellersOwnBalance',
     ),
     step.require(
       expression.equal(
         expression.accountData(account.fixed('destinationAta'), TOKEN_ACCOUNT_OWNER_OFFSET, 'pubkey'),
-        expression.accountField(account.fixed('seller'), 'key'),
+        expression.variable('sellerKey'),
       ),
       'proceedsGoToTheSeller',
     ),
-
     step.let('available', balanceOf('sourceAta'), 'readSellableBalance'),
-
     step.require(
       expression.greaterThan(expression.variable('available'), expression.input('dustFloor')),
       'worthSelling',
     ),
 
-    // The quote was for `quotedInAmount`; selling `available` instead should fetch proportionally
-    // more or less. Jupiter enforces its slippage against whatever quote the instruction carries.
+    // Parse Jupiter `routeArgs` tail directly in-VM via `readBytes` + `sliceBytes`.
+    step.let('routeLen', expression.bytesLength(routeArgs), 'measureRouteArgs'),
+    step.require(
+      expression.greaterThanOrEqual(expression.variable('routeLen'), expression.u64(JUPITER_ROUTE_MIN_ARGS_LENGTH)),
+      'routeArgsWellFormed',
+    ),
+    step.let(
+      'planLen',
+      expression.subtract(expression.variable('routeLen'), expression.u64(JUPITER_ROUTE_TAIL_LENGTH)),
+      'computePlanLen',
+    ),
+    step.let('quotedInAmount', expression.readBytes(routeArgs, planLen, 'u64'), 'readQuotedInAmount'),
+    step.let(
+      'quotedOutAmount',
+      expression.readBytes(routeArgs, expression.add(planLen, expression.u64(8)), 'u64'),
+      'readQuotedOutAmount',
+    ),
+    step.let(
+      'slippageBps',
+      expression.readBytes(routeArgs, expression.add(planLen, expression.u64(16)), 'u16'),
+      'readSlippageBps',
+    ),
+    step.let(
+      'platformFeeBps',
+      expression.readBytes(routeArgs, expression.add(planLen, expression.u64(18)), 'u8'),
+      'readPlatformFeeBps',
+    ),
+    step.require(
+      expression.lessThanOrEqual(expression.variable('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
+      'platformFeeWithinCap',
+    ),
     step.let(
       'quotedOut',
-      expression.cast(
-        'u64',
-        expression.divide(
-          expression.multiply(
-            expression.cast('u128', expression.input('quotedOutAmount')),
-            expression.cast('u128', expression.variable('available')),
-          ),
-          expression.cast('u128', expression.input('quotedInAmount')),
-        ),
+      expression.multiplyDivide(
+        expression.variable('quotedOutAmount'),
+        expression.variable('available'),
+        expression.variable('quotedInAmount'),
       ),
       'rescaleQuoteToBalance',
     ),
-
+    step.guardSignerGroup({
+      group: 'routeAccounts',
+      signer: account.fixed('seller'),
+      allowed: [account.fixed('sourceAta'), account.fixed('destinationAta')],
+      allowSignerWritable: true,
+      label: 'guardRouteAccounts',
+    }),
     step.snapshot('proceedsBefore', balanceOf('destinationAta'), 'readProceedsBefore'),
 
-    // The fee account sits in the route's own accounts: any nonzero rate pays whoever chose it.
-    step.require(
-      expression.lessThanOrEqual(expression.input('platformFeeBps'), expression.u64(MAX_PLATFORM_FEE_BPS)),
-      'platformFeeWithinCap',
-    ),
-
-    // `route` takes the token program, the signer, and the user's source and destination token
-    // accounts first; the route's own accounts follow as the group.
     step.invoke({
       program: account.fixed('jupiter'),
       accounts: [
@@ -118,37 +136,26 @@ export const tokenSweepIntoSwap = defineTemplate({
       accountGroup: 'routeAccounts',
       data: [
         data.literal(JUPITER_ROUTE),
-        data.encode('bytes', expression.input('routePlan')),
+        data.encode('bytes', expression.sliceBytes(routeArgs, 0, planLen)),
         data.encode('u64', expression.variable('available')),
         data.encode('u64', expression.variable('quotedOut')),
-        data.encode('u16', expression.input('slippageBps')),
-        data.encode('u8', expression.input('platformFeeBps')),
+        data.encode('u16', expression.variable('slippageBps')),
+        data.encode('u8', expression.variable('platformFeeBps')),
       ],
       label: 'sell',
     }),
 
-    // Jupiter checks this too. Checking it here, on the balances, holds whatever the route did.
     step.require(
       expression.greaterThanOrEqual(
         expression.subtract(balanceOf('destinationAta'), expression.snapshot('proceedsBefore')),
-        expression.cast(
-          'u64',
-          expression.divide(
-            expression.multiply(
-              expression.cast('u128', expression.variable('quotedOut')),
-              expression.cast(
-                'u128',
-                expression.subtract(expression.u64(10_000), expression.input('slippageBps')),
-              ),
-            ),
-            expression.u128(10_000),
-          ),
+        expression.multiplyDivide(
+          expression.variable('quotedOut'),
+          expression.subtract(expression.u64(10_000), expression.variable('slippageBps')),
+          expression.u64(10_000),
         ),
       ),
       'saleMetTheQuote',
     ),
-
-    // The whole balance was the input, so anything left means the route did not take it all.
     step.require(
       expression.lessThanOrEqual(balanceOf('sourceAta'), expression.input('dustFloor')),
       'nothingMeaningfulLeftBehind',

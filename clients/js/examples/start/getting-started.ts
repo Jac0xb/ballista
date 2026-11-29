@@ -66,6 +66,6 @@ try {
   if (!isSolanaError(cause, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM)) throw error;
   const { code } = cause.context;
   console.log(code, explainRunError(code, compiled)?.message);
-  // 202623 RequirementFailed at steps[1] (aboveReserve)
+  // 202626 RequirementFailed at steps[1] (aboveReserve)
 }
 // #endregion failure

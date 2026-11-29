@@ -9,7 +9,7 @@
 ; CVT functions
 #[inline(never)] ^([^:]+::)*CVT_.*$
 
-; Rust memory allocation functions 
+; Rust memory allocation functions
 #[inline(never)] ^__rust_alloc$
 #[inline(never)] ^__rust_dealloc$
 #[inline(never)] ^__rust_alloc_zeroed$
@@ -19,31 +19,14 @@
 
 ;; We want to inline wrappers that call the global allocator
 #[inline] ^alloc::alloc::exchange_malloc$
-;;;#[inline] ^alloc::fmt::format::format_inner$
 
 ; memcpy/memmove/memset/memcmp
-; These functions are wrappers to sol_memcpy_, sol_memmove_,
-; sol_memset_, and sol_memcmp_.  These wrappers ensure that sol_*
-; preconditions are satisfied when these functions are called
-; (alignment conditions, non-nullity, etc). Since, we are not interested in
-; verifying the code of the wrappers, we don't inline calls to
-; memcpy, memmove, memset, and memcmp so that we can replace them
-; directly with sol_memcpy_, sol_memmove_, sol_memset_, and
-; sol_memcmp_, respectively.
 #[inline(never)] ^memcpy$
 #[inline(never)] ^memmove$
 #[inline(never)] ^memset$
 #[inline(never)] ^memcmp$
 
-
-; Compiler-RT: integer arithmetic routines used on platforms that don't provide HW support
-; All the functions are described here
-; https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/README.txt
-; 
-; Starting with sbfv2, the code of compiler-rt library is not included in the final ELF file
-; but in ebpf and sbf did so we make sure that we don't inline those functions.
-;
-; Integral bit manipulation
+; Compiler-RT: integer arithmetic routines
 #[inline(never)] ^__ashldi3$
 #[inline(never)] ^__ashlti3$
 #[inline(never)] ^__ashrdi3$
@@ -67,7 +50,6 @@
 #[inline(never)] ^__popcountti2$
 #[inline(never)] ^__bswapsi2$
 #[inline(never)] ^__bswapdi2$
-; integral arithmetic 
 #[inline(never)] ^__negdi2$
 #[inline(never)] ^__negti2$
 #[inline(never)] ^__muldi3$
@@ -90,7 +72,6 @@
 #[inline(never)] ^__divmodsi4$
 #[inline(never)] ^__divmoddi4$
 #[inline(never)] ^__divmodti4$
-; floating point arithmetic
 #[inline(never)] ^(compiler_builtins::float::add::)?__adddf3$
 #[inline(never)] ^__muldf3$
 #[inline(never)] ^(compiler_builtins::float::div::)?__divdf3$
@@ -109,95 +90,17 @@
 
 #[inline(never)] ^.*::fmt$
 
-;; This is a wrapper so we inline it
+;; Wrapper we want inlined
 #[inline] ^([^:]+::)*CVT_uninterpreted_usize$
-
-#[inline] ^solana_program::account_info::AccountInfo::new$
-#[inline] ^solana_program::account_info::AccountInfo::lamports$
-#[inline] ^solana_program::account_info::AccountInfo::try_borrow_mut_lamports$
-#[inline] ^solana_program::account_info::AccountInfo::data_len$
-#[inline] ^solana_program::account_info::AccountInfo::try_data_len$
-#[inline] ^solana_program::account_info::AccountInfo::try_borrow_data$
-#[inline] ^solana_program::account_info::AccountInfo::try_borrow_mut_data$
-#[inline] ^solana_program::account_info::AccountInfo::data_is_empty$
-#[inline] ^solana_program::program::invoke_signed$
-#[inline] ^solana_program::program::invoke$
-#[inline] ^solana_program::program_pack::Pack::unpack$
-#[inline] ^solana_program::hash::Hash::new_from_array$
-#[inline] ^solana_program::sysvar::clock::<impl solana_program::sysvar::Sysvar for solana_program::clock::Clock>::get$
-#[inline] ^solana_program::poseidon::PoseidonHash::new$
-#[inline] ^solana_program::account_info::AccountInfo::assign$
-#[inline] ^solana_program::incinerator::check_id$
-#[inline] ^solana_program::system_program::check_id$
-#[inline] ^solana_program::system_program::id$
-#[inline] ^solana_program::rent::Rent::minimum_balance$
-#[inline] ^solana_program::sysvar::rent::<impl solana_program::sysvar::Sysvar for solana_program::rent::Rent>::get$
-#[inline] ^solana_program::instruction::get_stack_height$
-#[inline] ^solana_program::program::set_return_data$
 
 #[inline(never)] ^<solana_program::program_error::ProgramError as core::convert::From<u64>>::from$
 
 #[inline] ^core::cell::RefCell<T>::borrow(_\d+)?$
 #[inline] ^core::cell::RefCell<T>::borrow_mut(_\d+)?$
-
-
-;; Borsh and common functions used by Borsh
-#[inline(never)] ^std::io::error::Error::new(_\d+)?$
-#[inline(never)] ^borsh::de::unexpected_eof_to_unexpected_length_of_input(_\d+)?$
-
-
-;; We need to inline this function to avoid unsoundness results in
-;; NcnOperatorTicket::seeds and others.
 #[inline] ^<alloc::vec::Vec<T> as alloc::vec::spec_from_iter::SpecFromIter<T,I>>::from_iter(_\d+)?$
-
 #[inline] ^<alloc::boxed::Box<T,A> as core::clone::Clone>::clone$
 
-
-;;;; Ballista-specific inlining
-;; Cross-program invocations are opaque. What a callee does is outside every property here, and
-;; pinocchio's bounded CPI helper fills a stack array at a data-dependent index that the pointer
-;; analysis cannot resolve. The executor's CPI and the template account creation each go through
-;; one out-of-line function; both stay external and return a nondeterministic ProgramResult (see
-;; the summaries file). The cvlr-pinocchio constructors are inlined so the prover sees their heap
-;; allocations directly.
-#[inline(never)] ^ballista::processor::execute::bounded_invoke$
-#[inline(never)] ^ballista::create_template_account$
-
-;; Whole-program verification runs at create and finalize. It keeps its register table in a stack
-;; array indexed by register numbers read from the payload, which the pointer analysis cannot
-;; follow, so for rules that enter through the entrypoint it is an external call with a
-;; nondeterministic result. The verifier itself is covered one instruction at a time by the
-;; typing rules, which call verify_single_instruction with a heap-resident table.
+;;;; Ballista BVM2 inlining
+;; Whole-program `ProgramView::verify` runs multi-bank register verification over symbolic
+;; instruction streams; keep it out-of-line if ever referenced alongside kernel rules.
 #[inline(never)] ^ballista_common::template::verify::<impl ballista_common::template::wire::ProgramView>::verify$
-
-;; The three byte sinks copy a register's bytes with a length the prover cannot fix statically:
-;; PDA seeds into a stack buffer, CPI data into a vector, and EMIT and SET_RETURN_DATA output into
-;; a vector of its own. The program keeps every `push_bytes` out of line in spec builds (cfg_attr on
-;; the spec-api feature) so they can stay external here. What they would have written only feeds
-;; the PDA search, the CPI and the output syscalls, none of which any rule inspects.
-#[inline(never)] ^<ballista::processor::execute::FixedSink as ballista::processor::execute::ByteSink>::push_bytes$
-#[inline(never)] ^<alloc::vec::Vec<u8> as ballista::processor::execute::ByteSink>::push_bytes$
-#[inline(never)] ^<ballista::processor::execute::OutputSink as ballista::processor::execute::ByteSink>::push_bytes$
-
-;; Creating a registry entry makes up to three System program CPIs and derives the entry's address
-;; with a bump search; it stays external with a nondeterministic RunResult (see the summaries file).
-;; The registry rules are about entries that already exist, and about the borrow mark an open sets
-;; after any creation.
-#[inline(never)] ^ballista::processor::registry::create_entry$
-
-;; Ballista derives PDAs itself: up to 255 attempts, each one `sol_sha256` and one
-;; `sol_curve_validate_point`, neither of which the prover models. The search loop cannot be bounded
-;; by `loop_iter`, so the template address derivation stays external with a nondeterministic address
-;; and bump. No rule depends on the address being the canonical one; the template rules only need it
-;; compared. The registry derivation is only reached through create_entry, which is external.
-#[inline(never)] ^ballista::utils::pda::get_template_address$
-
-;; The executor's two heaviest helpers stay external in every rule. `derive_pda` hashes seeds and
-;; searches bumps through syscalls the prover does not model, and fills its seed arrays on the stack
-;; at loop-dependent offsets, which the pointer analysis rejects. `invoke_cpi` builds a 64-slot
-;; account list and calls the external bounded_invoke. Each returns a nondeterministic result (see
-;; the summaries file) and writes nothing a rule reads: `step` writes DERIVE_PDA's destination
-;; itself, and INVOKE writes no register. Opaque, a successful invoke no longer records the program
-;; it called, so a rule that needs one recorded sets it with Scratch::set_last_invoked_for_spec.
-#[inline(never)] ^ballista::processor::execute::derive_pda$
-#[inline(never)] ^ballista::processor::execute::invoke_cpi$

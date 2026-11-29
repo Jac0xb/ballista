@@ -7,26 +7,20 @@ import { JUPITER_V6, KAMINO_LEND, SYSVAR_INSTRUCTIONS, splitJupiterRoute } from 
 import { KAMINO_FARMS_PROGRAM, kaminoFarmPair, type KaminoFarm } from './kamino.js';
 import { TOKEN_PROGRAM, at, pinned } from './programs.js';
 
-/** Send it behind `buildKaminoRefreshes`, in the same transaction. */
 export function buildKaminoRepayRun(input: {
   templateAddress: Address;
   borrower: Address;
   collateralAta: Address;
-  /** The borrower's own token account: it receives the swap and funds the repayment. */
   borrowedAssetAta: Address;
   obligation: Address;
   lendingMarket: Address;
-  /** The repayment's tail takes the market's authority PDA. */
   lendingMarketAuthority: Address;
   repayReserve: Address;
   reserveLiquidityMint: Address;
   reserveLiquiditySupply: Address;
-  /** The reserve's debt farm, if it has one. */
   debtFarm?: KaminoFarm;
-  /** The Swap API's `route` data. */
   routeData: Uint8Array;
   minimumRepayment: bigint;
-  /** The route's account list from the fifth account on. */
   routeAccounts: readonly KitAccountBinding[];
 }): Instruction {
   const route = splitJupiterRoute(input.routeData);
@@ -34,11 +28,7 @@ export function buildKaminoRepayRun(input: {
     compiled,
     templateAddress: input.templateAddress,
     inputs: {
-      routePlan: route.routePlan,
-      inAmount: route.inAmount,
-      quotedOutAmount: route.quotedOutAmount,
-      slippageBps: route.slippageBps,
-      platformFeeBps: route.platformFeeBps,
+      routeArgs: route.args,
       minimumRepayment: input.minimumRepayment,
     },
     accounts: {
@@ -57,7 +47,6 @@ export function buildKaminoRepayRun(input: {
     },
     accountGroups: {
       routeAccounts: input.routeAccounts,
-      // Kamino's v2 repayment ends in the farm pair, the lending market authority and Farms.
       farmAccounts: [
         ...kaminoFarmPair(input.debtFarm),
         { address: input.lendingMarketAuthority },

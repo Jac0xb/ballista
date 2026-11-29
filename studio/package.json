@@ -1,0 +1,6 @@
+{
+  "name": "ballista-studio",
+  "private": true,
+  "type": "module",
+  "description": "Ballista Studio: zero-dependency visual BVM2 template workbench"
+}

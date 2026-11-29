@@ -1,246 +1,159 @@
 # Rust SDK
 
-The `ballista-sdk` crate, in `clients/rust`, authors templates, derives template and registry entry
-addresses, builds the instructions that upload and run a template, and decodes errors and a run's
-logged output.
+The `ballista-sdk` crate (`clients/rust`) authors and composes `BVM2` templates, derives template, `PolicyVault`, `GrantAccount`, `FeeConfig`, and `ProgramData` PDAs, builds all **16 instructions (`0..=15`)** with `bound_params` and optional Lighthouse post-condition trailers, inspects and disassembles bytecode, and decodes `TemplateAccount`, `GrantAccount`, `FeeConfig`, all 97 errors, 48-byte `BEV2` run events (`Stored`, `Inline`, `Grant`), and 2-slice `OP_EMIT` logs.
 
-Templates are written with `ballista_sdk::template`, which mirrors the TypeScript SDK's
-`defineTemplate` and `compileTemplate`. Inputs, accounts and variables keep the same camelCase
-names, functions are snake_case, and a template compiles to the same bytes with the same checks.
-Tests hold every docs and protocol template to the TypeScript compiler's bytes.
+`ballista_sdk::template` mirrors TypeScript's `defineTemplate` / `defineModule` / `compileTemplate` one to one and compiles to **byte-for-byte identical `BVM2` payloads** (verified by differential tests across all 44 guide templates, all 12 protocol templates, all 3 flagship Policy Vault templates, and the fuzzer corpus).
 
 ## Install
 
-The crate is not on crates.io yet. Add it from the repository:
+`ballista-sdk` is not on crates.io yet. Add it from the repository:
 
 ```toml
 [dependencies]
 ballista-sdk = { git = "https://github.com/Jac0xb/ballista" }
-# The SDK's instructions and addresses are solana-program 4.1.0 types; use the same version.
+# The SDK's instructions and addresses use solana-program 4.1.0 types.
 solana-program = "=4.1.0"
 ```
 
-`cargo add ballista-sdk --git https://github.com/Jac0xb/ballista` writes the same line, and
-`Cargo.lock` pins the commit you build against.
-
-The examples in `clients/rust/examples` run as they are:
+Run shipped examples from the repository root:
 
 ```bash
 cargo run -p ballista-sdk --example docs_templates      # every guide template, compiled
 cargo run -p ballista-sdk --example docs_runs           # a run of each
-cargo run -p ballista-sdk --example protocol_templates  # the protocol templates
+cargo run -p ballista-sdk --example protocol_templates  # all 12 protocol templates
 ```
 
 ## Authoring
 
-`use ballista_sdk::template::prelude::*;` brings in everything below, plus `Pubkey`, `pubkey!`
-and the program IDs. This template pays each batch row's recipient and keeps the total within a
-budget:
+`use ballista_sdk::template::prelude::*;` imports the full DSL, helpers, Policy Vault & Grant builders, fee-config helpers, compile-time modules, `PostConditionBuilder`, `Pubkey`, `pubkey!`, and well-known program IDs:
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#author
 
-**The template**
+- **Template:** `Template::new()`, `.input(name, Type)` (`Bool`, `U8`, `U16`, `U32`, `I32`, `U64`, `I64`, `U128`, `Pubkey`, `Bytes(max)`), `.account(name, ..)`, `.batch(Batch::new(max).min_iterations(n).account(..).input(..))`, `.account_group(name)`, `.emit_event()`, `.step(..)` / `.steps(..)`.
+- **Accounts (`account::`):** `signer()`, `vault_signer()`, `writable()`, `readonly()`, `dynamic_writable()`, `strict_readonly()`, `program(address)`, `system_program()`. Chain `.signer()`, `.vault_signer()`, `.writable()`, `.dynamic_writable()`, `.strict_readonly()`, `.address(..)`, `.owner(..)`, `.owners(a, b)`, `.min_data_length(n)`, `.discriminator(bytes)` / `.discriminator_at(offset, bytes)`, `.unsafe_unpinned()`.
+- **Steps (`step::`):** `let_`, `snapshot`, `assign`, `require`, `if_`, `if_else`, `if_branch`, `break_if`, `revalidate_account`, `capture_return_data`, `capture_return_data_from`, `guard_signer_group`, `invoke(program)`, `invoke_vault_signed(program)` (`.vault_signer`, `.writable_vault_signer`, `.dynamic_writable_vault_signer`, `.account_with_vault_signer`, `.writable`, `.dynamic_writable`, `.signer`, `.readonly`, `.writable_signer`, `.data`, `.account_group`, `.when`), `write_grant_state`, `for_each`, `repeat(count, max)`, `emit`, `set_return_data`, `inline(module, options)`. Chain `.label("name")` on any step.
+- **Data (`data::`):** `literal`, `u8`, `u16`, `u32`, `i32`, `u64`, `i64`, `u128`, `i128`, `pubkey`, `bool`, `bytes`.
+- **Expressions (`expr::`):** `input`, `row_input`, `var`, `lamports`, `account_key`, `account_data`, `account_data_bytes`, `is_writable`, `read_bytes`, `slice_bytes`, `bytes_length`, `return_data`, `sha256`, `verify_merkle`, `pda`, `clock_slot`, `clock_unix_timestamp`, `clock_epoch`, `loop_index`, `account_group_length`, `signed_delta`, `neg`, `abs`, `power_of_ten`, `power_of_ten_u64`, introspection (`instruction_*`), grant expressions (`read_bound_param`, `read_bound_param_bytes`, `read_grant_state`, `dutch_bounty`, `dutch_bounty_with_ready_slot`, `grant_owner`, `grant_delegate`, `grant_caller`, `grant_ready_slot`, `grant_expiry_ts`, `grant_runs_used`, `grant_max_runs`), operators `+ - * / % & | ^ << >>`, and methods `.eq`, `.ne`, `.lt`, `.lte`, `.gt`, `.gte`, `.and`, `.or`, `.not`, `.min`, `.max`, `.mul_div`, `.mul_div_ceil`, `.cast_u64/i64/u128/i128`.
+- **Helpers & compile-time modules:** `system_transfer`, `token_transfer`, `vault_system_transfer`, `vault_token_transfer`, `grant_daily_limit`, `assert_pda`, `assert_ata`, `create_associated_token_account`, `ensure_associated_token_account`, `ed25519_signature`, `merkle_allowlist` / `merkle_allowlist_parts` / `build_merkle_tree`, `TemplateModule`, `InlineModuleOptions`, `inline_module`, `pyth_price_adapter`, `orca_position_adapter`, `jupiter_route_adapter`.
 
-- `Template::new()`, then `.input(name, Type)`, `.registry(name, fields)`, `.account(name, ..)`,
-  `.batch(..)`, `.account_group(name)`, `.emit_event()` and `.step(..)` or `.steps(..)`.
-- `Type` is `Bool`, `U64`, `I64`, `U128`, `Pubkey` or `Bytes(max_length)`.
-- `Batch::new(max).min_iterations(n).account(..).input(..)` declares the rows.
+### Compiling, inspecting & disassembling
 
-**Accounts**
+`template.compile()` (closable), `template.compile_immutable()` (`TEMPLATE_FLAG_IMMUTABLE`, required for `PolicyVault` templates), or `template.compile_with_flags(flags)` lowers to `BVM2`, runs `ballista_common`'s verifier, and returns `CompiledTemplate`:
 
-- `account::signer()`, `writable()`, `readonly()`, `program(address)`, `system_program()`.
-- Chain `.signer()`, `.writable()`, `.address(..)`, `.owner(..)`, `.min_data_length(n)`.
-- `account::registry(registry, payer).key(expr)` holds a registry entry.
-- In a step, a `&str` names a fixed account, and `account::iteration(name)` the current row's.
+- `bytes`, `hash`, `manifest: CapabilityManifest`, `stats: CompileStats`, `source_map`
+- `is_vault_eligible(cap_flags)`, `missing_vault_eligibility_caps(cap_flags)`, `check_strict_vault_gate(cap_flags)`, `decode_missing_vault_capabilities(mask)`
+- `compiled.explain_error(code)` and `explain_run_error(code, &compiled, options)`
+- `inspect_template(&bytes)` and `disassemble_template(&bytes, Some(&manifest))` (or `ballista_common::template::{disassemble, format_manifest}`)
 
-**Steps** (`step::`)
+### Output, introspection & stateless Merkle allowlists
 
-- `let_`, `snapshot`, `assign`, `require`, `set_registry`, `emit`, `set_return_data`.
-- `invoke(program)`, then `.writable(..)`, `.signer(..)`, `.readonly(..)`, `.writable_signer(..)`,
-  `.data(..)`, `.account_group(name)` and `.when(condition)`.
-- `for_each()` and `repeat(count, max)`, then `.step(..)` and `.carry(name)`.
-- `.label("name")` on any step names it in errors.
-
-**Data and expressions**
-
-- `data::literal(bytes)`, `data::u8` to `data::u128`, `data::i64`, `data::pubkey`, `data::bool`,
-  `data::bytes`.
-- Expression functions are the TypeScript ones in snake_case: `input`, `var`, `lamports`,
-  `account_data`, `clock_unix_timestamp`, `pda`, `registry`, `return_data`, `instruction_program`,
-  and the rest.
-- `group_length(group)`, `group_any(group, filter)` and `group_count(group, filter)` take a
-  `GroupFilter::new().program(..).equals(offset, value).except_key(..)`, with an optional
-  `.min_data_length(n)`.
-- Operators build arithmetic: `a + b`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`.
-- Methods build comparisons and logic: `.eq`, `.ne`, `.lt`, `.lte`, `.gt`, `.gte`, `.and`, `.or`,
-  `.not`, `.min`, `.max`, `.mul_div`, `.cast`. Prefer `.not()` to `!`, which negates a whole chain.
-
-**Helpers**
-
-- `system_transfer`, `token_transfer`, `assert_pda`, `assert_ata`.
-- `create_associated_token_account` and `ensure_associated_token_account`, which take an
-  `AtaAccounts { .. }` with named fields.
-- `ed25519_signature` and `rate_limit`, as the TypeScript helpers of the same names.
-
-[Template language](/reference/language) says what each step and expression does.
-
-### Compiling
-
-`template.compile()` returns a `CompiledTemplate`, or a `CompileError` with the TypeScript
-compiler's message. It refuses a call to a program with no pinned address, a data read of an
-account that pins neither owner nor address, and a template past a [limit](/reference/limits).
-`.unsafe_unpinned()` on an account turns the pin rules off for it.
-
-- `bytes` and `hash` are what you upload.
-- `stats` has the sizes: bytes, instructions, registers, calls.
-- `source(pc)` and `explain_error(code)` name the step a failure points at.
-- `registry_index(name)` gives a registry's index, for its entry addresses.
-
-The on-chain program checks none of the pin rules. `ProgramView::parse(&compiled.bytes)?.verify()`
-runs the checks it does run when it finalizes a template; the
-[trust model](/guide/trust-model#finalization-checks) lists them.
-
-### Output, introspection and registries
-
-`emit` logs a tagged line, `set_return_data` returns bytes to the caller, and `emit_event` makes
-every successful run log its run event:
+`emit` logs an attributed 2-slice `Program data:` record, `set_return_data` returns bytes to the caller, and `emit_event` logs the 48-byte `BEV2` run event:
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#output
 
-Introspection reads the transaction's other instructions through the Instructions sysvar, declared
-as an account pinned to `INSTRUCTIONS_SYSVAR_ID`:
+Introspection reads sibling instructions through an account pinned to `INSTRUCTIONS_SYSVAR_ID`:
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#introspection
 
-A [registry](/reference/language#registries) keeps state between runs, in entries Ballista owns:
+Zero-rent stateless Merkle allowlists commit `(caller, callerCap)` against a pinned root (`OP_SHA256` + `OP_VERIFY_MERKLE`):
 
-<<< @/../clients/rust/examples/docs_rust_reference.rs#registry
-
-[Reading a run's output](#reading-a-runs-output) decodes logs and return data from a transaction.
+<<< @/../clients/rust/examples/docs_rust_reference.rs#allowlist
 
 ## Addresses and hashing
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#addresses
 
-- `find_template_pda(creator, template_id)` derives a template's address from the seeds
-  `"template"`, the creator's address, and the 16-bit template ID.
-- `find_registry_entry_address(template, registry_index, key)` derives an entry's from `"registry"`
-  (`REGISTRY_SEED`), the template's address, the registry index, and the 32-byte key, `[0; 32]` for
-  an entry without one. It panics if the index is not below `MAX_REGISTRIES` (8).
-- `template_hash(payload)` is the payload's SHA-256 hash, which the upload instructions carry.
-
-Both address functions derive under `ballista_sdk::ID`, the address of the pre-release devnet
-build ([status](/guide/security#audit-status)). Each has a `_for_program` variant that takes your
-deployment's program ID, as every instruction builder does.
-
-The crate also exports `TEMPLATE_SEED`, `BALLISTA_ID` (the same as `ID`), and the program IDs
-`SYSTEM_PROGRAM_ID`, `TOKEN_PROGRAM_ID`, `TOKEN_2022_PROGRAM_ID`, `ASSOCIATED_TOKEN_PROGRAM_ID`,
-`INSTRUCTIONS_SYSVAR_ID`, and `ED25519_PROGRAM_ID`.
+- `find_template_pda(creator, template_id)` / `find_template_pda_for_program` derive `TemplateAccount` PDAs.
+- `find_policy_vault_pda(owner, policy_template, salt)` / `find_policy_vault_address` derive zero-rent `PolicyVault` PDAs (`["vault", owner, policy_template, salt_le]`).
+- `find_grant_pda(vault_pda, grant_id)` / `find_grant_address` derive `GrantAccount` PDAs (`["grant", vault_pda, grant_id_le]`).
+- `find_fee_config_pda()` / `find_fee_config_address(program_id)` derive the singleton `FeeConfig` PDA (`["fee_config"]`).
+- `find_program_data_pda()` / `find_program_data_address(program_id)` derive the BPF Loader Upgradeable v3 `ProgramData` PDA (`BPF_LOADER_UPGRADEABLE_PROGRAM_ID`).
+- `template_hash(payload)` computes `SHA-256(payload)`.
+- `encode_bound_params(&[BoundParamField])` / `BoundParamsBuilder` encode `0..=1,024 B` bound parameters; `hash_bound_params` / `try_hash_bound_params` compute `SHA-256` (`EMPTY_BOUND_PARAMS_HASH` when empty).
+- `compute_dutch_bounty(min, max, ready_slot, duration_slots, current_slot)` mirrors `OP_DUTCH_BOUNTY` natively.
+- `anchor_discriminator(name)` (`global:<name>`) and `anchor_account_discriminator(name)` (`account:<Name>`) return 8-byte Anchor discriminators.
 
 ## Calling your own program
 
-`account::program` pins the program to a `Pubkey`. An Anchor program's instruction data starts
-with the handler's [discriminator](/reference/glossary#discriminator), which
-`anchor_discriminator(name)` returns for the handler's snake_case name. The arguments follow in
-Borsh order, which writes integers little-endian and addresses as 32 bytes, as the `data::`
-functions encode them.
-
 <<< @/../clients/rust/examples/docs_rust_reference.rs#own-program
 
-## Lifecycle instructions
+## Lifecycle instructions (`0..=5`)
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#upload
 
 | Function | Instruction |
 | --- | --- |
-| `create_template_instruction` | Creates, verifies, and finalizes a template in one instruction |
-| `begin_template_instruction` | Starts a chunked upload by creating the template account with the payload's length and hash |
-| `write_template_chunk_instruction` | Writes the next chunk; chunks go in order |
-| `finalize_template_instruction` | Checks the hash, verifies the bytecode, and makes the template permanent and runnable |
-| `cancel_template_instruction` | Closes an unfinished upload and returns its lamports to the creator |
+| `create_template_instruction(creator, id, immutable, payload)` | Create, verify, stamp `CapabilityManifest`, and finalize in one instruction (`<= 926 B` legacy without treasury; appends readonly `fee_config`) |
+| `create_template_instruction_with_fee(creator, id, immutable, payload, treasury)` | Same as above with optional writable `treasury` (`<= 893 B` legacy / `891 B` v0 when `Some(treasury)`) |
+| `begin_template_instruction(creator, id, immutable, len, hash)` | Start chunked upload (`state = UPLOADING`, 0 fee) |
+| `write_template_chunk_instruction(creator, template, offset, bytes)` | Append chunk sequentially (`<= 1,023 B` legacy, 0 fee) |
+| `finalize_template_instruction(creator, template)` | Verify hash + bytecode, stamp manifest, set `FINALIZED` (`270 B` legacy; appends `SYSTEM_PROGRAM_ID` + readonly `fee_config`) |
+| `finalize_template_instruction_with_fee(creator, template, treasury)` | Same as above with optional writable `treasury` (`303 B` legacy when `Some(treasury)`) |
+| `cancel_template_instruction(creator, template)` | Cancel `UPLOADING` template and refund 100% of rent (0 fee) |
+| `close_template_instruction(creator, template)` | Close non-immutable `FINALIZED` template and refund 100% of rent (0 fee; fails `TemplateImmutable`, `6005`, if `immutable = true`) |
 
-The creator signs each one. Create and begin also pass the System Program, which creates the
-template account. Each function has a `_for_program` variant for another deployment.
+Every builder has a `*_for_program` variant.
 
-A legacy or v0 transaction holds at most 1,232 bytes
-([limits](/reference/limits#transaction-ceilings)). In a legacy transaction that the creator signs
-and pays for, with nothing else in it, that fits a 960-byte payload in
-`create_template_instruction`, or a 1,023-byte chunk; a v0 transaction fits 2 bytes less of each.
-Another signer or instruction, such as a compute-budget instruction, takes more of the room.
-
-## Inputs and the run instruction
+## Runs (`6..=8`) & Lighthouse trailers
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#run
 
-`compiled.run(template)` builds a run by name, as TypeScript's `buildRunInstruction` does:
+`CompiledTemplate` provides named builders (all permanently 0 protocol fee):
 
-- `.input(name, value)` takes an integer, a `bool`, a `Pubkey`, or bytes.
-- `.account(name, address)` binds each fixed account. Its signer and writable flags come from the
-  declaration.
-- `.row(Row::new().account(..).input(..))` or `.rows(..)` adds batch rows.
-- `.group(name, metas)` adds an account group's members, which never sign.
-- `.instruction()` checks every name, type and row count, then returns the `Run` instruction, or a
-  `RunError`.
+- `compiled.run(template)`: `Run` (`6`) or `.checked_instruction(required_cap_flags)` (`RunChecked`, `7`)
+- `compiled.run_inline()`: `RunInline` (`8`, ephemeral zero-rent execution with `.inline_instruction()`)
+- `compiled.run_as_grant(template, grant_pda, vault_pda, caller)`: `RunAsGrant` (`12`, fluent builder with `.bound_params(...)`, `.public_delegate(true)`, `.rent_recipient(owner)`, `.account(...)`, `.input(...)`, `.post_condition(...)` / `.trailer(...)`)
 
-The instruction lists the template account first, read-only, then the fixed accounts, each row's
-accounts, and the group members, all in declaration order. `.encode_inputs()` returns only the
-input bytes; start from `compiled.run_inputs()` when there is no run to build, such as a nested
-run's inputs.
+Chain `.input(name, val)`, `.account(name, pubkey)`, `.account_writable(name, pubkey, writable)` (for `dynamic_writable` slots), `.row(Row::new()...)` / `.rows(...)`, `.group(name, metas)`, and `.post_condition(spec)` / `.trailer(builder)` using `PostConditionBuilder` (`sol_min_delta`, `sol_max_debit`, `token_min_delta`, `token_max_debit`, `token_authority_unchanged`, `account_owner_is`, `account_data_eq`).
 
-## Reading a run's output {#reading-a-runs-output}
+Low-level raw builders (`run_instruction`, `run_checked_instruction`, `run_inline_instruction`, plus `*_with_trailer` and `*_for_program` variants) accept raw `Vec<AccountMeta>` and `RunInputs`.
 
-A `Program data:` line doesn't name the program that logged it. `program_data(logs)` follows the
-`invoke`, `success`, and `failed` lines around each one, and returns it with its program, its stack
-height (1 for a run that is one of the transaction's instructions, more for a nested run), and its
-invocation number. Lines with the same `invocation` came from one call, so a template's `EMIT`
-lines pair with the run event that names it. `ballista_output(&ballista_sdk::ID)` then tells a run
-event from an `EMIT` by the [tag rule](/reference/language#output), and gives `None` for another
-program's line, even one with the same bytes.
+## PolicyVault & Grant instructions (`9..=13`)
+
+| Function | Parameters / Instruction |
+| --- | --- |
+| `create_grant(&CreateGrantParams)` | `CreateGrant` (`9`): `CreateGrantParams::private(owner, template, delegate)` or `::public(owner, template)`, chaining `.payer`, `.salt`, `.grant_id`, `.auto_close_on_exhaust`, `.state_len`, `.initial_state`, `.max_runs`, `.expiry_ts`, `.ready_slot`, `.bound_params`, `.fee_treasury(treasury)`. Appends readonly `fee_config` automatically. |
+| `revoke_grant(owner, grant_pda)` | `RevokeGrant` (`10`): idempotently sets `GRANT_FLAG_REVOKED` (0 fee) |
+| `close_grant(authority, grant_pda, rent_recipient)` | `CloseGrant` (`11`): owner anytime, or anyone after `expiry_ts` strictly to `grant.owner` (0 fee) |
+| `run_as_grant(&RunAsGrantParams)` | `RunAsGrant` (`12`): low-level builder (or prefer `compiled.run_as_grant(...)`; 0 fee) |
+| `vault_owner_invoke(&VaultOwnerInvokeParams)` | `VaultOwnerInvoke` (`13`): unconditional owner escape hatch in passthrough or `.explicit_masks(writable_mask, signer_mask)` mode (0 fee) |
+
+Every builder has `*_instruction` and `*_for_program` variants.
+
+## Protocol creation fee instructions (`14..=15`)
+
+`init_fee_config` and `update_fee_config` validate parameters client-side against `ballista_common::kernel::validate_fee_config_params` (caps, freeze-flag biconditional, non-bricking authority, valid treasury) before emitting instructions:
+
+<<< @/../clients/rust/examples/docs_guides.rs#fee-config
+
+| Function | Parameters / Instruction |
+| --- | --- |
+| `init_fee_config(&InitFeeConfigParams)` | `InitFeeConfig` (`14`): `InitFeeConfigParams::new(upgrade_authority, authority, treasury)` or `::frozen(upgrade_authority, treasury)`, chaining `.payer`, `.upgrade_authority_writable`, `.template_fee_lamports`, `.grant_fee_lamports`, `.fees`, `.freeze_authority` |
+| `update_fee_config(&UpdateFeeConfigParams)` | `UpdateFeeConfig` (`15`): `UpdateFeeConfigParams::new(authority, new_treasury, template_fee, grant_fee)` or `::freeze(...)`, chaining `.new_authority`, `.new_treasury`, `.fees`, `.freeze_authority` |
+
+Both builders also expose `*_instruction`, `*_for_program`, and `*_instruction_for_program` variants. Re-exported constants include `IX_INIT_FEE_CONFIG`, `IX_UPDATE_FEE_CONFIG`, `FEE_UPDATE_FLAG_FREEZE_AUTHORITY`, `DEFAULT_TEMPLATE_FEE_LAMPORTS`, `DEFAULT_GRANT_FEE_LAMPORTS`, `MAX_TEMPLATE_FEE_LAMPORTS`, and `MAX_GRANT_FEE_LAMPORTS`.
+
+## Reading `BEV2` events & 2-slice `OP_EMIT` logs {#reading-a-runs-output}
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#run-output
 
-- `decode_run_event(bytes)` decodes exactly 47 bytes that start with `BEV1`: `version`,
-  `iterations`, `expanded` (the invokes reached), `executed` (a bit per invoke reached, set if it
-  ran), and `template_address`. [Wire format](/reference/wire-format#run-event) has the layout.
-- `program_data` returns a `LogError` naming the line when the logs don't nest. Logs cut off at
-  Solana's log limit parse up to the `Log truncated` line, so check for that line when you need
-  every event.
-- A failed transaction still logs what ran before the failure. Check that it succeeded first.
-- Return data names the program that set it, not the template. Read it from the return data that
-  simulation or the transaction's metadata reports, as `returned_total` does. A `Program return:`
-  log line names the program whose call just ended instead, so after a run that sets none, it can
-  hold a called program's bytes under Ballista's name.
+- `program_data(logs)` tracks invoke stack height and invocation index.
+- `line.ballista_output(&ballista_sdk::ID)` distinguishes `BallistaOutput::RunEvent(RunEvent)` (48-byte `BEV2`, with `RunOrigin::Stored` / `RunOrigin::Inline` / `RunOrigin::Grant` and `grant_address: Option<Pubkey>`) from `BallistaOutput::Emit(EmitEvent)` (2-slice `[origin, data]` with 32 B template, 6 B `"INLINE"`, or 64 B `template || grant_pda`).
 
 ## Decoding failures
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#decode-failure
 
-`decode_ballista_error` returns a `DecodedError` with the error's `name`, its `source` (runtime or
-verifier), and its `context`. The low 16 bits of a code name the error, and the high 16 bits say
-where it happened: for most runtime errors the program counter. The kinds matched above give an
-account index, an input index, or a count instead. [Error codes](/reference/errors#context) lists
-the context of every kind.
+Use `failed_invocation(logs)` (`FailedInvocation { program, height, invocation }`), `decode_ballista_failure(code, logs, &ID)`, and `explain_run_error(code, &compiled, ExplainRunErrorOptions { logs: Some(logs), expected_height: 1, .. })` so callee errors and nested Ballista runs are never misattributed. `explain_run_error` also decodes `VaultPolicyNotEligible` (`6138`) `missing_capabilities`, `GrantRequired` (`6045`), and fee errors `6052..=6057`.
 
-With the compiled template at hand, `compiled.explain_error(code)` names the step and its label
-instead, as `RequirementFailed at steps[2] (withinBudget)`.
-
-Anchor programs number their errors from 6000 too, so a code in Ballista's ranges may come from a
-program the run called. Decode it only when the transaction's first `Program <address> failed:` log
-line names Ballista. `None` means the code is outside Ballista's ranges.
-
-## Decoding a template account {#borrowed-decoding}
+## Zero-copy account decoding {#borrowed-decoding}
 
 <<< @/../clients/rust/examples/docs_rust_reference.rs#template-account
 
-`TemplateAccount::parse` reads a template account's header and payload, and `finalized_program`
-returns a `ProgramView` of the bytecode, failing if the template is not finalized. Both point into
-the account bytes instead of copying them. `verify` returns counts such as the worst-case number of
-CPIs.
+- `TemplateAccount::parse` reads the 128-byte v3 header (including `CapabilityManifest`) and payload in place without copying.
+- `decode_grant_account(&data)` (`GrantAccount::parse`) reads the 200-byte v1 `GrantAccountHeader` + `0..=128 B` inline `state` in place and enforces all 7 strict header invariants.
+- `decode_fee_config_account(&data)` (`FeeConfigAccount::parse`) reads the exact 88-byte v1 `FeeConfigHeader` in place and enforces all 7 strict invariants.
 
-## Using TypeScript-compiled templates {#sharing-compiler-artifacts}
+## Sharing TypeScript-compiled payloads {#sharing-compiler-artifacts}
 
-A build step can save `compiled.bytes` from the TypeScript compiler to a file; the guides use a
-`.bvm` extension. A Rust service can then hash, upload, inspect, and run those exact bytes. The
-example payloads in `fixtures/` come from the TypeScript compiler, and the Rust tests, including
-the Mollusk tests that run the program in a simulated Solana runtime, execute them against the
-program.
+Both compilers emit identical `BVM2` bytes; save `compiled.bytes` from TypeScript or Rust and upload, verify, inspect, disassemble, or run them from either language.

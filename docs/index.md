@@ -2,7 +2,7 @@
 layout: home
 title: Ballista — execution, composed
 titleTemplate: false
-description: Ballista stores a sequence of Solana program calls, and the checks between them, as a template on chain. Anyone can run it later with new inputs.
+description: Write multi-step Solana workflows and spending rules without deploying a custom program. Run verified templates directly, delegate bounded budgets with PolicyVaults and grants, and check outcomes on chain.
 ---
 
 <!-- The front page is drawn by .vitepress/theme/FieldManual.vue: the cover with its status line, the

@@ -1,229 +1,148 @@
+<script setup>
+import { data as facts } from '../.vitepress/theme/facts.data';
+const fmt = (n) => n.toLocaleString('en-US');
+</script>
+
 # Limits
 
-Every maximum on a template and on a run, in one place. The values come from
-`common/src/template/wire.rs`. Terms such as CPI, row and account group are in the
-[Glossary](/reference/glossary), and the rules behind each limit in the
-[language reference](/reference/language).
+Every limit enforced by the `BVM2` program, SDK compilers, and the Solana runtime. Values match `common/src/template/{wire,account,trailer}.rs`.
 
 ## Program limits
 
-The Ballista program enforces these, whichever SDK built the template.
+Enforced on chain across all 16 instructions (`0..=15`):
 
-### Accounts
+### Accounts & groups
 
-| Limit | Maximum |
-| --- | ---: |
-| Runtime accounts per run (fixed + batch rows + group members) | 120 |
-| Accounts per batch row | 8 (minimum 1) |
-| Account groups per template | 8 |
-| Members per account group | 255 |
-| Accounts per CPI, including a forwarded account group | 64 |
-| Programs per group filter | 2 |
-| Matches per group filter | 4 (minimum 1) |
-| Except keys per group filter | 4 |
-| Group filter match offset | 65,535 |
+| Limit | Constant | Maximum |
+| --- | --- | ---: |
+| Total accounts per instruction (`entrypoint!`) / `RunInline` runtime accounts | `MAX_RUNTIME_ACCOUNTS` | **64** |
+| Runtime accounts on `Run` / `RunChecked` (excluding `template`) | `MAX_RUNTIME_ACCOUNTS - 1` | **63** |
+| Runtime accounts on `RunAsGrant` (excluding 4 prefix accounts, or 5 with `AUTO_CLOSE_ON_EXHAUST`) | None | **60** (or **59**) |
+| CPI accounts on `VaultOwnerInvoke` (excluding `owner`, `vault_pda`, `target_program`) | `MAX_RUNTIME_ACCOUNTS - 3` | **61** |
+| Accounts per batch row | `MAX_BATCH_STRIDE` | **16** (min 1) |
+| Account groups per template | `MAX_ACCOUNT_GROUPS` | **8** |
+| Accounts per CPI (declared + forwarded group) | `MAX_CPI_ACCOUNTS` | **64** |
+| Owner pins per `AccountConstraint` v2 | None | **2** |
+| Discriminator pin length per `AccountConstraint` v2 | `MAX_DISC_LEN` | **8 bytes** (1..=8 when enabled) |
 
-One transaction holds fewer: about 61 runtime accounts. See
-[accounts per transaction](#accounts-per-transaction).
+### Policy vaults, grants & creation fees
 
-### CPIs
+| Limit | Constant | Value / Maximum |
+| --- | --- | ---: |
+| `PolicyVault` PDA account data | None | **0 bytes** (System-owned, 0 rent) |
+| `GrantAccountHeader` v1 size | `GRANT_ACCOUNT_HEADER_LEN` | **200 bytes** (exact, 8B-aligned) |
+| Inline mutable `grant.state` per `GrantAccount` | `MAX_GRANT_STATE_LEN` | **128 bytes** (total `GrantAccount` `200..=328 B`) |
+| `bound_params` per `RunAsGrant` (hashed via `SHA-256`) | `MAX_BOUND_PARAMS_BYTES` | **1,024 bytes** |
+| Vault salts per `(owner, policy_template)` | `u16` | **65,536** (`0..=65,535`) |
+| Grant IDs per `vault_pda` | `u16` | **65,536** (`0..=65,535`) |
+| `OP_EMIT` origin slice on `RunAsGrant` | `GRANT_EMIT_ORIGIN_LEN` | **64 bytes** (`template[32] \|\| grant_pda[32]`) |
+| `FeeConfigHeader` v1 account size | `FEE_CONFIG_ACCOUNT_LEN` | **88 bytes** (exact, non-closable) |
+| Default / hard cap template creation fee | `DEFAULT_TEMPLATE_FEE_LAMPORTS` / `MAX_TEMPLATE_FEE_LAMPORTS` | **0.01 SOL** / **0.1 SOL** (`100,000,000` lamports) |
+| Default / hard cap grant creation fee | `DEFAULT_GRANT_FEE_LAMPORTS` / `MAX_GRANT_FEE_LAMPORTS` | **0.002 SOL** / **0.02 SOL** (`20,000,000` lamports) |
+| Execution, staging, revocation & close protocol fees | None | **0 lamports** (permanently free) |
 
-| Limit | Maximum |
-| --- | ---: |
-| CPIs per run, counting every time a loop body runs and 3 for each registry open | 64 |
-| Instruction data per CPI | 4,096 bytes |
-| Readable CPI return data | 1,024 bytes |
+### CPIs, compute & control flow
 
-This limit counts only Ballista's own calls. Solana's [instruction trace](#instruction-trace),
-which also counts the run itself and every nested call, binds first.
+| Limit | Constant | Maximum |
+| --- | --- | ---: |
+| CPI descriptors per template | `MAX_CPI_DESCRIPTORS` | **64** |
+| Worst-case expanded CPIs across loops & branches | `MAX_EXPANDED_CPIS` | **64** |
+| Instruction data per CPI (including `VaultOwnerInvoke`) | `MAX_CPI_DATA_LEN` | **4,096 bytes** |
+| Static worst-case VM compute units | `MAX_WORST_CASE_VM_CU` | **400,000 CU** |
+| Loops per template (`forEach` + `repeat`, non-nested) | `MAX_LOOPS` | **8** |
+| Count-loop `max` passes (`repeat`) | None | **255** (min 1) |
+| Structured `IF` / `ELSE` nesting depth | `MAX_IF_DEPTH` | **4** |
 
-### Inputs
+### Inputs & post-condition trailers
 
-| Limit | Maximum |
-| --- | ---: |
-| Inputs, fixed plus row | 32 |
-| Row inputs per batch row | 8 |
-| Input values per run, fixed plus every row | 256 |
-| Run data (group lengths plus input values) | 1,024 bytes |
-| One `bytes` input or literal | 1,024 bytes |
+| Limit | Constant | Maximum |
+| --- | --- | ---: |
+| Input declarations (fixed + row) | `MAX_INPUTS` | **32** |
+| Row inputs per batch row | `MAX_ROW_INPUTS` | **8** |
+| Total input values (`fixed + max_iter * row`) | `MAX_INPUT_VALUES` | **256** |
+| Encoded `run_inputs` (group lengths + input values) | `MAX_INPUT_BYTES` | **1,024 bytes** |
+| Single `bytes` value (input, literal, read, bound param, emit, return data, sha256) | `MAX_RETURN_DATA_LEN` | **1,024 bytes** |
+| Caller-attached Lighthouse post-conditions per run | `MAX_POST_CONDITIONS` | **16** (min 1 when flag set) |
+| Caller-attached post-condition trailer bytes | `MAX_TRAILER_BYTES` | **512 bytes** |
+| `PC_ACCOUNT_DATA_EQ` expected slice length | None | **64 bytes** (min 1) |
 
-### Loops
+### Bytecode, typed banks & crypto
 
-| Limit | Maximum |
-| --- | ---: |
-| Loops per template (`forEach` and `repeat` together), not nested | 8 |
-| Count-loop maximum (`max`) | 255 (minimum 1) |
+| Limit | Constant | Maximum |
+| --- | --- | ---: |
+| Stored `BVM2` template payload | `MAX_TEMPLATE_PAYLOAD_LEN` | **10,240 bytes** |
+| Ephemeral `RunInline` `BVM2` payload | `MAX_INLINE_PAYLOAD_LEN` | **4,096 bytes** |
+| Code words (4-byte aligned) | `MAX_CODE_WORDS` | **1,024 words** (4,096 B) |
+| Decoded VM instructions (`42` opcodes) | `MAX_VM_INSTRUCTIONS` | **512** (min 1) |
+| `w64` bank registers (`bool`, `u64`, `i64`) | `MAX_REGS_W64` | **64** |
+| `w128` bank registers (`u128`, `i128`) | `MAX_REGS_W128` | **32** |
+| `pk` bank registers (`pubkey`) | `MAX_REGS_PK` | **32** |
+| `bytes` bank registers (`bytes`) | `MAX_REGS_BYTES` | **32** |
+| `ConstU64[]` pool entries | `MAX_CONSTS_U64` | **128** |
+| `PubkeyRecord[]` entries | `MAX_PUBKEYS` | **128** |
+| PDA seeds per derivation (excluding bump) | `MAX_PDA_SEEDS` | **15** (<= 32 B each) |
+| Merkle proof depth (`VERIFY_MERKLE`) | `MAX_MERKLE_DEPTH` | **32** sorted / **31** positional |
+| `SHA256` input segments | None | **32** (`<= 1,024` B total) |
+| `EMIT` / `SET_RETURN_DATA` segments | None | **64** (`<= 1,024` B total) |
 
-### Output and byte reads
+### Registers & loop partitioning {#registers}
 
-| Limit | Maximum |
-| --- | ---: |
-| One log (`emit`) or return data (`setReturnData`), worst case | 1,024 bytes |
-| Return-data steps per template | 1 |
-| One byte read from account or instruction data | 1,024 bytes (minimum 1) |
+Both SDK compilers run linear-scan register allocation independently across the four typed banks (`w64`, `w128`, `pk`, `bytes`) and partition each bank into two zones at `carry_limit_*`:
 
-An `emit` tag is at least 4 bytes. The tag rule is under [Output](/reference/language#output).
+- **`0 .. carry_limit_B`:** Root / carried registers. Written inside loops only if already initialized before the loop with the exact same `RegType` (and `bytes` `max_len <= pre_loop_max_len`).
+- **`carry_limit_B .. regs_B`:** Loop-local scratch, cleared statically at loop entry and exit.
 
-### Registries
+This partition guarantees type soundness across every pass (including `BREAK_IF` and 0-iteration loops) with **zero runtime loop snapshot memory**. Inspect bank usage with `compiled.stats.banks` and `compiled.stats.carryLimits` (or `inspectTemplate(bytes)`).
 
-| Limit | Maximum |
-| --- | ---: |
-| Registries per template | 8 |
-| Entries a template opens | 8 |
-| Field bytes per registry | 512 (minimum 1) |
-| Entry account: 72-byte header plus fields | 584 bytes |
-| CPIs each open counts toward the 64 per run | 3 |
-
-Fields take `bool` 1 byte, `u64` and `i64` 8, `u128` 16 and `pubkey` 32. An entry's rent on
-mainnet is (128 + the entry's bytes) × 5,080 lamports: 1,097,280 for 16 bytes of fields, 88 bytes
-in all. See [what it costs](/guide/why-ballista#cost). The rules are under
-[Registries](/reference/language#registries).
-
-### Sizes and bytecode
-
-| Limit | Maximum |
-| --- | ---: |
-| Compiled template | 10,240 bytes |
-| [Registers](#registers) | 64 |
-| VM instructions | 128 (minimum 1) |
-| [PDA](/reference/glossary#pda) seeds per derivation, not counting the bump | 15 |
-| Bytes per PDA seed | 32 |
-
-### Registers {#registers}
-
-A template has 64 [registers](/reference/glossary#register), each holding one value during a run.
-Both SDK compilers give each value its own register:
-
-- each fixed input the steps read, and each distinct constant, loaded once before the first step;
-- each value an expression reads or computes: an account read, the clock, a row input, a sum, a
-  comparison, a cast.
-
-A `let` takes none of its own: it names its value's register. Writing the same read or sum twice
-computes it twice, so give a value used more than once a `let`. A loop body compiles once, so its
-registers count once, however many passes it makes.
-
-Past 64, the compiler reuses a register once its value has been read for the last time. Inputs
-and constants hold theirs from the start of the run, and a value read inside a loop holds its
-register for the whole loop. Compilation fails only when more than 64 values are in use at once:
-`Template uses more than 64 registers: N values are in use at once at steps[k] (label)`.
-
-`compileTemplate(template).stats.registers` (`compiled.stats.registers` in Rust) gives the count
-after reuse, and `stats.instructions` the VM instructions, at most 128: each value above takes one,
-and so do most other steps, such as a `require` or a call.
-
-## SDK limits
-
-Both SDK compilers add their own maximums. A template built by hand or with other tools is bound
-only by the program limits above.
+## SDK compiler limits
 
 | Limit | Maximum |
 | --- | ---: |
-| Batch rows (`maxIterations`) | 60 |
-| Steps in a loop body | 64 |
-| Data parts per CPI | 64 |
-| Data parts per `emit` or `setReturnData` | 64 |
+| Top-level steps (before module inlining) | 512 |
+| Steps inside a loop or `if`/`else` body | 256 |
+| Data parts per CPI / `emit` / `setReturnData` | 64 |
 | Step label length | 64 characters |
-
-Without the SDK's 60-row cap, the number of rows is still bounded: fixed accounts plus the row width
-times the maximum rows must fit in 120 runtime accounts, and the worst-case CPI count, with every
-loop at its maximum, must fit in 64.
 
 ## Transaction limits {#transaction-ceilings}
 
-Solana's own limits often bind before Ballista's.
+Solana's runtime ceilings often bind before Ballista's:
 
 ### Transaction size {#transaction-size}
 
-A legacy or version 0 transaction holds at most **1,232 bytes**, and each upload instruction goes
-in a transaction of its own. With the creator as fee payer, these are the largest that fit:
+A legacy or version 0 transaction holds at most **1,232 bytes**. With the creator as sole signer and fee payer, these are the exact measured single-instruction ceilings:
 
-| Transaction | Largest upload chunk | Largest template uploaded in one shot |
-| --- | ---: | ---: |
-| Legacy | 1,023 bytes | 960 bytes |
-| Version 0 | 1,021 bytes | 958 bytes |
+| Instruction | Accounts (incl. program) | Legacy tx ceiling | Version 0 tx ceiling |
+| --- | --- | ---: | ---: |
+| `CreateTemplate` (no `treasury`, 4 accts) | 5 keys | **926 bytes** max payload | **924 bytes** max payload |
+| `CreateTemplate` (with `treasury`, 5 accts) | 6 keys | **893 bytes** max payload | **891 bytes** max payload |
+| `WriteTemplateChunk` (2 accts) | 3 keys | **1,023 bytes** max chunk | **1,021 bytes** max chunk |
+| `FinalizeTemplate` (no `treasury` / with `treasury`) | 5 / 6 keys | **270 B** / **303 B** total tx | **272 B** / **305 B** total tx |
 
-One byte more makes 1,233. Larger templates upload in chunks. In one shot, the version 0
-transaction would be 1,288 bytes for the [daily cap](/examples/protocols/daily-cap), 1,636 for the
-[signed quote](/examples/protocols/signed-quote) and 1,866 for the
-[oracle swap](/examples/protocols/jupiter-oracle-swap). In TypeScript, give
-`buildKitTemplateUploadPlan` the `transactionMessage` you send, and it fits each instruction to it
-([Lifecycle](/reference/typescript#lifecycle)).
+All **{{ facts.protocolExamples }} flagship protocol templates ({{ facts.protocolMinBytes }}–{{ facts.protocolMaxBytes }} B)** and all **3 flagship Policy Vault templates ({{ facts.vaultSizes.aiAgentPaymentVault }}–{{ facts.vaultSizes.deferredSquadsSwap }} B)** upload in one legacy transaction without a `treasury` account (`<= 926 B`). When `treasury` is attached (`893 B` legacy / `891 B` v0), all 3 Policy Vault templates and 11 of 12 protocol templates still upload in one transaction, while `jupiterOracleCheckedSwap` ({{ facts.protocolSizes.jupiterOracleCheckedSwap }} B) chunks automatically via `buildKitTemplateUploadPlan` or `upload_with_fee`.
 
-### Accounts per transaction
+For `RunInline`, v0 transactions comfortably carry **~250–400 byte** templates alongside accounts and inputs; Solana's 4,096-byte version 1 transactions carry full multi-protocol templates inline (`MAX_INLINE_PAYLOAD_LEN = 4,096`).
 
-A transaction uses at most **64 accounts**, whatever its version. Accounts loaded from address
-lookup tables count too: a table makes a transaction smaller, not wider. Solana's feature to raise
-the limit to 128, `increase_tx_account_lock_limit`, is not active on mainnet.
+### Accounts per transaction {#accounts-per-transaction}
 
-So a run alone in its transaction fits about **61 runtime accounts**:
-
-- the Ballista program and the template account take two of the 64;
-- the fee payer takes a third, unless it is also one of the run's accounts;
-- every other instruction takes the accounts it adds, such as the Compute Budget program.
-
-Ballista's limit of 120 runtime accounts can't be reached in one transaction today. To carry 61
-accounts in bytes, use a version 1 transaction, up to 4,096 bytes, or a
-version 0 transaction, up to 1,232 bytes, with an address lookup table.
+Solana caps transaction locks at **64 accounts** total (lookup tables included). On a stored `Run`/`RunChecked`, Ballista and the template account use 2 slots (leaving up to 62 runtime accounts, or 61 if the fee payer is distinct). On `RunInline`, Ballista uses 1 slot (leaving up to 63 runtime accounts). On `RunAsGrant`, prefix accounts use 4 slots (or 5 with `AUTO_CLOSE_ON_EXHAUST`) plus Ballista itself, leaving up to 59 (or 58) unique runtime accounts when `vault_pda` or `caller` is reused.
 
 ### Instruction trace {#instruction-trace}
 
-A transaction runs at most **64 instructions in total**: its own instructions plus every CPI at
-every depth, including the calls a called program makes itself. The run is one of them, so even
-alone in its transaction a run can make at most 63 CPIs. Ballista's count can't see nested calls,
-so size a loop to the trace, not only to its `max`.
-
-In a local test against copies of the mainnet programs, a template sells SOL through Jupiter in
-slices, one per pass of a count loop, then pays out rows. The transaction spends 15 entries before
-the first slice (compute budget, Jupiter's setup and its CPIs, and the run), 7 per slice (Jupiter,
-the pool, their event calls and two token transfers) and 1 per payout. Seven slices fill the trace
-exactly, 15 + 7 × 7 = 64, so the first payout would be entry 65 and fails with
-`MaxInstructionTraceLengthExceeded`, although the loop allows 8.
+A transaction runs at most **64 total instructions** including every nested CPI at every depth. Ballista's static `max_expanded_cpis <= 64` counts only direct CPIs from the template; size loops to include callees' internal CPIs (for example, Jupiter + pool + events + transfers).
 
 ### Call depth {#call-depth}
 
-Solana nests calls at most **5 frames** deep. The transaction's own instruction is frame 1, and
-each CPI runs one frame below its caller. SIMD-0268 would raise this to 9; it is not active on
-mainnet.
+Solana nests calls at most **5 frames** deep (Frame 1 = top-level transaction instruction). A Ballista run executes in Frame 1, so invoked programs start at Frame 2. Use [compile-time module inlining](/guide/accounts-and-cpis#compile-time-composition) instead of nested Ballista CPIs so composed workflows keep 0 extra CPI frames.
 
-- A run called by the transaction is frame 1, so the programs a template calls run at frame 2,
-  and their own calls at frames 3 to 5.
-- A template that [runs another template](/examples/composition#run-another-template) puts the
-  inner run at frame 2, and the inner run's calls at frame 3.
-- A call into frame 6 fails the transaction with Solana's `CallDepth` error, not a Ballista code.
+### Compute {#compute}
 
-In a local test, a run that runs a Jupiter sale reaches exactly frame 5: the outer run, the inner
-run, Jupiter, Meteora DLMM, then the Token program. A deeper venue, a transfer hook or one more
-wrapper doesn't fit.
+Simulate the exact transaction and set a compute-unit limit with headroom (`createComputeUnitProvider` in `@jac0xb/ballista/kit` defaults to +10% margin). Live Mollusk baselines (`fixtures/cu-ceilings.json`; full per-op profile in `benches/compute_units.md`): **{{ fmt(facts.cu.emptyRun) }} CU** empty stored run, **{{ fmt(facts.cu.inlineEmpty) }} CU** empty `RunInline`, **{{ fmt(facts.cu.singleTransfer) }} CU** single transfer (**{{ fmt(facts.cu.singleTransferTrailer) }} CU** with a 2-rule Lighthouse trailer; `0 CU` when unused), **{{ fmt(facts.cu.createGrantAiAgent) }} CU** `CreateGrant` (16 B state), **{{ fmt(facts.cu.runAsGrantAiAgent) }} CU** AI agent `RunAsGrant`, **{{ fmt(facts.cu.runAsGrantDutchBounty) }} CU** Dutch-bounty `RunAsGrant`, **{{ fmt(facts.cu.vaultOwnerInvoke) }} CU** `VaultOwnerInvoke`, **{{ fmt(facts.cu.revokeGrant) }} CU** `RevokeGrant`, **{{ fmt(facts.cu.closeGrant) }} CU** `CloseGrant`, **~300 CU/bump** PDA derivation, and **0.00 CU/iter** loop snapshot overhead. Note that `sol_log_data` charges `100 CU` per call + `100 CU` per slice + `1 CU` per byte.
 
-### Compute
+## Static vs runtime enforcement {#static-versus-runtime}
 
-Compute cost depends on the template: PDA bump searches, account reads, loop passes, logs, CPIs and
-the programs they call all add to it. So does creating a registry entry, which derives the entry's
-address and calls the System program. Solana's log call alone charges an `emit` 200
-[compute units](/reference/glossary#compute-units) plus 1 per byte. Simulate the exact transaction
-and set the compute-unit limit from the measurement plus a margin. The TypeScript SDK's
-`createComputeUnitProvider` does this.
+- **Static (`CreateTemplate`, `FinalizeTemplate`, `RunInline`):** Payload size, section tiling, canonical 42-opcode encodings, all 4 register banks and `carry_limit_*`, `IF`/`ELSE` and loop nesting, clock-taint laundering through `grant.state`, Strict Vault Gate (`CAP_VAULT_ELIGIBLE`), dead table records across all 5 tables, static account/bound-param/grant-state bounds, worst-case CPI count (`<= 64`), worst-case CPI/output/hash byte lengths, and `worst_case_vm_cu <= 400,000`.
+- **Runtime (every run & creation):** `FeeConfig` PDA/header resolution, cap bounds, and treasury anti-aliasing on `CreateTemplate`/`FinalizeTemplate`/`CreateGrant`; `RunChecked` `payload_hash` & `required_cap_flags`; `RunAsGrant` authorization (`CAP_VAULT_ELIGIBLE`, `template_payload_hash`, revoked/delegate/expiry/ready_slot/max_runs, `sha256(bound_params)`); runtime account count and exact batch row count (`min..=max`); every `AccountConstraint` (including `ACCOUNT_VAULT_SIGNER`, 2 owners, and 1–8 B discriminator); streaming `run_inputs` validation; `PostConditionTrailer` pre-snapshots and post-assertions; dynamic offsets/lengths; `REPEAT` counts; `GUARD_SIGNER_GROUP` scans; `STRICT_READONLY` / `grant_pda` / `template_pda` writable-CPI checks; `OP_DUTCH_BOUNTY` `min <= max`; and CPI account count (`<= 64`).
 
-## When each limit is checked {#static-versus-runtime}
+## Heap & stack
 
-**Before any run**, the compiler and the program's verifier (at create or finalize) reject a
-template that could exceed a limit in its worst case: register, instruction, and loop counts,
-inputs and account groups, runtime accounts at the maximum rows, CPIs with every loop at its
-maximum, accounts listed per CPI, PDA seeds, the largest instruction data each CPI could build, the
-largest log or return data each output could build, byte-read lengths, fixed-offset reads past an
-account's declared minimum length, and registry indexes, sizes, opens, and field ranges.
-
-**On every run**, `Run` checks what the caller supplies: the run data and each input value, the
-number of runtime accounts, the row count (it must divide evenly and fall between the minimum and
-maximum), account group sizes, each fixed and row account against its declaration, each count
-loop's count against its maximum, each CPI's accounts plus its forwarded group against 64, and each
-registry entry against its template, registry, and key.
-
-## Heap
-
-A run allocates its inputs, its registers and one set of CPI buffers, plus, once needed, one
-register snapshot shared by its loops and one 1,024-byte buffer shared by its logs and return
-data. It reuses each of them, so heap use does not grow with the number of CPIs, loops, or outputs,
-and stays within Solana's default 32 KiB even for 64 CPIs of 4 KiB each.
-
-If a template nears several limits at once, split it. Smaller templates are easier to review.
+`Scratch` allocates zero CPI buffers for zero-CPI templates, right-sizes CPI buffers to `max_cpi_accounts` and `max_cpi_data_len` otherwise, allocates `output` and `return_bufs` lazily, and carries no loop snapshot. CPI execution uses tiered `invoke_bounded::<8/16/32/64>` and `invoke_bounded_signed::<8/16/32/64>` monomorphizations. Vault/grant opcodes, fee handlers, and the 512-byte post-condition snapshot buffer live in isolated `#[inline(never)]` frames to stay comfortably inside SBPF's 4 KiB stack frame and 32 KiB default heap. See `benches/compute_units.md` for current binary metrics.

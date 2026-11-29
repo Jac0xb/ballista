@@ -15,10 +15,11 @@
 //! more than their bytes do. Only the bump byte changes between attempts.
 use core::mem::MaybeUninit;
 
-use ballista_common::template::REGISTRY_SEED;
+pub use ballista_common::template::{
+    FEE_CONFIG_SEED, GRANT_SEED, TEMPLATE_SEED, VAULT_SEED,
+};
+use ballista_common::template::BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS;
 use solana_address::Address;
-
-pub const TEMPLATE_SEED: &[u8] = b"template";
 
 /// The marker every PDA preimage ends with.
 pub const PDA_MARKER: &[u8; 21] = b"ProgramDerivedAddress";
@@ -29,7 +30,7 @@ pub const MAX_SEEDS: usize = 16;
 /// The bytes after the seeds in a canonical search: the bump, the program id, and the marker.
 pub const PREIMAGE_SUFFIX_LEN: usize = 1 + 32 + PDA_MARKER.len();
 /// Room for any seed list `create_program_address` accepts.
-const GENERAL_PREIMAGE_LEN: usize = preimage_capacity(MAX_SEEDS * MAX_SEED_LEN);
+pub const GENERAL_PREIMAGE_LEN: usize = preimage_capacity(MAX_SEEDS * MAX_SEED_LEN);
 
 /// Buffer length for a preimage whose seeds total at most `seed_bytes` bytes.
 pub const fn preimage_capacity(seed_bytes: usize) -> usize {
@@ -233,34 +234,150 @@ pub fn create_program_address(seeds: &[&[u8]], program_id: &Address) -> Option<A
 
 /// Seed bytes of a template PDA: the tag, the creator, and the little-endian id.
 const TEMPLATE_PREIMAGE_LEN: usize = preimage_capacity(TEMPLATE_SEED.len() + 32 + 2);
+/// Seed bytes of a `PolicyVault` PDA (including explicit bump byte for `create_vault_address`):
+/// `["vault", owner[32], policy_template[32], salt_le[2], bump[1]]`.
+const VAULT_PREIMAGE_LEN: usize = preimage_capacity(VAULT_SEED.len() + 32 + 32 + 2 + 1);
+/// Seed bytes of a `GrantAccount` PDA (including explicit bump byte for `create_grant_address`):
+/// `["grant", vault_pda[32], grant_id_le[2], bump[1]]`.
+const GRANT_PREIMAGE_LEN: usize = preimage_capacity(GRANT_SEED.len() + 32 + 2 + 1);
+/// Seed bytes of the singleton `FeeConfig` PDA (including explicit bump byte for
+/// `create_fee_config_address`): `["fee_config", bump[1]]`.
+const FEE_CONFIG_PREIMAGE_LEN: usize = preimage_capacity(FEE_CONFIG_SEED.len() + 1);
+/// Seed bytes of the BPF Loader Upgradeable v3 `ProgramData` PDA: `[crate::ID[32], bump[1]]`.
+const PROGRAM_DATA_PREIMAGE_LEN: usize = preimage_capacity(32 + 1);
 
-/// The template PDA and its canonical bump, exactly what `Address::find_program_address` returns
-/// for `["template", creator, id]`. The seeds have fixed lengths, so every copy has a fixed size.
+/// The template PDA and its canonical bump, matching `Address::try_find_program_address` for
+/// `["template", creator, id]`. Returns `None` if no bump in `1..=255` lies off the curve
+/// (never panics).
 #[inline(never)]
-pub fn get_template_address(creator: &Address, id: u16) -> (Address, u8) {
+pub fn get_template_address(creator: &Address, id: u16) -> Option<(Address, u8)> {
     let mut preimage = Preimage::<TEMPLATE_PREIMAGE_LEN>::new();
-    preimage
-        .push_seed(TEMPLATE_SEED)
-        .and_then(|()| preimage.push_seed(creator.as_ref()))
-        .and_then(|()| preimage.push_seed(&id.to_le_bytes()))
-        .and_then(|()| preimage.find(&crate::ID))
-        .unwrap_or_else(|| panic!("Unable to find a viable program address bump seed"))
+    preimage.push_seed(TEMPLATE_SEED)?;
+    preimage.push_seed(creator.as_ref())?;
+    preimage.push_seed(&id.to_le_bytes())?;
+    preimage.find(&crate::ID)
 }
 
-/// Seed bytes of a registry entry: the tag, the template, the registry index and the key.
-const REGISTRY_PREIMAGE_LEN: usize = preimage_capacity(REGISTRY_SEED.len() + 32 + 1 + 32);
-
-/// A registry entry's address and canonical bump, exactly what `Address::find_program_address`
-/// returns for `["registry", template, [index], key]`. Only an open that creates an entry derives
-/// it; an existing entry is proven by its header. `None` only if no bump from 255 down works.
+/// The `PolicyVault` PDA and its canonical bump, matching `Address::try_find_program_address` for
+/// `["vault", owner, policy_template, salt_le]`. Returns `None` if no bump in `1..=255` lies off
+/// the curve (never panics).
 #[inline(never)]
-pub fn get_registry_address(template: &Address, index: u8, key: &[u8; 32]) -> Option<(Address, u8)> {
-    let mut preimage = Preimage::<REGISTRY_PREIMAGE_LEN>::new();
-    preimage.push_seed(REGISTRY_SEED)?;
-    preimage.push_seed(template.as_ref())?;
-    preimage.push_seed(&[index])?;
-    preimage.push_seed(key)?;
+pub fn get_vault_address(
+    owner: &[u8; 32],
+    policy_template: &[u8; 32],
+    salt: u16,
+) -> Option<(Address, u8)> {
+    let mut preimage = Preimage::<VAULT_PREIMAGE_LEN>::new();
+    preimage.push_seed(VAULT_SEED)?;
+    preimage.push_seed(owner)?;
+    preimage.push_seed(policy_template)?;
+    preimage.push_seed(&salt.to_le_bytes())?;
     preimage.find(&crate::ID)
+}
+
+/// Derives a `PolicyVault` PDA with an explicit `bump`, matching `Address::create_program_address`
+/// for `["vault", owner, policy_template, salt_le, &[bump]]`. Returns `None` when on-curve.
+#[inline(never)]
+pub fn create_vault_address(
+    owner: &[u8; 32],
+    policy_template: &[u8; 32],
+    salt: u16,
+    bump: u8,
+) -> Option<Address> {
+    let mut preimage = Preimage::<VAULT_PREIMAGE_LEN>::new();
+    preimage.push_seed(VAULT_SEED)?;
+    preimage.push_seed(owner)?;
+    preimage.push_seed(policy_template)?;
+    preimage.push_seed(&salt.to_le_bytes())?;
+    preimage.push_seed(&[bump])?;
+    preimage.create(&crate::ID)
+}
+
+/// The `GrantAccount` PDA and its canonical bump, matching `Address::try_find_program_address` for
+/// `["grant", vault_pda, grant_id_le]`. Returns `None` if no bump in `1..=255` lies off the curve.
+#[inline(never)]
+pub fn get_grant_address(vault: &[u8; 32], grant_id: u16) -> Option<(Address, u8)> {
+    let mut preimage = Preimage::<GRANT_PREIMAGE_LEN>::new();
+    preimage.push_seed(GRANT_SEED)?;
+    preimage.push_seed(vault)?;
+    preimage.push_seed(&grant_id.to_le_bytes())?;
+    preimage.find(&crate::ID)
+}
+
+/// Derives a `GrantAccount` PDA with an explicit `bump`, matching `Address::create_program_address`
+/// for `["grant", vault_pda, grant_id_le, &[bump]]`. Returns `None` when on-curve.
+#[inline(never)]
+pub fn create_grant_address(vault: &[u8; 32], grant_id: u16, bump: u8) -> Option<Address> {
+    let mut preimage = Preimage::<GRANT_PREIMAGE_LEN>::new();
+    preimage.push_seed(GRANT_SEED)?;
+    preimage.push_seed(vault)?;
+    preimage.push_seed(&grant_id.to_le_bytes())?;
+    preimage.push_seed(&[bump])?;
+    preimage.create(&crate::ID)
+}
+
+/// The singleton `FeeConfig` PDA and its canonical bump, matching
+/// `Address::try_find_program_address` for `["fee_config"]`. Returns `None` if no bump in
+/// `1..=255` lies off the curve (never panics).
+#[inline(never)]
+pub fn get_fee_config_address() -> Option<(Address, u8)> {
+    let mut preimage = Preimage::<FEE_CONFIG_PREIMAGE_LEN>::new();
+    preimage.push_seed(FEE_CONFIG_SEED)?;
+    preimage.find(&crate::ID)
+}
+
+/// Derives the singleton `FeeConfig` PDA with an explicit `bump`, matching
+/// `Address::create_program_address` for `["fee_config", &[bump]]`. Returns `None` when on-curve.
+#[inline(never)]
+pub fn create_fee_config_address(bump: u8) -> Option<Address> {
+    let mut preimage = Preimage::<FEE_CONFIG_PREIMAGE_LEN>::new();
+    preimage.push_seed(FEE_CONFIG_SEED)?;
+    preimage.push_seed(&[bump])?;
+    preimage.create(&crate::ID)
+}
+
+/// The BPF Loader Upgradeable v3 `ProgramData` PDA and its canonical bump for this program,
+/// matching `Address::try_find_program_address` for `[crate::ID]` under
+/// `BPFLoaderUpgradeab1e11111111111111111111111`.
+#[inline(never)]
+pub fn get_program_data_address() -> Option<(Address, u8)> {
+    let loader_id = Address::new_from_array(BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS);
+    let mut preimage = Preimage::<PROGRAM_DATA_PREIMAGE_LEN>::new();
+    preimage.push_seed(crate::ID.as_ref())?;
+    preimage.find(&loader_id)
+}
+
+/// Alias for [`get_vault_address`].
+#[inline(always)]
+pub fn find_policy_vault_address(
+    owner: &[u8; 32],
+    policy_template: &[u8; 32],
+    salt: u16,
+) -> Option<(Address, u8)> {
+    get_vault_address(owner, policy_template, salt)
+}
+
+/// Alias for [`create_vault_address`].
+#[inline(always)]
+pub fn derive_policy_vault_address(
+    owner: &[u8; 32],
+    policy_template: &[u8; 32],
+    salt: u16,
+    bump: u8,
+) -> Option<Address> {
+    create_vault_address(owner, policy_template, salt, bump)
+}
+
+/// Alias for [`get_grant_address`].
+#[inline(always)]
+pub fn find_grant_address(vault: &[u8; 32], grant_id: u16) -> Option<(Address, u8)> {
+    get_grant_address(vault, grant_id)
+}
+
+/// Alias for [`create_grant_address`].
+#[inline(always)]
+pub fn derive_grant_address(vault: &[u8; 32], grant_id: u16, bump: u8) -> Option<Address> {
+    create_grant_address(vault, grant_id, bump)
 }
 
 #[cfg(test)]
@@ -295,9 +412,6 @@ mod tests {
         assert_eq!(MAX_SEEDS, solana_address::MAX_SEEDS);
     }
 
-    /// The host build hashes with `sha2` and tests the curve with `curve25519-dalek`, as
-    /// `solana-address` does, so this pins the preimage layout, the bump order and the seed
-    /// bounds; the syscall path is compared against the runtime in the Mollusk suite.
     #[test]
     fn find_and_create_match_the_address_crate() {
         let mut rng = SplitMix(0xba11_157a);
@@ -322,8 +436,6 @@ mod tests {
             let (_, canonical) = expected.expect("a bump exists");
             deepest = deepest.min(canonical);
 
-            // Every bump from the canonical one up, all but which land on the curve, plus a
-            // random one that may land on either side, and zero, which only a caller can supply.
             let random = rng.next() as u8;
             for bump in (canonical..=u8::MAX).chain([random, 0]) {
                 let bump_seed = [bump];
@@ -350,73 +462,101 @@ mod tests {
             let id = rng.next() as u16;
             assert_eq!(
                 get_template_address(&creator, id),
-                Address::find_program_address(
-                    &[TEMPLATE_SEED, creator.as_ref(), &id.to_le_bytes()],
-                    &crate::ID
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn registry_addresses_match_find_program_address() {
-        let mut rng = SplitMix(11);
-        for _ in 0..500 {
-            let template = rng.address();
-            let index = (rng.next() % 8) as u8;
-            let key = rng.address().to_bytes();
-            assert_eq!(
-                get_registry_address(&template, index, &key),
                 Some(Address::find_program_address(
-                    &[REGISTRY_SEED, template.as_ref(), &[index], &key],
+                    &[TEMPLATE_SEED, creator.as_ref(), &id.to_le_bytes()],
                     &crate::ID
                 ))
             );
         }
     }
 
-    /// The first 64 cases of `registry_addresses_match_find_program_address`, each with the
-    /// address and bump this program derives for it, are the vectors both SDKs derive entry
-    /// addresses against: `fixtures/registry-entry-addresses.txt`, one line per case,
-    /// `template index key address bump`, the 32-byte values in hex. `UPDATE_FIXTURES=1` rewrites
-    /// the file.
     #[test]
-    fn registry_addresses_match_the_shared_vectors() {
-        use std::fmt::Write;
-
-        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        let mut rng = SplitMix(11);
-        let mut vectors = String::from(
-            "# template index key address bump: get_registry_address over SplitMix(11), as in \
-             programs/ballista/src/utils/pda.rs\n",
-        );
-        for _ in 0..64 {
+    fn vault_and_grant_addresses_match_address_crate() {
+        let mut rng = SplitMix(0xca9a_b11e);
+        for case in 0..500 {
+            let owner = rng.address();
             let template = rng.address();
-            let index = (rng.next() % 8) as u8;
-            let key = rng.address().to_bytes();
-            let (address, bump) = get_registry_address(&template, index, &key).expect("a bump");
-            writeln!(
-                vectors,
-                "{} {index} {} {} {bump}",
-                hex(template.as_ref()),
-                hex(&key),
-                hex(address.as_ref())
-            )
-            .unwrap();
-        }
-        if std::env::var("UPDATE_FIXTURES").as_deref() == Ok("1") {
-            let path = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/registry-entry-addresses.txt"
+            let salt = rng.next() as u16;
+            let grant_id = rng.next() as u16;
+
+            let expected_vault = Address::find_program_address(
+                &[
+                    VAULT_SEED,
+                    owner.as_ref(),
+                    template.as_ref(),
+                    &salt.to_le_bytes(),
+                ],
+                &crate::ID,
             );
-            std::fs::write(path, &vectors).expect("write the vectors");
-            return;
+            assert_eq!(
+                get_vault_address(owner.as_array(), template.as_array(), salt),
+                Some(expected_vault),
+                "vault find case {case}"
+            );
+            assert_eq!(
+                find_policy_vault_address(owner.as_array(), template.as_array(), salt),
+                Some(expected_vault),
+            );
+            for bump in [expected_vault.1, 255, 1, 0] {
+                let bump_arr = [bump];
+                let expected = Address::create_program_address(
+                    &[
+                        VAULT_SEED,
+                        owner.as_ref(),
+                        template.as_ref(),
+                        &salt.to_le_bytes(),
+                        &bump_arr,
+                    ],
+                    &crate::ID,
+                )
+                .ok();
+                assert_eq!(
+                    create_vault_address(owner.as_array(), template.as_array(), salt, bump),
+                    expected,
+                    "vault create case {case} bump {bump}"
+                );
+                assert_eq!(
+                    derive_policy_vault_address(owner.as_array(), template.as_array(), salt, bump),
+                    expected,
+                );
+            }
+
+            let expected_grant = Address::find_program_address(
+                &[GRANT_SEED, expected_vault.0.as_ref(), &grant_id.to_le_bytes()],
+                &crate::ID,
+            );
+            assert_eq!(
+                get_grant_address(expected_vault.0.as_array(), grant_id),
+                Some(expected_grant),
+                "grant find case {case}"
+            );
+            assert_eq!(
+                find_grant_address(expected_vault.0.as_array(), grant_id),
+                Some(expected_grant),
+            );
+            for bump in [expected_grant.1, 255, 1, 0] {
+                let bump_arr = [bump];
+                let expected = Address::create_program_address(
+                    &[
+                        GRANT_SEED,
+                        expected_vault.0.as_ref(),
+                        &grant_id.to_le_bytes(),
+                        &bump_arr,
+                    ],
+                    &crate::ID,
+                )
+                .ok();
+                assert_eq!(
+                    create_grant_address(expected_vault.0.as_array(), grant_id, bump),
+                    expected,
+                    "grant create case {case} bump {bump}"
+                );
+                assert_eq!(
+                    derive_grant_address(expected_vault.0.as_array(), grant_id, bump),
+                    expected,
+                );
+            }
         }
-        assert_eq!(
-            include_str!("../../../../fixtures/registry-entry-addresses.txt"),
-            vectors,
-            "run with UPDATE_FIXTURES=1 to rewrite the vectors"
-        );
     }
 
     #[test]
@@ -441,5 +581,26 @@ mod tests {
         assert_eq!(try_find_program_address(&with_long, &program_id), None);
         assert_eq!(create_program_address(&with_long, &program_id), None);
         assert!(Address::create_program_address(&with_long, &program_id).is_err());
+    }
+
+    #[test]
+    fn fee_config_and_program_data_addresses_match_address_crate() {
+        let expected_fee = Address::find_program_address(&[FEE_CONFIG_SEED], &crate::ID);
+        assert_eq!(get_fee_config_address(), Some(expected_fee));
+
+        for bump in 0..=u8::MAX {
+            let expected =
+                Address::create_program_address(&[FEE_CONFIG_SEED, &[bump]], &crate::ID).ok();
+            assert_eq!(
+                create_fee_config_address(bump),
+                expected,
+                "fee_config bump {bump}"
+            );
+        }
+
+        let loader_id = Address::new_from_array(BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS);
+        let expected_program_data =
+            Address::find_program_address(&[crate::ID.as_ref()], &loader_id);
+        assert_eq!(get_program_data_address(), Some(expected_program_data));
     }
 }

@@ -1,57 +1,34 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Swap checked against an oracle
 
 <p class="protocol-line">Jupiter · Pyth</p>
 
-**Status:** Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora
-and Pyth programs and accounts copied from mainnet; not yet run on devnet or mainnet.
-
-**Cost:** Ballista's own work took 9,770 of the tested transaction's 82,854
-[compute units](/reference/glossary#compute-units); the protocols took the rest. Ballista charges no
-fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.jupiterOracleCheckedSwap }} bytes** (uploads in one legacy transaction without a fee `treasury`, or chunks automatically when a fee `treasury` is attached). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Pyth programs and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
-Sells SOL for USDC through Jupiter, and reverts unless the swap paid at least what Pyth's SOL/USD
-price says the SOL was worth, less 1%.
+Sells wrapped SOL for USDC through Jupiter and reverts unless the fill paid at least Pyth's SOL/USD price minus 1% (`TOLERANCE_BPS = 100`).
 
-Jupiter's `slippageBps` limits how far the swap can fall short of the quote Jupiter produced. It
-doesn't help when the quote itself is the problem, such as a bad quote or a manipulated pool inside
-the route. An independent price catches those.
+Jupiter's `slippageBps` protects only against movement relative to Jupiter's own quote; it cannot detect a bad quote or manipulated pool inside the route. Checking the fill against an independent Pyth feed closes that gap.
 
-The template requires, in order:
+The template enforces, in order:
 
-- the Pyth price account's verification level to be `Full` (`priceIsFullyVerified`), because the
-  level decides where every other field sits (see [reading offsets](/examples/protocols/#reading-offsets-from-an-account));
-- the account to hold SOL/USD's feed, `FEED_ID` (`priceIsTheExpectedFeed`). Pyth's receiver owns
-  every feed's price account, so otherwise USDC/USD's price would pass for SOL/USD's;
-- the price to be at most 60 seconds old (`oracleIsFresh`);
-- the source to hold wrapped SOL and the destination USDC, the pair the feed prices, read from mint
-  accounts pinned to those two (`sourceHoldsTheSourceMint`, `destinationHoldsTheDestinationMint`);
-- both token accounts to belong to the trader (`sellsTheTradersOwnTokens`, `proceedsGoToTheTrader`),
-  since a route's step can pay any account of the output mint;
-- the price to be above zero (`oraclePriceIsPositive`);
-- the route's `platformFeeBps` to be at most `MAX_PLATFORM_FEE_BPS`, a constant that is 0
-  (`platformFeeWithinCap`), before Jupiter is called, since whoever builds the run picks the fee
-  account and rate;
-- after the swap, exactly `inAmount` to have left the source (`soldTheRouteInput`), since Jupiter
-  doesn't require its steps to move the source account it is given;
-- the destination to have received at least that amount's value at the Pyth price, less
-  `TOLERANCE_BPS`, 100 basis points or 1% (`fillBeatTheOracle`).
+- **Account-type and feed pins:** `priceUpdate` pins Pyth Receiver as owner, `minDataLength: 134`, and the 8-byte Anchor `PriceUpdateV2` discriminator; verification level must be `Full` (`priceIsFullyVerified`, locking the field offsets; see [reading offsets](/examples/protocols/#reading-offsets-from-an-account)); feed ID must match SOL/USD (`priceIsTheExpectedFeed`); publish time must be at most 60 seconds old (`oracleIsFresh`); and price must be positive (`oraclePriceIsPositive`).
+- **Mint and trader ownership:** `sourceAta` and `destinationAta` use 2-owner `[SPL Token, Token-2022]` pins, must hold wrapped SOL and USDC respectively (`sourceHoldsTheSourceMint`, `destinationHoldsTheDestinationMint`), and must both belong to `trader` (`sellsTheTradersOwnTokens`, `proceedsGoToTheTrader`).
+- **In-VM `routeArgs` inspection:** validates `routeArgs` length (`routeArgsWellFormed`), reads `platformFeeBps` and caps it at `MAX_PLATFORM_FEE_BPS` (`0`, `platformFeeWithinCap`), and extracts `inAmount` from the 19-byte tail (`readInAmount`).
+- **Signer-group lockdown:** runs `step.guardSignerGroup` on `routeAccounts` allowing only `[sourceAta, destinationAta]` (`guardRouteAccounts`), blocking any route from draining another writable account of `trader`.
+- **Exact input debit & oracle valuation:** snapshots both token balances, invokes Jupiter `route`, verifies exactly `inAmount` left `sourceAta` (`soldTheRouteInput`), computes `sold × oraclePrice × 10^(destinationDecimals + exponent − sourceDecimals)` using structured `step.if` / `else` (`scaleByDecimals`, so only one `powerOfTen` branch executes), applies `(10_000 − TOLERANCE_BPS) / 10_000`, and requires `received >= fairOut` (`fillBeatTheOracle`).
 
-The feed, the pair and the tolerance are constants, so whoever builds the run can't change them.
-For another pair or tolerance, change them and upload your own template.
+The feed, pair, and tolerance are template constants so run builders cannot weaken them. Upload your own template to customize them.
 
 It does not guard against:
 
-- **Venues' own fee accounts.** The cap covers the route's platform fee, not fees a venue takes
-  inside the route. The fill check bounds those to `TOLERANCE_BPS`, so set it to what you would
-  accept losing to the builder, not only to the market.
-- **A price the publishers disagree on.** The template doesn't read Pyth's confidence interval.
-  [Act only on a fresh price](/examples/protocols/pyth-gate) shows the check.
-- **The choice of price within the last minute.** Whoever posts the price update can pick any
-  Pyth price from the last 60 seconds, such as the lowest.
-- **Spending the trader's other token accounts.** The trader signs `route`, and Jupiter passes that
-  authority to every step.
+- **Venue-internal fees.** The platform-fee cap covers Jupiter's `platformFeeBps`, not pool fees inside AMMs. `TOLERANCE_BPS` bounds total slippage plus fees.
+- **Publisher disagreement (confidence width).** This template omits the confidence check; see [Act only on a fresh price](/examples/protocols/pyth-gate) for adding `publishersAgree`.
+- **Price selection inside the 60-second window.** Whoever posts the price update can submit any Pyth attestation from the last 60 seconds.
 
 ## Template
 
@@ -67,49 +44,25 @@ It does not guard against:
 
 :::
 
-The Rust template takes its program addresses, `token_account()`, `balance_of()` and
-`jupiter_route_data()` from the [shared helpers](/examples/protocols/#rust-helpers).
-
-SOL/USD prices the SOL sold in the USDC bought, counting a USDC as a dollar. Pyth publishes a price
-as `price × 10^exponent` per whole token. The template reads the exponent and both mints' decimals
-on chain, and values what was sold, in the destination token's smallest units, as
-`sold × price × 10^(destinationDecimals + exponent − sourceDecimals)`.
+The Rust template uses `token_account()`, `balance_of()`, and `check_route_platform_fee()` from the [shared helpers](/examples/protocols/#rust-helpers).
 
 ## Run it
 
-Jupiter's `route` starts its account list with the token program, the signer, and the signer's
-source and destination token accounts. The template passes those four itself; the rest of the
-route's accounts arrive as the `routeAccounts` [account group](/guide/accounts-and-cpis#account-groups).
+Jupiter's `route` starts with `tokenProgram`, `trader`, `sourceAta`, and `destinationAta`. The template passes those four itself; pass the remaining accounts from index 4 onward in `routeAccounts`.
 
-The Run tabs pass the eight declared accounts, `jupiter`, `tokenProgram`, `priceUpdate`, `trader`,
-`sourceAta`, `destinationAta`, `sourceMint` (wrapped SOL's mint) and `destinationMint` (USDC's),
-then the inputs `routePlan`, `inAmount`, `quotedOutAmount`, `slippageBps` and `platformFeeBps`,
-then the group. `splitJupiterRoute` (TypeScript) and `RouteQuote::split` (Rust) split the Swap
-API's `route` data into `routePlan` and the four numbers after it.
+The Run tabs pass:
 
-`priceUpdate` is a fully verified `PriceUpdateV2` carrying `FEED_ID`, SOL/USD's feed id
-`ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d`: the account Pyth's push oracle
-keeps for it, `7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE`, or an update you post with Pyth's
-receiver earlier in the transaction.
+- **8 declared accounts:** `jupiter`, `tokenProgram`, `priceUpdate`, `trader`, `sourceAta`, `destinationAta`, `sourceMint` (wSOL), and `destinationMint` (USDC).
+- **1 input:** `routeArgs` (`splitJupiterRoute(routeData).args` / `RouteQuote::split(route_data).args`).
+- **1 account group:** `routeAccounts`.
 
-[Getting a Jupiter route](/examples/protocols/#jupiter-routes) says how to request the route from
-Jupiter's Swap API and what to keep from its response.
+`priceUpdate` must be a `Full`-verified `PriceUpdateV2` account for SOL/USD (`ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d`), such as Pyth's push-oracle feed `7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE` or a pull update posted earlier in the transaction. See [Getting a Jupiter route](/examples/protocols/#jupiter-routes).
 
 ## What has been tested
 
-- **In LiteSVM.** `tests/protocols/tests/oracle_checked_swap.rs` sells 1 SOL for
-  USDC through Jupiter and a Meteora pool, valued at Pyth's SOL/USD price, in place of `route` in
-  the transaction Jupiter's API built. It fills exactly as that transaction does alone, for 110
-  more bytes. Its floor matches the formula above to the last unit. Jupiter's `route` on its own
-  takes exactly `in_amount` through a split route and with a platform fee, as `soldTheRouteInput`
-  needs.
-- **Failures.** Each of these fails, and the whole transaction reverts: an oracle 5% above the
-  market (`fillBeatTheOracle`, after the swap); spare token accounts of the trader's at `sourceAta`
-  and `destinationAta` while the route moves others (`soldTheRouteInput`); another wallet's source
-  or an attacker's destination (`sellsTheTradersOwnTokens`, `proceedsGoToTheTrader`, before Jupiter
-  is called); USDC/USD's price account passed as SOL/USD's (`priceIsTheExpectedFeed`); USDC's mint
-  as `sourceMint` (its pinned address); a route that charges a platform fee (`platformFeeWithinCap`,
-  before Jupiter is called).
-- An opt-in test checks the Pyth offsets against devnet accounts.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.jupiterOracleCheckedSwap }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), fits in one legacy `CreateTemplate` transaction without `treasury` (chunks automatically when `treasury` is attached), and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **In LiteSVM.** `tests/protocols/tests/oracle_checked_swap.rs` swaps 1 SOL for USDC through Jupiter and Meteora valued against Pyth's SOL/USD price, matching Jupiter's standalone fill to the last base unit.
+- **Failures.** Rejects an oracle 5% above market (`fillBeatTheOracle`), decoy token accounts (`soldTheRouteInput`), foreign source/destination owners (`sellsTheTradersOwnTokens`, `proceedsGoToTheTrader`), wrong Pyth feed (`priceIsTheExpectedFeed`), wrong mint pin, nonzero platform fees (`platformFeeWithinCap`), and unauthorized writable signer accounts in `routeAccounts` (`guardRouteAccounts`).
+- An opt-in devnet test verifies the Pyth offsets against live accounts.
 
 [All protocol templates](/examples/protocols/) · [What has been tested](/examples/protocols/#what-has-been-tested)

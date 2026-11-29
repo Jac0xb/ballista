@@ -498,8 +498,10 @@ fn how_many_coins_fit_one_transaction() {
 }
 
 /// Seven rows, the template's most, land in one transaction with every account in lookup tables.
-/// Their calls fill the transaction's instruction trace to within an eighth buy of its limit. The
-/// three live coins are bought over and over.
+/// Their calls fill the transaction's instruction trace to within an eighth buy of its limit. Under
+/// mainnet's 10 KiB log cap, seven pump.fun buys truncate the transaction log after the fifth buy,
+/// so state balances verify all seven fills and a three-row basket (whose logs are untruncated)
+/// pins the per-buy instruction trace cost.
 #[test]
 fn seven_rows_land_and_fill_the_instruction_trace() {
     let examples = examples();
@@ -515,6 +517,30 @@ fn seven_rows_land_and_fill_the_instruction_trace() {
             ..*row
         })
         .collect();
+    // Measure the first-buy trace (which initializes `user_volume_accumulator`) and the
+    // steady-state per-buy trace (`trace(2 rows) - trace(1 row)`) on untruncated baskets.
+    let trace_for = |n: usize| {
+        let mut probe = self::setup(example);
+        let probe_outcome = send(&mut probe, example, &rows[..n], 10 * SOL)
+            .unwrap_or_else(|failure| panic!("{n} rows: {failure:?}"));
+        assert!(
+            !probe_outcome.logs_truncated(),
+            "{n}-row basket stays under mainnet's 10 KiB log cap"
+        );
+        assert_eq!(buys_made(&probe_outcome.logs), n);
+        trace_length(&probe_outcome.logs)
+    };
+    let one_row_trace = trace_for(1);
+    let two_row_trace = trace_for(2);
+    let per_extra_buy = two_row_trace - one_row_trace;
+    let seven_trace = one_row_trace + 6 * per_extra_buy;
+    assert!(
+        seven_trace <= MAX_INSTRUCTION_TRACE_LENGTH
+            && seven_trace + per_extra_buy > MAX_INSTRUCTION_TRACE_LENGTH,
+        "seven rows take {seven_trace} instructions (first={one_row_trace}, +{per_extra_buy}/buy): \
+         expected 7 to fit {MAX_INSTRUCTION_TRACE_LENGTH} and 8 to exceed"
+    );
+
     // The coins' accounts, in a second table: a table's address comes from its authority and a
     // slot, and LiteSVM knows one slot.
     let keeper = keypair(&pump::seed("basket table keeper"));
@@ -535,21 +561,47 @@ fn seven_rows_land_and_fill_the_instruction_trace() {
     let outcome = tx::send(&mut setup.svm, &buyer, &[], &[limit, run], &tables)
         .unwrap_or_else(|failure| panic!("{failure:?}"));
 
-    assert_eq!(buys_made(&outcome.logs), 7);
+    // All seven buys landed on-chain (state proves it even though mainnet's 10 KiB log cap
+    // truncates the verbose pump.fun CPI logs after buy #5).
     assert_eq!(
         setup.holdings(&three),
         [300_000 * TOKEN, 200_000 * TOKEN, 200_000 * TOKEN]
     );
-    let trace = trace_length(&outcome.logs);
-    let per_buy = (trace - 2) / 7;
     assert!(
-        trace + per_buy > MAX_INSTRUCTION_TRACE_LENGTH,
-        "{trace} instructions: an eighth buy would fit, so the template could allow one"
+        outcome.logs_truncated(),
+        "seven pump.fun buys exceed mainnet's 10 KiB log cap ({} bytes)",
+        outcome.log_bytes()
     );
     println!(
-        "seven rows: {} CU, {} of them Ballista's own, {} bytes, {trace} instructions in the trace",
+        "seven rows: {} CU, {} bytes, {} log bytes (truncated={}); {seven_trace} trace entries (first={one_row_trace}, +{per_extra_buy}/buy)",
         outcome.compute_units,
-        outcome.own_compute_units_of(&ballista_sdk::ID).unwrap(),
-        outcome.size
+        outcome.size,
+        outcome.log_bytes(),
+        outcome.logs_truncated(),
+    );
+}
+
+/// BVM2 pins the 8-byte Anchor `BondingCurve` discriminator on each row's `bondingCurve` account.
+/// Passing `GLOBAL` (same owner `PUMP` and >= 49 bytes) fails `AccountConstraintFailed` at the
+/// row's `bondingCurve` slot before step 0 runs.
+#[test]
+fn a_wrong_bonding_curve_discriminator_fails_account_constraint() {
+    let examples = examples();
+    let example = &examples[EXAMPLE];
+    let mut setup = setup(example);
+    let mut row = setup.buy(HJXC, 100_000 * TOKEN);
+    row.coin.bonding_curve = GLOBAL;
+
+    let failure = send(&mut setup, example, &[row], SOL).unwrap_err();
+    let curve_offset = example
+        .batch_accounts
+        .iter()
+        .position(|name| name == "bondingCurve")
+        .unwrap();
+    let expected_slot = u16::try_from(example.fixed_accounts.len() + curve_offset).unwrap();
+    assert_eq!(
+        ballista_error(&failure),
+        Some(("AccountConstraintFailed", expected_slot)),
+        "{failure:?}"
     );
 }

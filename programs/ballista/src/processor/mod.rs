@@ -3,10 +3,22 @@ mod execute;
 #[cfg(feature = "spec-api")]
 pub mod execute;
 
+#[forbid(unsafe_code)]
 #[cfg(not(feature = "spec-api"))]
-mod group;
+pub(crate) mod fee;
+#[forbid(unsafe_code)]
 #[cfg(feature = "spec-api")]
-pub mod group;
+pub mod fee;
+
+#[cfg(not(feature = "spec-api"))]
+pub(crate) mod grant;
+#[cfg(feature = "spec-api")]
+pub mod grant;
+
+#[cfg(not(feature = "spec-api"))]
+mod guard;
+#[cfg(feature = "spec-api")]
+pub mod guard;
 
 #[cfg(not(feature = "spec-api"))]
 mod introspect;
@@ -19,8 +31,10 @@ mod math;
 pub mod math;
 
 #[cfg(not(feature = "spec-api"))]
-mod registry;
+mod trailer;
 #[cfg(feature = "spec-api")]
-pub mod registry;
+pub mod trailer;
 
-pub use execute::run;
+#[cfg(test)]
+pub(crate) use execute::tests_support;
+pub use execute::{run, RunOrigin};

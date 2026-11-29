@@ -4,7 +4,6 @@
 use {
     crate::template::Example,
     ballista_sdk::decode_ballista_error,
-    base64::{engine::general_purpose::STANDARD as BASE64, Engine},
     litesvm::{types::FailedTransactionMetadata, LiteSVM},
     solana_address::Address,
     solana_instruction::Instruction,
@@ -15,9 +14,16 @@ use {
     std::{fmt, str::FromStr},
 };
 
+pub use ballista_sdk::{
+    BallistaOutput, EmitEvent, ProgramDataLine as ProgramData, RunEvent, RunOrigin,
+};
+
 /// The most a transaction may take on the wire (`PACKET_DATA_SIZE`). LiteSVM does not enforce it,
 /// so [`send`] does.
 pub const PACKET_DATA_SIZE: usize = 1_232;
+
+/// The marker line the SVM appends when a transaction exceeds mainnet's 10 KiB log cap.
+pub const LOG_TRUNCATED_LINE: &str = "Log truncated";
 
 /// A transaction that landed.
 pub struct Outcome {
@@ -41,60 +47,26 @@ pub struct ReturnData {
     pub data: Vec<u8>,
 }
 
-/// One `Program data:` line, as `sol_log_data` logs it: which program logged it, how deep in the
-/// call stack that program ran, and the fields, decoded.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProgramData {
-    pub program: Address,
-    /// The invocation's stack height: 1 for a transaction's own instruction, 2 for a program it
-    /// calls, and so on.
-    pub height: usize,
-    /// Each field of the line: Ballista's `EMIT` logs exactly one.
-    pub fields: Vec<Vec<u8>>,
-}
-
 /// Every `Program data:` line in `logs`, attributed by following the `invoke` and `success` or
-/// `failed` lines around it.
+/// `failed` lines around it via [`ballista_sdk::program_data`].
 ///
 /// # Panics
 ///
 /// If the logs do not nest: a line outside any invocation, a height that skips a level, or an
 /// invalid base64 field.
 pub fn program_data(logs: &[String]) -> Vec<ProgramData> {
-    let mut stack: Vec<Address> = Vec::new();
-    let mut logged = Vec::new();
-    for line in logs {
-        let Some(rest) = line.strip_prefix("Program ") else {
-            continue;
-        };
-        if let Some(fields) = rest.strip_prefix("data: ") {
-            let program = *stack
-                .last()
-                .unwrap_or_else(|| panic!("{line:?} is outside every invocation"));
-            let fields = fields
-                .split(' ')
-                .map(|field| {
-                    BASE64
-                        .decode(field)
-                        .unwrap_or_else(|error| panic!("{line:?} is not base64: {error}"))
-                })
-                .collect();
-            logged.push(ProgramData {
-                program,
-                height: stack.len(),
-                fields,
-            });
-        } else if let Some((program, height)) = invocation(rest) {
-            assert_eq!(height, stack.len() + 1, "{line:?} skips a level");
-            stack.push(program);
-        } else if let Some((program, outcome)) = rest.split_once(' ') {
-            let ended = outcome == "success" || outcome.starts_with("failed: ");
-            if ended && Address::from_str(program).is_ok() {
-                stack.pop();
-            }
-        }
-    }
-    logged
+    ballista_sdk::program_data(logs)
+        .unwrap_or_else(|error| panic!("malformed program data logs: {error}\n{}", logs.join("\n")))
+}
+
+/// Whether the runtime truncated `logs` at mainnet's 10 KiB log cap.
+pub fn logs_truncated(logs: &[String]) -> bool {
+    logs.iter().any(|line| line == LOG_TRUNCATED_LINE)
+}
+
+/// Total UTF-8 bytes logged across all lines in `logs`.
+pub fn log_bytes(logs: &[String]) -> usize {
+    logs.iter().map(String::len).sum()
 }
 
 /// `<program> invoke [<height>]`, the rest of an invocation's first line.
@@ -115,6 +87,28 @@ pub fn deepest_invocation(logs: &[String]) -> usize {
 }
 
 impl Outcome {
+    /// Whether the runtime hit mainnet's 10 KiB log cap while running this transaction.
+    pub fn logs_truncated(&self) -> bool {
+        logs_truncated(&self.logs)
+    }
+
+    /// Total bytes across all log lines recorded for this transaction.
+    pub fn log_bytes(&self) -> usize {
+        log_bytes(&self.logs)
+    }
+
+    /// Every 48-byte `BEV2` run event logged by Ballista in this transaction, paired with its
+    /// invocation stack height.
+    pub fn run_events(&self) -> Vec<(usize, RunEvent)> {
+        program_data(&self.logs)
+            .iter()
+            .filter_map(|line| match line.ballista_output(&ballista_sdk::ID)? {
+                BallistaOutput::RunEvent(event) => Some((line.height, event)),
+                BallistaOutput::Emit(_) => None,
+            })
+            .collect()
+    }
+
     /// The compute units `program` consumed in its most expensive invocation, CPIs it made
     /// included: the largest of its `consumed` lines, which for a program called once is its
     /// outermost invocation's. `None` if it never ran.
@@ -132,6 +126,11 @@ impl Outcome {
 }
 
 impl Failure {
+    /// Whether the runtime hit mainnet's 10 KiB log cap before finishing this transaction's logs.
+    pub fn logs_truncated(&self) -> bool {
+        logs_truncated(&self.logs)
+    }
+
     /// [`Outcome::compute_units_of`], for a failed transaction: what `program` consumed before it
     /// failed or its callee did.
     pub fn compute_units_of(&self, program: &Address) -> Option<u64> {
@@ -305,14 +304,16 @@ pub fn ballista_error(failure: &Failure) -> Option<(&'static str, u16)> {
     Some((decoded.name, decoded.context))
 }
 
-/// Ballista's failures whose context is always the program counter of the instruction that failed.
-/// The others carry an account or input index or a count (`InvalidRunInputs`,
-/// `InvalidAccountRange`, `AccountConstraintFailed`, `CpiAccountLimitExceeded`), one or the other
+/// Ballista `BVM2` failures whose context is always the word program counter of the instruction
+/// that failed. The others carry an account, input, or post-condition index or a count
+/// (`InvalidRunInputs`, `InvalidAccountRange`, `AccountConstraintFailed`,
+/// `CpiAccountLimitExceeded`, `InvalidPostCondition`, `PostConditionFailed`), a verifier context
 /// (`InvalidTemplateProgram`), or nothing, being raised outside a run.
-const FAILURES_AT_A_PC: [&str; 11] = [
+const FAILURES_AT_A_PC: [&str; 20] = [
     "InvalidRuntimeAccount",
     "InvalidRegister",
     "TypeMismatch",
+    "InvalidBoolData",
     "ArithmeticOverflow",
     "DivisionByZero",
     "RequirementFailed",
@@ -321,6 +322,14 @@ const FAILURES_AT_A_PC: [&str; 11] = [
     "MissingReturnData",
     "ReturnDataMismatch",
     "LoopCountExceeded",
+    "InstructionOutOfRange",
+    "BytesOutOfRange",
+    "WritableAccountBytesRead",
+    "StrictReadonlyViolation",
+    "SignerGroupViolation",
+    "BoundParamsOutOfRange",
+    "GrantStateOutOfBounds",
+    "InvalidDutchBounty",
 ];
 
 /// Asserts that Ballista itself failed with `kind` in the step `example` labels `label`.
@@ -366,20 +375,13 @@ pub fn assert_requirement_failed(failure: &Failure, example: &Example, label: &s
 impl Failure {
     fn new(failed: FailedTransactionMetadata, instructions: &[Instruction]) -> Self {
         let FailedTransactionMetadata { err, meta } = failed;
-        // Nothing is logged past the limit, so truncated logs may hold none of the failure's lines,
-        // and the fallback below would blame the top-level instruction's program.
-        assert!(
-            !meta.logs.iter().any(|line| line == "Log truncated"),
-            "the logs were truncated, so they cannot say which program failed; build the SVM with \
-             `with_log_bytes_limit(None)`\n{}",
-            meta.logs.join("\n")
-        );
         let (program, code) = match innermost_failure(&meta.logs) {
             Some(failure) => failure,
             None => {
-                // No `failed` line: either the runtime rejected the instruction before its program
-                // ran, or the program logs nothing, as a precompile such as Ed25519 does. The
-                // instruction index then names the program.
+                // No `failed` line: the runtime rejected the instruction before its program ran,
+                // the program logs nothing (such as the Ed25519 precompile), or mainnet's 10 KiB
+                // log cap truncated the logs before the failure line. The instruction index then
+                // names the top-level program.
                 let TransactionError::InstructionError(index, error) = &err else {
                     panic!(
                         "the transaction failed outside any program: {err:?}\n{}",
@@ -458,9 +460,10 @@ mod tests {
             wallet::{self, fund, keypair, token_account, SOL},
         },
         ballista_sdk::{
-            ballista_common::template::encode_error, run_instruction, RunInputs, SYSTEM_PROGRAM_ID,
-            TOKEN_PROGRAM_ID,
+            ballista_common::template::encode_error, run_instruction, RunInputs,
+            RUN_EVENT_ORIGIN_GRANT, RUN_EVENT_ORIGIN_STORED, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
         },
+        base64::{engine::general_purpose::STANDARD as BASE64, Engine},
         litesvm::types::TransactionMetadata,
         solana_instruction::AccountMeta,
         solana_sdk_ids::compute_budget,
@@ -468,7 +471,8 @@ mod tests {
 
     const SYSTEM_TRANSFER_HEX: &str = include_str!("../../../fixtures/system-transfer.hex");
     const JUPITER: Address = Address::from_str_const("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4");
-    const REQUIREMENT_FAILED: u32 = 6015;
+    const REQUIREMENT_FAILED: u32 = 6018;
+    const ACCOUNT_CONSTRAINT_FAILED: u32 = 6023;
 
     fn lines(logs: &[&str]) -> Vec<String> {
         logs.iter().map(|line| line.to_string()).collect()
@@ -500,10 +504,12 @@ mod tests {
         );
     }
 
+    /// Under mainnet's 10 KiB log cap, truncated logs still attribute the innermost failure when
+    /// it was logged before truncation, and otherwise fall back to the failing top-level
+    /// instruction while reporting `logs_truncated() == true`.
     #[test]
-    #[should_panic(expected = "the logs were truncated, so they cannot say which program failed")]
-    fn truncated_logs_are_refused_even_with_a_failed_line() {
-        let failed = FailedTransactionMetadata {
+    fn truncated_logs_report_truncation_without_panicking() {
+        let with_line = FailedTransactionMetadata {
             err: TransactionError::InstructionError(0, InstructionError::Custom(1)),
             meta: TransactionMetadata {
                 logs: lines(&[
@@ -514,7 +520,30 @@ mod tests {
                 ..TransactionMetadata::default()
             },
         };
-        let _ = Failure::new(failed, &[]);
+        let parsed = Failure::new(with_line, &[]);
+        assert!(parsed.logs_truncated());
+        assert_eq!(parsed.program, SYSTEM_PROGRAM_ID);
+        assert_eq!(parsed.code, Some(1));
+
+        let without_line = FailedTransactionMetadata {
+            err: TransactionError::InstructionError(0, InstructionError::Custom(42)),
+            meta: TransactionMetadata {
+                logs: lines(&[
+                    "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR invoke [1]",
+                    "Log truncated",
+                ]),
+                ..TransactionMetadata::default()
+            },
+        };
+        let fallback_ix = Instruction {
+            program_id: ballista_sdk::ID,
+            accounts: vec![],
+            data: vec![],
+        };
+        let fallback = Failure::new(without_line, &[fallback_ix]);
+        assert!(fallback.logs_truncated());
+        assert_eq!(fallback.program, ballista_sdk::ID);
+        assert_eq!(fallback.code, Some(42));
     }
 
     /// A malformed compute-budget instruction fails the transaction before any program runs, so
@@ -569,17 +598,21 @@ mod tests {
         let template = upload(&mut svm, &creator, 1, &sweep.payload);
         let source = token_account(&mut svm, &seller.pubkey(), &usdc, 1_000);
         let destination = token_account(&mut svm, &seller.pubkey(), &wsol, 0);
+        // Empty Borsh route plan + inAmount (1_000) + quotedOutAmount (1) + slippageBps (50) +
+        // platformFeeBps (0).
+        let mut route_args = Vec::with_capacity(23);
+        route_args.extend_from_slice(&0u32.to_le_bytes());
+        route_args.extend_from_slice(&1_000u64.to_le_bytes());
+        route_args.extend_from_slice(&1u64.to_le_bytes());
+        route_args.extend_from_slice(&50u16.to_le_bytes());
+        route_args.push(0u8);
         let run = Run::new(template, sweep)
             .account("jupiter", jupiter, false, false)
             .account("tokenProgram", TOKEN_PROGRAM_ID, false, false)
             .account("seller", seller.pubkey(), true, true)
             .account("sourceAta", source, true, false)
             .account("destinationAta", destination, true, false)
-            .input_bytes("routePlan", &[0; 4])
-            .input_u64("quotedInAmount", 1_000)
-            .input_u64("quotedOutAmount", 1)
-            .input_u64("slippageBps", 50)
-            .input_u64("platformFeeBps", 0)
+            .input_bytes("routeArgs", &route_args)
             .input_u64("dustFloor", 1_000)
             .group("routeAccounts", [])
             .build();
@@ -663,7 +696,10 @@ mod tests {
     #[should_panic(expected = "AccountConstraintFailed does not carry a program counter")]
     fn a_failure_without_a_program_counter_has_no_step() {
         let examples = examples();
-        let failed = failure(ballista_sdk::ID, encode_error(6020, 9));
+        let failed = failure(
+            ballista_sdk::ID,
+            encode_error(ACCOUNT_CONSTRAINT_FAILED, 9),
+        );
         assert_ballista_failure(
             &failed,
             &examples["tokenSweepIntoSwap"],
@@ -757,34 +793,108 @@ mod tests {
         assert_eq!(outcome.own_compute_units_of(&SYSTEM_PROGRAM_ID), None);
     }
 
-    /// A `Program data:` line belongs to the innermost invocation open around it: here a nested
-    /// Ballista run's line, then Jupiter's, then the outer run's own after both returned.
+    /// A `Program data:` line belongs to the innermost invocation open around it and decodes
+    /// 48-byte `BEV2` run events (stored & grant origins) and 2-slice `OP_EMIT` lines carrying
+    /// `template_address`, `"INLINE"`, or 64-byte `template_address || grant_pda`.
     #[test]
-    fn program_data_belongs_to_the_invocation_around_it() {
-        let logs = lines(&[
-            "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR invoke [1]",
-            "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR invoke [2]",
-            "Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 invoke [3]",
-            "Program data: AQI=",
-            "Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 success",
-            "Program data: U0xDRQ==",
-            "Program log: data: not a data line",
-            "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR success",
-            "Program data: UEFJRA== AA==",
-            "Program BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR success",
-        ]);
-        let logged = |program, height, fields: &[&[u8]]| ProgramData {
-            program,
-            height,
-            fields: fields.iter().map(|field| field.to_vec()).collect(),
-        };
+    fn program_data_belongs_to_the_invocation_around_it_and_decodes_bvm2_outputs() {
+        let template_address = Address::new_from_array([0x11; 32]);
+        let grant_address = Address::new_from_array([0x22; 32]);
+        let mut bev2 = b"BEV2".to_vec();
+        bev2.extend_from_slice(&[2, RUN_EVENT_ORIGIN_STORED, 1, 2]);
+        bev2.extend_from_slice(&0b11u64.to_le_bytes());
+        bev2.extend_from_slice(template_address.as_ref());
+        let mut grant_bev2 = b"BEV2".to_vec();
+        grant_bev2.extend_from_slice(&[2, RUN_EVENT_ORIGIN_GRANT, 1, 1]);
+        grant_bev2.extend_from_slice(&0b1u64.to_le_bytes());
+        grant_bev2.extend_from_slice(grant_address.as_ref());
+        let mut grant_emit_origin = Vec::with_capacity(64);
+        grant_emit_origin.extend_from_slice(template_address.as_ref());
+        grant_emit_origin.extend_from_slice(grant_address.as_ref());
+
+        let bev2_b64 = BASE64.encode(&bev2);
+        let grant_bev2_b64 = BASE64.encode(&grant_bev2);
+        let tpl_b64 = BASE64.encode(template_address.as_ref());
+        let grant_origin_b64 = BASE64.encode(&grant_emit_origin);
+        let inline_b64 = BASE64.encode(b"INLINE");
+        let slce_b64 = BASE64.encode(b"SLCE");
+        let paid_b64 = BASE64.encode(b"PAID");
+        let grnt_b64 = BASE64.encode(b"GRNT");
+
+        let logs = vec![
+            format!("Program {} invoke [1]", ballista_sdk::ID),
+            format!("Program {} invoke [2]", ballista_sdk::ID),
+            format!("Program {JUPITER} invoke [3]"),
+            "Program data: AQI=".to_string(),
+            format!("Program {JUPITER} success"),
+            format!("Program data: {tpl_b64} {slce_b64}"),
+            "Program log: data: not a data line".to_string(),
+            format!("Program {} success", ballista_sdk::ID),
+            format!("Program data: {inline_b64} {paid_b64}"),
+            format!("Program data: {bev2_b64}"),
+            format!("Program data: {grant_origin_b64} {grnt_b64}"),
+            format!("Program data: {grant_bev2_b64}"),
+            format!("Program {} success", ballista_sdk::ID),
+        ];
+        let parsed = program_data(&logs);
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].program, JUPITER);
+        assert_eq!(parsed[0].height, 3);
+        assert_eq!(parsed[0].ballista_output(&ballista_sdk::ID), None);
         assert_eq!(
-            program_data(&logs),
-            [
-                logged(JUPITER, 3, &[&[1, 2]]),
-                logged(ballista_sdk::ID, 2, &[b"SLCE"]),
-                logged(ballista_sdk::ID, 1, &[b"PAID", &[0]]),
-            ]
+            parsed[1].ballista_output(&ballista_sdk::ID),
+            Some(BallistaOutput::Emit(EmitEvent {
+                origin: RunOrigin::Stored,
+                template_address: Some(template_address),
+                grant_address: None,
+                data: b"SLCE",
+            }))
+        );
+        assert_eq!(parsed[1].height, 2);
+        assert_eq!(
+            parsed[2].ballista_output(&ballista_sdk::ID),
+            Some(BallistaOutput::Emit(EmitEvent {
+                origin: RunOrigin::Inline,
+                template_address: None,
+                grant_address: None,
+                data: b"PAID",
+            }))
+        );
+        assert_eq!(parsed[2].height, 1);
+        assert_eq!(
+            parsed[3].ballista_output(&ballista_sdk::ID),
+            Some(BallistaOutput::RunEvent(RunEvent {
+                version: 2,
+                origin: RunOrigin::Stored,
+                iterations: 1,
+                expanded: 2,
+                executed: 0b11,
+                origin_id: [0x11; 32],
+                template_address: Some(template_address),
+                grant_address: None,
+            }))
+        );
+        assert_eq!(
+            parsed[4].ballista_output(&ballista_sdk::ID),
+            Some(BallistaOutput::Emit(EmitEvent {
+                origin: RunOrigin::Grant,
+                template_address: Some(template_address),
+                grant_address: Some(grant_address),
+                data: b"GRNT",
+            }))
+        );
+        assert_eq!(
+            parsed[5].ballista_output(&ballista_sdk::ID),
+            Some(BallistaOutput::RunEvent(RunEvent {
+                version: 2,
+                origin: RunOrigin::Grant,
+                iterations: 1,
+                expanded: 1,
+                executed: 0b1,
+                origin_id: [0x22; 32],
+                template_address: None,
+                grant_address: Some(grant_address),
+            }))
         );
         assert_eq!(deepest_invocation(&logs), 3);
     }

@@ -1,188 +1,188 @@
 {
   "assert-create-then-transfer": {
-    "ballistaComputeUnits": 165010,
+    "ballistaComputeUnits": 168642,
     "baselineComputeUnits": 123752,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 5757
+    "uploadComputeUnits": 12112
   },
   "basis-point-revenue-split": {
-    "ballistaComputeUnits": 4525,
+    "ballistaComputeUnits": 5124,
     "baselineComputeUnits": 300,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4186
+    "uploadComputeUnits": 9031
   },
   "bounded-keeper-crank": {
-    "ballistaComputeUnits": 40509,
+    "ballistaComputeUnits": 40651,
     "baselineComputeUnits": 3600,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 5983
+    "uploadComputeUnits": 7168
   },
   "bounded-sol-payroll": {
-    "ballistaComputeUnits": 46713,
+    "ballistaComputeUnits": 46156,
     "baselineComputeUnits": 4500,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 5057
+    "uploadComputeUnits": 6656
   },
   "canonical-position-account": {
-    "ballistaComputeUnits": 3703,
+    "ballistaComputeUnits": 4243,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 5156
+    "uploadComputeUnits": 9076
   },
   "claim-only-when-there-is-something": {
-    "ballistaComputeUnits": 2593,
+    "ballistaComputeUnits": 3013,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4573
+    "uploadComputeUnits": 7232
   },
   "claim-then-distribute": {
-    "ballistaComputeUnits": 27021,
+    "ballistaComputeUnits": 27355,
     "baselineComputeUnits": 1366,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 5020
+    "uploadComputeUnits": 8581
   },
   "close-empty-token-accounts": {
-    "ballistaComputeUnits": 28719,
+    "ballistaComputeUnits": 28926,
     "baselineComputeUnits": 1888,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 5008
+    "uploadComputeUnits": 7512
   },
   "conditional-ata-setup": {
-    "ballistaComputeUnits": 16079,
+    "ballistaComputeUnits": 16799,
     "baselineComputeUnits": 13518,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3719
+    "uploadComputeUnits": 6879
   },
   "consolidate-only-the-funded-accounts": {
-    "ballistaComputeUnits": 15408,
+    "ballistaComputeUnits": 15841,
     "baselineComputeUnits": 608,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4736
+    "uploadComputeUnits": 7643
   },
   "crank-only-the-ripe-entries": {
-    "ballistaComputeUnits": 16224,
+    "ballistaComputeUnits": 16997,
     "baselineComputeUnits": 1200,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4472
+    "uploadComputeUnits": 7869
   },
   "deadline-and-minimum-output": {
-    "ballistaComputeUnits": 2994,
+    "ballistaComputeUnits": 3634,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4512
+    "uploadComputeUnits": 9118
   },
   "deadline-refund": {
-    "ballistaComputeUnits": 2720,
+    "ballistaComputeUnits": 3262,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3369
+    "uploadComputeUnits": 7099
   },
   "distribute-a-runtime-pot-pro-rata": {
-    "ballistaComputeUnits": 16845,
+    "ballistaComputeUnits": 17689,
     "baselineComputeUnits": 1200,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 5758
+    "uploadComputeUnits": 8677
   },
   "exact-token-debit": {
-    "ballistaComputeUnits": 2819,
+    "ballistaComputeUnits": 3401,
     "baselineComputeUnits": 76,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3964
+    "uploadComputeUnits": 9058
   },
   "existing-account-token-payroll": {
-    "ballistaComputeUnits": 49129,
+    "ballistaComputeUnits": 48914,
     "baselineComputeUnits": 2432,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4185
+    "uploadComputeUnits": 7493
   },
   "forward-the-whole-token-balance": {
-    "ballistaComputeUnits": 2579,
+    "ballistaComputeUnits": 3068,
     "baselineComputeUnits": 76,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3339
+    "uploadComputeUnits": 7236
   },
   "index-weighted-rewards": {
-    "ballistaComputeUnits": 57291,
+    "ballistaComputeUnits": 56480,
     "baselineComputeUnits": 4500,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4561
+    "uploadComputeUnits": 7849
   },
   "initialize-only-if-missing": {
-    "ballistaComputeUnits": 2396,
+    "ballistaComputeUnits": 2796,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3987
+    "uploadComputeUnits": 6372
   },
   "liquidate-only-when-unhealthy": {
-    "ballistaComputeUnits": 2668,
+    "ballistaComputeUnits": 3184,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4618
+    "uploadComputeUnits": 8224
   },
   "maximum-lamport-spend": {
-    "ballistaComputeUnits": 2712,
+    "ballistaComputeUnits": 3185,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3633
+    "uploadComputeUnits": 7948
   },
   "oracle-price-band": {
-    "ballistaComputeUnits": 2958,
+    "ballistaComputeUnits": 3523,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3953
+    "uploadComputeUnits": 8805
   },
   "pinned-program-and-owner": {
-    "ballistaComputeUnits": 2420,
+    "ballistaComputeUnits": 2902,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 2977
+    "uploadComputeUnits": 5654
   },
   "primary-or-fallback-route": {
-    "ballistaComputeUnits": 2755,
+    "ballistaComputeUnits": 3368,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3726
+    "uploadComputeUnits": 7806
   },
   "reserve-preserving-sweep": {
-    "ballistaComputeUnits": 2929,
+    "ballistaComputeUnits": 3413,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 6178
+    "uploadComputeUnits": 9049
   },
   "split-what-arrived": {
-    "ballistaComputeUnits": 4559,
+    "ballistaComputeUnits": 5135,
     "baselineComputeUnits": 300,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4190
+    "uploadComputeUnits": 9105
   },
   "swap-then-deposit": {
-    "ballistaComputeUnits": 4634,
+    "ballistaComputeUnits": 5396,
     "baselineComputeUnits": 300,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4521
+    "uploadComputeUnits": 9761
   },
   "sweep-above-a-reserve": {
-    "ballistaComputeUnits": 2628,
+    "ballistaComputeUnits": 3104,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 3434
+    "uploadComputeUnits": 7460
   },
   "time-gated-governance-execution": {
-    "ballistaComputeUnits": 2937,
+    "ballistaComputeUnits": 3610,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4268
+    "uploadComputeUnits": 8507
   },
   "top-up-to-a-target": {
-    "ballistaComputeUnits": 2626,
+    "ballistaComputeUnits": 3160,
     "baselineComputeUnits": 150,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 4521
+    "uploadComputeUnits": 7278
   },
   "waterfall-until-the-money-runs-out": {
-    "ballistaComputeUnits": 17644,
+    "ballistaComputeUnits": 18340,
     "baselineComputeUnits": 1200,
     "baselineSucceeded": true,
-    "uploadComputeUnits": 5718
+    "uploadComputeUnits": 9523
   }
 }

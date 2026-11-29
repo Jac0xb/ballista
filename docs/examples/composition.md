@@ -1,22 +1,12 @@
 # Protocol composition
 
-Templates that call other programs in sequence, with checks between the calls. Ballista works with
-any program. Your client still finds routes, quotes and accounts as it would for a plain
-transaction; the template fixes the order of the calls and the conditions that must hold while they
-run.
+Templates that call multiple programs in sequence with runtime checks between calls, inline reusable sub-workflows at compile time, or invoke another template over CPI. Ballista works with any Solana program. Your client still finds routes, quotes, and accounts; the template fixes the call order and invariants.
 
-Each call to another program is a [CPI](/reference/glossary#cpi), made with `step.invoke` and
-instruction data your client supplies. Each recipe shows the template and the code that runs it, in
-TypeScript and Rust. So that the code compiles and runs as written, the protocol calls use marked
-stand-ins (the System program and its Transfer data); replace them with the protocols' own.
+Each external call is a [CPI](/reference/glossary#cpi) issued with `step.invoke`. Every recipe shows the template and run code in TypeScript and Rust. So that the snippets compile and execute as written, protocol calls use marked stand-ins (the System program and its Transfer data); replace them with your target protocols.
 
 ## Swap then deposit
 
-Swap, check how many tokens the swap actually delivered, then deposit. Your client builds the
-instruction data for both calls. Between them, the template requires `receivedTokens` to have grown
-by at least `minimumOut`; if it hasn't, the deposit never happens and the whole run reverts. The
-deposit amount is whatever your client put in the deposit data. To deposit exactly what the swap
-produced, see [deposit exactly what a swap produced](/examples/protocols/jupiter-deposit).
+Swap, check how many tokens actually arrived, then deposit. Your client builds the instruction data for both calls. Between them, the template requires `receivedTokens` to grow by at least `minimumOut`; if not, the deposit never runs and the entire transaction reverts. Here the deposit amount is fixed by the client's input. To forward the exact runtime swap output into the deposit call, see [Deposit what a swap produced](/examples/protocols/jupiter-deposit).
 
 ::: code-group
 
@@ -32,8 +22,7 @@ produced, see [deposit exactly what a swap produced](/examples/protocols/jupiter
 
 ## Claim then distribute
 
-Claim rewards into a treasury token account, then pay the same amount to each recipient in a list.
-The claim runs once, before the loop; the transfer runs once per row.
+Claim rewards into a treasury token account, then transfer the same amount to every recipient in a batch. The claim runs once before the loop; the transfer runs once per row.
 
 ::: code-group
 
@@ -49,8 +38,7 @@ The claim runs once, before the loop; the transfer runs once per row.
 
 ## Primary or fallback route
 
-Include two routes, each behind a `when` condition, where one condition is the opposite of the
-other. Each run calls exactly one route, chosen by the `usePrimary` input.
+Include two routes behind opposite conditions so each run invokes exactly one route, selected by `usePrimary`. You can also write multi-step branches with [`step.if(cond, thenSteps, elseSteps)`](/guide/expressions#structured-if-else-branching) so skipped branches execute zero instructions.
 
 ::: code-group
 
@@ -66,10 +54,7 @@ other. Each run calls exactly one route, chosen by the `usePrimary` input.
 
 ## Time-gated governance execution
 
-Execute a governance action only if the proposal account says it is approved and its execution time
-has passed. The template reads both fields from the proposal account during the run, then forwards
-the execute instruction your client built. `APPROVED_OFFSET` and `TIME_OFFSET` are the byte
-positions of those fields in your governance program's proposal account.
+Execute a governance instruction only if the proposal account marks it approved and its execution timestamp has passed. The template reads both fields during execution, then forwards the execute instruction your client supplied. Replace `APPROVED_OFFSET` and `TIME_OFFSET` with the offsets from your governance program's proposal layout, and pin the proposal account's owner and Anchor discriminator.
 
 ::: code-group
 
@@ -85,10 +70,7 @@ positions of those fields in your governance program's proposal account.
 
 ## Bounded keeper crank
 
-Call the same maintenance instruction, often called a crank, once for each market and queue pair in
-a list; each pair is one row of a batch. A keeper, the bot or service that sends maintenance
-transactions, signs each call and is passed first, before the row's market and queue. Ballista holds
-no authority over the accounts.
+Invoke the same maintenance instruction (a crank) once for each `(market, queue)` row in a batch. A keeper signs each call and is declared once outside the batch. Ballista holds no authority over any account.
 
 ::: code-group
 
@@ -102,15 +84,23 @@ no authority over the accounts.
 
 :::
 
-Ballista doesn't run on a schedule. A bot, a user or a keeper service still decides when to send
-each run.
+Ballista does not schedule runs. A user, bot, or keeper network decides when to submit each transaction.
+
+## Compile-time module inlining {#compile-time-module-inlining}
+
+Prefer compile-time composition (`defineModule` + `step.inline`) over nested CPI runs whenever both sub-workflows belong to the same authoring pipeline. The compiler expands each module directly into the caller's `BVM2` bytecode with hygienic variable renaming, account/input rebinding, and output wiring:
+
+- **Zero extra SVM CPI frames.** Inlined modules execute in frame 1 right beside the outer template, leaving the full remaining call-depth budget for deep protocols like Jupiter or Kamino.
+- **Zero extra template accounts.** You deploy one self-contained template instead of uploading and coordinating multiple on-chain template accounts.
+- **Zero nested CPI overhead.** Inlined data passes directly through typed `BVM2` registers rather than through `set_return_data` and a Ballista CPI boundary.
+
+For example, the split-sell-and-payout scenario in `fixtures/protocol-scenarios.json` compiles as a single flat 1,049-byte template (`inlinedSplitSellPayout`) using `step.inline`, avoiding the extra CPI frame that `nestedSplitSellPayout` consumes. See [Compile-time module composition](/guide/accounts-and-cpis#compile-time-composition) for full TypeScript and Rust module definitions.
 
 ## Run another template
 
-A template can call Ballista's `Run` to run another finalized template, then read what that run
-returns. Here the inner template swaps, requires a minimum, and returns what arrived with
-`step.setReturnData`. The outer template runs it, reads the amount with `expression.returnData`,
-and deposits exactly that.
+When you need to compose with an independently deployed template (or keep separate register, bytecode, and 64-CPI budgets), a template can invoke Ballista's `Run` instruction via CPI and capture what the inner run returns.
+
+Here the inner template swaps, requires a minimum output, and publishes the amount with `step.setReturnData`. The outer template invokes Ballista (`[INSTRUCTION_RUN, 0]` followed by encoded inner inputs), captures the bytes with `step.captureReturnData('innerReturn', { expectedProgram: account.fixed('ballista') })`, parses the `u64` via `expression.readBytes`, and deposits that exact amount.
 
 The inner template:
 
@@ -136,15 +126,7 @@ The outer template, and its run:
 
 :::
 
-- **Pin the inner template by address.** Return data shows only that a Ballista run set it, not
-  which template ran. A finalized template can't be changed or closed, so its address fixes what
-  it does. Upload the inner template first, and put its address in place of the stand-in.
-- **Pass the inner run's accounts as its own run would:** the inner template account, then its
-  accounts in the order it declares them. An account the inner run needs as a signer must be
-  declared and passed as one by the outer template.
-- **Read the return data straight after the call,** which has no `when`, as the
-  [output rules](/reference/language#output) require.
-- **It costs a call frame.** The inner run is frame 2, so its own calls start at frame 3 of
-  Solana's [5](/reference/limits#call-depth), and the inner run and its calls all count toward
-  the transaction's [instruction trace](/reference/limits#instruction-trace). In return, the inner
-  run has its own registers, VM instructions and 64 CPIs.
+- **Pin an `IMMUTABLE` inner template (or use `RunChecked`).** Return data proves only that Ballista set it, not which template ran. Because `BVM2` templates are closable by default, finalize the inner template with `IMMUTABLE` before pinning its address, or call `RunChecked` (`INSTRUCTION_RUN_CHECKED`) with the inner template's expected `content_hash` so a closed-and-recreated template cannot swap out its bytecode.
+- **Pass the inner run's accounts in order:** the inner template account first, followed by its declared accounts in declaration order. Any signer the inner template requires must also be declared as a signer on the outer template.
+- **Capture return data immediately after the CPI.** `step.captureReturnData` calls `sol_get_return_data`, checks that `expectedProgram` matches the setter, and copies the bytes into a typed bytes register. Later CPIs overwrite the runtime return-data buffer, so capture before making another call. See [output rules](/reference/language#output).
+- **Budget the extra call frame.** The inner Ballista run executes at frame 2, so its own CPIs start at frame 3 of Solana's [5-frame call depth](/reference/limits#call-depth), and every call counts toward the transaction's [instruction trace](/reference/limits#instruction-trace). When frame depth matters, prefer [compile-time module inlining](#compile-time-module-inlining).

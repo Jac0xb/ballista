@@ -3,24 +3,32 @@ import { describe, expect, test } from 'vitest';
 
 import {
   BALLISTA_PROGRAM_ADDRESS,
+  BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS_BYTES,
+  INSTRUCTIONS_SYSVAR_ADDRESS_BYTES,
+  SYSTEM_PROGRAM_ADDRESS_BYTES,
   TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   addressBytes,
+  anchorAccountDiscriminator,
   anchorDiscriminator,
+  buildMerkleTree,
   compileTemplate,
   defineTemplate,
+  ed25519Signature,
   expression,
-  rateLimit,
+  hashMerkleLeaf,
+  merkleAllowlist,
   step,
-  systemTransfer,
-  type Step,
 } from './index.js';
 
 describe('addressBytes', () => {
-  test('the token program constants are the bytes of their addresses', () => {
+  test('the token and loader program constants are the bytes of their addresses', () => {
     expect(TOKEN_PROGRAM_ADDRESS_BYTES).toEqual(addressBytes('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'));
     expect(TOKEN_2022_PROGRAM_ADDRESS_BYTES).toEqual(addressBytes('TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'));
+    expect(BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS_BYTES).toEqual(
+      addressBytes('BPFLoaderUpgradeab1e11111111111111111111111'),
+    );
   });
 
   test('gives the 32 bytes Kit encodes, as a Uint8Array a template accepts', () => {
@@ -28,7 +36,6 @@ describe('addressBytes', () => {
     const bytes = addressBytes(address(BALLISTA_PROGRAM_ADDRESS));
     expect(bytes).toEqual(Uint8Array.from(encoded));
     expect(addressBytes('11111111111111111111111111111111')).toEqual(new Uint8Array(32));
-    // `encoded` is a ReadonlyUint8Array, which `address` and `expression.pubkey` refuse in tsc.
     const template = defineTemplate({
       accounts: { ballista: { executable: true, address: bytes } },
       steps: [step.require(expression.equal(expression.accountKey('ballista'), expression.pubkey(bytes)))],
@@ -43,66 +50,118 @@ describe('addressBytes', () => {
   });
 });
 
-describe('anchorDiscriminator', () => {
-  test('is the first 8 bytes of sha256("global:<name>")', () => {
-    // Jupiter v6 `route`, as its instruction data starts.
+describe('Anchor discriminators', () => {
+  test('anchorDiscriminator is sha256("global:<name>")[0..8]', () => {
     expect(Buffer.from(anchorDiscriminator('route')).toString('hex')).toBe('e517cb977ae3ad2a');
     expect(anchorDiscriminator('collect_fees')).toHaveLength(8);
   });
+
+  test('anchorAccountDiscriminator is sha256("account:<Name>")[0..8]', () => {
+    expect(Buffer.from(anchorAccountDiscriminator('PriceUpdateV2')).toString('hex')).toBe('22f123639d7ef4cd');
+    expect(Buffer.from(anchorAccountDiscriminator('Position')).toString('hex')).toBe('aabc8fe47a40f7d0');
+    expect(Buffer.from(anchorAccountDiscriminator('BondingCurve')).toString('hex')).toBe('17b7f83760d8ac60');
+  });
 });
 
-describe('rateLimit in a template that keeps two limits', () => {
-  const limit = (registry: string, fields: { spent?: string; lastSpend?: string; name?: string } = {}): Step[] =>
-    rateLimit({
-      registry,
-      cap: expression.u64(1_000_000_000),
-      refillPerSecond: expression.u64(11_574),
-      amount: expression.input('amount'),
-      ...fields,
-    });
-  const letNames = (steps: Step[]) => steps.flatMap((item) => (item.kind === 'let' ? [item.name] : []));
-  const labels = (steps: Step[]) => steps.flatMap((item) => (item.kind === 'require' ? [item.label] : []));
+describe('ed25519Signature provenance check', () => {
+  const sysvar = account.fixed('instructions');
+  const messageLength = 32;
+  const index = expression.u64(0);
 
-  test('names its variables after the registry account, and the field when it is not `spent`', () => {
-    expect(letNames(limit('perCaller'))).toEqual([
-      'perCallerLast',
-      'perCallerNow',
-      'perCallerSpent',
-      'perCallerRefill',
-      'perCallerTotal',
-    ]);
-    expect(letNames(limit('limits', { spent: 'usdcSpent', lastSpend: 'usdcLast' }))[0]).toBe('limitsUsdcSpentLast');
-    expect(labels(limit('perCaller'))).toEqual(['withinRateLimit']);
-    expect(letNames(limit('perCaller', { name: 'daily' }))[0]).toBe('dailyLast');
-    expect(labels(limit('perCaller', { name: 'daily' }))).toEqual(['withinDaily']);
+  test('accepts pinned pubkey literals, account keys, and PDAs derived from trusted seeds', () => {
+    expect(() =>
+      ed25519Signature({ sysvar, index, signer: expression.pubkey(new Uint8Array(32).fill(5)), messageLength }),
+    ).not.toThrow();
+    expect(() =>
+      ed25519Signature({ sysvar, index, signer: expression.accountKey('maker'), messageLength }),
+    ).not.toThrow();
+    expect(() =>
+      ed25519Signature({
+        sysvar,
+        index,
+        signer: expression.pda(account.fixed('prog'), [expression.bytes(Uint8Array.of(1)), expression.accountKey('maker')]),
+        messageLength,
+      }),
+    ).not.toThrow();
   });
 
-  test('compiles a per-caller limit beside a shared one, and two limits in one entry', () => {
+  test('rejects caller-controlled and indirect untrusted signer expressions', () => {
+    // Direct input / rowInput
+    expect(() => ed25519Signature({ sysvar, index, signer: expression.input('signer'), messageLength })).toThrow(TypeError);
+    expect(() => ed25519Signature({ sysvar, index, signer: expression.rowInput('signer'), messageLength })).toThrow(TypeError);
+    // Variable indirection (previously bypassed the BVM1 2-case deny-list!)
+    expect(() => ed25519Signature({ sysvar, index, signer: expression.variable('signerVar'), messageLength })).toThrow(TypeError);
+    // Select over tainted branch
+    expect(() =>
+      ed25519Signature({
+        sysvar,
+        index,
+        signer: expression.select(
+          expression.bool(true),
+          expression.pubkey(new Uint8Array(32).fill(1)),
+          expression.input('evilSigner'),
+        ),
+        messageLength,
+      }),
+    ).toThrow(TypeError);
+    // Account data read / introspection
+    expect(() =>
+      ed25519Signature({ sysvar, index, signer: expression.accountData(account.fixed('cfg'), 0, 'pubkey'), messageLength }),
+    ).toThrow(TypeError);
+    expect(() =>
+      ed25519Signature({ sysvar, index, signer: expression.instructionAccount(sysvar, index, expression.u64(0)), messageLength }),
+    ).toThrow(TypeError);
+    // PDA with tainted seed
+    expect(() =>
+      ed25519Signature({
+        sysvar,
+        index,
+        signer: expression.pda(account.fixed('prog'), [expression.input('seed')]),
+        messageLength,
+      }),
+    ).toThrow(TypeError);
+  });
+});
+
+describe('merkleAllowlist & buildMerkleTree', () => {
+  test('builds deterministic sorted and positional trees and compiles zero-rent allowlist templates', () => {
+    const members = [1, 2, 3, 4, 5].map((n) => new Uint8Array(32).fill(n));
+    const leaves = members.map((m) => hashMerkleLeaf(m));
+    const sorted = buildMerkleTree(leaves, 'sorted');
+    expect(sorted.root).toHaveLength(32);
+    expect(sorted.proofFor(2).length % 32).toBe(0);
+    expect(sorted.proofFor(2).length).toBeGreaterThan(0);
+
+    const positional = buildMerkleTree(leaves, 'positional');
+    expect(positional.root).toHaveLength(32);
+    expect(positional.proofFor(2).length % 33).toBe(0);
+
     const template = defineTemplate({
-      inputs: { amount: { type: 'u64' } },
-      registries: { limits: { spent: 'u64', lastSpend: 'i64', usdcSpent: 'u64', usdcLast: 'i64' } },
+      inputs: { proof: { type: 'bytes', maxLength: 256 } },
       accounts: {
-        caller: { signer: true, writable: true },
-        recipient: { writable: true },
-        perCaller: account.registry('limits', { key: expression.accountKey('caller'), payer: 'caller' }),
-        shared: account.registry('limits', { payer: 'caller' }),
-        systemProgram: account.systemProgram(),
+        caller: { signer: true },
+        instructions: { address: INSTRUCTIONS_SYSVAR_ADDRESS_BYTES },
+        systemProgram: { executable: true, address: SYSTEM_PROGRAM_ADDRESS_BYTES },
       },
       steps: [
-        ...limit('perCaller'),
-        ...limit('shared'),
-        ...limit('shared', { spent: 'usdcSpent', lastSpend: 'usdcLast' }),
-        systemTransfer({
-          systemProgram: account.fixed('systemProgram'),
-          from: account.fixed('caller'),
-          to: account.fixed('recipient'),
-          lamports: expression.input('amount'),
+        merkleAllowlist({
+          member: expression.accountKey('caller'),
+          root: sorted.root,
+          proof: expression.input('proof'),
+          label: 'allowlisted',
         }),
       ],
     });
     const compiled = compileTemplate(template);
-    // Each limit's requirement is labeled withinRateLimit; its path tells them apart.
-    const paths = compiled.sourceMap.filter((entry) => entry.label === 'withinRateLimit').map((entry) => entry.path);
-    expect([...new Set(paths)]).toEqual(['steps[5]', 'steps[13]', 'steps[21]']);
+    expect(compiled.stats.instructions).toBeGreaterThan(0);
+
+    // Rejects non-constant Merkle root expression.
+    expect(() =>
+      merkleAllowlist({
+        member: expression.accountKey('caller'),
+        root: expression.input('root'),
+        proof: expression.input('proof'),
+      }),
+    ).toThrow(/template constant/);
   });
 });

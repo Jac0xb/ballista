@@ -1,59 +1,65 @@
+<script setup>
+import { data as facts } from '../.vitepress/theme/facts.data';
+</script>
+
 # Examples
 
-Complete templates you can copy, grouped by what they do. Each one shows the template and the code
-that runs it, in TypeScript and Rust.
+Complete `BVM2` templates you can copy, grouped by what they do. All three Policy Vault templates fit inside one `CreateTemplate` transaction even with a protocol fee `treasury` attached (`<= 891 B` v0), and all twelve protocol templates fit inside one legacy transaction without a `treasury` (`<= 926 B`).
 
-New to Ballista? [Getting started](/guide/getting-started) takes one template from definition to a
-run. To see what a template can do that an ordinary transaction can't, read the guide pages on
-[amounts read at run time](/guide/runtime-values), [conditional calls](/guide/conditional),
-[loops](/guide/loops) and [guardrails](/guide/guardrails).
+New to Ballista? [Getting started](/guide/getting-started) walks through one template from definition to a run. To understand the building blocks, read [Expressions & branching](/guide/expressions), [Loops & batching](/guide/loops), [Guards & assertions](/guide/guardrails), [Lifecycle, `RunInline` & trailers](/guide/template-lifecycle), and [Policy vaults & grants](/guide/policy-vaults). You can also inspect and edit templates visually in [Ballista Studio](/guide/studio).
 
-The **Plain transaction?** column in the tables below says whether you can get the same result
-without Ballista:
+## Policy Vault templates {#policy-vaults}
 
-- **Yes**: ordinary instructions in one transaction do the same thing. What the template adds is a
-  single instruction and a sequence of calls that is stored on chain and was checked when it was
-  uploaded.
-- **Yes, weaker**: you can send the same instructions, but a check the template makes on chain is
-  left to whoever builds the transaction.
-- **No**: no sequence of instructions can do it, because a decision depends on account data read
-  while the transaction runs.
+[Three flagship Policy Vault templates](/examples/policy-vaults) combine zero-rent `PolicyVault` PDAs, closable `GrantAccount`s, `CAP_VAULT_ELIGIBLE` safety guarantees, and an unconditional `VaultOwnerInvoke` escape hatch:
+
+| Recipe | Size | What it does | Plain transaction? |
+| --- | ---: | --- | --- |
+| [AI agent payment vault](/examples/policy-vaults#ai-agent-payment-vault) | {{ facts.vaultSizes.aiAgentPaymentVault }} B | Enforce per-tx cap, branchless rolling 24 h cap in 16 B `grant.state`, and pinned recipient | No |
+| [Deferred Squads swap](/examples/policy-vaults#deferred-squads-swap) | {{ facts.vaultSizes.deferredSquadsSwap }} B | Sign Monday in Squads, let any keeper run a Pyth-checked Jupiter swap Wednesday, auto-close grant | No |
+| [Pyth stop-loss intent](/examples/policy-vaults#pyth-stop-loss-intent) | {{ facts.vaultSizes.pythStopLossIntent }} B | Permissionless stop-loss DvP settlement with native linear `OP_DUTCH_BOUNTY` solver auction | No |
 
 ## Protocol templates {#live-protocols}
 
-[Twelve templates](/examples/protocols/) work with Jupiter, Kamino, Orca, pump.fun and Pyth, or
-settle a trade at a signed quote. Each acts on a value that exists only while the transaction runs, such as what a
-swap produced. They were tested locally in LiteSVM, against the programs they call and accounts
-copied from mainnet, and have not yet run on devnet or mainnet.
+[Twelve flagship protocol templates](/examples/protocols/) integrate Jupiter, Kamino, Orca, pump.fun, and Pyth, or settle a trade against an off-chain Ed25519 quote. Every template compiles to **{{ facts.protocolMinBytes }}–{{ facts.protocolMaxBytes }} bytes**, pins Anchor discriminators and dual `[SPL Token, Token-2022]` owners, and guards forwarded account groups with `guardSignerGroup`.
 
-## Composition
+They run locally in LiteSVM against protocol programs and accounts copied from mainnet. Ballista (`BLSTAm...`) is unaudited, upgradeable, and not on mainnet; build from source to test locally or on devnet.
 
-Templates that call other programs in sequence, with checks between the calls. Your client still
-finds routes, quotes and accounts; the template fixes the order of the calls and the checks.
+## Pattern cookbook
+
+The **Plain transaction?** column shows whether ordinary instructions can achieve the same guarantee:
+
+- **Yes:** ordinary instructions in one transaction do the same work. A template adds static verification, a readable [`CapabilityManifest`](/guide/trust-model#capability-manifest), and optional zero-rent [`RunInline`](/guide/template-lifecycle#run-inline) execution.
+- **Yes, weaker:** plain instructions can send the same calls, but an invariant enforced on chain by the template is left to the transaction builder.
+- **No:** no plain transaction can express it, because a branch, amount, or guard depends on live account state read during execution.
+
+### Composition
+
+Templates that call multiple programs in sequence with runtime checks between calls, or inline reusable modules at compile time with zero extra CPI frames.
 
 | Recipe | What it does | Plain transaction? |
 | --- | --- | --- |
-| [Swap then deposit](/examples/composition#swap-then-deposit) | Swap, check that enough arrived, then deposit | Yes, weaker |
+| [Swap then deposit](/examples/composition#swap-then-deposit) | Swap, require a minimum output, then deposit | Yes, weaker |
 | [Claim then distribute](/examples/composition#claim-then-distribute) | Claim rewards once, then pay each recipient the same amount | Yes |
-| [Fallback route](/examples/composition#primary-or-fallback-route) | Exactly one of two routes runs | Yes, weaker |
-| [Time-gated governance](/examples/composition#time-gated-governance-execution) | Execute only once a proposal is approved and its time has passed | No |
-| [Keeper crank](/examples/composition#bounded-keeper-crank) | Same maintenance call over many accounts | Yes |
+| [Fallback route](/examples/composition#primary-or-fallback-route) | Run one of two routes based on a runtime condition | Yes, weaker |
+| [Time-gated governance](/examples/composition#time-gated-governance-execution) | Execute only once a proposal is approved and its timelock has passed | No |
+| [Keeper crank](/examples/composition#bounded-keeper-crank) | Run the same maintenance instruction across many accounts | Yes |
+| [Compile-time module inlining](/examples/composition#compile-time-module-inlining) | Reuse sub-workflows inside one template with zero extra CPI frames | No |
+| [Run another template](/examples/composition#run-another-template) | Invoke another template via CPI and read its return data | No |
 
-## Payments
+### Payments
 
-Templates that pay out SOL.
+Templates that pay out SOL with enforced split math, deadlines, and reserve floors.
 
 | Recipe | What it does | Plain transaction? |
 | --- | --- | --- |
 | [Revenue split](/examples/payments#basis-point-revenue-split) | Split an amount by basis points, losing nothing to rounding | Yes, weaker |
-| [Weighted rewards](/examples/payments#index-weighted-rewards) | Pay the first recipient 1 × base, the second 2 × base, and so on | Yes, weaker |
-| [Deadline refund](/examples/payments#deadline-refund) | Refund only before a deadline | Yes, weaker |
+| [Weighted rewards](/examples/payments#index-weighted-rewards) | Pay the first recipient `1 × base`, the second `2 × base`, and so on | Yes, weaker |
+| [Deadline refund](/examples/payments#deadline-refund) | Refund only at or before a deadline | Yes, weaker |
 | [Reserve-preserving sweep](/examples/payments#reserve-preserving-sweep) | Move SOL up to a cap without dropping below a reserve | Yes, weaker |
 
-## Token accounts
+### Token accounts
 
-Templates that create, pay into, close and check SPL token accounts. An ATA (associated token
-account) is the standard token account for a given wallet and mint.
+Templates that create, pay into, close, and check SPL Token and Token-2022 accounts.
 
 | Recipe | What it does | Plain transaction? |
 | --- | --- | --- |
@@ -61,4 +67,4 @@ account) is the standard token account for a given wallet and mint.
 | [Token payroll](/examples/token-accounts#existing-account-token-payroll) | Pay many existing token accounts | Yes |
 | [Conditional ATA setup](/examples/token-accounts#conditional-ata-setup) | Create an ATA only if it doesn't exist yet | Yes |
 | [Close empty accounts](/examples/token-accounts#close-empty-token-accounts) | Close each account whose balance is zero | Yes, weaker |
-| [Exact token debit](/examples/token-accounts#exact-token-debit) | Check the transfer took exactly the stated amount | Yes, weaker |
+| [Exact token debit](/examples/token-accounts#exact-token-debit) | Check that the transfer debited exactly the stated amount | Yes, weaker |

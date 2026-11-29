@@ -5,14 +5,12 @@
  * batch-account and account-group order, and the step label of each program counter — is written
  * to `fixtures/protocol-examples.json`. The Rust suite feeds the payload to the on-chain verifier,
  * and the LiteSVM harness uses the recorded order to build each run instruction by name instead of
- * by hand-copied position, and the labels to name the step a failed run stopped at. A
- * template that stops compiling, or that the verifier would reject, fails the build rather than
- * being discovered at upload time.
+ * by hand-copied position, and the labels to name the step a failed run stopped at.
  *
  * The test-only runtime scenarios in `examples/scenarios` are recorded the same way, in
- * `fixtures/protocol-scenarios.json`. They are not examples, so they stay out of the example count.
+ * `fixtures/protocol-scenarios.json`.
  *
- * Regenerate with `pnpm fixtures`.
+ * Regenerate with `UPDATE_FIXTURES=1 vitest run src/protocol-examples.test.ts`.
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { address } from '@solana/kit';
 import { describe, expect, test } from 'vitest';
 
-import { compileTemplate, inspectTemplate, type Template } from './index.js';
+import { compileTemplate, disassembleTemplate, inspectTemplate, type Template } from './index.js';
 import { getTemplateAddress } from './kit.js';
 import * as protocols from '../examples/protocols/index.js';
 import * as scenarios from '../examples/scenarios/index.js';
@@ -45,8 +43,6 @@ function fixtureOf(entries: [string, Template][]) {
           rowInputs: compiled.rowInputOrder,
           batchAccounts: compiled.batchAccountOrder,
           accountGroups: compiled.accountGroupOrder,
-          // Program counter to step label. A labelled step spans several instructions, so a
-          // failure's pc names its step, never the other way round.
           labels: Object.fromEntries(
             compiled.sourceMap.filter((entry) => entry.label !== undefined).map((entry) => [entry.pc, entry.label]),
           ),
@@ -56,36 +52,38 @@ function fixtureOf(entries: [string, Template][]) {
   );
 }
 
-/** Writes `fixture` to `path` under `pnpm fixtures`, and otherwise requires the file to match it. */
+/** Writes `fixture` to `path` under `UPDATE_FIXTURES=1`, and otherwise requires the file to match it. */
 function recordOrCompare(path: string, fixture: ReturnType<typeof fixtureOf>) {
   if (UPDATE) {
     writeFileSync(path, `${JSON.stringify(fixture, null, 2)}\n`);
     return;
   }
-  expect(existsSync(path), 'run `pnpm fixtures`').toBe(true);
+  expect(existsSync(path), 'run with UPDATE_FIXTURES=1').toBe(true);
   expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(fixture);
 }
 
 function compilesForTheVerifier(name: string, template: Template) {
   const compiled = compileTemplate(template);
-  // `inspectTemplate` re-reads the header out of the bytes, so agreement means the payload
-  // describes itself the way the compiler thinks it does.
   expect(inspectTemplate(compiled.bytes)).toEqual(compiled.stats);
   expect(compiled.bytes.length).toBeGreaterThan(0);
   expect(compiled.stats.instructions).toBeGreaterThan(0);
-  // Each template names its steps, so a failing run can be traced back to a line.
   expect(compiled.sourceMap.some((entry) => entry.label !== undefined)).toBe(true);
+  expect(disassembleTemplate(compiled.bytes, compiled.manifest)).toContain('; BVM2 v2');
   expect(name).toMatch(/^[a-z]/);
 }
 
 describe('live protocol examples', () => {
   const entries = Object.entries(protocols) as [string, Template][];
 
-  test('every example is exported', () => {
+  test('every example is exported and fits in a single transaction (< 958 bytes)', () => {
     expect(entries.length).toBe(12);
+    for (const [name, template] of entries) {
+      const compiled = compileTemplate(template);
+      expect(compiled.bytes.length, `${name} byte size`).toBeLessThan(958);
+    }
   });
 
-  test.each(entries)('%s compiles to a template the verifier can parse', compilesForTheVerifier);
+  test.each(entries)('%s compiles to a BVM2 template the verifier can parse', compilesForTheVerifier);
 
   test('payloads and account/input order are recorded for the Rust verifier', () => {
     recordOrCompare(FIXTURE_PATH, fixtureOf(entries));
@@ -96,10 +94,10 @@ describe('runtime scenarios', () => {
   const entries = Object.entries(scenarios) as [string, Template][];
 
   test('every scenario is exported', () => {
-    expect(entries.length).toBe(6);
+    expect(entries.length).toBe(7);
   });
 
-  test.each(entries)('%s compiles to a template the verifier can parse', compilesForTheVerifier);
+  test.each(entries)('%s compiles to a BVM2 template the verifier can parse', compilesForTheVerifier);
 
   test('the nested run pins the inner template where the protocol tests upload it', async () => {
     const [inner] = await getTemplateAddress(address(TEST_CREATOR), INNER_TEMPLATE_ID);

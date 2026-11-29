@@ -1,352 +1,107 @@
-#### 2026-09-26 22:28:56.668325 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 595 | -419 |
-| run, one system transfer | 2403 | -535 |
-| run, payroll 8 rows | 13371 | -1,618 |
-| run, payroll 30 rows | 46713 | -5,028 |
-| run, sum 30 rows, no cpi | 11017 | -7,191 |
-| run, oracle band, no cpi | 1082 | -850 |
-| run, pda derivation, bump search | 2012 | -4,003 |
-| run, pda derivation, bump supplied | 1514 | -1,633 |
-| create template, payroll 30 rows | 4443 | -2,374 |
-
-#### 2026-09-21 02:50:02.559900 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | +104 |
-| run, one system transfer | 2938 | -32 |
-| run, payroll 8 rows | 14989 | -53 |
-| run, payroll 30 rows | 51741 | -119 |
-| run, sum 30 rows, no cpi | 18208 | +9 |
-| run, oracle band, no cpi | 1932 | -33 |
-| run, pda derivation, bump search | 6015 | +101 |
-| run, pda derivation, bump supplied | 3147 | +100 |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:45:41.322171 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 910 | +26 |
-| run, one system transfer | 2970 | -4 |
-| run, payroll 8 rows | 15042 | -4 |
-| run, payroll 30 rows | 51860 | -4 |
-| run, sum 30 rows, no cpi | 18199 | +26 |
-| run, oracle band, no cpi | 1965 | +26 |
-| run, pda derivation, bump search | 5914 | +26 |
-| run, pda derivation, bump supplied | 3047 | +26 |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:45:23.797628 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 884 | +2 |
-| run, one system transfer | 2974 | +6 |
-| run, payroll 8 rows | 15046 | +4 |
-| run, payroll 30 rows | 51864 | +4 |
-| run, sum 30 rows, no cpi | 18173 | +34 |
-| run, oracle band, no cpi | 1939 | +7 |
-| run, pda derivation, bump search | 5888 | +4 |
-| run, pda derivation, bump supplied | 3021 | +5 |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:45:05.516425 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 882 | -132 |
-| run, one system transfer | 2968 | +30 |
-| run, payroll 8 rows | 15042 | +53 |
-| run, payroll 30 rows | 51860 | +119 |
-| run, sum 30 rows, no cpi | 18139 | -69 |
-| run, oracle band, no cpi | 1932 | -- |
-| run, pda derivation, bump search | 5884 | -131 |
-| run, pda derivation, bump supplied | 3016 | -131 |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:39:18.723129 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | -4 |
-| run, one system transfer | 2938 | -3 |
-| run, payroll 8 rows | 14989 | -29 |
-| run, payroll 30 rows | 51741 | -139 |
-| run, sum 30 rows, no cpi | 18208 | -49 |
-| run, oracle band, no cpi | 1932 | +6 |
-| run, pda derivation, bump search | 6015 | -2 |
-| run, pda derivation, bump supplied | 3147 | -- |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:33:51.246012 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1018 | +13 |
-| run, one system transfer | 2941 | -17 |
-| run, payroll 8 rows | 15018 | -21 |
-| run, payroll 30 rows | 51880 | -241 |
-| run, sum 30 rows, no cpi | 18257 | +88 |
-| run, oracle band, no cpi | 1926 | +13 |
-| run, pda derivation, bump search | 6017 | +13 |
-| run, pda derivation, bump supplied | 3147 | +13 |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:32:52.879784 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1005 | -- |
-| run, one system transfer | 2958 | +31 |
-| run, payroll 8 rows | 15039 | -871 |
-| run, payroll 30 rows | 52121 | -3,709 |
-| run, sum 30 rows, no cpi | 18169 | -- |
-| run, oracle band, no cpi | 1913 | -- |
-| run, pda derivation, bump search | 6004 | -- |
-| run, pda derivation, bump supplied | 3134 | -- |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:29:27.578370 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1005 | -- |
-| run, one system transfer | 2927 | -3 |
-| run, payroll 8 rows | 15910 | +13 |
-| run, payroll 30 rows | 55830 | +57 |
-| run, sum 30 rows, no cpi | 18169 | -- |
-| run, oracle band, no cpi | 1913 | -- |
-| run, pda derivation, bump search | 6004 | -- |
-| run, pda derivation, bump supplied | 3134 | -- |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:28:05.832136 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1005 | -9 |
-| run, one system transfer | 2930 | -5 |
-| run, payroll 8 rows | 15897 | +88 |
-| run, payroll 30 rows | 55773 | +286 |
-| run, sum 30 rows, no cpi | 18169 | +49 |
-| run, oracle band, no cpi | 1913 | -19 |
-| run, pda derivation, bump search | 6004 | -11 |
-| run, pda derivation, bump supplied | 3134 | -13 |
-| create template, payroll 30 rows | 6817 | -- |
-
-#### 2026-09-21 02:26:28.912842 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | -- |
-| run, one system transfer | 2935 | -- |
-| run, payroll 8 rows | 15809 | -- |
-| run, payroll 30 rows | 55487 | -- |
-| run, sum 30 rows, no cpi | 18120 | -- |
-| run, oracle band, no cpi | 1932 | -- |
-| run, pda derivation, bump search | 6015 | -- |
-| run, pda derivation, bump supplied | 3147 | -- |
-| create template, payroll 30 rows | 6817 | -30 |
-
-#### 2026-09-21 02:24:46.903980 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | -- |
-| run, one system transfer | 2935 | -1 |
-| run, payroll 8 rows | 15809 | -16 |
-| run, payroll 30 rows | 55487 | -60 |
-| run, sum 30 rows, no cpi | 18120 | -- |
-| run, oracle band, no cpi | 1932 | -- |
-| run, pda derivation, bump search | 6015 | -- |
-| run, pda derivation, bump supplied | 3147 | -- |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:24:23.800965 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | +2 |
-| run, one system transfer | 2936 | -15 |
-| run, payroll 8 rows | 15825 | +12 |
-| run, payroll 30 rows | 55547 | +122 |
-| run, sum 30 rows, no cpi | 18120 | -3,004 |
-| run, oracle band, no cpi | 1932 | +2 |
-| run, pda derivation, bump search | 6015 | -- |
-| run, pda derivation, bump supplied | 3147 | +1 |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:23:40.884523 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1012 | -2 |
-| run, one system transfer | 2951 | +8 |
-| run, payroll 8 rows | 15813 | -25 |
-| run, payroll 30 rows | 55425 | -157 |
-| run, sum 30 rows, no cpi | 21124 | +3,004 |
-| run, oracle band, no cpi | 1930 | -2 |
-| run, pda derivation, bump search | 6015 | -- |
-| run, pda derivation, bump supplied | 3146 | -1 |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:21:27.302320 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | +1 |
-| run, one system transfer | 2943 | -16 |
-| run, payroll 8 rows | 15838 | -51 |
-| run, payroll 30 rows | 55582 | -161 |
-| run, sum 30 rows, no cpi | 18120 | +1 |
-| run, oracle band, no cpi | 1932 | +1 |
-| run, pda derivation, bump search | 6015 | +1 |
-| run, pda derivation, bump supplied | 3147 | +1 |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:20:47.501884 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1013 | -- |
-| run, one system transfer | 2959 | +15 |
-| run, payroll 8 rows | 15889 | -139 |
-| run, payroll 30 rows | 55743 | -623 |
-| run, sum 30 rows, no cpi | 18119 | -- |
-| run, oracle band, no cpi | 1931 | -- |
-| run, pda derivation, bump search | 6014 | -- |
-| run, pda derivation, bump supplied | 3146 | -- |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:20:28.019597 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1013 | +1 |
-| run, one system transfer | 2944 | -5 |
-| run, payroll 8 rows | 16028 | +8 |
-| run, payroll 30 rows | 56366 | +30 |
-| run, sum 30 rows, no cpi | 18119 | +1 |
-| run, oracle band, no cpi | 1931 | +1 |
-| run, pda derivation, bump search | 6014 | +1 |
-| run, pda derivation, bump supplied | 3146 | +1 |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:19:52.403916 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1012 | -2 |
-| run, one system transfer | 2949 | +6 |
-| run, payroll 8 rows | 16020 | +203 |
-| run, payroll 30 rows | 56336 | +841 |
-| run, sum 30 rows, no cpi | 18118 | -2 |
-| run, oracle band, no cpi | 1930 | -2 |
-| run, pda derivation, bump search | 6013 | -2 |
-| run, pda derivation, bump supplied | 3145 | -2 |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:19:13.175016 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | -- |
-| run, one system transfer | 2943 | -- |
-| run, payroll 8 rows | 15817 | -1 |
-| run, payroll 30 rows | 55495 | -1 |
-| run, sum 30 rows, no cpi | 18120 | -- |
-| run, oracle band, no cpi | 1932 | -- |
-| run, pda derivation, bump search | 6015 | -- |
-| run, pda derivation, bump supplied | 3147 | -- |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:18:43.192406 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | -- |
-| run, one system transfer | 2943 | -17 |
-| run, payroll 8 rows | 15818 | -119 |
-| run, payroll 30 rows | 55496 | -471 |
-| run, sum 30 rows, no cpi | 18120 | -- |
-| run, oracle band, no cpi | 1932 | -- |
-| run, pda derivation, bump search | 6015 | -- |
-| run, pda derivation, bump supplied | 3147 | -- |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 02:18:13.785539 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1014 | +2 |
-| run, one system transfer | 2960 | +46 |
-| run, payroll 8 rows | 15937 | -207 |
-| run, payroll 30 rows | 55967 | -999 |
-| run, sum 30 rows, no cpi | 18120 | +2 |
-| run, oracle band, no cpi | 1932 | +2 |
-| run, pda derivation, bump search | 6015 | +2 |
-| run, pda derivation, bump supplied | 3147 | +2 |
-| create template, payroll 30 rows | 6847 | -- |
-
-#### 2026-09-21 01:59:01.616126 UTC
-
-Solana CLI Version: solana-cli 4.1.0 (src:d3f1f55c; feat:c763ae0a, client:Agave)
-
-| Name | CUs | Delta |
-|------|------|-------|
-| run, empty template | 1012 | - new - |
-| run, one system transfer | 2914 | - new - |
-| run, payroll 8 rows | 16144 | - new - |
-| run, payroll 30 rows | 56966 | - new - |
-| run, sum 30 rows, no cpi | 18118 | - new - |
-| run, oracle band, no cpi | 1930 | - new - |
-| run, pda derivation, bump search | 6013 | - new - |
-| run, pda derivation, bump supplied | 3145 | - new - |
-| create template, payroll 30 rows | 6847 | - new - |
-
+# Compute unit benchmarks
+
+Measured against the current on-chain SBF build covering all 16 instructions (`0..=15`), 42 opcodes, Lighthouse post-condition trailers, `PolicyVault` + `GrantAccount` delegation, `OP_DUTCH_BOUNTY`, and SOL-only protocol creation fees (`FeeConfig`).
+
+Execution hot paths (`Run` and `RunChecked`) bypass the full instruction dispatcher and never touch `FeeConfig`, so direct runs carry zero creation-fee CU overhead. Vault, grant, and fee-management handlers live in isolated `#[inline(never)]` frames to stay inside SBPF's 4 KiB stack limit.
+
+## Current SBF binary
+
+Built with `cargo-build-sbf 4.1.0` (Agave 4.1 / platform-tools `v1.54`):
+
+- **Release binary (`target/deploy/ballista.so`):** `324,488` bytes (`sha256: 1932831ae723071488d8d3ce78e1ab86fa683310246850b6655a1727151579a5`), `0` compiler warnings, `0` LLVM stack-frame overflow warnings, `0` software 128-bit multiply/divide library calls.
+- **Profiled binary (`target/deploy/ballista-cu-profile.so`):** `333,872` bytes (`sha256: b3a40f9a256909aa465893d3d296d67dd5e5956081b4b440524b385a0945f700`), `0` compiler or stack warnings.
+
+## Execution & creation benchmarks (`fixtures/cu-ceilings.json`)
+
+Measured in Mollusk against `target/deploy/ballista.so`:
+
+| Benchmark case | Measured CU | Notes |
+| --- | ---: | --- |
+| `run, empty template` | **642** | Parse, validate, allocate, one assertion |
+| `run, one system transfer` | **2,881** | Direct `Run` with one System transfer CPI |
+| `run, one system transfer with post-condition` | **3,399** | Includes a 2-rule Lighthouse post-condition trailer |
+| `run, inline empty template` | **2,206** | Zero-rent ephemeral `RunInline` parse, verify, execute |
+| `run, inline one system transfer` | **5,703** | Zero-rent `RunInline` with one System transfer CPI |
+| `run, payroll 8 rows` | **13,520** | 8-row `forEach` SOL batch |
+| `run, payroll 30 rows` | **46,158** | 30-row `forEach` SOL batch (`0.00 CU/iter` loop snapshot) |
+| `run, sum 30 rows, no cpi` | **8,648** | 30-row `forEach` carry accumulation |
+| `run, count loop 30 passes, no cpi` | **5,599** | 30-pass `repeat` loop |
+| `run, oracle band, no cpi` | **1,361** | Account read + range require |
+| `run, guard signer group over 8 token accounts, no cpi` | **2,079** | `OP_GUARD_SIGNER_GROUP` scan (`105 CU`/member) |
+| `run, merkle allowlist 4-level proof, no cpi` | **2,536** | Zero-rent `SHA256` + `VERIFY_MERKLE` |
+| `run, pda derivation, bump search` | **2,236** | `OP_DERIVE_PDA` canonical search |
+| `run, pda derivation, bump supplied` | **1,720** | `OP_CREATE_PDA` single check |
+| `run, log and return 16 bytes` | **2,058** | Attributed 2-slice `OP_EMIT` + `SET_RETURN_DATA` |
+| `run, math opcodes, no cpi` | **3,397** | Checked 64/128-bit arithmetic + `mulDiv` + `pow10` |
+| `run, introspection, no cpi` | **4,399** | Instructions sysvar metadata and byte reads |
+| `create template, payroll 30 rows` | **9,189** | Parse, verify, `CapabilityManifest`, PDA create, `FeeConfig` check |
+| `create grant, ai agent vault` | **5,327** | 16 B inline `grant.state`, 216 B PDA creation, `FeeConfig` check |
+| `run as grant, ai agent payment vault` | **8,608** | 24 h branchless `OP_SELECT` cap + 16 B state + `OP_INVOKE_VAULT_SIGNED` + `BEV2` |
+| `run as grant, dutch bounty, no cpi` | **3,816** | `OP_READ_BOUND_PARAM` x 3 + midpoint `OP_DUTCH_BOUNTY` |
+| `vault owner invoke, system transfer` | **2,193** | Unconditional owner escape hatch (`VaultOwnerInvoke`) |
+| `revoke grant` | **1,104** | Idempotent `GRANT_FLAG_REVOKED` |
+| `close grant, owner` | **1,231** | Zeroes 216 B + full rent refund |
+| `deferred-squads-swap` *(live mainnet snapshot, `tests/protocols`)* | **60,528** | `RunAsGrant` + Jupiter v6 (`40,982` CU) + Meteora DLMM + Pyth `PriceUpdateV2` + Lighthouse trailer + auto-close (`868 B` tx; `60,828` CU total tx) |
+
+## Per-feature CU profile (`fixtures/cu-profile.json`)
+
+| Group | Feature | Measured CU | Notes |
+| --- | --- | ---: | --- |
+| Run | Fixed cost of any run | **642** | Parse, validate, allocate, one assertion |
+| Run | `RunInline`, empty template | **2,205** | Zero-rent ephemeral parse, verify, execute |
+| Run | `RunAsGrant`, empty vault template | **2,545** | Validates grant + vault PDAs, runs one assertion |
+| Run | Post-condition trailer (1 SOL check) | **351** | Pre-snapshot + post-check over 1 runtime account (`0 CU` when unused) |
+| Accounts | Unconstrained account | **67** | Declared and supplied, zero borrow |
+| Accounts | Account pinned to address / owner | **85 / 87** | 32-byte comparison |
+| Accounts | Account with minimum length | **70** | Length comparison |
+| Inputs | `u64` / `pubkey` / 32-byte `bytes` input | **21 / 19 / 29** | Decoded before execution |
+| Instructions | `REQUIRE` (assertion) | **24** | Reads a `bool` register and continues |
+| Instructions | `MOVE` (copy `w64` register) | **33** | Untagged bank copy |
+| Instructions | `CONST` (`u64`) | **37** | Pool load |
+| Instructions | Structured `IF` / `ELSE` branch | **46** | `IF` + `ELSE` skip + `ENDIF` overhead |
+| Instructions | Checked add (`u64 + u64`) | **76** | Untagged bank |
+| Instructions | Account data read (`u64`, fixed / dynamic) | **93 / 99** | Fixed offset / register offset |
+| Instructions | `GUARD_SIGNER_GROUP`, per token member | **105** | Checks `owner`, `delegate`, `close_authority` |
+| Instructions | `OP_READ_GRANT_STATE` (`u64`) | **180** | Inline `grant.state` read |
+| Instructions | `OP_READ_BOUND_PARAM` / `OP_WRITE_GRANT_STATE` (`u64`) | **194 / 194** | Authenticated `bound_params` read / inline state write |
+| Instructions | `OP_DUTCH_BOUNTY` (linear ramp, midpoint + clock) | **366** | Native 64-bit wide multiply/divide |
+| Instructions | `SHA-256` (32-byte input) | **360** | `sol_sha256` syscall into `pk` bank |
+| Instructions | `VERIFY_MERKLE` (depth 4, sorted) | **948** | 4 sorted SHA-256 levels + require |
+| Instructions | PDA derivation (bump search / supplied bump) | **1,212 / 661** | `sol_sha256` + `sol_curve_validate_point` |
+| Invocations | Plain CPI (System transfer, 2 accts, 12 B) | **1,698** | `199 CU`/account, `0.0 CU`/extra data byte |
+| Invocations | Vault-signed CPI (`OP_INVOKE_VAULT_SIGNED`) | **1,984** | System transfer signed with `PolicyVault` seeds |
+| Batches | Iteration with one invocation | **1,484** | Fixed invocation account per row: `49 CU` |
+| Batches | Declared register, per iteration | **0.0** | Zero-snapshot `carry_limit_*` partitioning |
+
+## Flagship template sizes
+
+One-shot `CreateTemplate` legacy transaction limits are **926 bytes** without a fee `treasury` account, and **893 bytes** legacy (**891 bytes** v0) when a fee `treasury` account is attached.
+
+### Policy Vault templates (`fixtures/manifest.json`)
+
+All three satisfy `CAP_VAULT_ELIGIBLE` and upload in one transaction even with `treasury` attached:
+
+| Policy Vault template | Payload bytes | Static WC-CU | Measured CU |
+| --- | ---: | ---: | --- |
+| `ai-agent-payment-vault` | **336 B** | 3,970 | **8,608 CU** (`RunAsGrant` with 16 B state + `BEV2`) |
+| `deferred-squads-swap` | **840 B** | 13,250 | **60,528 CU** Ballista / **40,982 CU** Jupiter (live mainnet snapshot, `868 B` tx) |
+| `pyth-stop-loss-intent` | **702 B** | 8,840 | **3,816 CU** (`RunAsGrant` Dutch-bounty kernel) |
+
+### Protocol templates (`fixtures/protocol-examples.json`)
+
+All 12 fit in one transaction without `treasury` (`<= 926 B`). With `treasury` attached (`<= 893 B` legacy / `891 B` v0), 11 of 12 fit one-shot and `jupiterOracleCheckedSwap` (`920 B`) chunks automatically via the upload planner:
+
+| Protocol template | Payload bytes |
+| --- | ---: |
+| `jupiterOracleCheckedSwap` | 920 B |
+| `signedQuoteSettlement` | 802 B |
+| `orcaCompoundFees` | 724 B |
+| `kaminoLiquidateWithProof` | 684 B |
+| `jupiterDepositExactOutput` | 668 B |
+| `pumpFunBuyBasket` | 661 B |
+| `kaminoRepaySwapOutput` | 630 B |
+| `pumpFunSellAll` | 626 B |
+| `jupiterDailyCapSwap` | 566 B |
+| `tokenSweepIntoSwap` | 548 B |
+| `pythFreshPriceGate` | 528 B |
+| `orcaHarvestManyPositions` | 526 B |

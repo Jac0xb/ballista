@@ -9,11 +9,11 @@
 //! run if they differ, so each case checks the on-chain address itself, not just success.
 #![cfg(test)]
 
-use ballista_common::instruction::IX_RUN;
+use ballista_common::instruction::{encode_run, RunFlags};
 use ballista_common::template::{
-    ProgramBuilder, Segment, TemplateAccountHeader, ACCOUNT_EXECUTABLE, DATA_REG_BYTES,
-    DATA_REG_PUBKEY, DATA_REG_U16, DATA_REG_U64, DATA_REG_U8, MAX_PDA_SEEDS, MAX_PDA_SEED_LEN,
-    OP_EQ, VALUE_BYTES, VALUE_PUBKEY, VALUE_U64,
+    ProgramBuilder, Segment, ACCOUNT_EXECUTABLE, ACCOUNT_STRICT_READONLY, DATA_REG_BYTES,
+    DATA_REG_PUBKEY, DATA_REG_U16, DATA_REG_U64, DATA_REG_U8, INPUT_BYTES, INPUT_PUBKEY,
+    INPUT_U64, MAX_PDA_SEEDS, MAX_PDA_SEED_LEN,
 };
 use mollusk_svm::{
     program::loader_keys::LOADER_V3,
@@ -25,11 +25,10 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_program_error::ProgramError;
 use solana_pubkey::Pubkey;
 
-use crate::cases::{mollusk, ID};
+use crate::cases::{finalized_template, mollusk, ID};
 
-const TEMPLATE_SEED: &[u8] = b"template";
-const REQUIREMENT_FAILED: u32 = 6015;
-const INVALID_PDA_DERIVATION: u32 = 6017;
+const REQUIREMENT_FAILED: u32 = 6018;
+const INVALID_PDA_DERIVATION: u32 = 6020;
 
 /// A small deterministic generator, so a failure names a reproducible case.
 struct SplitMix(u64);
@@ -79,12 +78,12 @@ fn slices(seeds: &[Vec<u8>]) -> Vec<&[u8]> {
 /// Inputs: the seeds, the expected address, then (for `CREATE_PDA`) the bump.
 fn bytes_seed_template(count: usize, supplied_bump: bool) -> Vec<u8> {
     let mut builder = ProgramBuilder::new();
-    let program = builder.account(ACCOUNT_EXECUTABLE, None, None, 0);
+    let program = builder.account(ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY, None, None, 0);
     let seed_inputs: Vec<u8> = (0..count)
-        .map(|_| builder.input(VALUE_BYTES, MAX_PDA_SEED_LEN as u16))
+        .map(|_| builder.input(INPUT_BYTES, MAX_PDA_SEED_LEN as u16))
         .collect();
-    let expected_input = builder.input(VALUE_PUBKEY, 0);
-    let bump_input = supplied_bump.then(|| builder.input(VALUE_U64, 0));
+    let expected_input = builder.input(INPUT_PUBKEY, 0);
+    let bump_input = supplied_bump.then(|| builder.input(INPUT_U64, 0));
     let seeds: Vec<Segment> = seed_inputs
         .iter()
         .map(|input| Segment::Register(DATA_REG_BYTES, builder.load_input(*input)))
@@ -97,7 +96,7 @@ fn bytes_seed_template(count: usize, supplied_bump: bool) -> Vec<u8> {
         }
         None => builder.derive_pda(program, &seeds),
     };
-    let same = builder.binary(OP_EQ, derived, expected);
+    let same = builder.eq_fixed(false, false, derived, expected);
     builder.require(same);
     builder.build().expect("builds")
 }
@@ -134,25 +133,7 @@ impl Runner {
     /// Stores a finalized template and returns its index.
     fn add(&mut self, payload: &[u8]) -> usize {
         let id = self.templates.len() as u16;
-        let (address, bump) = Pubkey::find_program_address(
-            &[TEMPLATE_SEED, self.creator.as_ref(), &id.to_le_bytes()],
-            &ID,
-        );
-        let hash = solana_sha256_hasher::hash(payload).to_bytes();
-        let mut header = TemplateAccountHeader::new_uploading(
-            self.creator.to_bytes(),
-            id,
-            bump,
-            payload.len(),
-            hash,
-        )
-        .expect("header");
-        header.set_written_len(payload.len()).expect("written len");
-        header.finalize().expect("finalize");
-        let mut data = header.as_bytes().to_vec();
-        data.extend_from_slice(payload);
-        let mut account = Account::new(10_000_000, data.len(), &ID);
-        account.data = data;
+        let (address, account) = finalized_template(&self.creator, id, payload);
         self.templates.push((address, account));
         self.templates.len() - 1
     }
@@ -160,15 +141,13 @@ impl Runner {
     /// Runs template `index` with `program` as its PDA program account.
     fn run(&self, index: usize, program: &(Pubkey, Account), inputs: &[u8]) -> InstructionResult {
         let (template, template_account) = &self.templates[index];
-        let mut data = vec![IX_RUN];
-        data.extend_from_slice(inputs);
         let instruction = Instruction {
             program_id: ID,
             accounts: vec![
                 AccountMeta::new_readonly(*template, false),
                 AccountMeta::new_readonly(program.0, false),
             ],
-            data,
+            data: encode_run(RunFlags::NONE, inputs),
         };
         self.mollusk.process_instruction(
             &instruction,
@@ -406,13 +385,13 @@ fn the_largest_seed_list_matches() {
 #[test]
 fn mixed_seed_encodings_match() {
     let mut builder = ProgramBuilder::new();
-    let program = builder.account(ACCOUNT_EXECUTABLE, None, None, 0);
+    let program = builder.account(ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY, None, None, 0);
     let tag = builder.blob(b"vault");
-    let owner_input = builder.input(VALUE_PUBKEY, 0);
-    let index_input = builder.input(VALUE_U64, 0);
-    let small_input = builder.input(VALUE_U64, 0);
-    let note_input = builder.input(VALUE_BYTES, 20);
-    let expected_input = builder.input(VALUE_PUBKEY, 0);
+    let owner_input = builder.input(INPUT_PUBKEY, 0);
+    let index_input = builder.input(INPUT_U64, 0);
+    let small_input = builder.input(INPUT_U64, 0);
+    let note_input = builder.input(INPUT_BYTES, 20);
+    let expected_input = builder.input(INPUT_PUBKEY, 0);
     let owner = builder.load_input(owner_input);
     let index = builder.load_input(index_input);
     let small = builder.load_input(small_input);
@@ -429,7 +408,7 @@ fn mixed_seed_encodings_match() {
             Segment::Register(DATA_REG_BYTES, note),
         ],
     );
-    let same = builder.binary(OP_EQ, derived, expected);
+    let same = builder.eq_fixed(false, false, derived, expected);
     builder.require(same);
     let mut runner = Runner::new();
     let template = runner.add(&builder.build().expect("builds"));

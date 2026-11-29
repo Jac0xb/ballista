@@ -1,12 +1,13 @@
 /**
  * Settle at a signed quote: docs/examples/protocols/signed-quote.md.
  *
- * This template keeps no state, so it can't count settlements: a quote can settle again until it
- * expires. A template that must refuse a second settlement can count them in a registry entry.
+ * Stateless settlement bound to an Ed25519 precompile signature from `maker`. Enforces
+ * `takerQuoteAccount != makerQuoteAccount` to block self-transfer payment bypasses.
  */
 // #region template
 import {
   INSTRUCTIONS_SYSVAR_ADDRESS_BYTES,
+  TOKEN_2022_PROGRAM_ADDRESS_BYTES,
   TOKEN_PROGRAM_ADDRESS_BYTES,
   account,
   compileTemplate,
@@ -21,34 +22,22 @@ import { TOKEN_ACCOUNT_LENGTH, TOKEN_ACCOUNT_MINT_OFFSET, TOKEN_ACCOUNT_OWNER_OF
 /** The signed quote. Integers are little-endian; keys are their 32 raw bytes. */
 export const QUOTE = {
   length: 128,
-  /** `QUOTE_TAG`, marking the message as a settlement quote. */
   tag: 0,
-  /** Quote-token base units per `PRICE_SCALE` base-token base units. */
   price: 8,
-  /** The most base-token base units the maker delivers in one settlement. The quote can settle
-   * again until it expires, so this bounds each settlement, not the total. */
   maxAmount: 16,
-  /** The last Unix timestamp at which the quote can settle. */
   expiry: 24,
-  /** The one wallet that can take the quote. */
   taker: 32,
-  /** The mint the maker delivers. */
   baseMint: 64,
-  /** The mint the taker pays in. */
   quoteMint: 96,
 } as const;
 
-/** The eight bytes every quote starts with. */
 export const QUOTE_TAG = new TextEncoder().encode('BLSTQT01');
-
-/** Prices carry six decimals: a price of 1,000,000 is one quote unit per base unit. */
 export const PRICE_SCALE = 1_000_000n;
 
 const instructions = account.fixed('instructions');
 const taker = account.fixed('taker');
 const maker = account.fixed('maker');
 
-/** The maker's signature, in the instruction directly before this template's run. */
 export const signedQuote = ed25519Signature({
   sysvar: instructions,
   index: expression.subtract(expression.currentInstructionIndex(instructions), expression.u64(1)),
@@ -57,11 +46,14 @@ export const signedQuote = ed25519Signature({
   name: 'quote',
 });
 
-const tokenAccount = { writable: true, owner: TOKEN_PROGRAM_ADDRESS_BYTES, minDataLength: TOKEN_ACCOUNT_LENGTH };
+const tokenAccount = {
+  writable: true,
+  owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES],
+  minDataLength: TOKEN_ACCOUNT_LENGTH,
+};
 
 export const signedQuoteSettlement = defineTemplate({
   inputs: {
-    /** Base-token base units to take, up to the quoted maximum. */
     amount: { type: 'u64' },
   },
   accounts: {
@@ -69,13 +61,9 @@ export const signedQuoteSettlement = defineTemplate({
     tokenProgram: { executable: true, address: TOKEN_PROGRAM_ADDRESS_BYTES },
     taker: { signer: true },
     maker: { signer: true },
-    /** Pays, in the quote mint. */
     takerQuoteAccount: tokenAccount,
-    /** Is paid, in the quote mint. */
     makerQuoteAccount: tokenAccount,
-    /** Delivers, in the base mint. */
     makerBaseAccount: tokenAccount,
-    /** Receives, in the base mint. */
     takerBaseAccount: tokenAccount,
   },
   steps: [
@@ -100,9 +88,6 @@ export const signedQuoteSettlement = defineTemplate({
       expression.lessThanOrEqual(expression.input('amount'), signedQuote.field(QUOTE.maxAmount, 'u64')),
       'withinTheQuotedSize',
     ),
-
-    // A token `transfer` moves only between two accounts of one mint, so pinning one side of each
-    // leg pins both.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('takerQuoteAccount'), TOKEN_ACCOUNT_MINT_OFFSET, 'pubkey'),
@@ -117,13 +102,20 @@ export const signedQuoteSettlement = defineTemplate({
       ),
       'deliversTheQuotedMint',
     ),
-    // The payment reaches an account the maker owns, not one the taker picked.
     step.require(
       expression.equal(
         expression.accountData(account.fixed('makerQuoteAccount'), TOKEN_ACCOUNT_OWNER_OFFSET, 'pubkey'),
         expression.accountField(maker, 'key'),
       ),
       'paymentReachesTheMaker',
+    ),
+    // Prevent self-transfer bypass when taker is delegated on makerQuoteAccount or accounts alias.
+    step.require(
+      expression.notEqual(
+        expression.accountKey('takerQuoteAccount'),
+        expression.accountKey('makerQuoteAccount'),
+      ),
+      'distinctQuoteAccounts',
     ),
 
     step.let(

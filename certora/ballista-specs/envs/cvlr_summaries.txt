@@ -4,14 +4,6 @@
 ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;;; if the call returns then (*i64)(r1+0) is always a valid pointer.
-;;; 1st call:
-;;; - precondition: (*i64)(r1+0) is a Rust dangling pointer
-;;; - post-condition: (*i64)(r1+0) points to new allocated memory (malloc)
-;;; 2nd call:
-;;; - precondition: (*i64)(r1+0) is a valid pointer
-;;; - post-condition: (*i64)(r1+0) points to a new allocated memory after resizing the memory object
-;;;                   to which r1 pointed to before the call (realloc).
 #[type((*i64)(r1+0):ptr_heap)]
 ^alloc::raw_vec::RawVec<T,A>::reserve_for_push(_[0-9][0-9]*)*$
 #[type((*i64)(r1+0):ptr_heap)]
@@ -19,20 +11,15 @@
 
 #[type(r0:num)]
 ^__muldf3$
-
 #[type(r0:num)]
 ^__divdf3$
-
 #[type(r0:num)]
 ^__gedf2$
-
 #[type(r0:num)]
 ^__gtdf2$
-
 #[type(r0:num)]
 ^__floatundidf$
 
-;; %"AccountInfo" = type { %"Pubkey"*, i64*, i64*, %"Pubkey"*, i64, i8, i8, i8, [5 x i8] }
 #[type((*i64)(r1+0):ptr_external)]
 #[type((*i64)(r1+8):ptr_external)]
 #[type((*i64)(r1+16):ptr_external)]
@@ -56,48 +43,9 @@
 #[type(r0:ptr_external)]
 ^([^:]+::)*CVT_nondet_pointer_usize$
 
-#[type((*i32)(r1+0):num)]
-^solana_program::account_info::AccountInfo::realloc$
-
-;; Result<Pubkey, PubkeyError>
-#[type((*i8)(r1+0):num)]
-#[type((*i64)(r1+1):num)]
-#[type((*i64)(r1+9):num)]
-#[type((*i64)(r1+17):num)]
-#[type((*i64)(r1+25):num)]
-^solana_program::pubkey::Pubkey::create_program_address$
-
-;; Result<Pubkey, PubkeyError>
-#[type((*i8)(r1+0):num)]
-#[type((*i64)(r1+1):num)]
-#[type((*i64)(r1+9):num)]
-#[type((*i64)(r1+17):num)]
-#[type((*i64)(r1+25):num)]
-^solana_pubkey::Pubkey::create_program_address$
-
-;; (Pubkey, u8)
-#[type((*i64)(r1+0):num)]
-#[type((*i64)(r1+8):num)]
-#[type((*i64)(r1+16):num)]
-#[type((*i64)(r1+24):num)]
-#[type((*i8)(r1+32):num)]
-^solana_program::pubkey::Pubkey::find_program_address$
-
-;; (Pubkey, u8)
-#[type((*i64)(r1+0):num)]
-#[type((*i64)(r1+8):num)]
-#[type((*i64)(r1+16):num)]
-#[type((*i64)(r1+24):num)]
-#[type((*i8)(r1+32):num)]
-^solana_pubkey::Pubkey::find_program_address$
-
-#[type((*i32)(r1+0):num)]
-^solana_program::program::invoke_signed_unchecked$
-
-;; To silent Solana prover warning about memhavoc_c 
+;; Silence Solana prover warning about memhavoc_c
 ^memhavoc_c$
 
-;; Return in r1 a String which is Vec<u8>
 #[type((*i64)(r1+0):ptr_heap)]
 #[type((*i64)(r1+8):num)]
 #[type((*i64)(r1+16):num)]
@@ -106,74 +54,13 @@
 #[type(r0:ptr_heap)]
 ^std::io::error::Error::new(_\d+)?$
 
-
-;; Ballista-specific summaries
-;; pinocchio's PDA search returns Option<(Address, u8)>; treat the result as numbers.
+;; Ballista BVM2 summaries
+;; `ProgramView::verify` returns `Result<CapabilityManifest, TemplateError>` (56 bytes through r1).
 #[type((*i64)(r1+0):num)]
 #[type((*i64)(r1+8):num)]
 #[type((*i64)(r1+16):num)]
 #[type((*i64)(r1+24):num)]
-#[type((*i8)(r1+32):num)]
-^solana_address::Address::try_find_program_address$
-#[type((*i64)(r1+0):num)]
-#[type((*i64)(r1+8):num)]
-#[type((*i64)(r1+16):num)]
-#[type((*i64)(r1+24):num)]
-#[type((*i8)(r1+32):num)]
-^solana_address::Address::find_program_address$
-
-;; ProgramResult is Result<(), ProgramError>: eight bytes, returned in r0. Both opaque CPI paths
-;; (see the inlining file) produce a nondeterministic result and touch no memory.
-#[type(r0:num)]
-^ballista::processor::execute::bounded_invoke$
-#[type(r0:num)]
-^ballista::create_template_account$
-
-;; Result<VerificationStats, TemplateError> is sixteen bytes, returned through the slot in r1.
-#[type((*i64)(r1+0):num)]
-#[type((*i64)(r1+8):num)]
+#[type((*i64)(r1+32):num)]
+#[type((*i64)(r1+40):num)]
+#[type((*i64)(r1+48):num)]
 ^ballista_common::template::verify::<impl ballista_common::template::wire::ProgramView>::verify$
-
-;; RunResult<()> is twelve bytes (tag, error kind, context), returned through the slot in r1.
-#[type((*i32)(r1+0):num)]
-#[type((*i32)(r1+4):num)]
-#[type((*i32)(r1+8):num)]
-^<ballista::processor::execute::FixedSink as ballista::processor::execute::ByteSink>::push_bytes$
-#[type((*i32)(r1+0):num)]
-#[type((*i32)(r1+4):num)]
-#[type((*i32)(r1+8):num)]
-^<alloc::vec::Vec<u8> as ballista::processor::execute::ByteSink>::push_bytes$
-#[type((*i32)(r1+0):num)]
-#[type((*i32)(r1+4):num)]
-#[type((*i32)(r1+8):num)]
-^<ballista::processor::execute::OutputSink as ballista::processor::execute::ByteSink>::push_bytes$
-
-;; RunResult<()> through the slot in r1, as for push_bytes.
-#[type((*i32)(r1+0):num)]
-#[type((*i32)(r1+4):num)]
-#[type((*i32)(r1+8):num)]
-^ballista::processor::registry::create_entry$
-
-;; (Address, u8) through the slot in r1: the address's four words, then the bump.
-#[type((*i64)(r1+0):num)]
-#[type((*i64)(r1+8):num)]
-#[type((*i64)(r1+16):num)]
-#[type((*i64)(r1+24):num)]
-#[type((*i8)(r1+32):num)]
-^ballista::utils::pda::get_template_address$
-
-
-;; RunResult<[u8; 32]> through the slot in r1: the tag byte, then the address as four unaligned
-;; words from offset 1, the cells `step` reads back.
-#[type((*i8)(r1+0):num)]
-#[type((*i64)(r1+1):num)]
-#[type((*i64)(r1+9):num)]
-#[type((*i64)(r1+17):num)]
-#[type((*i64)(r1+25):num)]
-^ballista::processor::execute::derive_pda$
-
-;; RunResult<()> through the slot in r1, as for push_bytes.
-#[type((*i32)(r1+0):num)]
-#[type((*i32)(r1+4):num)]
-#[type((*i32)(r1+8):num)]
-^ballista::processor::execute::invoke_cpi$

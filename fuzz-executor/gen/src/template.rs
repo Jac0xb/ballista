@@ -1,40 +1,25 @@
-//! Random templates that the verifier accepts by construction, covering every opcode family the
-//! executor runs: typed reads at fixed and computed offsets, byte reads, PDAs, introspection,
-//! outputs, registries, account-group lengths and filters, both loop kinds with carried values, and
-//! invocations of the System program, the probe program, the Token program and Ballista itself.
-//!
-//! Unlike `ballista_common::template::generate`, which avoids every value-dependent failure but
-//! overflow, these templates read account data the caller supplies and call programs, so runs fail
-//! in every way the executor can fail. The harness checks invariants on each outcome rather than
-//! expecting success.
+//! Random `BVM2` templates that the verifier accepts by construction, covering every opcode family
+//! the executor runs: typed 4-bank registers (`w64`, `w128`, `pk`, `bytes`), narrow inputs,
+//! 2-owner + discriminator account constraints, `DYNAMIC_WRITABLE`, `STRICT_READONLY`, structured
+//! `IF`/`ELSE`/`ENDIF`, `FOREACH`/`REPEAT` + `BREAK_IF` with `carry_limit_*` partitioning,
+//! `SIGNED_DELTA`, `REVALIDATE_ACCOUNT`, `READ_BYTES`/`SLICE_BYTES`, `CAPTURE_RETURN_DATA`,
+//! `SHA256`, `VERIFY_MERKLE`, `GUARD_SIGNER_GROUP`, PDAs, introspection, outputs, and invocations
+//! of the System program, probe program, Token program, and Ballista itself.
 
+use ballista_common::instruction::{RunFlags, IX_RUN};
 use ballista_common::template::*;
 
 use crate::source::Gen;
 
 /// The probe program's operations, chosen by the first byte of its instruction data.
 pub mod probe {
-    /// Records the call and does nothing else.
     pub const NOOP: u8 = 0;
-    /// Sets the rest of the data as return data.
     pub const SET_RETURN: u8 = 1;
-    /// Copies the rest of the data over the start of the first account's data, if the probe owns
-    /// it and it is writable.
     pub const WRITE_FIRST: u8 = 2;
-    /// Resizes the first account's data to `4 * data[1]` bytes, if the probe owns it and it is
-    /// writable.
     pub const RESIZE_FIRST: u8 = 3;
-    /// Fails with `FAIL_BASE | data[1]`.
     pub const FAIL: u8 = 4;
-    /// Invokes the program of its first account with the rest of its accounts and `data[2..]`.
-    /// `data[1]` is a policy: bit `n` set demotes the writable flag of the forwarded account `n`.
-    /// From inside a Ballista run this is reentrancy, which the runtime refuses.
     pub const INVOKE: u8 = 5;
-    /// Moves `data[1]` lamports from the first account to the second, if the probe owns the
-    /// first and both are writable.
     pub const TRANSFER: u8 = 6;
-    /// The custom error code base of `FAIL`. Distinct from every code Ballista or the System
-    /// program raises, so a pass-through is recognizable.
     pub const FAIL_BASE: u32 = 0x0fee_d000;
 }
 
@@ -45,13 +30,16 @@ pub enum Program {
     Probe,
     Ballista,
     Token,
-    /// The probe's program loaded at a second address, so a batch can call a different program
-    /// in each row with the same data and every call succeeds: what a CPI into a row-account
-    /// program needs to be checked per row.
     ProbeCopy,
 }
 
-pub const ALL_PROGRAMS: [Program; 5] = [Program::System, Program::Probe, Program::Ballista, Program::Token, Program::ProbeCopy];
+pub const ALL_PROGRAMS: [Program; 5] = [
+    Program::System,
+    Program::Probe,
+    Program::Ballista,
+    Program::Token,
+    Program::ProbeCopy,
+];
 
 /// Addresses the generators know about. The harness creates every one of these accounts.
 #[derive(Clone, Debug)]
@@ -59,12 +47,8 @@ pub struct World {
     pub ballista: [u8; 32],
     pub probe: [u8; 32],
     pub token: [u8; 32],
-    /// Where the harness loads the probe a second time: the probe's address with its last byte
-    /// flipped.
     pub probe_copy: [u8; 32],
-    /// System-owned accounts a template may pin by address.
     pub users: Vec<[u8; 32]>,
-    /// Probe-owned accounts a template may pin by address.
     pub probe_data: Vec<[u8; 32]>,
 }
 
@@ -104,84 +88,38 @@ impl World {
 pub enum Role {
     Plain,
     Program(Program),
-    /// The Instructions sysvar, pinned.
     Sysvar,
-    /// A registry payer: signer and writable.
-    Payer,
-    /// The entry account of `opens[n]`.
-    Entry(usize),
-    /// The first account of a nested Ballista run: a template account.
     NestedTemplate,
 }
 
-/// One declared account.
+/// One declared `AccountConstraint` v2 slot.
 #[derive(Clone, Debug)]
 pub struct Slot {
     pub flags: u8,
     pub address: Option<[u8; 32]>,
-    pub owner: Option<[u8; 32]>,
+    pub owner_a: Option<[u8; 32]>,
+    pub owner_b: Option<[u8; 32]>,
     pub min_len: u32,
+    pub disc: Option<(u16, Vec<u8>)>,
     pub role: Role,
-}
-
-/// Where a registry open takes its key from. Restricted to sources the account generator can
-/// predict, so it can derive the entry's address.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeySource {
-    Zero,
-    /// The key of fixed account `n`.
-    SlotKey(usize),
-    /// The fixed `pubkey` input `n`.
-    Input(usize),
-    Const([u8; 32]),
-}
-
-/// One `OPEN_REGISTRY`.
-#[derive(Clone, Debug)]
-pub struct Open {
-    pub entry: usize,
-    pub payer: usize,
-    pub system: usize,
-    pub index: u8,
-    pub size: u16,
-    pub key: KeySource,
-    pub pc: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Input {
-    pub value_type: u8,
+    pub input_type: u8,
     pub max_len: u16,
 }
 
-/// Where a group filter's match value or except key comes from: what the account generator needs
-/// to supply a member that holds the value, or that sits at the key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FilterValue {
-    /// A constant, as invocation data encodes it.
-    Bytes(Vec<u8>),
-    /// The fixed input `n`, encoded as its type.
-    Input(usize),
-    /// The key of fixed account `n`.
-    SlotKey(usize),
-    /// A register whose value only the run knows.
-    Unknown,
-}
-
-/// One `GROUP_ANY` or `GROUP_COUNT`: what a member of `group` must be to match.
+/// Recorded `GUARD_SIGNER_GROUP` configuration so scenario generation supplies realistic groups.
 #[derive(Clone, Debug)]
-pub struct GroupFilter {
+pub struct GuardPlan {
     pub group: usize,
-    /// The one or two programs a member's owner must be.
-    pub programs: Vec<[u8; 32]>,
-    pub min_data_len: u32,
-    /// `(data offset, value)` of each match.
-    pub matches: Vec<(usize, FilterValue)>,
-    /// The except keys: a member at one of them never matches.
-    pub excepts: Vec<FilterValue>,
+    pub signer_slot: usize,
+    pub flags: u8,
+    pub allowed_mask: u64,
 }
 
-/// A generated template and everything the account and invariant checks need to know about it.
+/// A generated `BVM2` template and everything the account and invariant checks need to know.
 #[derive(Clone, Debug)]
 pub struct TemplatePlan {
     pub bytes: Vec<u8>,
@@ -192,23 +130,13 @@ pub struct TemplatePlan {
     pub inputs: Vec<Input>,
     pub row_inputs: Vec<Input>,
     pub groups: usize,
-    /// Every `GROUP_ANY` and `GROUP_COUNT`, so the account generator can supply members that pass
-    /// each of a filter's tests and members that fail one.
-    pub group_filters: Vec<GroupFilter>,
-    pub opens: Vec<Open>,
-    /// `(open, offset past the header, width)` of every `WRITE_REGISTRY`.
-    pub registry_writes: Vec<(usize, u16, usize)>,
-    /// The literal tag of every `EMIT`.
+    pub guards: Vec<GuardPlan>,
     pub emit_tags: Vec<Vec<u8>>,
     pub sets_return_data: bool,
     pub emits_event: bool,
     pub calls: Vec<Program>,
     pub reads_clock: bool,
-    /// True when generation overran a limit and the minimal fallback template was returned.
     pub fell_back: bool,
-    /// Half the templates, and their runs, avoid the deliberate faults: small constants and inputs,
-    /// counts and offsets in range, no probe failures or junk calls, valid accounts and run data.
-    /// So more runs succeed and the model compares them; the other half keeps every fault.
     pub friendly: bool,
 }
 
@@ -224,75 +152,95 @@ enum Ty {
     U64,
     I64,
     U128,
+    I128,
     Pubkey,
     Bytes(u16),
 }
 
 impl Ty {
-    fn numeric(self) -> bool {
-        matches!(self, Ty::U64 | Ty::I64 | Ty::U128)
+    fn bank(self) -> u8 {
+        match self {
+            Ty::Bool | Ty::U64 | Ty::I64 => BANK_W64,
+            Ty::U128 | Ty::I128 => BANK_W128,
+            Ty::Pubkey => BANK_PK,
+            Ty::Bytes(_) => BANK_BYTES,
+        }
     }
 
-    fn unsigned(self) -> bool {
-        matches!(self, Ty::U64 | Ty::U128)
-    }
-
-    fn from_value_type(value_type: u8, max_len: u16) -> Ty {
-        match value_type {
-            VALUE_BOOL => Ty::Bool,
-            VALUE_U64 => Ty::U64,
-            VALUE_I64 => Ty::I64,
-            VALUE_U128 => Ty::U128,
-            VALUE_PUBKEY => Ty::Pubkey,
+    fn from_input_type(input_type: u8, max_len: u16) -> Ty {
+        match input_type {
+            INPUT_BOOL => Ty::Bool,
+            INPUT_U8 | INPUT_U16 | INPUT_U32 | INPUT_U64 => Ty::U64,
+            INPUT_I32 | INPUT_I64 => Ty::I64,
+            INPUT_U128 => Ty::U128,
+            INPUT_PUBKEY => Ty::Pubkey,
             _ => Ty::Bytes(max_len),
         }
     }
 
-    fn from_read(selector: u8) -> Ty {
-        match read_type(selector) {
-            VALUE_BOOL => Ty::Bool,
-            VALUE_I64 => Ty::I64,
-            VALUE_U128 => Ty::U128,
-            VALUE_PUBKEY => Ty::Pubkey,
-            _ => Ty::U64,
+    fn from_read_kind(kind: u8) -> Ty {
+        match kind {
+            READ_BOOL => Ty::Bool,
+            READ_U8 | READ_U16 | READ_U32 | READ_U64 => Ty::U64,
+            READ_I32 | READ_I64 => Ty::I64,
+            READ_U128 => Ty::U128,
+            READ_I128 => Ty::I128,
+            READ_PUBKEY => Ty::Pubkey,
+            _ => Ty::Bytes(0),
         }
     }
 
-    /// Width when encoded as data, and an encoding its type accepts.
     fn encoding(self, g: &mut Gen) -> (u8, usize) {
         match self {
             Ty::Bool => (DATA_REG_BOOL, 1),
-            Ty::I64 => (DATA_REG_I64, 8),
+            Ty::U64 => {
+                let (kind, width) = [
+                    (DATA_REG_U8, 1),
+                    (DATA_REG_U16, 2),
+                    (DATA_REG_U32, 4),
+                    (DATA_REG_U64, 8),
+                ][g.below(4)];
+                (kind, width)
+            }
+            Ty::I64 => {
+                if g.chance(1, 3) {
+                    (DATA_REG_I32, 4)
+                } else {
+                    (DATA_REG_I64, 8)
+                }
+            }
+            Ty::U128 => (DATA_REG_U128, 16),
+            Ty::I128 => (DATA_REG_I128, 16),
             Ty::Pubkey => (DATA_REG_PUBKEY, 32),
             Ty::Bytes(len) => (DATA_REG_BYTES, len as usize),
-            Ty::U128 if g.chance(1, 2) => (DATA_REG_U128, 16),
-            Ty::U64 | Ty::U128 => {
-                let kind = [DATA_REG_U8, DATA_REG_U16, DATA_REG_U32, DATA_REG_U64][g.below(4)];
-                (kind, segment_width(kind) as usize)
-            }
+        }
+    }
+
+    fn full_encoding(self) -> Option<u8> {
+        match self {
+            Ty::Bool => Some(DATA_REG_BOOL),
+            Ty::U64 => Some(DATA_REG_U64),
+            Ty::I64 => Some(DATA_REG_I64),
+            Ty::U128 => Some(DATA_REG_U128),
+            Ty::I128 => Some(DATA_REG_I128),
+            Ty::Pubkey => Some(DATA_REG_PUBKEY),
+            Ty::Bytes(len) if len <= 64 => Some(DATA_REG_BYTES),
+            Ty::Bytes(_) => None,
         }
     }
 }
 
-const READS: [u8; 9] = [
-    OP_READ_U8,
-    OP_READ_U16,
-    OP_READ_U32,
-    OP_READ_U64,
-    OP_READ_I64,
-    OP_READ_U128,
-    OP_READ_PUBKEY,
-    OP_READ_BOOL,
-    OP_READ_I32,
-];
-
-/// Field types a registry can declare, with the selector a write uses.
-const FIELD_TYPES: [(Ty, u8, u16); 5] = [
-    (Ty::Bool, OP_READ_BOOL, 1),
-    (Ty::U64, OP_READ_U64, 8),
-    (Ty::I64, OP_READ_I64, 8),
-    (Ty::U128, OP_READ_U128, 16),
-    (Ty::Pubkey, OP_READ_PUBKEY, 32),
+const SCALAR_READS: [u8; 10] = [
+    READ_BOOL,
+    READ_U8,
+    READ_U16,
+    READ_U32,
+    READ_I32,
+    READ_U64,
+    READ_I64,
+    READ_U128,
+    READ_I128,
+    READ_PUBKEY,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,30 +250,74 @@ enum Scope {
     Count,
 }
 
-/// What the instruction just emitted leaves for a `RETURN_DATA` read: the most bytes the call
-/// could return. Present only right after an unguarded invoke.
-#[derive(Clone, Copy, Debug)]
-struct ReturnShape {
-    max_len: usize,
+#[derive(Clone, Debug, Default)]
+struct BankState {
+    w64: Vec<Option<Ty>>,
+    w128: Vec<Option<Ty>>,
+    pk: Vec<Option<Ty>>,
+    bytes: Vec<Option<Ty>>,
 }
 
-/// Instructions and registers kept free for the epilogue.
-const INSTRUCTION_LIMIT: usize = 108;
-const REGISTER_LIMIT: u8 = 58;
+impl BankState {
+    fn new() -> Self {
+        Self {
+            w64: vec![None; MAX_REGS_W64],
+            w128: vec![None; MAX_REGS_W128],
+            pk: vec![None; MAX_REGS_PK],
+            bytes: vec![None; MAX_REGS_BYTES],
+        }
+    }
 
-/// How far the template generator pushes the wire format.
-#[derive(Clone, Debug, Default)]
+    fn slice(&self, bank: u8) -> &[Option<Ty>] {
+        match bank {
+            BANK_W64 => &self.w64,
+            BANK_W128 => &self.w128,
+            BANK_PK => &self.pk,
+            BANK_BYTES => &self.bytes,
+            _ => &[],
+        }
+    }
+
+    fn slice_mut(&mut self, bank: u8) -> &mut [Option<Ty>] {
+        match bank {
+            BANK_W64 => &mut self.w64,
+            BANK_W128 => &mut self.w128,
+            BANK_PK => &mut self.pk,
+            BANK_BYTES => &mut self.bytes,
+            _ => &mut [],
+        }
+    }
+
+    fn set(&mut self, reg: u8, ty: Ty) {
+        let bank = ty.bank();
+        let s = self.slice_mut(bank);
+        if (reg as usize) < s.len() {
+            s[reg as usize] = Some(ty);
+        }
+    }
+
+    fn clear_above(&mut self, limits: [u8; 4]) {
+        for r in limits[0] as usize..self.w64.len() {
+            self.w64[r] = None;
+        }
+        for r in limits[1] as usize..self.w128.len() {
+            self.w128[r] = None;
+        }
+        for r in limits[2] as usize..self.pk.len() {
+            self.pk[r] = None;
+        }
+        for r in limits[3] as usize..self.bytes.len() {
+            self.bytes[r] = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Config {
-    /// Generate at the format's limits instead of well inside them; see [`Config::limits`].
     pub limits: bool,
 }
 
 impl Config {
-    /// Templates at the format's limits: up to `MAX_VM_INSTRUCTIONS` (128) instructions and
-    /// `MAX_REGISTERS` (64) registers, invokes whose worst-case count reaches `MAX_EXPANDED_CPIS`
-    /// (64), CPIs listing up to `MAX_CPI_ACCOUNTS` (64) accounts, batches of up to 64 rows, and
-    /// batches whose rows name the program a CPI calls (a row account with the executable flag,
-    /// supplied as the probe or its copy, so each row may call a different program).
     pub fn limits() -> Self {
         Self { limits: true }
     }
@@ -335,40 +327,30 @@ struct TemplateGen<'a, 'g> {
     g: &'a mut Gen<'g>,
     world: &'a World,
     limits: bool,
-    instruction_limit: usize,
-    register_limit: u8,
+    word_limit: usize,
     b: ProgramBuilder,
     plan: TemplatePlan,
-    regs: Vec<Option<Ty>>,
+    banks: BankState,
+    carry_limits: [u8; 4],
+    carry_marked: bool,
     scope: Scope,
-    /// Passes the current range makes at most: 1 at the root.
+    if_depth: usize,
     passes: usize,
     cpi_budget: usize,
     loops: usize,
-    /// Registers a loop carries; the body must keep their types.
-    carried: Vec<u8>,
-    after_invoke: Option<ReturnShape>,
-    /// Field layout of each registry index: `(type, write selector, offset)`.
-    layouts: [Option<Vec<(Ty, u8, u16)>>; MAX_REGISTRIES],
-    /// Opens emitted so far, by index into `plan.opens`.
-    opened: Vec<usize>,
+    has_invoked_unconditionally: bool,
 }
 
-/// Generates one template. The result verifies unless the generator has a bug; callers check.
 pub fn generate_template(g: &mut Gen, world: &World) -> TemplatePlan {
     generate_template_with(g, world, &Config::default())
 }
 
-/// Generates one template under `config`.
 pub fn generate_template_with(g: &mut Gen, world: &World, config: &Config) -> TemplatePlan {
     let mut generator = TemplateGen {
         g,
         world,
         limits: config.limits,
-        // At the limits the whole instruction and register budget is the generator's; the
-        // epilogue's reserve below still keeps a forced loop and the output in reach.
-        instruction_limit: if config.limits { MAX_VM_INSTRUCTIONS } else { INSTRUCTION_LIMIT },
-        register_limit: if config.limits { MAX_REGISTERS as u8 - 3 } else { REGISTER_LIMIT },
+        word_limit: if config.limits { 420 } else { 220 },
         b: ProgramBuilder::new(),
         plan: TemplatePlan {
             bytes: Vec::new(),
@@ -379,9 +361,7 @@ pub fn generate_template_with(g: &mut Gen, world: &World, config: &Config) -> Te
             inputs: Vec::new(),
             row_inputs: Vec::new(),
             groups: 0,
-            group_filters: Vec::new(),
-            opens: Vec::new(),
-            registry_writes: Vec::new(),
+            guards: Vec::new(),
             emit_tags: Vec::new(),
             sets_return_data: false,
             emits_event: false,
@@ -390,28 +370,26 @@ pub fn generate_template_with(g: &mut Gen, world: &World, config: &Config) -> Te
             fell_back: false,
             friendly: false,
         },
-        regs: vec![None; MAX_REGISTERS],
+        banks: BankState::new(),
+        carry_limits: [0; 4],
+        carry_marked: false,
         scope: Scope::Root,
+        if_depth: 0,
         passes: 1,
         cpi_budget: MAX_EXPANDED_CPIS,
         loops: 0,
-        carried: Vec::new(),
-        after_invoke: None,
-        layouts: Default::default(),
-        opened: Vec::new(),
+        has_invoked_unconditionally: false,
     };
     generator.run();
     let plan = generator.plan;
-    // The generator's contract is that every template it returns verifies. If a draw combination
-    // overran a limit anyway, fall back to a minimal valid template rather than hand the harness
-    // one the program rejects; the harness counts these so the rate stays visible.
-    match ProgramView::parse(&plan.bytes).and_then(|program| program.verify()) {
+    match ProgramView::parse(&plan.bytes)
+        .and_then(|p| p.verify(&world.ballista, 0, None))
+    {
         Ok(_) => plan,
         Err(_) => minimal_plan(),
     }
 }
 
-/// The smallest valid template: require a true constant. Used only as a fallback.
 fn minimal_plan() -> TemplatePlan {
     let mut builder = ProgramBuilder::new();
     let flag = builder.const_bool(true);
@@ -426,9 +404,7 @@ fn minimal_plan() -> TemplatePlan {
         inputs: Vec::new(),
         row_inputs: Vec::new(),
         groups: 0,
-        group_filters: Vec::new(),
-        opens: Vec::new(),
-        registry_writes: Vec::new(),
+        guards: Vec::new(),
         emit_tags: Vec::new(),
         sets_return_data: false,
         emits_event: false,
@@ -444,8 +420,6 @@ impl TemplateGen<'_, '_> {
         self.plan.friendly = self.g.chance(1, 2);
         self.declare_accounts();
         self.declare_inputs();
-        // Each open counts as three calls: creating a pre-funded entry takes three.
-        self.cpi_budget = MAX_EXPANDED_CPIS - REGISTRY_OPEN_CPIS * self.plan.opens.len();
         if self.g.chance(1, 3) {
             self.plan.emits_event = true;
             self.b.flags(PROGRAM_FLAG_EMIT_EVENT);
@@ -454,441 +428,180 @@ impl TemplateGen<'_, '_> {
         if self.g.chance(1, 3) {
             self.edge_arithmetic();
         }
-        // Some templates do work before their opens, never a call: the verifier refuses an open
-        // after an invoke (`statement` picks a value instead).
-        let early = if self.g.chance(1, 4) { self.g.range(1, 4) } else { 0 };
-        for _ in 0..early {
+
+        // Pre-loop root statements (define Zone 0 registers).
+        let pre_stmts = self.g.range(2, 6);
+        for _ in 0..pre_stmts {
             self.statement();
         }
-        for open in 0..self.plan.opens.len() {
-            self.emit_open(open);
+
+        // Occasionally emit a root IF/ELSE branch before loops.
+        if self.g.chance(1, 2) && self.room(24) {
+            self.emit_if();
         }
 
-        let segments = self.g.range(1, 4);
+        // Freeze carry limits before emitting any loops so Zone 0 (0..carry_limit) and Zone 1
+        // (carry_limit..regs) are cleanly separated.
+        self.mark_carry_limits();
+
         let mut foreach_left = usize::from(self.plan.batch_max > 0);
-        for segment in 0..segments {
-            for _ in 0..self.g.range(1, 4) {
-                self.statement();
-            }
-            let last = segment + 1 == segments;
-            if self.loops < MAX_LOOPS && self.room(20) {
+        let loop_slots = self.g.range(1, 3);
+        for i in 0..loop_slots {
+            let last = i + 1 == loop_slots;
+            if self.loops < MAX_LOOPS && self.room(32) {
                 if foreach_left > 0 && (last || self.g.chance(1, 2)) {
                     self.emit_loop(true);
                     foreach_left -= 1;
-                } else if self.g.chance(1, 3) {
+                } else if self.g.chance(1, 2) {
                     let foreach = self.plan.batch_max > 0 && self.g.chance(1, 3);
                     self.emit_loop(foreach);
                 }
             }
         }
-        if foreach_left > 0 {
-            // A batch needs a FOREACH; keep one even when the instruction budget is tight.
+        if foreach_left > 0 && self.room(12) {
             self.emit_loop(true);
         }
+
+        // Post-loop root statements (may read Zone 0 carried values and allocate fresh Zone 1).
         for _ in 0..self.g.below(3) {
             self.statement();
         }
-        // Half the templates end by logging their latest values, so what the template computed,
-        // and not just what it passed to a call, is compared with the model.
+
+        // Log some Zone 0 / live values so the reference model compares computed values too.
         if self.g.chance(1, 2) {
-            let latest: Vec<u8> = (0..self.b.register_count()).rev().filter(|&r| self.regs[r as usize].is_some()).take(4).collect();
-            self.emit_registers(&latest);
+            let live = self.live_regs_sample(4);
+            self.emit_registers(&live);
         }
+
         if self.limits {
             self.spend_cpi_budget();
         }
-        if self.g.chance(1, 3) && self.room(4) {
+
+        if self.g.chance(1, 3) && self.room(8) {
             self.emit_output(false);
         }
-        if self.limits {
-            self.fill_to_the_limits();
+
+        // Ensure at least one instruction exists.
+        if self.b.pc() == 0 {
+            let truth = self.b.const_bool(true);
+            self.define(truth, Ty::Bool);
+            self.b.require(truth);
         }
-        self.plan.bytes = self.b.build().expect("generated templates stay under the payload limit");
+
+        self.plan.bytes = self.b.build().expect("generated BVM2 template builds");
     }
 
-    /// An `ADD`, `SUB` or `MUL` at the edge of its type, first thing in the template: a constant a
-    /// few steps from the bound and a small one, which overflow or not by a coin flip (never, in a
-    /// friendly template). The model knows every value this early, so it predicts the exact code
-    /// and instruction of the failure, and a check that stops firing shows as a mismatch.
-    fn edge_arithmetic(&mut self) {
-        let (k, mut j) = (self.g.below(4) as u64, self.g.below(4) as u64);
-        if self.plan.friendly {
-            j = j.min(k);
-        }
-        let opcode = [OP_ADD, OP_SUB, OP_MUL][self.g.below(3)];
-        let (left, right, ty) = match self.g.below(3) {
-            0 => {
-                let (a, b) = match opcode {
-                    OP_ADD => (u64::MAX - k, j),
-                    OP_SUB => (k, j),
-                    // (2^32 + k)(2^32 - 1) overflows u64 once k reaches 2.
-                    _ => ((1u64 << 32) + if self.plan.friendly { k.min(1) } else { k }, (1u64 << 32) - 1),
-                };
-                (self.b.const_u64(a), self.b.const_u64(b), Ty::U64)
-            }
-            1 => {
-                let (a, b) = match opcode {
-                    OP_ADD => (u128::MAX - k as u128, j as u128),
-                    OP_SUB => (k as u128, j as u128),
-                    _ => ((1u128 << 64) + if self.plan.friendly { k.min(1) } else { k } as u128, (1u128 << 64) - 1),
-                };
-                (self.b.const_u128(a), self.b.const_u128(b), Ty::U128)
-            }
-            _ => {
-                let (a, b) = match opcode {
-                    OP_ADD => (i64::MAX - k as i64, j as i64),
-                    OP_SUB => (i64::MIN + k as i64, j as i64),
-                    _ => ((1i64 << 32) + if self.plan.friendly { k.min(1) } else { k } as i64, (1i64 << 31) - 1),
-                };
-                (self.b.const_i64(a), self.b.const_i64(b), Ty::I64)
-            }
-        };
-        self.define(left, ty);
-        self.define(right, ty);
-        let result = self.b.binary(opcode, left, right);
-        self.define(result, ty);
-        self.mark();
-    }
-
-    /// At the limits: a `REPEAT` whose maximum is the whole CPI budget left, around one probe
-    /// call, so the worst-case invoke count reaches exactly `MAX_EXPANDED_CPIS`. Its count is
-    /// usually small, so a run makes a few of those calls and stays under the runtime's
-    /// instruction-trace limit of 64.
-    fn spend_cpi_budget(&mut self) {
-        let Some(probe) = self.program_slot(Program::Probe) else { return };
-        if self.cpi_budget == 0 || self.loops >= MAX_LOOPS || !self.room(6) || !self.g.chance(3, 4) {
-            return;
-        }
-        let max = self.cpi_budget.min(255);
-        let value = if self.g.chance(7, 8) { self.g.below(4) as u64 } else { self.g.below(max + 1) as u64 };
-        let count = self.b.const_u64(value);
-        self.define(count, Ty::U64);
-        self.mark();
-        let start = self.b.emit(record(OP_REPEAT, NO_INDEX, 0, count, max as u8, 0, 0));
-        let noop = self.b.blob(&[probe::NOOP]);
-        let cpi = self.b.cpi(probe, &[], &[Segment::Literal(noop)]);
-        self.b.set_cpi_max_data_len(cpi, 1);
-        self.b.invoke(cpi, None);
-        let body = self.b.instructions_mut().len() - start - 1;
-        self.b.instructions_mut()[start].a = body as u8;
-        self.loops += 1;
-        self.cpi_budget = 0;
-        if !self.plan.calls.contains(&Program::Probe) {
-            self.plan.calls.push(Program::Probe);
+    fn mark_carry_limits(&mut self) {
+        if !self.carry_marked {
+            self.b.mark_carry_limits();
+            self.carry_limits = [
+                self.b.regs_w64_count(),
+                self.b.regs_w128_count(),
+                self.b.regs_pk_count(),
+                self.b.regs_bytes_count(),
+            ];
+            self.carry_marked = true;
         }
     }
 
-    /// At the limits: constants until the register file is full, then requirements of a true
-    /// constant until the instruction count is, so the template's header and the executor's
-    /// register file sit at their maximum.
-    fn fill_to_the_limits(&mut self) {
-        if self.b.register_count() as usize >= MAX_REGISTERS || self.b.instructions_mut().len() >= MAX_VM_INSTRUCTIONS {
-            return;
-        }
-        let truth = self.b.const_bool(true);
-        self.define(truth, Ty::Bool);
-        while self.b.instructions_mut().len() < MAX_VM_INSTRUCTIONS {
-            if (self.b.register_count() as usize) < MAX_REGISTERS {
-                let ty = self.random_type();
-                self.constant(ty);
-            } else {
-                self.b.require(truth);
-            }
-        }
+    fn reset_loop_scratch(&mut self) {
+        self.b.reset_scratch_to_carry_limits();
+        self.banks.clear_above(self.carry_limits);
     }
 
-    // ---- declarations -------------------------------------------------------------------------
-
-    fn fixed(&mut self, flags: u8, address: Option<[u8; 32]>, owner: Option<[u8; 32]>, min_len: u32, role: Role) -> usize {
-        let reference = self.b.account(flags, address, owner, min_len);
-        self.plan.fixed.push(Slot { flags, address, owner, min_len, role });
-        debug_assert_eq!(reference as usize, self.plan.fixed.len() - 1);
-        reference as usize
+    fn room(&self, words: usize) -> bool {
+        self.b.pc() + words + 12 <= self.word_limit
+            && self.b.regs_w64_count() as usize + 8 <= MAX_REGS_W64
+            && self.b.regs_w128_count() as usize + 4 <= MAX_REGS_W128
+            && self.b.regs_pk_count() as usize + 4 <= MAX_REGS_PK
+            && self.b.regs_bytes_count() as usize + 4 <= MAX_REGS_BYTES
     }
 
-    fn slot_of_role(&self, role: &Role) -> Option<usize> {
-        self.plan.fixed.iter().position(|slot| &slot.role == role)
+    fn define(&mut self, reg: u8, ty: Ty) -> u8 {
+        self.banks.set(reg, ty);
+        reg
     }
 
-    fn declare_accounts(&mut self) {
-        let world = self.world;
-        let mut programs = Vec::new();
-        // At the limits the probe is always there: it takes the many-account calls and spends the
-        // CPI budget.
-        if self.limits || self.g.chance(2, 3) {
-            programs.push(Program::Probe);
-        }
-        if self.g.chance(1, 2) {
-            programs.push(Program::System);
-        }
-        if self.g.chance(1, 8) {
-            programs.push(Program::Token);
-        }
-        if self.g.chance(1, 8) {
-            programs.push(Program::Ballista);
-        }
-        for program in programs {
-            // Unpinned programs let the caller pick any executable account.
-            let address = (program == Program::System || self.g.chance(7, 8)).then(|| world.program(program));
-            self.fixed(ACCOUNT_EXECUTABLE, address, None, 0, Role::Program(program));
-        }
-        if self.g.chance(1, 4) {
-            self.fixed(0, Some(INSTRUCTIONS_SYSVAR_ID), None, 0, Role::Sysvar);
-        }
-        for _ in 0..self.g.range(0, 5) {
-            self.plain_fixed();
-        }
-        if self.slot_of_role(&Role::Program(Program::Ballista)).is_some() {
-            // The account a nested run names as its template: read-only, owned by Ballista.
-            let owner = self.g.chance(1, 2).then_some(world.ballista);
-            self.fixed(0, None, owner, 0, Role::NestedTemplate);
-        }
-
-        if self.g.chance(1, 3) {
-            self.declare_registries();
-        }
-
-        if self.g.chance(2, 5) || (self.limits && self.g.chance(1, 2)) {
-            let stride = if self.limits { self.g.range(1, 2) } else { self.g.range(1, 3) };
-            // At the limits, half the batches name a program in each row, which the body calls.
-            let program_row = self.limits && self.g.chance(1, 2);
-            for position in 0..stride {
-                let slot = if program_row && position == 0 {
-                    Slot { flags: ACCOUNT_EXECUTABLE, address: None, owner: None, min_len: 0, role: Role::Program(Program::Probe) }
-                } else {
-                    self.random_slot(true)
-                };
-                let reference = self.b.row_account(slot.flags, slot.address, slot.owner, slot.min_len);
-                debug_assert_eq!(reference & !ITERATION_ACCOUNT_BIT, self.plan.row.len() as u8);
-                self.plan.row.push(slot);
-            }
-            // At the limits, up to 64 rows when the runtime accounts allow: at most 120, and the
-            // fixed ones and the groups need room too.
-            let max = if self.limits && self.g.chance(1, 2) {
-                let room = 100usize.saturating_sub(self.plan.fixed.len()) / stride;
-                self.g.range(1, room.clamp(1, 64))
-            } else {
-                self.g.range(1, 5)
-            };
-            let min = self.g.below(max + 1);
-            self.plan.batch_max = max;
-            self.plan.batch_min = min;
-            self.b.batch(max as u8, min as u8);
-        }
-        if self.g.chance(1, 3) {
-            self.plan.groups = self.g.range(1, 2);
-            self.b.account_groups(self.plan.groups as u8);
-        }
-    }
-
-    fn random_slot(&mut self, row: bool) -> Slot {
-        let world = self.world;
-        let mut flags = 0;
-        if self.g.chance(1, 3) {
-            flags |= ACCOUNT_SIGNER;
-        }
-        if self.g.chance(2, 5) {
-            flags |= ACCOUNT_WRITABLE;
-        }
-        if !row && self.g.chance(1, 16) {
-            flags |= ACCOUNT_EXECUTABLE;
-        }
-        let address = (!row && self.g.chance(1, 8)).then(|| {
-            let mut pool = world.users.clone();
-            pool.extend(world.probe_data.iter().copied());
-            pool[self.g.below(pool.len())]
-        });
-        let mut owner = self.g.chance(2, 5).then(|| match self.g.below(5) {
-            0 | 1 => world.probe,
-            2 => SYSTEM_PROGRAM_ADDRESS,
-            3 => world.ballista,
-            _ => world.token,
-        });
-        let mut min_len = if self.g.chance(1, 2) { 0 } else { self.g.range(1, 96) as u32 };
-        // A real template pins facts that can hold together. Usually make them consistent: a pinned
-        // address keeps its own owner and no length floor (its data varies run to run), a program
-        // has its loader as owner and no floor, and a signer is never a Ballista PDA. Rarely leave
-        // them as drawn, so a run still meets declarations no account satisfies.
-        if !self.g.chance(1, 20) {
-            if let Some(address) = address {
-                let natural = if world.probe_data.contains(&address) { world.probe } else { SYSTEM_PROGRAM_ADDRESS };
-                owner = owner.map(|_| natural);
-                min_len = 0;
-            }
-            if flags & ACCOUNT_EXECUTABLE != 0 {
-                owner = None;
-                min_len = 0;
-            }
-            if flags & ACCOUNT_SIGNER != 0 && owner == Some(world.ballista) {
-                owner = None;
-            }
-        }
-        Slot { flags, address, owner, min_len, role: Role::Plain }
-    }
-
-    fn plain_fixed(&mut self) -> usize {
-        let slot = self.random_slot(false);
-        self.fixed(slot.flags, slot.address, slot.owner, slot.min_len, Role::Plain)
-    }
-
-    fn declare_registries(&mut self) {
-        let system = match self.slot_of_role(&Role::Program(Program::System)) {
-            Some(slot) => slot,
-            None => self.fixed(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ADDRESS), None, 0, Role::Program(Program::System)),
-        };
-        let payer = self.fixed(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0, Role::Payer);
-        let opens = self.g.range(1, 3);
-        for _ in 0..opens {
-            let index = if self.g.chance(1, 2) { 0 } else { self.g.below(MAX_REGISTRIES) as u8 };
-            if self.layouts[index as usize].is_none() {
-                let mut layout = Vec::new();
-                let mut offset = 0u16;
-                for _ in 0..self.g.range(1, 4) {
-                    let (ty, selector, width) = FIELD_TYPES[self.g.below(FIELD_TYPES.len())];
-                    layout.push((ty, selector, offset));
-                    offset += width;
-                }
-                self.layouts[index as usize] = Some(layout);
-            }
-            let size = self.layout_size(index);
-            let entry = self.fixed(ACCOUNT_WRITABLE, None, None, 0, Role::Entry(self.plan.opens.len()));
-            let key = match self.g.below(5) {
-                0 | 1 => KeySource::Zero,
-                2 => {
-                    let candidates: Vec<usize> = (0..self.plan.fixed.len())
-                        .filter(|slot| matches!(self.plan.fixed[*slot].role, Role::Plain | Role::Payer))
-                        .collect();
-                    match self.g.pick(&candidates) {
-                        Some(slot) => KeySource::SlotKey(slot),
-                        None => KeySource::SlotKey(payer),
-                    }
-                }
-                3 => KeySource::Input(usize::MAX),
-                _ => {
-                    let mut key = [0u8; 32];
-                    key[0] = self.g.u8();
-                    key[1] = 0x77;
-                    KeySource::Const(key)
-                }
-            };
-            self.plan.opens.push(Open { entry, payer, system, index, size, key, pc: usize::MAX });
-        }
-    }
-
-    /// The fields' bytes plus a few unused ones for some indexes. A function of the index alone,
-    /// so every open of one registry declares one size, as the verifier requires.
-    fn layout_size(&self, index: u8) -> u16 {
-        let layout = self.layouts[index as usize].as_ref().expect("declared");
-        let (ty, _, offset) = *layout.last().expect("at least one field");
-        let width = FIELD_TYPES.iter().find(|(t, _, _)| *t == ty).map(|(_, _, w)| *w).unwrap();
-        offset + width + (index as u16 * 3) % 5
-    }
-
-    fn declare_inputs(&mut self) {
-        for _ in 0..self.g.range(0, 5) {
-            let input = self.random_input();
-            self.b.input(input.value_type, input.max_len);
-            self.plan.inputs.push(input);
-        }
-        // Keys a registry takes from an input need a pubkey input.
-        for open in 0..self.plan.opens.len() {
-            if self.plan.opens[open].key == KeySource::Input(usize::MAX) {
-                let existing: Vec<usize> = (0..self.plan.inputs.len())
-                    .filter(|index| self.plan.inputs[*index].value_type == VALUE_PUBKEY)
-                    .collect();
-                let index = match self.g.pick(&existing) {
-                    Some(index) => index,
-                    None => {
-                        let input = Input { value_type: VALUE_PUBKEY, max_len: 0 };
-                        self.b.input(input.value_type, input.max_len);
-                        self.plan.inputs.push(input);
-                        self.plan.inputs.len() - 1
-                    }
-                };
-                self.plan.opens[open].key = KeySource::Input(index);
-            }
-        }
-        if self.plan.batch_max > 0 {
-            for _ in 0..self.g.range(0, 2) {
-                let input = self.random_input();
-                self.b.row_input(input.value_type, input.max_len);
-                self.plan.row_inputs.push(input);
-            }
-        }
-    }
-
-    fn random_input(&mut self) -> Input {
-        let types = [VALUE_BOOL, VALUE_U64, VALUE_I64, VALUE_U128, VALUE_PUBKEY, VALUE_BYTES];
-        let value_type = types[self.g.weighted(&[2, 5, 2, 2, 2, 2])];
-        let max_len = if value_type == VALUE_BYTES { self.g.range(1, 40) as u16 } else { 0 };
-        Input { value_type, max_len }
-    }
-
-    // ---- registers ----------------------------------------------------------------------------
-
-    fn room(&mut self, instructions: usize) -> bool {
-        self.b.instructions_mut().len() + instructions + 8 <= self.instruction_limit
-            && self.b.register_count() < self.register_limit
-    }
-
-    fn of(&self, predicate: impl Fn(Ty) -> bool) -> Vec<u8> {
-        (0..self.b.register_count())
-            .filter(|register| self.regs[*register as usize].is_some_and(&predicate))
+    fn regs_of(&self, bank: u8, pred: impl Fn(Ty) -> bool) -> Vec<(u8, Ty)> {
+        self.banks
+            .slice(bank)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.filter(|ty| pred(*ty)).map(|ty| (i as u8, ty)))
             .collect()
     }
 
-    fn ty(&self, register: u8) -> Ty {
-        self.regs[register as usize].expect("a set register")
+    fn all_live(&self) -> Vec<(u8, Ty)> {
+        let mut out = Vec::new();
+        for bank in [BANK_W64, BANK_W128, BANK_PK, BANK_BYTES] {
+            for (i, slot) in self.banks.slice(bank).iter().enumerate() {
+                if let Some(ty) = *slot {
+                    out.push((i as u8, ty));
+                }
+            }
+        }
+        out
     }
 
-    fn define(&mut self, register: u8, ty: Ty) -> u8 {
-        self.regs[register as usize] = Some(ty);
-        register
+    fn live_regs_sample(&mut self, limit: usize) -> Vec<(u8, Ty)> {
+        let mut all = self.all_live();
+        all.reverse();
+        all.truncate(limit);
+        all
     }
 
-    /// A register of type `ty`: an existing one, or a fresh constant.
     fn need(&mut self, ty: Ty) -> u8 {
-        let existing = self.of(|candidate| candidate == ty);
+        let existing = self.regs_of(ty.bank(), |cand| match (cand, ty) {
+            (Ty::Bytes(_), Ty::Bytes(_)) => true,
+            _ => cand == ty,
+        });
         if !existing.is_empty() && self.g.chance(3, 4) {
-            return existing[self.g.below(existing.len())];
+            return existing[self.g.below(existing.len())].0;
         }
         self.constant(ty)
     }
 
     fn small_u64(&mut self, bound: usize) -> u8 {
         let value = self.g.below(bound) as u64;
-        let register = self.b.const_u64(value);
-        self.define(register, Ty::U64)
+        let reg = self.b.const_u64(value);
+        self.define(reg, Ty::U64)
     }
 
     fn constant(&mut self, ty: Ty) -> u8 {
         let friendly = self.plan.friendly;
-        let register = match ty {
-            Ty::Bool => self.b.const_bool(self.g.chance(2, 3)),
+        let (reg, actual_ty) = match ty {
+            Ty::Bool => (self.b.const_bool(self.g.chance(2, 3)), Ty::Bool),
             Ty::U64 => {
-                let value = if friendly { self.g.below(1000) as u64 } else { self.g.interesting_u64() };
-                self.b.const_u64(value)
+                let v = if friendly { self.g.below(1000) as u64 } else { self.g.interesting_u64() };
+                (self.b.const_u64(v), Ty::U64)
             }
             Ty::I64 => {
-                let value = if friendly { self.g.below(2001) as i64 - 1000 } else { self.g.interesting_i64() };
-                self.b.const_i64(value)
+                let v = if friendly { self.g.below(2001) as i64 - 1000 } else { self.g.interesting_i64() };
+                (self.b.const_i64(v), Ty::I64)
             }
             Ty::U128 => {
-                let value = if friendly { self.g.below(1000) as u128 } else { self.g.interesting_u128() };
-                self.b.const_u128(value)
+                let v = if friendly { self.g.below(1000) as u128 } else { self.g.interesting_u128() };
+                (self.b.const_u128(v), Ty::U128)
+            }
+            Ty::I128 => {
+                let v = if friendly {
+                    self.g.below(2001) as i128 - 1000
+                } else {
+                    self.g.interesting_i64() as i128
+                };
+                (self.b.const_i128(v), Ty::I128)
             }
             Ty::Pubkey => {
-                let value = self.interesting_pubkey();
-                self.b.const_pubkey(value)
+                let pk = self.interesting_pubkey();
+                (self.b.const_pubkey(pk), Ty::Pubkey)
             }
             Ty::Bytes(_) => {
                 let len = self.g.range(0, 24);
                 let bytes = self.g.bytes(len);
-                let register = self.b.const_bytes(&bytes);
-                return self.define(register, Ty::Bytes(len as u16));
+                (self.b.const_bytes(&bytes), Ty::Bytes(len as u16))
             }
         };
-        self.define(register, ty)
+        self.define(reg, actual_ty)
     }
 
     fn interesting_pubkey(&mut self) -> [u8; 32] {
@@ -908,123 +621,508 @@ impl TemplateGen<'_, '_> {
     }
 
     fn random_type(&mut self) -> Ty {
-        match self.g.weighted(&[2, 5, 2, 2, 2, 1]) {
+        match self.g.weighted(&[2, 5, 2, 2, 1, 2, 2]) {
             0 => Ty::Bool,
             1 => Ty::U64,
             2 => Ty::I64,
             3 => Ty::U128,
-            4 => Ty::Pubkey,
+            4 => Ty::I128,
+            5 => Ty::Pubkey,
             _ => Ty::Bytes(0),
         }
     }
 
-    // ---- accounts in scope ---------------------------------------------------------------------
+    // ---- declarations -------------------------------------------------------------------------
 
-    /// Account references usable here with their slots.
+    fn fixed(&mut self, slot: Slot) -> usize {
+        let disc_ref = slot.disc.as_ref().map(|(off, b)| (*off, b.as_slice()));
+        let reference = self.b.account_full(
+            slot.flags,
+            slot.address,
+            slot.owner_a,
+            slot.owner_b,
+            slot.min_len,
+            disc_ref,
+        );
+        self.plan.fixed.push(slot);
+        debug_assert_eq!(reference as usize, self.plan.fixed.len() - 1);
+        reference as usize
+    }
+
+    fn slot_of_role(&self, role: &Role) -> Option<usize> {
+        self.plan.fixed.iter().position(|slot| &slot.role == role)
+    }
+
+    fn declare_accounts(&mut self) {
+        let world = self.world;
+        let mut programs = Vec::new();
+        if self.limits || self.g.chance(2, 3) {
+            programs.push(Program::Probe);
+        }
+        if self.g.chance(1, 2) {
+            programs.push(Program::System);
+        }
+        if self.g.chance(1, 8) {
+            programs.push(Program::Token);
+        }
+        if self.g.chance(1, 10) {
+            programs.push(Program::Ballista);
+        }
+        for program in programs {
+            let address = (program == Program::System || self.g.chance(7, 8))
+                .then(|| world.program(program));
+            let sro = if self.g.chance(1, 2) { ACCOUNT_STRICT_READONLY } else { 0 };
+            self.fixed(Slot {
+                flags: ACCOUNT_EXECUTABLE | sro,
+                address,
+                owner_a: None,
+                owner_b: None,
+                min_len: 0,
+                disc: None,
+                role: Role::Program(program),
+            });
+        }
+        if self.g.chance(1, 4) {
+            self.fixed(Slot {
+                flags: ACCOUNT_STRICT_READONLY,
+                address: Some(INSTRUCTIONS_SYSVAR_ID),
+                owner_a: None,
+                owner_b: None,
+                min_len: 0,
+                disc: None,
+                role: Role::Sysvar,
+            });
+        }
+        for _ in 0..self.g.range(1, 4) {
+            let slot = self.random_slot(false);
+            self.fixed(slot);
+        }
+        if self.slot_of_role(&Role::Program(Program::Ballista)).is_some() {
+            let owner_a = self.g.chance(1, 2).then_some(world.ballista);
+            self.fixed(Slot {
+                flags: 0,
+                address: None,
+                owner_a,
+                owner_b: None,
+                min_len: 0,
+                disc: None,
+                role: Role::NestedTemplate,
+            });
+        }
+
+        if self.g.chance(2, 5) || (self.limits && self.g.chance(1, 2)) {
+            let stride = if self.limits { self.g.range(1, 2) } else { self.g.range(1, 3) };
+            let program_row = self.limits && self.g.chance(1, 2);
+            for position in 0..stride {
+                let slot = if program_row && position == 0 {
+                    Slot {
+                        flags: ACCOUNT_EXECUTABLE,
+                        address: None,
+                        owner_a: None,
+                        owner_b: None,
+                        min_len: 0,
+                        disc: None,
+                        role: Role::Program(Program::Probe),
+                    }
+                } else {
+                    self.random_slot(true)
+                };
+                let disc_ref = slot.disc.as_ref().map(|(off, b)| (*off, b.as_slice()));
+                let reference = self.b.row_account_full(
+                    slot.flags,
+                    slot.address,
+                    slot.owner_a,
+                    slot.owner_b,
+                    slot.min_len,
+                    disc_ref,
+                );
+                debug_assert_eq!(reference & !ITERATION_ACCOUNT_BIT, self.plan.row.len() as u8);
+                self.plan.row.push(slot);
+            }
+            // Total runtime accounts <= 64 (plus leave room for groups).
+            let max_room = (MAX_RUNTIME_ACCOUNTS.saturating_sub(self.plan.fixed.len() + 4)) / stride;
+            let max = if self.limits && self.g.chance(1, 2) {
+                self.g.range(1, max_room.clamp(1, 24))
+            } else {
+                self.g.range(1, max_room.clamp(1, 5))
+            };
+            let min = self.g.below(max + 1);
+            self.plan.batch_max = max;
+            self.plan.batch_min = min;
+            self.b.batch(max as u8, min as u8);
+        }
+
+        if self.g.chance(1, 3) {
+            self.plan.groups = self.g.range(1, 2);
+            self.b.account_groups(self.plan.groups as u8);
+        }
+    }
+
+    fn random_slot(&mut self, row: bool) -> Slot {
+        let world = self.world;
+        let mut flags = 0u8;
+        if self.g.chance(1, 3) {
+            flags |= ACCOUNT_SIGNER;
+        }
+        // Mutually exclusive writability modes: WRITABLE, DYNAMIC_WRITABLE, STRICT_READONLY, or plain RO.
+        match self.g.weighted(&[4, 2, 3, 2]) {
+            0 => flags |= ACCOUNT_WRITABLE,
+            1 => flags |= ACCOUNT_DYNAMIC_WRITABLE,
+            2 => flags |= ACCOUNT_STRICT_READONLY,
+            _ => {}
+        }
+        let address = (!row && self.g.chance(1, 10)).then(|| {
+            let mut pool = world.users.clone();
+            pool.extend(world.probe_data.iter().copied());
+            pool[self.g.below(pool.len())]
+        });
+        let mut owner_a = self.g.chance(2, 5).then(|| match self.g.below(4) {
+            0 | 1 => world.probe,
+            2 => SYSTEM_PROGRAM_ADDRESS,
+            _ => world.token,
+        });
+        let mut owner_b = if owner_a.is_some() && self.g.chance(1, 4) {
+            let alt = match self.g.below(3) {
+                0 => TOKEN_2022_PROGRAM_ADDRESS,
+                1 => world.probe,
+                _ => SYSTEM_PROGRAM_ADDRESS,
+            };
+            (Some(alt) != owner_a).then_some(alt)
+        } else {
+            None
+        };
+        let mut min_len = if self.g.chance(1, 2) { 0 } else { self.g.range(8, 96) as u32 };
+        let mut disc = if min_len >= 16 && self.g.chance(1, 5) {
+            let dlen = self.g.range(1, 8);
+            let doff = self.g.below((min_len as usize - dlen + 1).min(8)) as u16;
+            Some((doff, self.g.bytes(dlen)))
+        } else {
+            None
+        };
+
+        if let Some(addr) = address {
+            let natural = if world.probe_data.contains(&addr) {
+                world.probe
+            } else {
+                SYSTEM_PROGRAM_ADDRESS
+            };
+            owner_a = owner_a.map(|_| natural);
+            owner_b = None;
+            min_len = 0;
+            disc = None;
+        }
+        Slot {
+            flags,
+            address,
+            owner_a,
+            owner_b,
+            min_len,
+            disc,
+            role: Role::Plain,
+        }
+    }
+
+    fn declare_inputs(&mut self) {
+        for _ in 0..self.g.range(1, 5) {
+            let input = self.random_input();
+            self.b.input(input.input_type, input.max_len);
+            self.plan.inputs.push(input);
+        }
+        if self.plan.batch_max > 0 {
+            for _ in 0..self.g.range(0, 2) {
+                let input = self.random_input();
+                self.b.row_input(input.input_type, input.max_len);
+                self.plan.row_inputs.push(input);
+            }
+        }
+    }
+
+    fn random_input(&mut self) -> Input {
+        let types = [
+            INPUT_BOOL,
+            INPUT_U8,
+            INPUT_U16,
+            INPUT_U32,
+            INPUT_I32,
+            INPUT_U64,
+            INPUT_I64,
+            INPUT_U128,
+            INPUT_PUBKEY,
+            INPUT_BYTES,
+        ];
+        let input_type = types[self.g.weighted(&[2, 2, 2, 2, 2, 4, 2, 2, 2, 3])];
+        let max_len = if input_type == INPUT_BYTES {
+            self.g.range(8, 64) as u16
+        } else {
+            0
+        };
+        Input { input_type, max_len }
+    }
+
+    // ---- edge arithmetic ----------------------------------------------------------------------
+
+    fn edge_arithmetic(&mut self) {
+        let (k, mut j) = (self.g.below(4) as u64, self.g.below(4) as u64);
+        if self.plan.friendly {
+            j = j.min(k);
+        }
+        let op_choice = self.g.below(3);
+        match self.g.below(3) {
+            0 => {
+                let (sub, a, b) = match op_choice {
+                    0 => (ALU64_ADD_U64, u64::MAX - k, j),
+                    1 => (ALU64_SUB_U64, k, j),
+                    _ => (
+                        ALU64_MUL_U64,
+                        (1u64 << 32) + if self.plan.friendly { k.min(1) } else { k },
+                        (1u64 << 32) - 1,
+                    ),
+                };
+                let ra = self.b.const_u64(a);
+                let rb = self.b.const_u64(b);
+                self.define(ra, Ty::U64);
+                self.define(rb, Ty::U64);
+                let res = self.b.alu64(sub, ra, rb);
+                self.define(res, Ty::U64);
+            }
+            1 => {
+                let (sub, a, b) = match op_choice {
+                    0 => (ALU128_ADD_U128, u128::MAX - k as u128, j as u128),
+                    1 => (ALU128_SUB_U128, k as u128, j as u128),
+                    _ => (
+                        ALU128_MUL_U128,
+                        (1u128 << 64) + if self.plan.friendly { k.min(1) } else { k } as u128,
+                        (1u128 << 64) - 1,
+                    ),
+                };
+                let ra = self.b.const_u128(a);
+                let rb = self.b.const_u128(b);
+                self.define(ra, Ty::U128);
+                self.define(rb, Ty::U128);
+                let res = self.b.alu128(sub, ra, rb);
+                self.define(res, Ty::U128);
+            }
+            _ => {
+                let (sub, a, b) = match op_choice {
+                    0 => (ALU64_ADD_I64, i64::MAX - k as i64, j as i64),
+                    1 => (ALU64_SUB_I64, i64::MIN + k as i64, j as i64),
+                    _ => (
+                        ALU64_MUL_I64,
+                        (1i64 << 32) + if self.plan.friendly { k.min(1) } else { k } as i64,
+                        (1i64 << 31) - 1,
+                    ),
+                };
+                let ra = self.b.const_i64(a);
+                let rb = self.b.const_i64(b);
+                self.define(ra, Ty::I64);
+                self.define(rb, Ty::I64);
+                let res = self.b.alu64(sub, ra, rb);
+                self.define(res, Ty::I64);
+            }
+        }
+    }
+
+    // ---- accounts in scope --------------------------------------------------------------------
+
     fn accounts(&self) -> Vec<(u8, Slot)> {
-        let mut accounts: Vec<(u8, Slot)> = self
+        let mut out: Vec<(u8, Slot)> = self
             .plan
             .fixed
             .iter()
             .enumerate()
-            .map(|(index, slot)| (index as u8, slot.clone()))
+            .map(|(i, s)| (i as u8, s.clone()))
             .collect();
         if self.scope == Scope::Rows {
-            for (offset, slot) in self.plan.row.iter().enumerate() {
-                accounts.push((ITERATION_ACCOUNT_BIT | offset as u8, slot.clone()));
+            for (i, s) in self.plan.row.iter().enumerate() {
+                out.push((ITERATION_ACCOUNT_BIT | i as u8, s.clone()));
             }
         }
-        accounts
+        out
     }
 
-    fn is_entry(slot: &Slot) -> bool {
-        matches!(slot.role, Role::Entry(_))
+    fn program_slot(&self, program: Program) -> Option<u8> {
+        self.slot_of_role(&Role::Program(program)).map(|i| i as u8)
     }
 
     // ---- statements ---------------------------------------------------------------------------
 
     fn statement(&mut self) {
-        if !self.room(3) {
+        if !self.room(6) {
             return;
         }
         let invoke_weight = if self.limits { 9 } else { 5 };
-        match self.g.weighted(&[14, 2, invoke_weight, 2, 2]) {
+        let guard_weight = if self.plan.groups > 0 && self.passes <= 4 { 3 } else { 0 };
+        let if_weight = if self.if_depth < 2 && self.room(20) { 2 } else { 0 };
+        match self.g.weighted(&[16, 2, invoke_weight, 2, guard_weight, 2, if_weight]) {
             0 => self.value(),
             1 => self.require(),
-            2 if self.opened.len() < self.plan.opens.len() => self.value(),
             2 => self.invoke(),
             3 => self.emit_output(true),
-            _ => self.write_registry(),
+            4 => self.guard_signer_group(),
+            5 => self.revalidate_account(),
+            _ => self.emit_if(),
         }
     }
 
-    fn mark(&mut self) {
-        self.after_invoke = None;
-    }
-
     fn require(&mut self) {
-        let condition = if self.g.chance(4, 5) {
-            let register = self.b.const_bool(true);
-            self.define(register, Ty::Bool)
+        let cond = if self.g.chance(4, 5) {
+            let r = self.b.const_bool(true);
+            self.define(r, Ty::Bool)
         } else {
             self.need(Ty::Bool)
         };
-        self.mark();
-        self.b.require(condition);
+        self.b.require(cond);
+    }
+
+    fn revalidate_account(&mut self) {
+        let accts = self.accounts();
+        let Some((acct, _)) = self.g.pick(&accts) else { return };
+        self.b.revalidate_account(acct);
+    }
+
+    fn guard_signer_group(&mut self) {
+        if self.plan.groups == 0 || !self.room(6) {
+            return;
+        }
+        let signers: Vec<usize> = self
+            .plan
+            .fixed
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.flags & ACCOUNT_SIGNER != 0)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(signer_slot) = self.g.pick(&signers) else { return };
+        let group = self.g.below(self.plan.groups);
+        let mut allowed_mask = 0u64;
+        for i in 0..self.plan.fixed.len().min(64) {
+            if i != signer_slot && self.g.chance(1, 3) {
+                allowed_mask |= 1u64 << i;
+            }
+        }
+        let mut flags = 0u8;
+        if self.g.chance(1, 3) {
+            flags |= GUARD_FLAG_REQUIRE_SORTED_UNIQUE;
+        }
+        if self.g.chance(1, 3) {
+            flags |= GUARD_FLAG_ALLOW_SIGNER_WRITABLE;
+        }
+        self.b.guard_signer_group(flags, group as u8, signer_slot as u8, allowed_mask);
+        self.plan.guards.push(GuardPlan {
+            group,
+            signer_slot,
+            flags,
+            allowed_mask,
+        });
+    }
+
+    fn emit_if(&mut self) {
+        if self.if_depth >= MAX_IF_DEPTH || !self.room(16) {
+            return;
+        }
+        let cond = self.need(Ty::Bool);
+        let saved = self.banks.clone();
+        self.if_depth += 1;
+        let has_else = self.g.chance(2, 3);
+        if has_else {
+            let if_pc = self.b.push_word(pack_b4(OP_IF, cond, 0, 0));
+            let n_then = self.g.range(1, 2);
+            for _ in 0..n_then {
+                self.value();
+            }
+            if self.b.pc() == if_pc + 1 {
+                let t = self.b.const_bool(true);
+                self.define(t, Ty::Bool);
+                self.b.require(t);
+            }
+            let else_pc = self.b.push_word(pack_b4(OP_ELSE, 0, 0, 0));
+            let if_skip = (else_pc + 1 - if_pc) as u16;
+            let [i0, i1] = if_skip.to_le_bytes();
+            self.b.code_mut()[if_pc] = pack_b4(OP_IF, cond, i0, i1);
+
+            self.banks = saved.clone();
+            let n_else = self.g.range(1, 2);
+            for _ in 0..n_else {
+                self.value();
+            }
+            if self.b.pc() == else_pc + 1 {
+                let t = self.b.const_bool(true);
+                self.define(t, Ty::Bool);
+                self.b.require(t);
+            }
+            let endif_pc = self.b.push_word(pack_b4(OP_ENDIF, 0, 0, 0));
+            let else_skip = (endif_pc + 1 - else_pc) as u16;
+            let [e0, e1] = else_skip.to_le_bytes();
+            self.b.code_mut()[else_pc] = pack_b4(OP_ELSE, 0, e0, e1);
+        } else {
+            let if_pc = self.b.push_word(pack_b4(OP_IF, cond, 0, 0));
+            let n_then = self.g.range(1, 2);
+            for _ in 0..n_then {
+                self.value();
+            }
+            if self.b.pc() == if_pc + 1 {
+                let t = self.b.const_bool(true);
+                self.define(t, Ty::Bool);
+                self.b.require(t);
+            }
+            let endif_pc = self.b.push_word(pack_b4(OP_ENDIF, 0, 0, 0));
+            let skip = (endif_pc + 1 - if_pc) as u16;
+            let [s0, s1] = skip.to_le_bytes();
+            self.b.code_mut()[if_pc] = pack_b4(OP_IF, cond, s0, s1);
+        }
+        self.if_depth -= 1;
+        // Restore pre-IF bank knowledge (conservatively ignoring branch-local defs).
+        self.banks = saved;
     }
 
     fn value(&mut self) {
-        // Group expressions only where the template declares a group; a zero weight leaves every
-        // other template's draws as they were.
-        let group_weight = if self.plan.groups > 0 { 6 } else { 0 };
-        let choice = self.g.weighted(&[6, 4, 4, 3, 2, 2, 1, 6, 3, 2, 2, 2, 3, 2, 3, 1, 2, 2, 2, group_weight]);
-        let before = self.b.instructions_mut().len();
+        if !self.room(6) {
+            return;
+        }
+        let group_weight = if self.plan.groups > 0 { 4 } else { 0 };
+        let pda_weight = if self.passes <= 4 { 2 } else { 0 };
+        let choice = self.g.weighted(&[
+            5, // 0: constant
+            4, // 1: load_input
+            4, // 2: account_meta
+            3, // 3: read_account_scalar (static)
+            2, // 4: read_account_scalar (dynamic)
+            2, // 5: read_account_bytes
+            3, // 6: bytes ops (read_bytes, slice_bytes, bytes_len)
+            6, // 7: alu64 / alu128 / imm
+            4, // 8: cmp64 / cmp128 / eq_fixed
+            2, // 9: signed_delta
+            2, // 10: select
+            3, // 11: mul_div / pow10
+            pda_weight, // 12: pda
+            2, // 13: introspect
+            2, // 14: clock
+            2, // 15: sha256 / verify_merkle
+            2, // 16: mov
+            group_weight, // 17: group_len
+        ]);
         match choice {
             0 => {
                 let ty = self.random_type();
                 self.constant(ty);
             }
             1 => self.load_input(),
-            2 => self.account_field(),
-            3 => self.read_fixed(),
-            4 => self.read_dynamic(),
+            2 => self.account_meta(),
+            3 => self.read_account_fixed(),
+            4 => self.read_account_dynamic(),
             5 => self.read_account_bytes(),
-            6 => {
-                if let Some(bytes) = self.g.pick(&self.of(|ty| matches!(ty, Ty::Bytes(_)))) {
-                    let register = self.b.bytes_len(bytes);
-                    self.define(register, Ty::U64);
-                }
-            }
-            7 => self.arithmetic(),
+            6 => self.bytes_ops(),
+            7 => self.alu(),
             8 => self.compare(),
-            9 => self.logic(),
+            9 => self.signed_delta(),
             10 => self.select(),
-            11 => self.cast(),
-            12 => self.math(),
-            13 => self.pda(),
-            14 => self.introspect(),
-            15 => {
-                self.plan.reads_clock = true;
-                if self.g.chance(1, 2) {
-                    let register = self.b.clock_slot();
-                    self.define(register, Ty::U64);
-                } else {
-                    let register = self.b.clock_timestamp();
-                    self.define(register, Ty::I64);
-                }
-            }
-            16 => {
-                if self.scope != Scope::Root {
-                    let register = self.b.loop_index();
-                    self.define(register, Ty::U64);
-                }
-            }
-            17 => self.mov(),
-            18 => self.read_registry(),
-            _ => self.group(),
-        }
-        if self.b.instructions_mut().len() != before {
-            self.mark();
+            11 => self.mul_div_or_pow10(),
+            12 => self.pda(),
+            13 => self.introspect(),
+            14 => self.clock(),
+            15 => self.crypto(),
+            16 => self.mov(),
+            _ => self.group_len(),
         }
     }
 
@@ -1034,578 +1132,563 @@ impl TemplateGen<'_, '_> {
             .inputs
             .iter()
             .enumerate()
-            .map(|(index, input)| (index as u8, *input))
+            .map(|(i, inp)| (i as u8, *inp))
             .collect();
         if self.scope == Scope::Rows {
-            for (index, input) in self.plan.row_inputs.iter().enumerate() {
-                choices.push((ITERATION_INPUT_BIT | index as u8, *input));
+            for (i, inp) in self.plan.row_inputs.iter().enumerate() {
+                choices.push((ITERATION_INPUT_BIT | i as u8, *inp));
             }
         }
-        if let Some((reference, input)) = self.g.pick(&choices) {
-            let register = self.b.load_input(reference);
-            self.define(register, Ty::from_value_type(input.value_type, input.max_len));
+        if let Some((reference, inp)) = self.g.pick(&choices) {
+            let reg = self.b.load_input(reference);
+            self.define(reg, Ty::from_input_type(inp.input_type, inp.max_len));
         }
     }
 
-    fn account_field(&mut self) {
-        let accounts = self.accounts();
-        let Some((reference, _)) = self.g.pick(&accounts) else { return };
-        let (opcode, ty) = [
-            (OP_ACCOUNT_KEY, Ty::Pubkey),
-            (OP_ACCOUNT_OWNER, Ty::Pubkey),
-            (OP_ACCOUNT_LAMPORTS, Ty::U64),
-            (OP_ACCOUNT_DATA_LEN, Ty::U64),
-            (OP_ACCOUNT_IS_EMPTY, Ty::Bool),
-        ][self.g.below(5)];
-        let register = self.b.op(opcode, reference, NO_INDEX, NO_INDEX, 0);
-        self.define(register, ty);
+    fn account_meta(&mut self) {
+        if self.scope != Scope::Root && self.g.chance(1, 5) {
+            let r = self.b.loop_index();
+            self.define(r, Ty::U64);
+            return;
+        }
+        let accts = self.accounts();
+        let Some((acct, _)) = self.g.pick(&accts) else { return };
+        match self.g.below(6) {
+            0 => {
+                let r = self.b.account_key(acct);
+                self.define(r, Ty::Pubkey);
+            }
+            1 => {
+                let r = self.b.account_owner(acct);
+                self.define(r, Ty::Pubkey);
+            }
+            2 => {
+                let r = self.b.account_lamports(acct);
+                self.define(r, Ty::U64);
+            }
+            3 => {
+                let r = self.b.account_data_len(acct);
+                self.define(r, Ty::U64);
+            }
+            4 => {
+                let r = self.b.account_is_empty(acct);
+                self.define(r, Ty::Bool);
+            }
+            _ => {
+                let r = self.b.account_is_writable(acct);
+                self.define(r, Ty::Bool);
+            }
+        }
     }
 
-    /// Accounts whose data a read may name: never a registry entry.
-    fn readable(&self) -> Vec<(u8, Slot)> {
-        self.accounts().into_iter().filter(|(_, slot)| !Self::is_entry(slot)).collect()
+    fn read_account_fixed(&mut self) {
+        let candidates: Vec<(u8, Slot)> = self
+            .accounts()
+            .into_iter()
+            .filter(|(_, s)| s.min_len > 0)
+            .collect();
+        let Some((acct, slot)) = self.g.pick(&candidates) else { return };
+        let fitting: Vec<u8> = SCALAR_READS
+            .iter()
+            .copied()
+            .filter(|&k| read_scalar_spec(k).unwrap().1 <= slot.min_len as usize)
+            .collect();
+        let Some(kind) = self.g.pick(&fitting) else { return };
+        let width = read_scalar_spec(kind).unwrap().1;
+        let offset = self.g.below(slot.min_len as usize - width + 1) as u16;
+        let r = self.b.read_account_scalar(kind, acct, offset);
+        self.define(r, Ty::from_read_kind(kind));
     }
 
-    fn read_fixed(&mut self) {
-        let candidates: Vec<(u8, Slot)> = self.readable().into_iter().filter(|(_, slot)| slot.min_len > 0).collect();
-        let Some((reference, slot)) = self.g.pick(&candidates) else { return };
-        let fitting: Vec<u8> = READS.iter().copied().filter(|read| read_width(*read) <= slot.min_len as usize).collect();
-        let Some(read) = self.g.pick(&fitting) else { return };
-        let offset = self.g.below(slot.min_len as usize - read_width(read) + 1);
-        let register = self.b.read(read, reference, offset as u64);
-        self.define(register, Ty::from_read(read));
-    }
-
-    fn read_dynamic(&mut self) {
-        let candidates = self.readable();
-        let Some((reference, slot)) = self.g.pick(&candidates) else { return };
-        let read = READS[self.g.below(READS.len())];
-        let width = read_width(read);
+    fn read_account_dynamic(&mut self) {
+        let candidates = self.accounts();
+        let Some((acct, slot)) = self.g.pick(&candidates) else { return };
+        let kind = SCALAR_READS[self.g.below(SCALAR_READS.len())];
+        let width = read_scalar_spec(kind).unwrap().1;
         let offset = if self.plan.friendly && slot.min_len as usize >= width {
             self.small_u64(slot.min_len as usize - width + 1)
-        } else if self.g.chance(3, 4) {
-            self.small_u64(slot.min_len as usize + 40)
         } else {
-            self.need(Ty::U64)
+            self.small_u64(slot.min_len as usize + 32)
         };
-        let register = self.b.read_dynamic(read, reference, offset);
-        self.define(register, Ty::from_read(read));
+        let r = self.b.read_account_scalar_dyn(kind, acct, offset);
+        self.define(r, Ty::from_read_kind(kind));
     }
 
     fn read_account_bytes(&mut self) {
-        // A fixed account declared writable is refused by the verifier; a row account is checked
-        // at run time.
+        // BVM2 requires STRICT_READONLY (always valid even with CPIs).
         let candidates: Vec<(u8, Slot)> = self
-            .readable()
+            .accounts()
             .into_iter()
-            .filter(|(reference, slot)| reference & ITERATION_ACCOUNT_BIT != 0 || slot.flags & ACCOUNT_WRITABLE == 0)
+            .filter(|(_, s)| s.flags & ACCOUNT_STRICT_READONLY != 0)
             .collect();
-        let Some((reference, slot)) = self.g.pick(&candidates) else { return };
-        let len = self.g.range(1, 32) as u16;
-        let offset = if self.plan.friendly && slot.min_len >= len as u32 {
-            self.small_u64((slot.min_len - len as u32) as usize + 1)
-        } else if self.g.chance(3, 4) {
-            self.small_u64(slot.min_len as usize + 24)
+        let Some((acct, slot)) = self.g.pick(&candidates) else { return };
+        let len = self.g.range(1, 24) as u16;
+        if slot.min_len >= len as u32 && self.g.chance(1, 2) {
+            let offset = self.g.below((slot.min_len - len as u32) as usize + 1) as u16;
+            let r = self.b.read_account_bytes(acct, offset, len);
+            self.define(r, Ty::Bytes(len));
         } else {
-            self.need(Ty::U64)
-        };
-        let register = self.b.read_account_bytes(reference, offset, len);
-        self.define(register, Ty::Bytes(len));
+            let offset = if self.plan.friendly && slot.min_len >= len as u32 {
+                self.small_u64((slot.min_len - len as u32) as usize + 1)
+            } else {
+                self.small_u64(slot.min_len as usize + 16)
+            };
+            let r = self.b.read_account_bytes_dyn(acct, offset, Err(len));
+            self.define(r, Ty::Bytes(len));
+        }
     }
 
-    fn arithmetic(&mut self) {
-        let numeric = self.of(Ty::numeric);
-        let Some(left) = self.g.pick(&numeric) else {
-            self.constant(Ty::U64);
-            return;
-        };
-        let ty = self.ty(left);
-        let right = self.need(ty);
-        let opcode = [OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MIN, OP_MAX, OP_REM][self.g.below(7)];
-        let register = self.b.binary(opcode, left, right);
-        self.define(register, ty);
+    fn bytes_ops(&mut self) {
+        let bytes_regs = self.regs_of(BANK_BYTES, |_| true);
+        let Some((src, Ty::Bytes(max_len))) = self.g.pick(&bytes_regs) else { return };
+        match self.g.below(3) {
+            0 => {
+                let r = self.b.bytes_len(src);
+                self.define(r, Ty::U64);
+            }
+            1 => {
+                let kind = SCALAR_READS[self.g.below(SCALAR_READS.len())];
+                let width = read_scalar_spec(kind).unwrap().1;
+                if max_len as usize >= width && self.g.chance(2, 3) {
+                    let off = self.g.below(max_len as usize - width + 1) as u16;
+                    let r = self.b.read_bytes(kind, src, off);
+                    self.define(r, Ty::from_read_kind(kind));
+                } else {
+                    let off = self.small_u64((max_len as usize).saturating_add(4));
+                    let r = self.b.read_bytes_dyn(kind, src, off);
+                    self.define(r, Ty::from_read_kind(kind));
+                }
+            }
+            _ => {
+                let slice_len = self.g.range(0, (max_len as usize).min(16)) as u16;
+                let off = if max_len >= slice_len {
+                    self.g.below((max_len - slice_len) as usize + 1) as u16
+                } else {
+                    0
+                };
+                let r = self.b.slice_bytes(src, off, slice_len);
+                self.define(r, Ty::Bytes(max_len.min(slice_len)));
+            }
+        }
+    }
+
+    fn alu(&mut self) {
+        match self.g.weighted(&[6, 3, 2, 2, 2]) {
+            0 => {
+                // u64 ALU (including IMM_RHS)
+                let a = self.need(Ty::U64);
+                let subs = [
+                    ALU64_ADD_U64,
+                    ALU64_SUB_U64,
+                    ALU64_MUL_U64,
+                    ALU64_DIV_U64,
+                    ALU64_REM_U64,
+                    ALU64_MIN_U64,
+                    ALU64_MAX_U64,
+                    ALU64_SHL_U64,
+                    ALU64_SHR_U64,
+                    ALU64_BIT_AND_U64,
+                    ALU64_BIT_OR_U64,
+                    ALU64_BIT_XOR_U64,
+                ];
+                let sub = subs[self.g.below(subs.len())];
+                let r = if self.g.chance(1, 3) {
+                    let imm = match sub {
+                        ALU64_DIV_U64 | ALU64_REM_U64 => (1 + self.g.below(16)) as u32,
+                        ALU64_SHL_U64 | ALU64_SHR_U64 => self.g.below(65) as u32,
+                        _ => self.g.below(256) as u32,
+                    };
+                    self.b.alu64_imm(sub, a, imm)
+                } else {
+                    let b = if matches!(sub, ALU64_SHL_U64 | ALU64_SHR_U64) {
+                        self.small_u64(66)
+                    } else {
+                        self.need(Ty::U64)
+                    };
+                    self.b.alu64(sub, a, b)
+                };
+                self.define(r, Ty::U64);
+            }
+            1 => {
+                // i64 ALU + NEG + ABS
+                let a = self.need(Ty::I64);
+                match self.g.below(9) {
+                    0 => {
+                        let r = self.b.alu64_unary(ALU64_NEG_I64, a);
+                        self.define(r, Ty::I64);
+                    }
+                    1 => {
+                        let r = self.b.alu64_unary(ALU64_ABS_I64, a);
+                        self.define(r, Ty::U64);
+                    }
+                    n => {
+                        let sub = [
+                            ALU64_ADD_I64,
+                            ALU64_SUB_I64,
+                            ALU64_MUL_I64,
+                            ALU64_DIV_I64,
+                            ALU64_REM_I64,
+                            ALU64_MIN_I64,
+                            ALU64_MAX_I64,
+                        ][n - 2];
+                        let b = self.need(Ty::I64);
+                        let r = self.b.alu64(sub, a, b);
+                        self.define(r, Ty::I64);
+                    }
+                }
+            }
+            2 => {
+                // Bool logic
+                let a = self.need(Ty::Bool);
+                let r = match self.g.below(3) {
+                    0 => self.b.alu64_unary(ALU64_BOOL_NOT, a),
+                    1 => {
+                        let b = self.need(Ty::Bool);
+                        self.b.alu64(ALU64_BOOL_AND, a, b)
+                    }
+                    _ => {
+                        let b = self.need(Ty::Bool);
+                        self.b.alu64(ALU64_BOOL_OR, a, b)
+                    }
+                };
+                self.define(r, Ty::Bool);
+            }
+            3 => {
+                // Casts between w64 and w128
+                match self.g.below(6) {
+                    0 => {
+                        let a = self.need(Ty::U64);
+                        let r = self.b.alu64_unary(ALU64_CAST_U64_TO_I64, a);
+                        self.define(r, Ty::I64);
+                    }
+                    1 => {
+                        let a = self.need(Ty::I64);
+                        let r = self.b.alu64_unary(ALU64_CAST_I64_TO_U64, a);
+                        self.define(r, Ty::U64);
+                    }
+                    2 => {
+                        let a = self.need(Ty::U64);
+                        let r = self.b.alu128_unary(ALU128_CAST_U64_TO_U128, a);
+                        self.define(r, Ty::U128);
+                    }
+                    3 => {
+                        let a = self.need(Ty::U128);
+                        let r = self.b.alu128_unary(ALU128_CAST_U128_TO_U64, a);
+                        self.define(r, Ty::U64);
+                    }
+                    4 => {
+                        let a = self.need(Ty::I64);
+                        let r = self.b.alu128_unary(ALU128_CAST_I64_TO_I128, a);
+                        self.define(r, Ty::I128);
+                    }
+                    _ => {
+                        let a = self.need(Ty::I128);
+                        let r = self.b.alu128_unary(ALU128_CAST_I128_TO_I64, a);
+                        self.define(r, Ty::I64);
+                    }
+                }
+            }
+            _ => {
+                // u128 ALU
+                let a = self.need(Ty::U128);
+                let subs = [
+                    ALU128_ADD_U128,
+                    ALU128_SUB_U128,
+                    ALU128_MUL_U128,
+                    ALU128_DIV_U128,
+                    ALU128_REM_U128,
+                    ALU128_MIN_U128,
+                    ALU128_MAX_U128,
+                    ALU128_BIT_AND_U128,
+                    ALU128_BIT_OR_U128,
+                    ALU128_BIT_XOR_U128,
+                ];
+                let sub = subs[self.g.below(subs.len())];
+                let r = if self.g.chance(1, 3) {
+                    let imm = (1 + self.g.below(64)) as u32;
+                    self.b.alu128_imm(sub, a, imm)
+                } else {
+                    let b = self.need(Ty::U128);
+                    self.b.alu128(sub, a, b)
+                };
+                self.define(r, Ty::U128);
+            }
+        }
     }
 
     fn compare(&mut self) {
-        if self.g.chance(1, 2) {
-            let numeric = self.of(Ty::numeric);
-            let Some(left) = self.g.pick(&numeric) else { return };
-            let ty = self.ty(left);
-            let right = self.need(ty);
-            let opcode = [OP_EQ, OP_NE, OP_LT, OP_LTE, OP_GT, OP_GTE][self.g.below(6)];
-            let register = self.b.binary(opcode, left, right);
-            self.define(register, Ty::Bool);
-        } else {
-            // EQ and NE take any type, bytes of different lengths included.
-            let all = self.of(|_| true);
-            let Some(left) = self.g.pick(&all) else { return };
-            let ty = self.ty(left);
-            let same = self.of(|candidate| match (candidate, ty) {
-                (Ty::Bytes(_), Ty::Bytes(_)) => true,
-                _ => candidate == ty,
-            });
-            let right = self.g.pick(&same).unwrap_or(left);
-            let opcode = if self.g.chance(1, 2) { OP_EQ } else { OP_NE };
-            let register = self.b.binary(opcode, left, right);
-            self.define(register, Ty::Bool);
-        }
-    }
-
-    fn logic(&mut self) {
-        let left = self.need(Ty::Bool);
-        let register = match self.g.below(3) {
-            0 => self.b.not(left),
-            1 => {
-                let right = self.need(Ty::Bool);
-                self.b.binary(OP_AND, left, right)
-            }
-            _ => {
-                let right = self.need(Ty::Bool);
-                self.b.binary(OP_OR, left, right)
-            }
-        };
-        self.define(register, Ty::Bool);
-    }
-
-    fn select(&mut self) {
-        let condition = self.need(Ty::Bool);
-        let all = self.of(|_| true);
-        let Some(if_true) = self.g.pick(&all) else { return };
-        let ty = self.ty(if_true);
-        let same = self.of(|candidate| match (candidate, ty) {
-            (Ty::Bytes(_), Ty::Bytes(_)) => true,
-            _ => candidate == ty,
-        });
-        let if_false = self.g.pick(&same).unwrap_or(if_true);
-        let result = match (ty, self.ty(if_false)) {
-            (Ty::Bytes(a), Ty::Bytes(b)) => Ty::Bytes(a.max(b)),
-            _ => ty,
-        };
-        let register = self.b.select(condition, if_true, if_false);
-        self.define(register, result);
-    }
-
-    fn cast(&mut self) {
-        let numeric = self.of(Ty::numeric);
-        let Some(value) = self.g.pick(&numeric) else { return };
-        let (opcode, ty) = [(OP_CAST_U64, Ty::U64), (OP_CAST_I64, Ty::I64), (OP_CAST_U128, Ty::U128)][self.g.below(3)];
-        let register = self.b.cast(opcode, value);
-        self.define(register, ty);
-    }
-
-    fn math(&mut self) {
-        match self.g.below(4) {
+        let cc = self.g.below(6) as u8;
+        match self.g.below(5) {
             0 => {
-                // Sometimes multiply two near-maximal u128 values, so the 256-bit product the
-                // program holds exceeds u128 and the exact-division path (`math::divide_wide`)
-                // runs. Otherwise pick existing operands of a shared type.
-                let (a, b, c, ty) = if self.g.chance(1, 2) {
-                    let big_a = self.b.const_u128(u128::MAX - self.g.interesting_u128() % 7);
-                    self.define(big_a, Ty::U128);
-                    let big_b = self.b.const_u128(u128::MAX / (1 + self.g.below(3) as u128));
-                    self.define(big_b, Ty::U128);
-                    let c = self.need(Ty::U128);
-                    (big_a, big_b, c, Ty::U128)
+                let a = self.need(Ty::U64);
+                let r = if self.g.chance(1, 3) {
+                    self.b.cmp64_imm(cc, a, self.g.below(200) as u32)
                 } else {
-                    let unsigned = self.of(Ty::unsigned);
-                    let Some(a) = self.g.pick(&unsigned) else { return };
-                    let ty = self.ty(a);
-                    (a, self.need(ty), self.need(ty), ty)
+                    let b = self.need(Ty::U64);
+                    self.b.cmp64(cc, a, b)
                 };
-                let register = if self.g.chance(1, 2) { self.b.mul_div(a, b, c) } else { self.b.mul_div_ceil(a, b, c) };
-                self.define(register, ty);
+                self.define(r, Ty::Bool);
             }
             1 => {
-                let exponent = if self.g.chance(3, 4) { self.small_u64(45) } else { self.need(Ty::U64) };
-                let register = self.b.pow10(exponent);
-                self.define(register, Ty::U128);
+                let a = self.need(Ty::I64);
+                let b = self.need(Ty::I64);
+                let r = self.b.cmp64(cc | CMP_FLAG_SIGNED, a, b);
+                self.define(r, Ty::Bool);
             }
             2 => {
-                let unsigned = self.of(Ty::unsigned);
-                let Some(value) = self.g.pick(&unsigned) else { return };
-                let ty = self.ty(value);
-                let bits = if self.g.chance(3, 4) { self.small_u64(140) } else { self.need(Ty::U64) };
-                let opcode = if self.g.chance(1, 2) { OP_SHL } else { OP_SHR };
-                let register = self.b.binary(opcode, value, bits);
-                self.define(register, ty);
+                let a = self.need(Ty::U128);
+                let b = self.need(Ty::U128);
+                let r = self.b.cmp128(cc, a, b);
+                self.define(r, Ty::Bool);
+            }
+            3 => {
+                let a = self.need(Ty::Pubkey);
+                let b = self.need(Ty::Pubkey);
+                let r = self.b.eq_fixed(false, self.g.chance(1, 2), a, b);
+                self.define(r, Ty::Bool);
             }
             _ => {
-                let unsigned = self.of(Ty::unsigned);
-                let Some(left) = self.g.pick(&unsigned) else { return };
-                let ty = self.ty(left);
-                let right = self.need(ty);
-                let opcode = [OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR][self.g.below(3)];
-                let register = self.b.binary(opcode, left, right);
-                self.define(register, ty);
-            }
-        }
-    }
-
-    /// One data part: a literal, or a register with an encoding its type accepts. Returns the
-    /// part and the most bytes it encodes.
-    fn part(&mut self, max_bytes_len: u16) -> (Segment, usize) {
-        if self.g.chance(1, 4) {
-            let len = self.g.range(0, 12);
-            let bytes = self.g.bytes(len);
-            return (Segment::Literal(self.b.blob(&bytes)), len);
-        }
-        let candidates = self.of(|ty| !matches!(ty, Ty::Bytes(len) if len > max_bytes_len));
-        let register = match self.g.pick(&candidates) {
-            Some(register) => register,
-            None => self.constant(Ty::U64),
-        };
-        let (kind, width) = self.ty(register).encoding(self.g);
-        (Segment::Register(kind, register), width)
-    }
-
-    fn pda(&mut self) {
-        let programs: Vec<(u8, Slot)> = self
-            .accounts()
-            .into_iter()
-            .filter(|(_, slot)| slot.flags & ACCOUNT_EXECUTABLE != 0)
-            .collect();
-        let Some((program, _)) = self.g.pick(&programs) else { return };
-        let mut seeds = Vec::new();
-        for _ in 0..self.g.range(1, 4) {
-            loop {
-                let (segment, width) = self.part(32);
-                if width <= MAX_PDA_SEED_LEN {
-                    seeds.push(segment);
-                    break;
+                let bytes_regs = self.regs_of(BANK_BYTES, |_| true);
+                if let Some((a, _)) = self.g.pick(&bytes_regs) {
+                    let (b, _) = self.g.pick(&bytes_regs).unwrap();
+                    let r = self.b.eq_fixed(true, self.g.chance(1, 2), a, b);
+                    self.define(r, Ty::Bool);
                 }
             }
         }
-        if !self.room(2) {
-            return;
+    }
+
+    fn signed_delta(&mut self) {
+        match self.g.below(3) {
+            0 => {
+                let after = self.need(Ty::U64);
+                let before = self.need(Ty::U64);
+                let r = self.b.signed_delta(DELTA_U64_TO_I64, after, before);
+                self.define(r, Ty::I64);
+            }
+            1 => {
+                let after = self.need(Ty::U64);
+                let before = self.need(Ty::U64);
+                let r = self.b.signed_delta(DELTA_U64_TO_I128, after, before);
+                self.define(r, Ty::I128);
+            }
+            _ => {
+                let after = self.need(Ty::U128);
+                let before = self.need(Ty::U128);
+                let r = self.b.signed_delta(DELTA_U128_TO_I128, after, before);
+                self.define(r, Ty::I128);
+            }
         }
-        let register = if !self.plan.friendly && self.g.chance(1, 2) {
-            // A bump in range exercises `create_program_address`; occasionally an out-of-range
-            // bump exercises the rejection path instead.
-            let bump = if self.g.chance(9, 10) { self.small_u64(256) } else { self.need(Ty::U64) };
-            self.b.create_pda(program, bump, &seeds)
-        } else {
-            self.b.derive_pda(program, &seeds)
+    }
+
+    fn select(&mut self) {
+        let cond = self.need(Ty::Bool);
+        let all = self.all_live();
+        let Some((t_reg, ty)) = self.g.pick(&all) else { return };
+        let same = self.regs_of(ty.bank(), |c| match (c, ty) {
+            (Ty::Bytes(_), Ty::Bytes(_)) => true,
+            _ => c == ty,
+        });
+        let (f_reg, f_ty) = self.g.pick(&same).unwrap_or((t_reg, ty));
+        let out_ty = match (ty, f_ty) {
+            (Ty::Bytes(a), Ty::Bytes(b)) => Ty::Bytes(a.max(b)),
+            _ => ty,
         };
-        self.define(register, Ty::Pubkey);
+        let r = self.b.select(ty.bank(), cond, t_reg, f_reg);
+        self.define(r, out_ty);
+    }
+
+    fn mul_div_or_pow10(&mut self) {
+        match self.g.below(3) {
+            0 => {
+                let a = self.need(Ty::U64);
+                let b = self.need(Ty::U64);
+                let c = self.need(Ty::U64);
+                let flags = if self.g.chance(1, 2) { MUL_DIV_FLAG_ROUND_UP } else { 0 };
+                let r = self.b.mul_div(flags, a, b, c);
+                self.define(r, Ty::U64);
+            }
+            1 => {
+                let a = self.need(Ty::U128);
+                let b = self.need(Ty::U128);
+                let c = self.need(Ty::U128);
+                let flags = MUL_DIV_FLAG_IS_U128
+                    | if self.g.chance(1, 2) { MUL_DIV_FLAG_ROUND_UP } else { 0 };
+                let r = self.b.mul_div(flags, a, b, c);
+                self.define(r, Ty::U128);
+            }
+            _ => {
+                let u64_out = self.g.chance(1, 2);
+                let bound = if self.plan.friendly {
+                    if u64_out { 20 } else { 39 }
+                } else {
+                    44
+                };
+                let exp = self.small_u64(bound);
+                let r = self.b.pow10(u64_out, exp);
+                self.define(r, if u64_out { Ty::U64 } else { Ty::U128 });
+            }
+        }
+    }
+
+    fn part(&mut self, max_bytes_len: u16) -> (Segment, usize) {
+        if self.g.chance(1, 4) {
+            let len = self.g.range(1, 12);
+            let bytes = self.g.bytes(len);
+            return (Segment::Literal(self.b.blob(&bytes)), len);
+        }
+        let candidates: Vec<(u8, Ty)> = self
+            .all_live()
+            .into_iter()
+            .filter(|(_, ty)| !matches!(ty, Ty::Bytes(l) if *l > max_bytes_len))
+            .collect();
+        let (reg, ty) = match self.g.pick(&candidates) {
+            Some(pair) => pair,
+            None => (self.constant(Ty::U64), Ty::U64),
+        };
+        let (kind, width) = ty.encoding(self.g);
+        (Segment::Register(kind, reg), width)
+    }
+
+    fn pda(&mut self) {
+        let progs: Vec<(u8, Slot)> = self
+            .accounts()
+            .into_iter()
+            .filter(|(_, s)| s.flags & ACCOUNT_EXECUTABLE != 0)
+            .collect();
+        let Some((prog, _)) = self.g.pick(&progs) else { return };
+        let mut seeds = Vec::new();
+        for _ in 0..self.g.range(1, 3) {
+            let (seg, width) = self.part(32);
+            if width <= MAX_PDA_SEED_LEN {
+                seeds.push(seg);
+            }
+        }
+        if seeds.is_empty() {
+            let lit = self.b.blob(b"seed");
+            seeds.push(Segment::Literal(lit));
+        }
+        let r = if !self.plan.friendly && self.g.chance(1, 2) {
+            let bump = self.small_u64(256);
+            self.b.create_pda(prog, bump, &seeds)
+        } else {
+            self.b.derive_pda(prog, &seeds)
+        };
+        self.define(r, Ty::Pubkey);
     }
 
     fn introspect(&mut self) {
         let Some(sysvar) = self.slot_of_role(&Role::Sysvar) else { return };
         let sysvar = sysvar as u8;
-        let index = if self.g.chance(4, 5) { self.small_u64(5) } else { self.need(Ty::U64) };
-        match self.g.below(8) {
+        let ix = self.small_u64(4);
+        match self.g.below(7) {
             0 => {
-                let register = self.b.introspect(OP_INSTRUCTION_COUNT, sysvar, NO_INDEX, NO_INDEX);
-                self.define(register, Ty::U64);
+                let r = self.b.ix_meta(IX_META_COUNT, sysvar, 0, 0);
+                self.define(r, Ty::U64);
             }
             1 => {
-                let register = self.b.introspect(OP_INSTRUCTION_INDEX, sysvar, NO_INDEX, NO_INDEX);
-                self.define(register, Ty::U64);
+                let r = self.b.ix_meta(IX_META_CURRENT_IDX, sysvar, 0, 0);
+                self.define(r, Ty::U64);
             }
             2 => {
-                let register = self.b.introspect(OP_INSTRUCTION_PROGRAM, sysvar, index, NO_INDEX);
-                self.define(register, Ty::Pubkey);
+                let r = self.b.ix_meta(IX_META_PROGRAM, sysvar, ix, 0);
+                self.define(r, Ty::Pubkey);
             }
             3 => {
-                let opcode = if self.g.chance(1, 2) { OP_INSTRUCTION_ACCOUNT_COUNT } else { OP_INSTRUCTION_DATA_LEN };
-                let register = self.b.introspect(opcode, sysvar, index, NO_INDEX);
-                self.define(register, Ty::U64);
+                let r = self.b.ix_meta(IX_META_ACCT_COUNT, sysvar, ix, 0);
+                self.define(r, Ty::U64);
             }
-            4 | 5 => {
-                let position = self.small_u64(6);
-                if self.g.chance(1, 2) {
-                    let register = self.b.introspect(OP_INSTRUCTION_ACCOUNT, sysvar, index, position);
-                    self.define(register, Ty::Pubkey);
-                } else {
-                    let register = self.b.introspect(OP_INSTRUCTION_ACCOUNT_FLAGS, sysvar, index, position);
-                    self.define(register, Ty::U64);
-                }
+            4 => {
+                let pos = self.small_u64(4);
+                let sub = if self.g.chance(1, 2) { IX_META_ACCT_KEY } else { IX_META_ACCT_FLAGS };
+                let r = self.b.ix_meta(sub, sysvar, ix, pos);
+                self.define(r, if sub == IX_META_ACCT_KEY { Ty::Pubkey } else { Ty::U64 });
             }
-            6 => {
-                let offset = self.small_u64(24);
-                let read = READS[self.g.below(READS.len())];
-                let register = self.b.read_instruction_data(read, sysvar, index, offset);
-                self.define(register, Ty::from_read(read));
+            5 => {
+                let off = self.small_u64(16);
+                let kind = SCALAR_READS[self.g.below(SCALAR_READS.len())];
+                let r = self.b.ix_read_scalar(kind, sysvar, ix, off);
+                self.define(r, Ty::from_read_kind(kind));
             }
             _ => {
-                let offset = self.small_u64(24);
-                let len = self.g.range(1, 16) as u16;
-                let register = self.b.read_instruction_bytes(sysvar, index, offset, len);
-                self.define(register, Ty::Bytes(len));
+                let off = self.small_u64(16);
+                let len = self.g.range(1, 8) as u16;
+                let r = self.b.ix_read_bytes(sysvar, ix, off, len);
+                self.define(r, Ty::Bytes(len));
             }
+        }
+    }
+
+    fn clock(&mut self) {
+        self.plan.reads_clock = true;
+        match self.g.below(3) {
+            0 => {
+                let r = self.b.clock(CLOCK_SLOT);
+                self.define(r, Ty::U64);
+            }
+            1 => {
+                let r = self.b.clock(CLOCK_UNIX_TIMESTAMP);
+                self.define(r, Ty::I64);
+            }
+            _ => {
+                let r = self.b.clock(CLOCK_EPOCH);
+                self.define(r, Ty::U64);
+            }
+        }
+    }
+
+    fn crypto(&mut self) {
+        if self.g.chance(1, 2) {
+            let mut parts = Vec::new();
+            for _ in 0..self.g.range(1, 3) {
+                parts.push(self.part(32).0);
+            }
+            let r = self.b.sha256(&parts);
+            self.define(r, Ty::Pubkey);
+        } else {
+            let leaf = self.need(Ty::Pubkey);
+            let root = self.need(Ty::Pubkey);
+            let proof = self.need(Ty::Bytes(64));
+            let r = self.b.verify_merkle(self.g.chance(1, 2), leaf, root, proof);
+            self.define(r, Ty::Bool);
         }
     }
 
     fn mov(&mut self) {
-        let all = self.of(|_| true);
-        let Some(source) = self.g.pick(&all) else { return };
-        let ty = self.ty(source);
-        if self.g.chance(1, 2) {
-            // Overwrite an existing register, possibly with a new type. Inside a loop body this
-            // writes a register the loop must restore afterwards, unless the loop carries it, in
-            // which case the type has to stay.
-            let targets: Vec<u8> = all
-                .iter()
-                .copied()
-                .filter(|target| !self.carried.contains(target) || self.ty(*target) == ty)
-                .collect();
-            if let Some(target) = self.g.pick(&targets) {
-                self.b.mov(target, source);
-                self.define(target, ty);
-                return;
-            }
-        }
-        let target = self.b.register();
-        self.b.mov(target, source);
-        self.define(target, ty);
+        let all = self.all_live();
+        let Some((src, ty)) = self.g.pick(&all) else { return };
+        let dst = self.b.alloc_for_bank(ty.bank());
+        self.b.mov(ty.bank(), dst, src);
+        self.define(dst, ty);
     }
 
-    // ---- account groups ------------------------------------------------------------------------
-
-    /// An expression over a declared account group: its length, or a filter (`GROUP_ANY`,
-    /// `GROUP_COUNT`) whose programs, data floor, matches and excepts the plan records, so the
-    /// account generator can supply members that pass every test and members that fail one. The
-    /// result is usually logged at once, so the model's answer is compared byte for byte, and an
-    /// `any` is sometimes required, so a filter that finds nothing fails the run where the model
-    /// says it does.
-    fn group(&mut self) {
-        // A filter takes up to eight value registers and ten instructions with its log line.
-        if self.plan.groups == 0 || !self.room(12) || self.b.register_count() + 10 > self.register_limit {
+    fn group_len(&mut self) {
+        if self.plan.groups == 0 {
             return;
         }
-        let group = self.g.below(self.plan.groups);
-        if self.g.chance(1, 5) {
-            let register = self.b.group_length(group as u8);
-            self.define(register, Ty::U64);
-            self.observe_group(register, false);
-            return;
+        let g_idx = self.g.below(self.plan.groups) as u8;
+        let r = self.b.group_len(g_idx);
+        self.define(r, Ty::U64);
+        if self.g.chance(3, 4) {
+            self.emit_registers(&[(r, Ty::U64)]);
         }
-        let world = self.world;
-        let owners = [world.probe, SYSTEM_PROGRAM_ADDRESS, world.token, world.ballista];
-        // Ballista owns the entries a run opens: a filter for its accounts may meet one an open holds.
-        let weights = [4, 3, 2, if self.plan.opens.is_empty() { 1 } else { 3 }];
-        let mut programs = vec![owners[self.g.weighted(&weights)]];
-        if self.g.chance(1, 3) {
-            programs.push(owners[self.g.weighted(&weights)]);
-        }
-        let mut matches = Vec::new();
-        let mut planned_matches = Vec::new();
-        let mut floor = 0;
-        for _ in 0..=self.g.weighted(&[5, 3, 1, 1]) {
-            let (ty, kind, width) = [
-                (Ty::Bool, DATA_REG_BOOL, 1),
-                (Ty::U64, DATA_REG_U64, 8),
-                (Ty::I64, DATA_REG_I64, 8),
-                (Ty::U128, DATA_REG_U128, 16),
-                (Ty::Pubkey, DATA_REG_PUBKEY, 32),
-            ][self.g.weighted(&[1, 4, 1, 1, 3])];
-            // Mostly on a word boundary, as account layouts put their fields; sometimes anywhere.
-            let offset = if self.g.chance(3, 4) { 8 * self.g.below(9) } else { self.g.below(80) };
-            let (register, value) = self.filter_value(ty);
-            floor = floor.max(offset + width);
-            matches.push((offset as u16, kind, register));
-            planned_matches.push((offset, value));
-        }
-        let mut excepts = Vec::new();
-        let mut planned_excepts = Vec::new();
-        for _ in 0..self.g.weighted(&[5, 3, 1, 1, 1]) {
-            let (register, value) = self.filter_key();
-            excepts.push(register);
-            planned_excepts.push(value);
-        }
-        let min_data_len = match self.g.weighted(&[6, 3, 1]) {
-            0 => floor,
-            1 => floor + self.g.range(1, 40),
-            // A floor no account the generator makes reaches.
-            _ => floor + self.g.range(300, 1000),
-        } as u32;
-        let count = self.g.chance(1, 2);
-        let register = self.b.group_filter(count, group as u8, &programs, &matches, &excepts, min_data_len);
-        self.define(register, if count { Ty::U64 } else { Ty::Bool });
-        self.plan.group_filters.push(GroupFilter {
-            group,
-            programs,
-            min_data_len,
-            matches: planned_matches,
-            excepts: planned_excepts,
-        });
-        self.observe_group(register, !count);
-    }
-
-    /// A fresh register holding a match value of type `ty`, and where its value comes from: a
-    /// constant, a fixed input of that type, a fixed account's key; or an existing register of
-    /// that type, whose value only the run knows.
-    fn filter_value(&mut self, ty: Ty) -> (u8, FilterValue) {
-        let inputs: Vec<usize> = (0..self.plan.inputs.len())
-            .filter(|&index| Ty::from_value_type(self.plan.inputs[index].value_type, 0) == ty)
-            .collect();
-        let existing = self.of(|candidate| candidate == ty);
-        let key_weight = if ty == Ty::Pubkey && !self.plan.fixed.is_empty() { 3 } else { 0 };
-        match self.g.weighted(&[5, 2, key_weight, 2]) {
-            1 if !inputs.is_empty() => {
-                let input = inputs[self.g.below(inputs.len())];
-                let register = self.b.load_input(input as u8);
-                (self.define(register, ty), FilterValue::Input(input))
-            }
-            2 => {
-                let slot = self.g.below(self.plan.fixed.len());
-                let register = self.b.account_key(slot as u8);
-                (self.define(register, ty), FilterValue::SlotKey(slot))
-            }
-            3 if !existing.is_empty() => (existing[self.g.below(existing.len())], FilterValue::Unknown),
-            _ => {
-                // Zero often: friendly account data is mostly zeros, so a zero matches by chance.
-                let zero = self.g.chance(1, 3);
-                let friendly = self.plan.friendly;
-                let (register, bytes) = match ty {
-                    Ty::Bool => {
-                        let value = !zero && self.g.chance(1, 2);
-                        (self.b.const_bool(value), vec![u8::from(value)])
-                    }
-                    Ty::U64 => {
-                        let value = if zero { 0 } else if friendly { self.g.below(16) as u64 } else { self.g.interesting_u64() };
-                        (self.b.const_u64(value), value.to_le_bytes().to_vec())
-                    }
-                    Ty::I64 => {
-                        let value = if zero { 0 } else if friendly { self.g.below(16) as i64 } else { self.g.interesting_i64() };
-                        (self.b.const_i64(value), value.to_le_bytes().to_vec())
-                    }
-                    Ty::U128 => {
-                        let value = if zero { 0 } else if friendly { self.g.below(16) as u128 } else { self.g.interesting_u128() };
-                        (self.b.const_u128(value), value.to_le_bytes().to_vec())
-                    }
-                    _ => {
-                        let value = if zero { [0; 32] } else { self.interesting_pubkey() };
-                        (self.b.const_pubkey(value), value.to_vec())
-                    }
-                };
-                (self.define(register, ty), FilterValue::Bytes(bytes))
-            }
-        }
-    }
-
-    /// A `pubkey` register naming an except key, and where it comes from: a fresh key the account
-    /// generator may give a member that passes every other test, an account the world names, a
-    /// fixed account's key; or an existing `pubkey` register, whose value only the run knows.
-    fn filter_key(&mut self) -> (u8, FilterValue) {
-        let existing = self.of(|ty| ty == Ty::Pubkey);
-        let slot_weight = if self.plan.fixed.is_empty() { 0 } else { 3 };
-        let key = match self.g.weighted(&[4, 2, slot_weight, 1]) {
-            1 => self.interesting_pubkey(),
-            2 => {
-                let slot = self.g.below(self.plan.fixed.len());
-                let register = self.b.account_key(slot as u8);
-                return (self.define(register, Ty::Pubkey), FilterValue::SlotKey(slot));
-            }
-            3 if !existing.is_empty() => return (existing[self.g.below(existing.len())], FilterValue::Unknown),
-            _ => {
-                // Tagged apart from the world's accounts and the account generator's fresh ones.
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&self.g.bytes(32));
-                key[0] = 0xd0 | (key[0] & 0x0f);
-                key[31] = 0xc3;
-                key
-            }
-        };
-        let register = self.b.const_pubkey(key);
-        (self.define(register, Ty::Pubkey), FilterValue::Bytes(key.to_vec()))
-    }
-
-    /// Makes a group expression's result observable: usually logged at once, and an `any`
-    /// sometimes required instead.
-    fn observe_group(&mut self, register: u8, any: bool) {
-        if any && self.g.chance(1, 6) {
-            self.mark();
-            self.b.require(register);
-        } else if self.g.chance(3, 4) {
-            self.emit_registers(&[register]);
-        }
-    }
-
-    fn read_registry(&mut self) {
-        let Some(open) = self.g.pick(&self.opened.clone()) else { return };
-        let Open { entry, index, size, .. } = self.plan.opens[open].clone();
-        let layout = self.layouts[index as usize].clone().expect("declared");
-        let (offset, selector) = if self.g.chance(2, 3) {
-            let (_, selector, offset) = layout[self.g.below(layout.len())];
-            (offset, selector)
-        } else {
-            let selector = READS[self.g.below(READS.len())];
-            let width = read_width(selector) as u16;
-            if width > size {
-                return;
-            }
-            (self.g.below((size - width + 1) as usize) as u16, selector)
-        };
-        let register = self.b.read_registry(entry as u8, offset, selector);
-        self.define(register, Ty::from_read(selector));
-    }
-
-    fn write_registry(&mut self) {
-        let Some(open) = self.g.pick(&self.opened.clone()) else {
-            self.value();
-            return;
-        };
-        let Open { entry, index, size, .. } = self.plan.opens[open].clone();
-        let layout = self.layouts[index as usize].clone().expect("declared");
-        let (ty, selector, offset) = if self.g.chance(3, 4) {
-            layout[self.g.below(layout.len())]
-        } else {
-            // Any field-sized write inside the entry, overlapping declared fields or not.
-            let (ty, selector, width) = FIELD_TYPES[self.g.below(FIELD_TYPES.len())];
-            if width > size {
-                return;
-            }
-            (ty, selector, self.g.below((size - width + 1) as usize) as u16)
-        };
-        let value = self.need(ty);
-        self.mark();
-        self.b.write_registry(entry as u8, offset, selector, value);
-        self.plan.registry_writes.push((open, offset, read_width(selector)));
-    }
-
-    fn emit_open(&mut self, open: usize) {
-        let Open { entry, payer, system, index, size, key, .. } = self.plan.opens[open].clone();
-        let key_register = match key {
-            KeySource::Zero => None,
-            KeySource::SlotKey(slot) => {
-                let register = self.b.account_key(slot as u8);
-                Some(self.define(register, Ty::Pubkey))
-            }
-            KeySource::Input(input) => {
-                let register = self.b.load_input(input as u8);
-                Some(self.define(register, Ty::Pubkey))
-            }
-            KeySource::Const(key) => {
-                let register = self.b.const_pubkey(key);
-                Some(self.define(register, Ty::Pubkey))
-            }
-        };
-        let pc = self.b.open_registry(entry as u8, key_register, payer as u8, index, size, system as u8);
-        self.plan.opens[open].pc = pc;
-        self.opened.push(open);
-        self.mark();
     }
 
     // ---- invocations --------------------------------------------------------------------------
 
-    fn program_slot(&self, program: Program) -> Option<u8> {
-        self.slot_of_role(&Role::Program(program)).map(|slot| slot as u8)
-    }
-
-    /// Account records for a call: up to `count` accounts in scope, each with flags its
-    /// declaration allows, and an entry only read-only.
     fn call_accounts(&mut self, count: usize) -> Vec<(u8, u8)> {
         let accounts = self.accounts();
         let mut records = Vec::new();
         for _ in 0..count {
             let Some((reference, slot)) = self.g.pick(&accounts) else { break };
-            let mut flags = 0;
+            let mut flags = 0u8;
             if slot.flags & ACCOUNT_SIGNER != 0 && self.g.chance(2, 3) {
                 flags |= ACCOUNT_SIGNER;
             }
-            if slot.flags & ACCOUNT_WRITABLE != 0 && !Self::is_entry(&slot) && self.g.chance(2, 3) {
+            if slot.flags & ACCOUNT_WRITABLE != 0 && self.g.chance(2, 3) {
                 flags |= ACCOUNT_WRITABLE;
+            } else if slot.flags & ACCOUNT_DYNAMIC_WRITABLE != 0 && self.g.chance(2, 3) {
+                flags |= ACCOUNT_DYNAMIC_WRITABLE;
             }
             records.push((reference, flags));
         }
@@ -1613,17 +1696,21 @@ impl TemplateGen<'_, '_> {
     }
 
     fn invoke(&mut self) {
-        if self.cpi_budget < self.passes || !self.room(6) {
+        if self.cpi_budget < self.passes || !self.room(8) {
             self.value();
             return;
         }
         let mut targets = Vec::new();
-        for (program, weight) in [(Program::Probe, 6), (Program::System, 3), (Program::Token, 1), (Program::Ballista, 2)] {
+        for (program, weight) in [
+            (Program::Probe, 6),
+            (Program::System, 3),
+            (Program::Token, 1),
+            (Program::Ballista, 1),
+        ] {
             if let Some(slot) = self.program_slot(program) {
                 targets.push((program, slot, weight));
             }
         }
-        // In a batch loop, a row may name the program to call.
         if self.scope == Scope::Rows {
             for (offset, slot) in self.plan.row.iter().enumerate() {
                 if slot.role == Role::Program(Program::Probe) {
@@ -1635,13 +1722,14 @@ impl TemplateGen<'_, '_> {
             self.value();
             return;
         }
-        let weights: Vec<u32> = targets.iter().map(|(_, _, weight)| *weight).collect();
+        let weights: Vec<u32> = targets.iter().map(|(_, _, w)| *w).collect();
         let (program, program_slot, _) = targets[self.g.weighted(&weights)];
-        let group = (self.plan.groups > 0 && self.g.chance(1, 2)).then(|| self.g.below(self.plan.groups) as u8);
+        let group = (self.plan.groups > 0 && self.g.chance(1, 2))
+            .then(|| self.g.below(self.plan.groups) as u8);
 
         let mut segments = Vec::new();
         let mut max_len = 0usize;
-        let mut returns: Option<usize> = None;
+        let mut sets_return = false;
         let accounts = match program {
             Program::Probe | Program::ProbeCopy => {
                 let op = [
@@ -1652,7 +1740,15 @@ impl TemplateGen<'_, '_> {
                     probe::FAIL,
                     probe::INVOKE,
                     probe::TRANSFER,
-                ][self.g.weighted(&[4, 6, 2, 1, if self.plan.friendly { 0 } else { 1 }, 1, 2])];
+                ][self.g.weighted(&[
+                    4,
+                    6,
+                    2,
+                    1,
+                    if self.plan.friendly { 0 } else { 1 },
+                    1,
+                    2,
+                ])];
                 let mut prefix = vec![op];
                 if matches!(op, probe::RESIZE_FIRST | probe::FAIL | probe::TRANSFER | probe::INVOKE) {
                     prefix.push(self.g.u8());
@@ -1660,57 +1756,50 @@ impl TemplateGen<'_, '_> {
                 max_len += prefix.len();
                 segments.push(Segment::Literal(self.b.blob(&prefix)));
                 for _ in 0..self.g.range(0, 3) {
-                    let (segment, width) = self.part(64);
-                    segments.push(segment);
+                    let (seg, width) = self.part(64);
+                    segments.push(seg);
                     max_len += width;
                 }
-                if op == probe::SET_RETURN {
-                    returns = Some(max_len - 1);
+                if op == probe::SET_RETURN && max_len > 1 {
+                    sets_return = true;
                 }
-                // At the limits, a quarter of the probe calls list 16 to 64 accounts.
                 let count = if self.limits && self.g.chance(1, 4) {
-                    self.g.range(16, MAX_CPI_ACCOUNTS)
+                    self.g.range(16, 48)
                 } else {
                     self.g.range(0, 4)
                 };
                 self.call_accounts(count)
             }
             Program::System => {
-                let accounts = self.accounts();
-                let from: Vec<u8> = accounts
+                let accts = self.accounts();
+                let from: Vec<u8> = accts
                     .iter()
-                    .filter(|(_, slot)| slot.flags & (ACCOUNT_SIGNER | ACCOUNT_WRITABLE) == ACCOUNT_SIGNER | ACCOUNT_WRITABLE)
-                    .map(|(reference, _)| *reference)
+                    .filter(|(_, s)| {
+                        s.flags & (ACCOUNT_SIGNER | ACCOUNT_WRITABLE) == ACCOUNT_SIGNER | ACCOUNT_WRITABLE
+                    })
+                    .map(|(r, _)| *r)
                     .collect();
-                let to: Vec<u8> = accounts
+                let to: Vec<u8> = accts
                     .iter()
-                    .filter(|(_, slot)| slot.flags & ACCOUNT_WRITABLE != 0 && !Self::is_entry(slot))
-                    .map(|(reference, _)| *reference)
+                    .filter(|(_, s)| s.flags & ACCOUNT_WRITABLE != 0)
+                    .map(|(r, _)| *r)
                     .collect();
                 match (self.g.pick(&from), self.g.pick(&to)) {
                     (Some(from), Some(to)) => {
-                        let amount = if self.g.chance(3, 4) {
-                            let value = self.g.below(5_000) as u64;
-                            let register = self.b.const_u64(value);
-                            self.define(register, Ty::U64)
-                        } else {
-                            let unsigned = self.of(Ty::unsigned);
-                            match self.g.pick(&unsigned) {
-                                Some(register) => register,
-                                None => self.constant(Ty::U64),
-                            }
-                        };
+                        let amount = self.small_u64(5_000);
                         segments.push(Segment::Literal(self.b.blob(&[2, 0, 0, 0])));
                         segments.push(Segment::Register(DATA_REG_U64, amount));
                         max_len = 12;
-                        vec![(from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE), (to, ACCOUNT_WRITABLE)]
+                        vec![
+                            (from, ACCOUNT_SIGNER | ACCOUNT_WRITABLE),
+                            (to, ACCOUNT_WRITABLE),
+                        ]
                     }
                     _ if self.plan.friendly => {
                         self.value();
                         return;
                     }
                     _ => {
-                        // No transfer fits: send the System program junk, which it refuses.
                         let len = self.g.range(1, 8);
                         let bytes = self.g.bytes(len);
                         segments.push(Segment::Literal(self.b.blob(&bytes)));
@@ -1722,10 +1811,9 @@ impl TemplateGen<'_, '_> {
             }
             Program::Token => {
                 if self.g.chance(2, 3) {
-                    // GetAccountDataSize: returns a u64 for a mint.
                     segments.push(Segment::Literal(self.b.blob(&[21])));
                     max_len = 1;
-                    returns = Some(8);
+                    sets_return = true;
                 } else {
                     let len = self.g.range(1, 10);
                     let bytes = self.g.bytes(len);
@@ -1736,28 +1824,19 @@ impl TemplateGen<'_, '_> {
                 self.call_accounts(count)
             }
             Program::Ballista => {
-                // A nested run: the first account names the template, a group (if any) supplies
-                // its runtime accounts, and a bytes value from the caller its run data.
-                segments.push(Segment::Literal(self.b.blob(&[ballista_common::instruction::IX_RUN])));
-                max_len = 1;
-                let bytes = self.of(|ty| matches!(ty, Ty::Bytes(len) if len <= 64));
-                if let Some(register) = self.g.pick(&bytes) {
-                    let Ty::Bytes(len) = self.ty(register) else { unreachable!() };
-                    segments.push(Segment::Register(DATA_REG_BYTES, register));
-                    max_len += len as usize;
-                }
-                returns = Some(MAX_RETURN_DATA_LEN);
-                let nested = self.slot_of_role(&Role::NestedTemplate).expect("declared with the Ballista slot");
+                segments.push(Segment::Literal(self.b.blob(&[IX_RUN, RunFlags::NONE.raw()])));
+                max_len = 2;
+                let nested = self.slot_of_role(&Role::NestedTemplate).expect("nested slot");
                 let mut accounts = vec![(nested as u8, 0)];
                 let count = self.g.range(0, 2);
                 accounts.extend(self.call_accounts(count));
                 accounts
             }
         };
-        if !self.room(2) {
-            return;
-        }
-        let cpi = self.b.cpi_with_group(program_slot, &accounts, &segments, group.unwrap_or(NO_INDEX));
+
+        let cpi = self
+            .b
+            .cpi_with_group(program_slot, &accounts, &segments, group.unwrap_or(NO_INDEX));
         self.b.set_cpi_max_data_len(cpi, max_len as u16);
         let guard = self.g.chance(1, 4).then(|| self.need(Ty::Bool));
         self.b.invoke(cpi, guard);
@@ -1765,33 +1844,21 @@ impl TemplateGen<'_, '_> {
         if !self.plan.calls.contains(&program) {
             self.plan.calls.push(program);
         }
-        self.after_invoke = None;
-        if guard.is_none() {
-            self.after_invoke = returns.map(|max_len| ReturnShape { max_len });
-            if self.after_invoke.is_some() && self.g.chance(1, 2) {
-                self.return_data();
-            }
+        if guard.is_none() && self.if_depth == 0 && self.scope == Scope::Root {
+            self.has_invoked_unconditionally = true;
+        }
+        if sets_return && self.has_invoked_unconditionally && self.g.chance(1, 2) && self.room(4) {
+            let expected = if self.g.chance(1, 2) { Some(program_slot) } else { None };
+            let cap = self.b.capture_return_data(expected);
+            self.define(cap, Ty::Bytes(MAX_RETURN_DATA_LEN as u16));
         }
     }
 
-    fn return_data(&mut self) {
-        let Some(shape) = self.after_invoke else { return };
-        let selector = READS[self.g.below(READS.len())];
-        let width = read_width(selector);
-        let limit = shape.max_len.min(MAX_RETURN_DATA_LEN);
-        // Mostly in range of what the call can return, sometimes just past it.
-        let offset = if limit >= width && self.g.chance(4, 5) {
-            self.g.below(limit - width + 1)
-        } else {
-            self.g.below(8).min(MAX_RETURN_DATA_LEN - width)
-        };
-        let register = self.b.return_data(selector, offset as u64);
-        self.define(register, Ty::from_read(selector));
-        self.after_invoke = None;
-    }
-
     fn emit_output(&mut self, emit: bool) {
-        if !self.room(5) {
+        if !self.room(6) {
+            return;
+        }
+        if !emit && (self.scope != Scope::Root || self.if_depth > 0 || self.plan.sets_return_data) {
             return;
         }
         let mut parts = Vec::new();
@@ -1804,14 +1871,10 @@ impl TemplateGen<'_, '_> {
             parts.push(Segment::Literal(self.b.blob(&tag)));
             self.plan.emit_tags.push(tag);
         }
-        let mut total = 0;
         for _ in 0..self.g.range(usize::from(!emit), 3) {
-            let (segment, width) = self.part(64);
-            parts.push(segment);
-            total += width;
+            let (seg, _) = self.part(64);
+            parts.push(seg);
         }
-        debug_assert!(total <= MAX_RETURN_DATA_LEN);
-        self.mark();
         if emit {
             self.b.emit_data(&parts);
         } else {
@@ -1820,135 +1883,8 @@ impl TemplateGen<'_, '_> {
         }
     }
 
-    // ---- loops ---------------------------------------------------------------------------------
-
-    fn emit_loop(&mut self, foreach: bool) {
-        let (passes, count) = if foreach {
-            (self.plan.batch_max, None)
-        } else {
-            // At the limits a third of the count loops may run up to 64 passes.
-            let max = if self.limits && self.g.chance(1, 3) { self.g.range(1, 64) } else { self.g.range(1, 6) };
-            let count = if self.g.chance(4, 5) {
-                let value = if self.plan.friendly { self.g.below(max + 1) } else { self.g.below(max + 2) } as u64;
-                let register = self.b.const_u64(value);
-                self.define(register, Ty::U64)
-            } else {
-                self.need(Ty::U64)
-            };
-            (max, Some((count, max as u8)))
-        };
-        // Carry up to two numeric registers set before the loop.
-        let numeric = self.of(Ty::numeric);
-        let mut carried = Vec::new();
-        for _ in 0..self.g.below(3) {
-            if let Some(register) = self.g.pick(&numeric) {
-                if !carried.contains(&register) {
-                    carried.push(register);
-                }
-            }
-        }
-        let carry_mask = carried.iter().fold(0u64, |mask, register| mask | 1 << register);
-        let header = match count {
-            None => record(OP_FOREACH, NO_INDEX, 0, NO_INDEX, NO_INDEX, 0, carry_mask),
-            Some((count, max)) => record(OP_REPEAT, NO_INDEX, 0, count, max, 0, carry_mask),
-        };
-        self.mark();
-        let start = self.b.emit(header);
-
-        let saved_regs = self.regs.clone();
-        let saved_scope = self.scope;
-        let saved_passes = self.passes;
-        self.scope = if foreach { Scope::Rows } else { Scope::Count };
-        self.passes = passes;
-        self.carried = carried.clone();
-        self.after_invoke = None;
-
-        // Restore observers. A pass must start from the registers the loop started with, apart
-        // from the carried ones, and the code after the loop must see them too (`next_pass`).
-        // Half the bodies first EMIT a few registers set before the loop and later overwrite some
-        // of them, so a pass that does not restore shows a different line in the next pass; and
-        // half the loops EMIT what the body overwrote, and what it carried, after the loop. The
-        // model predicts every EMIT, so a wrong restore or carry is a mismatch.
-        let before_loop: Vec<u8> = (0..self.b.register_count()).filter(|&r| saved_regs[r as usize].is_some()).collect();
-        let observed: Vec<u8> = if !before_loop.is_empty() && self.g.chance(1, 2) {
-            let mut observed = Vec::new();
-            for _ in 0..self.g.range(1, 3) {
-                if let Some(register) = self.g.pick(&before_loop) {
-                    if !observed.contains(&register) {
-                        observed.push(register);
-                    }
-                }
-            }
-            self.emit_registers(&observed);
-            observed
-        } else {
-            Vec::new()
-        };
-
-        let statements = if self.limits { self.g.range(1, 8) } else { self.g.range(1, 5) };
-        for _ in 0..statements {
-            if !self.room(4) { break; }
-            self.statement();
-        }
-        // Overwrite an observed register that the loop does not carry, with any value: the
-        // restore puts its pre-loop value back, type included.
-        for &register in &observed {
-            if carried.contains(&register) || !self.room(3) || !self.g.chance(2, 3) {
-                continue;
-            }
-            let all = self.of(|_| true);
-            if let Some(source) = self.g.pick(&all) {
-                let ty = self.ty(source);
-                self.b.mov(register, source);
-                self.define(register, ty);
-            }
-        }
-        for register in &carried {
-            if !self.room(2) {
-                break;
-            }
-            let ty = self.ty(*register);
-            // Mostly a small step, so the sum seldom overflows and the run gets past the loop.
-            let other = if ty == Ty::U64 && self.g.chance(3, 4) { self.small_u64(10) } else { self.need(ty) };
-            let sum = self.b.binary(OP_ADD, *register, other);
-            self.define(sum, ty);
-            self.b.mov(*register, sum);
-        }
-        // Every body ends with something, so it is never empty.
-        let always = self.b.const_bool(true);
-        self.define(always, Ty::Bool);
-        self.b.require(always);
-
-        let body = self.b.instructions_mut().len() - start - 1;
-        self.b.instructions_mut()[start].a = body as u8;
-        // Registers set before the loop that its body writes: the ones the restore protects.
-        let written: Vec<u8> = self.b.instructions_mut()[start + 1..]
-            .iter()
-            .map(|record| record.dst)
-            .filter(|&dst| dst != NO_INDEX && (dst as usize) < MAX_REGISTERS && saved_regs[dst as usize].is_some())
-            .collect();
-        self.loops += 1;
-        self.regs = saved_regs;
-        self.scope = saved_scope;
-        self.passes = saved_passes;
-        self.carried.clear();
-        self.after_invoke = None;
-
-        if self.g.chance(1, 2) {
-            let mut after: Vec<u8> = Vec::new();
-            for register in written.into_iter().chain(carried) {
-                if !after.contains(&register) && after.len() < 4 {
-                    after.push(register);
-                }
-            }
-            self.emit_registers(&after);
-        }
-    }
-
-    /// An `EMIT` of a fresh tag and `registers`, each at its type's full width, so the line holds
-    /// their values exactly; a `bytes` register longer than 64 is left out.
-    fn emit_registers(&mut self, registers: &[u8]) {
-        if registers.is_empty() || !self.room(3) {
+    fn emit_registers(&mut self, regs: &[(u8, Ty)]) {
+        if regs.is_empty() || !self.room(4) {
             return;
         }
         let len = self.g.range(MIN_EMIT_TAG_LEN, 8);
@@ -1957,20 +1893,141 @@ impl TemplateGen<'_, '_> {
             tag[0] ^= 0x80;
         }
         let mut parts = vec![Segment::Literal(self.b.blob(&tag))];
-        for &register in registers {
-            let kind = match self.ty(register) {
-                Ty::Bool => DATA_REG_BOOL,
-                Ty::U64 => DATA_REG_U64,
-                Ty::I64 => DATA_REG_I64,
-                Ty::U128 => DATA_REG_U128,
-                Ty::Pubkey => DATA_REG_PUBKEY,
-                Ty::Bytes(len) if len <= 64 => DATA_REG_BYTES,
-                Ty::Bytes(_) => continue,
-            };
-            parts.push(Segment::Register(kind, register));
+        for &(reg, ty) in regs {
+            if let Some(kind) = ty.full_encoding() {
+                parts.push(Segment::Register(kind, reg));
+            }
         }
         self.plan.emit_tags.push(tag);
-        self.mark();
         self.b.emit_data(&parts);
+    }
+
+    // ---- loops --------------------------------------------------------------------------------
+
+    fn emit_loop(&mut self, foreach: bool) {
+        self.mark_carry_limits();
+        let (passes, count_opt) = if foreach {
+            (self.plan.batch_max, None)
+        } else {
+            let max = if self.limits && self.g.chance(1, 3) {
+                self.g.range(1, 24)
+            } else {
+                self.g.range(1, 6)
+            };
+            let val = if self.plan.friendly {
+                self.g.below(max + 1)
+            } else {
+                self.g.below(max + 2)
+            } as u64;
+            // Count register must be defined BEFORE resetting loop scratch (Zone 0 if carry_marked?
+            // No, reading Zone 1 before loop entry is fine as long as it's evaluated at loop header!).
+            let count = self.b.const_u64(val);
+            self.define(count, Ty::U64);
+            (max, Some((count, max as u8)))
+        };
+
+        // Pick up to two Zone-0 U64 registers initialized before the loop to carry-update inside.
+        let carried: Vec<u8> = (0..self.carry_limits[0])
+            .filter(|&r| self.banks.w64[r as usize] == Some(Ty::U64))
+            .take(2)
+            .collect();
+
+        // Start loop header.
+        let header_pc = match count_opt {
+            None => self.b.push_word(pack_b4(OP_FOREACH, 0, 0, 0)),
+            Some((count, max)) => self
+                .b
+                .push_words2(pack_b4(OP_REPEAT, count, max, 0), 0),
+        };
+        let body_start = self.b.pc();
+
+        let saved_scope = self.scope;
+        let saved_passes = self.passes;
+        self.reset_loop_scratch();
+        self.scope = if foreach { Scope::Rows } else { Scope::Count };
+        self.passes = passes;
+
+        let statements = if self.limits { self.g.range(1, 5) } else { self.g.range(1, 4) };
+        for _ in 0..statements {
+            if !self.room(8) {
+                break;
+            }
+            self.statement();
+        }
+
+        // Update carried Zone-0 U64 registers with exact same type (U64 -> U64).
+        for &reg in &carried {
+            if !self.room(4) {
+                break;
+            }
+            let step = self.small_u64(8);
+            let sum = self.b.alu64(ALU64_ADD_U64, reg, step);
+            self.define(sum, Ty::U64);
+            self.b.mov(BANK_W64, reg, sum);
+        }
+
+        // Occasionally emit BREAK_IF inside the loop.
+        if self.g.chance(1, 3) && self.room(4) {
+            let idx = self.b.loop_index();
+            self.define(idx, Ty::U64);
+            let limit = self.g.range(1, passes.max(1)) as u32;
+            let done = self.b.cmp64_imm(CMP_GTE, idx, limit);
+            self.define(done, Ty::Bool);
+            self.b.break_if(done);
+        }
+
+        // Ensure body is non-empty.
+        if self.b.pc() == body_start {
+            let t = self.b.const_bool(true);
+            self.define(t, Ty::Bool);
+            self.b.require(t);
+        }
+
+        let body_words = (self.b.pc() - body_start) as u16;
+        let [b0, b1] = body_words.to_le_bytes();
+        match count_opt {
+            None => {
+                self.b.code_mut()[header_pc] = pack_b4(OP_FOREACH, 0, b0, b1);
+            }
+            Some(_) => {
+                self.b.code_mut()[header_pc + 1] = pack_b4(b0, b1, 0, 0);
+            }
+        }
+
+        self.loops += 1;
+        self.scope = saved_scope;
+        self.passes = saved_passes;
+        self.reset_loop_scratch();
+
+        if !carried.is_empty() && self.g.chance(1, 2) {
+            let pairs: Vec<(u8, Ty)> = carried.into_iter().map(|r| (r, Ty::U64)).collect();
+            self.emit_registers(&pairs);
+        }
+    }
+
+    fn spend_cpi_budget(&mut self) {
+        let Some(probe) = self.program_slot(Program::Probe) else { return };
+        if self.cpi_budget == 0 || self.loops >= MAX_LOOPS || !self.room(10) || !self.g.chance(3, 4) {
+            return;
+        }
+        let max = self.cpi_budget.min(32);
+        let value = if self.g.chance(7, 8) {
+            self.g.below(4) as u64
+        } else {
+            self.g.below(max + 1) as u64
+        };
+        let count = self.b.const_u64(value);
+        self.define(count, Ty::U64);
+        let noop = self.b.blob(&[probe::NOOP]);
+        let cpi = self.b.cpi(probe, &[], &[Segment::Literal(noop)]);
+        self.b.set_cpi_max_data_len(cpi, 1);
+        self.b.repeat(count, max as u8, |body| {
+            body.invoke(cpi, None);
+        });
+        self.loops += 1;
+        self.cpi_budget -= max;
+        if !self.plan.calls.contains(&Program::Probe) {
+            self.plan.calls.push(Program::Probe);
+        }
     }
 }

@@ -62,7 +62,7 @@ const LAMPORTS_PER_BYTE_YEAR = 5_080;
 const RENT_EXEMPT_YEARS = 1;
 const ACCOUNT_OVERHEAD_BYTES = 128;
 /** The template account header that precedes the compiled payload. */
-const TEMPLATE_ACCOUNT_HEADER_BYTES = 80;
+const TEMPLATE_ACCOUNT_HEADER_BYTES = 128;
 
 const FIXTURE_PATH = fileURLToPath(new URL('../../../fixtures/benchmarks.json', import.meta.url));
 const SWEEP_PATH = fileURLToPath(new URL('../../../fixtures/benchmark-sweeps.json', import.meta.url));
@@ -2113,7 +2113,9 @@ describe('example benchmarks', () => {
       }
       sweeps[label] = { label: entry.label, captionLabel: entry.captionLabel, points };
     }
-    writeFileSync(SWEEP_PATH, `${JSON.stringify(sweeps, null, 2)}\n`);
+    if (process.env.UPDATE_BENCHMARK_SWEEPS === '1') {
+      writeFileSync(SWEEP_PATH, `${JSON.stringify(sweeps, null, 2)}\n`);
+    }
     expect(Object.keys(sweeps).length).toBeGreaterThan(0);
   });
 });

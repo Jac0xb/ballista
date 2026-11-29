@@ -1,20 +1,12 @@
-# Safety guardrails
+# Guards, assertions & allowlists
 
-A guardrail is a check that runs in the same transaction as the operation it protects. This page
-shows five: a swap deadline and minimum output, a fixed program address and account owner, an
-oracle price band, a cap on how much SOL the payer can spend, and a check that an account is the
-one a program would derive.
+A guardrail runs inside the same transaction as the operation it protects. If any check fails, Solana rolls back every CPI that ran before it.
 
-If a guardrail fails, the whole transaction fails, and every [CPI](/reference/glossary#cpi) made
-before it is rolled back. Most of the examples use `step.require`, which stops the transaction
-unless its condition holds. Every example here guards a call to another protocol. So that the code
-compiles and runs as written, it calls marked stand-ins (the System program and its Transfer data);
-replace them with the protocol's own.
+Templates can combine **author-side guards** (compiled into the bytecode below) with **caller-attached [Lighthouse post-condition trailers](/guide/template-lifecycle#post-condition-trailers)** that wallets append to any run without trusting the template author.
 
-## Deadline and minimum output
+## Deadline and minimum output {#deadline-and-minimum-output}
 
-Before calling a swap program with route data the client built, check that the quote has not
-expired and that it promises at least the minimum output.
+Reject expired quotes or outputs below a floor before calling the swap program.
 
 ::: code-group
 
@@ -28,19 +20,11 @@ expired and that it promises at least the minimum output.
 
 :::
 
-`clockUnixTimestamp` is the network's clock when the transaction executes. The quoted and minimum
-outputs are both inputs from the caller, so this check only enforces what the client claims. To
-protect the output without trusting the caller, record the destination token account's balance
-with `step.snapshot` before the swap, and check how much it grew after the swap, as
-[swap then deposit](/examples/composition#swap-then-deposit) does.
+Comparing two inputs only checks what the caller claimed. To verify what the swap actually delivered, snapshot the destination balance before the swap and check the delta after, as [Swap then deposit](/examples/composition#swap-then-deposit) does. Always cap `platformFeeBps` to a constant on Jupiter routes.
 
-Also cap the route's platform fee: whoever builds the run picks its account and rate, so require
-`platformFeeBps` to be at most a constant.
+## Pinned programs, dual owners, and Anchor discriminators
 
-## Pinned program and owner
-
-Fix the address of each program the template calls, and the owner of each protocol account, in
-the template's account schema: its list of accounts and the rules each must meet.
+Fix callee program addresses, account owners, and account struct types directly in `AccountConstraint`, enforced before step 0 runs:
 
 ::: code-group
 
@@ -54,26 +38,36 @@ the template's account schema: its list of accounts and the rules each must meet
 
 :::
 
-`executable: true` with an `address` means the account must be that exact program. `owner` means
-the account must belong to the given program, `minDataLength` means it must hold at least that
-many bytes of data, and `writable` means the transaction may change it. If any account breaks its
-rules, the run fails before the first step, so a caller cannot swap in a different program, or an
-account another program owns.
+`AccountConstraint` supports two extra pins beyond single-owner checks:
 
-The owner pin doesn't fix which account `position` is, or even its type: any account the protocol
-owns with at least 128 bytes passes, another user's position included. Before relying on its data,
-also check its type, by its discriminator or exact length, and its identity, as
-[Canonical position account](#canonical-position-account) does with a derivation. See
-[Pins](/guide/trust-model#pins).
+- **Two-owner pins (`owners: [TOKEN_PROGRAM_ADDRESS_BYTES, TOKEN_2022_PROGRAM_ADDRESS_BYTES]`):** Accept both SPL Token and Token-2022 accounts on one slot without `unsafeUnpinned`.
+- **1–8 byte discriminator pins (`discriminator: anchorAccountDiscriminator('Position')`):** Enforce Anchor's 8-byte account discriminator (at offset 0 or any `u16` offset) before step 0, preventing type confusion between structs owned by the same program. Also sets `CAP_ALL_READS_DISCRIMINATED` in [`CapabilityManifest`](/guide/trust-model#capability-manifest).
 
-## Oracle price band
+## Anti-drain guard for account groups (`guardSignerGroup`)
 
-Read a price from an oracle account (an account in which a price feed publishes prices) and stop
-the run unless the price lies between a minimum and a maximum. `PRICE_OFFSET` is the byte offset
-of the price in the oracle's account layout. The oracle account's `owner` is fixed in the account
-schema, as in the previous example, so the price comes from the oracle program. That doesn't say
-which feed: one program owns every feed's accounts. The band is two inputs, so it guards the caller
-against a price move, not against whoever builds the transaction.
+Whenever a CPI forwards a caller-supplied [account group](/guide/accounts-and-cpis#account-groups) (such as Jupiter route accounts) alongside a signer or `vaultSigner`, a malicious route builder could sneak another writable account of that signer into the group.
+
+Place `step.guardSignerGroup` before the CPI:
+
+<<< @/../clients/js/examples/docs/guides.ts#guard-signer-group
+
+For every writable member of `group` not in `allowed`, Ballista rejects the run with `SignerGroupViolation` (`6030`) if:
+
+- the member's address equals `signer` (protecting native SOL, unless `allowSignerWritable: true` is set);
+- it is an SPL Token or Token-2022 account (`len >= 165`) whose `owner` (32..64), active `delegate` (76..108), or active `close_authority` (133..165) equals `signer`;
+- it is an SPL Token or Token-2022 Mint (`len == 82`) whose active `mint_authority` (4..36) or active `freeze_authority` (50..82) equals `signer`.
+
+::: tip Jupiter v6 routes and `allowSignerWritable: true`
+Mainnet Jupiter v6 routes through venues such as Meteora DLMM and Raydium CLMM repeat the user's wallet pubkey inside `routeAccounts`. Because the wallet is also the transaction fee payer, Solana promotes it to `is_writable == true` transaction-wide. Set `allowSignerWritable: true` (TypeScript) / `.allow_signer_writable()` (Rust) on direct Jupiter `routeAccounts` so honest routes pass while SPL Token / Token-2022 accounts and Mint authorities stay blocked. Keep `allowSignerWritable: false` on Kamino `farmAccounts` and on all `PolicyVault` templates (required for `CAP_NO_UNSCANNED_GROUPS` and `CAP_VAULT_ELIGIBLE`).
+:::
+
+## Mid-run revalidation (`revalidateAccount`)
+
+A CPI can close, resize, or reassign an account mid-run. Calling `step.revalidateAccount(account.fixed('position'))` after a CPI re-runs the full `AccountConstraint` check (owner A/B, executable, `minDataLength`, and discriminator), failing with `AccountConstraintFailed` (`6023`) if the account changed unexpectedly.
+
+## Oracle price band {#oracle-price-band}
+
+Read an oracle price account pinned by owner (and Anchor discriminator for Pyth `PriceUpdateV2`) and require the price to stay in range.
 
 ::: code-group
 
@@ -87,18 +81,17 @@ against a price move, not against whoever builds the transaction.
 
 :::
 
-::: warning Layout, feed and freshness
-Ballista does not understand oracle formats. The template must read the price at the offset the
-oracle protocol documents, check that the account holds the feed it expects, by its address or a
-feed ID in its data, and check the publish slot or timestamp so that a stale price is rejected.
-[Act only on a fresh price](/examples/protocols/pyth-gate) does all three for Pyth.
+::: warning Layout, feed, and freshness
+Check the account's discriminator, verification level (`Full`), feed ID, and publish timestamp, not just raw price bytes. [Act only on a fresh price](/examples/protocols/pyth-gate) and `pythPriceAdapter` enforce all of these.
 :::
 
-## Maximum lamport spend
+## Snapshots, spend caps, and `signedDelta` {#snapshots}
 
-Record a signer's balance in [lamports](/reference/glossary#lamports) before calling another
-program, and fail the whole transaction if the balance dropped by more than a limit. A signer is an
-account that signed the transaction; here it is the payer.
+Account reads (`accountField` and `accountData`) are live: reading a balance before a CPI and again after it returns the before and after values. `step.snapshot(name, value)` (an alias for `step.let`) evaluates once and holds the value in a typed register for the rest of the run with zero accounts and zero rent.
+
+### Maximum lamport spend {#maximum-lamport-spend}
+
+Snapshot a signer's balance before a CPI and revert if the balance fell by more than `maximumSpend`.
 
 ::: code-group
 
@@ -112,17 +105,37 @@ account that signed the transaction; here it is the payer.
 
 :::
 
-`step.snapshot` saves the payer's balance before the call. After the call, the template reads the
-balance again and requires that it dropped by at most `maximumSpend`. Because the check runs after
-the call, it limits what the call actually spent, whatever instruction the client chose.
-Ballista's subtraction fails instead of going below zero, so the run also fails if the call leaves
-the payer with more lamports than before.
+### Exact lamport delta {#exact-lamport-delta}
 
-## Canonical position account
+Require distinct sender and recipient slots, snapshot `sender`'s balance before transferring, and require the exact debit afterward.
 
-Check that the position account the caller passed is the one the protocol derives for this owner
-and position ID. An owner check alone would accept any account the protocol owns that has a valid
-layout, including another position.
+::: code-group
+
+<<< @/../clients/js/examples/docs/exact-lamport-delta.ts#template [TypeScript · Template]
+
+<<< @/../clients/js/examples/docs/exact-lamport-delta.ts#run [TypeScript · Run]
+
+<<< @/../clients/rust/examples/docs_templates.rs#exact-lamport-delta [Rust · Template]
+
+<<< @/../clients/rust/examples/docs_runs.rs#exact-lamport-delta [Rust · Run]
+
+:::
+
+### Exact signed deltas (`signedDelta`)
+
+Unsigned subtraction (`before - after`) reverts if an account gained balance instead of losing it. When a CPI might either credit or debit an account, use `expression.signedDelta(after, before, 'i64' | 'i128')` (`OP_SIGNED_DELTA`), which computes exact signed `after - before` without underflow:
+
+<<< @/../clients/js/examples/docs/guides.ts#signed-delta
+
+See [Exact token debit](/examples/token-accounts#exact-token-debit) for the SPL Token equivalent at byte offset 64.
+
+## PDA and ATA assertions {#pda-and-ata-assertions}
+
+`assertPda` and `assertAta` prove that a caller-supplied account matches the [PDA](/reference/glossary#pda) or [ATA](/reference/glossary#ata) derived from your seeds. They only compare addresses; they never grant signing authority (see [Signing](/guide/trust-model#signing)).
+
+### Canonical position account {#canonical-position-account}
+
+Verify that a position account matches the canonical PDA derived from `owner` and `positionId`.
 
 ::: code-group
 
@@ -136,7 +149,81 @@ layout, including another position.
 
 :::
 
-`assertPda` computes a [PDA](/reference/glossary#pda) from the protocol program and the seeds,
-searching for the canonical bump, and the run fails if `position` has a different address. The
-caller derives the same address to build the account list, as both Run tabs show.
-[PDA and ATA assertions](/guide/pda-assertions) covers the bump and what it costs.
+### Assert an associated token account {#assert-an-associated-token-account}
+
+`assertAta` derives the canonical ATA for `[owner, tokenProgram, mint]` and fails unless `associatedTokenAccount` matches.
+
+::: code-group
+
+<<< @/../clients/js/examples/docs/assert-recipient-ata.ts#template [TypeScript · Template]
+
+<<< @/../clients/js/examples/docs/assert-recipient-ata.ts#run [TypeScript · Run]
+
+<<< @/../clients/rust/examples/docs_templates.rs#assert-recipient-ata [Rust · Template]
+
+<<< @/../clients/rust/examples/docs_runs.rs#assert-recipient-ata [Rust · Run]
+
+:::
+
+### Supplying the bump (compute cost)
+
+Ballista derives PDAs via `sol_sha256` and `sol_curve_validate_point` instead of Solana's 1,500 CU `find_program_address` syscall, reducing derivation cost to **~300 CU per bump attempt**.
+
+Passing a `bump` (`0..=255`) switches from `OP_DERIVE_PDA` (canonical search `255 -> 1`, 5,000 static WC-CU) to `OP_CREATE_PDA` (single derivation, ~300 CU, 600 static WC-CU):
+
+<<< @/../clients/js/examples/docs/guides.ts#assert-pda-bump
+
+A caller-supplied bump proves the address derives from `(seeds, bump)`, not that `bump` is canonical. Supplying a bump is safe for ATAs (the Associated Token Program only initializes canonical ATAs) or when every seed is constant and you hard-code the canonical bump. Otherwise omit `bump` so `OP_DERIVE_PDA` proves canonicity.
+
+## Stateless Merkle allowlists {#merkle-allowlists}
+
+Gate who can run a template, and bind per-caller limits or roles, with **zero rent and zero on-chain state** using `OP_SHA256` and `OP_VERIFY_MERKLE`. An allowlist of 10 or 1,000,000 callers costs only one 32-byte Merkle root embedded in the template.
+
+### Allowlist callers with `merkleAllowlist` {#listed-callers-only}
+
+This template runs a guarded call only when the signing `caller` presents a valid SHA-256 Merkle proof against `ALLOWLIST_ROOT`.
+
+::: code-group
+
+<<< @/../clients/js/examples/docs/listed-callers-only.ts#template [TypeScript · Template]
+
+<<< @/../clients/js/examples/docs/listed-callers-only.ts#run [TypeScript · Run]
+
+<<< @/../clients/rust/examples/docs_templates.rs#listed-callers-only [Rust · Template]
+
+<<< @/../clients/rust/examples/docs_runs.rs#listed-callers-only [Rust · Run]
+
+:::
+
+`merkleAllowlist` hashes a domain separator (`BVM2LEAF` by default) plus the member key (`OP_SHA256`) so leaf preimages cannot collide with 64-byte internal nodes, then walks the caller's proof up to `root` (`OP_VERIFY_MERKLE`).
+
+### Commit per-caller parameters in the leaf
+
+Pass `leafParts` (TypeScript) or `merkle_allowlist_parts` (Rust) to commit `(actor, callerCap)` (or a role, mint, or discount tier) into each leaf:
+
+::: code-group
+
+<<< @/../clients/js/examples/docs/guides.ts#merkle-leaf-parts [TypeScript]
+
+<<< @/../clients/rust/examples/docs_rust_reference.rs#allowlist [Rust]
+
+:::
+
+Because the leaf binds `callerCap` to `actor`, a caller cannot inflate their cap without breaking the proof. See [Allowlisted capped swaps](/examples/protocols/daily-cap) for a full Jupiter template using this pattern.
+
+### Building proofs off chain
+
+Both SDKs ship matching tree builders (`buildMerkleTree` in TypeScript, `build_merkle_tree` in Rust):
+
+| Mode | Proof entry size | Max depth | Hash step |
+| --- | ---: | ---: | --- |
+| `'sorted'` (default) | 32 bytes (`sibling`) | 32 levels | `sha256(min(h, sib) \|\| max(h, sib))` |
+| `'positional'` | 33 bytes (`[side, sibling]`) | 31 levels | `side=0`: `sha256(sib \|\| h)`; `side=1`: `sha256(h \|\| sib)` |
+
+<<< @/../clients/js/examples/docs/guides.ts#build-merkle-tree
+
+::: warning Pin the root as a template constant
+`merkleAllowlist` rejects any `root` derived from a caller input, account read, or variable. A caller-chosen root would let anyone submit a 0-level proof (`leaf == root`) and bypass the check.
+:::
+
+Malformed proofs never panic: if `proof.len()` is not a multiple of 32 (sorted) or 33 (positional), exceeds max depth, or has a `side > 1` byte, `OP_VERIFY_MERKLE` returns `false` and `step.require` reverts with `RequirementFailed` (`6018`).

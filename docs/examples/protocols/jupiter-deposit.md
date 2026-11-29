@@ -1,42 +1,31 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Deposit what a swap produced
 
 <p class="protocol-line">Jupiter · Kamino</p>
 
-**Status:** Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora
-and Kamino programs and accounts copied from mainnet; not yet run on devnet or mainnet.
-
-**Cost:** Ballista's own work took 8,503 of the tested transaction's 151,372
-[compute units](/reference/glossary#compute-units); the protocols took the rest. Ballista charges no
-fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.jupiterDepositExactOutput }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Kamino programs and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
-Swaps through Jupiter and deposits exactly what the swap produced into Kamino, in one transaction.
+Swaps through Jupiter and deposits the exact swap output into Kamino Lend in one atomic transaction.
 
-Jupiter's `route` instruction carries the amount in, the *quoted* amount out, `slippageBps` and
-`platformFeeBps`. Jupiter reports the amount that actually came out only as an event, which it
-emits by making a CPI (a call from one program to another) to itself. An event isn't return data,
-so a calling program can't read it with `get_return_data`. The only reliable source is the
-destination token account, after the swap has run.
+Jupiter's `route` instruction takes an input amount, a *quoted* output amount, `slippageBps`, and `platformFeeBps`. Jupiter emits the actual fill amount only as a self-CPI event, not return data, so a calling program cannot read it with `get_return_data`. The only reliable source is the destination token account's post-swap balance delta.
 
-Kamino's `deposit_reserve_liquidity_and_obligation_collateral_v2` needs that number as its
-`liquidity_amount`. A plain transaction has to fix it before the swap runs. Guess too high and the
-deposit fails; guess too low and the rest stays in your token account.
+Kamino's `deposit_reserve_liquidity_and_obligation_collateral_v2` requires `liquidity_amount` up front. A plain transaction must guess before the swap runs: guess high and the deposit reverts; guess low and dust stays uninvested.
 
-The template requires the route's `platformFeeBps` to be at most `MAX_PLATFORM_FEE_BPS`, a
-constant that is 0 (`platformFeeWithinCap`), before the swap. It reads the destination balance
-before and after the swap, requires the difference to be at least `minimumOut`
-(`swapMetItsFloor`), and asks Kamino to deposit exactly that difference. Kamino mints whole
-cTokens, its receipts for a deposit, and takes only what they are worth, so less than one cToken's
-worth (a base unit or so) can stay behind.
+The template:
+
+1. validates `routeArgs` (`routeArgsWellFormed`) and reads `platformFeeBps` from the last byte, requiring it to be at most `MAX_PLATFORM_FEE_BPS` (`0`, `platformFeeWithinCap`);
+2. runs `step.guardSignerGroup` on `routeAccounts` (allowing only `[sourceAta, destinationAta]`, `guardRouteAccounts`) and on `farmAccounts` (`guardFarmAccounts`), preventing a route or farm list from draining any other writable account owned by or delegated to `owner`;
+3. snapshots `destinationAta` (pinned to `[SPL Token, Token-2022]`) before the swap, invokes Jupiter `route` with `[JUPITER_ROUTE, routeArgs]`, and computes `received = after - before`;
+4. requires `received >= minimumOut` (`swapMetItsFloor`) and invokes Kamino to deposit exactly `received`. Kamino mints whole cTokens, so at most 1 base unit of rounding remainder can stay behind.
 
 It does not guard against:
 
-- **A bad route.** The route arrives as `routePlan`, `inAmount`, `quotedOutAmount` and
-  `slippageBps`, so what it sells and its quote are up to whoever builds the run. Set `minimumOut`
-  from your own quote.
-- **Spending the owner's other token accounts.** The owner signs `route`, and Jupiter passes that
-  authority to every step.
+- **A bad swap route or floor.** The run builder supplies `routeArgs` and `minimumOut`. Set `minimumOut` from your own quote, or attach a [Lighthouse post-condition trailer](/guide/template-lifecycle#post-condition-trailers) from the wallet.
 
 ## Template
 
@@ -52,56 +41,31 @@ It does not guard against:
 
 :::
 
-The Rust template takes its program addresses, `token_account()`, `balance_of()` and
-`jupiter_route_data()` from the [shared helpers](/examples/protocols/#rust-helpers).
+The Rust template uses `token_account()`, `balance_of()`, and `check_route_platform_fee()` from the [shared helpers](/examples/protocols/#rust-helpers).
 
 ## Run it
 
-`route` starts its account list with the token program, the signing owner, and the owner's source
-and destination token accounts. The template passes those four itself, and the deposit draws from
-the destination it measured. The rest of Jupiter's list changes from route to route, so it arrives
-as the `routeAccounts` [account group](/guide/accounts-and-cpis#account-groups): a list of any length that the caller
-supplies at run time. Group members keep the writable flag (permission to be modified) that the
-transaction gave them, and are never passed as signers.
+Jupiter's `route` starts with four accounts: `tokenProgram`, `owner`, `sourceAta`, and `destinationAta`. The template passes those four itself and deposits directly from `destinationAta`. Pass the rest of Jupiter's accounts as `routeAccounts`.
 
-Kamino's v2 deposit takes 17 accounts: 14 the template passes, then a second group,
-`farmAccounts`, of three. They are the obligation's user state in the reserve's collateral farm,
-that farm, and Kamino's Farms program. For a reserve without a farm, both farm slots hold the
-Kamino program, read-only.
+Kamino's v2 deposit takes 17 accounts: 14 declared by the template plus a 3-account `farmAccounts` group (`obligationFarmUserState`, `reserveFarmState`, `KAMINO_FARMS`). For a reserve without a collateral farm, pass the read-only Kamino program ID in both farm slots.
 
-The Run tabs pass the 15 declared accounts in order (`jupiter`, `kamino`, `tokenProgram`,
-`instructionsSysvar`, `owner`, `sourceAta`, `destinationAta`, then Kamino's eight from `obligation`
-to `reserveDestinationDepositCollateral`), then the inputs `routePlan`, `inAmount`,
-`quotedOutAmount`, `slippageBps`, `platformFeeBps` and `minimumOut`, then `routeAccounts` and
-`farmAccounts`.
+The Run tabs pass:
+
+- **15 declared accounts:** `jupiter`, `kamino`, `tokenProgram`, `instructionsSysvar`, `owner`, `sourceAta`, `destinationAta`, plus Kamino's 8 accounts from `obligation` through `reserveDestinationDepositCollateral`.
+- **2 inputs:** `routeArgs` (`splitJupiterRoute(routeData).args` / `RouteQuote::split(route_data).args`) and `minimumOut` (`u64`).
+- **2 account groups:** `routeAccounts` and `farmAccounts`.
 
 Before the run:
 
-- **Refresh Kamino in the same transaction.** Kamino deposits only into an obligation refreshed
-  in the same slot, and the template doesn't refresh.
-  [Refreshing Kamino](/examples/protocols/#kamino-refreshes) has the order and the helpers that
-  build it.
-- **Create the farm user state once,** with `init_obligation_farms_for_reserve`, before an
-  obligation's first deposit into a reserve with a collateral farm.
+- **Refresh Kamino in the same transaction.** Place [Kamino refreshes](/examples/protocols/#kamino-refreshes) ahead of the run instruction.
+- **Initialize farm user state once** (`init_obligation_farms_for_reserve`) before an obligation's first deposit into a farmed reserve.
 
-A fuller TypeScript runner, `clients/js/examples/protocols/run-jupiter-deposit.ts`, takes the Swap
-API's response directly: it refuses data that isn't `route`, checks that the account list starts
-with the four accounts above, forwards the rest as the group, and fills `farmAccounts`.
-
-[Getting a Jupiter route](/examples/protocols/#jupiter-routes) says how to request the route from
-Jupiter's Swap API and what to keep from its response.
+A full runner, `clients/js/examples/protocols/run-jupiter-deposit.ts`, validates a Jupiter Swap API `swapInstruction` response directly, strips the 8-byte discriminator into `routeArgs`, checks the first four accounts, and builds `routeAccounts` and `farmAccounts`. See [Getting a Jupiter route](/examples/protocols/#jupiter-routes).
 
 ## What has been tested
 
-- **In LiteSVM.** `tests/protocols/tests/jupiter_deposit_exact_output.rs` sells 1 SOL
-  for USDC through Jupiter and a Meteora pool, then deposits into Kamino's USDC reserve, which has
-  a collateral farm. Of the 121,391,105 USDC units the swap produced, Kamino took all but 1, its
-  cToken rounding. The whole transaction, refreshes included, took 151,372 compute units and 1,085
-  bytes.
-- **Failures.** A `minimumOut` one unit above the fill fails at `swapMetItsFloor`, and nothing is
-  deposited. Kamino refuses a deposit with no refresh in its slot (`ObligationStale`), and one into
-  a farmed reserve without the farm accounts (`FarmAccountsMissing`, in
-  `tests/protocols/tests/kamino_contract.rs`). A route that charges a platform fee fails at
-  `platformFeeWithinCap`, before Jupiter is called.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.jupiterDepositExactOutput }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **In LiteSVM.** `tests/protocols/tests/jupiter_deposit_exact_output.rs` sells 1 SOL for USDC through Jupiter and Meteora, then deposits into Kamino's farmed USDC reserve. Kamino deposited all but 1 base unit (cToken rounding).
+- **Failures.** `minimumOut` 1 unit above the fill fails at `swapMetItsFloor` (nothing deposited); missing Kamino refreshes fail with `ObligationStale`; missing farm accounts fail with `FarmAccountsMissing`; nonzero platform fees fail at `platformFeeWithinCap` before Jupiter runs; unauthorized writable signer accounts in `routeAccounts` or `farmAccounts` fail at `guardRouteAccounts` / `guardFarmAccounts`.
 
 [All protocol templates](/examples/protocols/) · [What has been tested](/examples/protocols/#what-has-been-tested)

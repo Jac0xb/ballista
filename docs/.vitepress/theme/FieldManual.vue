@@ -5,9 +5,18 @@ import TemplateGallery from './TemplateGallery.vue';
 
 // Each step is the SDK call that does it.
 const steps = [
-  { call: 'defineTemplate()', text: 'Describe the accounts, inputs, checks and calls.' },
-  { call: 'planTemplateUpload()', text: 'Store it on chain once. The program checks it, then locks it.' },
-  { call: 'buildRunInstruction()', text: 'Anyone runs it with new inputs, all or nothing.' },
+  {
+    call: 'defineTemplate()',
+    text: 'Write accounts, inputs, checks, loops, and program calls in TypeScript or Rust.',
+  },
+  {
+    call: 'Upload once or RunInline',
+    text: 'Store a verified template once (closable or immutable) or run small bytecode inline with zero rent.',
+  },
+  {
+    call: 'Run or delegate with Grants',
+    text: 'Run directly with 0 protocol fee, attach post-conditions, or issue bounded PolicyVault grants to agents and solvers.',
+  },
 ];
 </script>
 
@@ -17,16 +26,20 @@ const steps = [
       <h1 id="cover-title">Execution, <em>composed.</em></h1>
       <div class="cover-copy">
         <p class="cover-description">
-          Write a multi-step Solana transaction once, store it on chain, and let anyone run it again
-          with new inputs.
+          Write multi-step Solana workflows and spending rules without deploying a custom program.
+          Store a verified template once or run it inline, delegate bounded budgets with
+          <code>PolicyVault</code>s and grants, and guard every run with post-execution checks.
         </p>
         <div class="cover-links">
           <a class="start-link" :href="withBase('/guide/getting-started')">Get started <span aria-hidden="true">↗</span></a>
+          <a class="plain-link" :href="withBase('/guide/policy-vaults')">Policy vaults</a>
+          <a class="plain-link" :href="withBase('/guide/studio')">Ballista Studio</a>
           <a class="plain-link" :href="withBase('/guide/mental-model')">How it works</a>
         </div>
         <p class="cover-status">
-          <strong>Not audited.</strong> Ballista is on mainnet, but no third party has audited the
-          program or the SDKs. <AuditFund />
+          <strong>Pre-release &amp; unaudited.</strong> Ballista is upgradeable and not yet on mainnet.
+          Build from source to test locally or on devnet; no third party has audited the program or SDKs.
+          <AuditFund />
           <a :href="withBase('/guide/security#audit-status')">Details</a>
         </p>
       </div>

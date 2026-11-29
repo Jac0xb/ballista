@@ -32,6 +32,46 @@ the same commit and says why here.
 
 ---
 
+## BVM2 + Lighthouse v2 + Phase 2 Capabilities (`refactor/bvm2`)
+
+### 2026-11 · Phase 2 Capabilities (`PolicyVault`, `Grant`, `VaultOwnerInvoke`, `OP_INVOKE_VAULT_SIGNED`, `OP_DUTCH_BOUNTY`) · `refactor/bvm2`
+- **Change:**
+  - Added instructions `9..=13` (`CreateGrant`, `RevokeGrant`, `CloseGrant`, `RunAsGrant`, `VaultOwnerInvoke`), 200-byte 8B-aligned `GrantAccountHeader` (`disc = 2, ver = 1`) + `0..=128 B` inline policy state, zero-data System-owned `PolicyVault` PDAs, `ACCOUNT_VAULT_SIGNER = 1 << 5`, `META_GRANT_*` (`8..=14`), opcodes `38..=42` (`OP_INVOKE_VAULT_SIGNED`, `OP_READ_BOUND_PARAM`, `OP_READ_GRANT_STATE`, `OP_WRITE_GRANT_STATE`, native `mul64+divlu` `OP_DUTCH_BOUNTY`), Strict Vault Gate (`CAP_VAULT_ELIGIBLE = 1 << 12`, `VaultPolicyNotEligible` `6138`), clock-taint laundering guard (`grant_state_clock_tainted`), `BEV2` `origin = 2` + 64B `OP_EMIT`, and additive errors `6034..=6051` / `6138` (91 total).
+  - Kept hot-path `IX_RUN` / `IX_RUN_CHECKED` isolated from the 14-variant instruction decoder, routed opcodes `38..=42` and `META_GRANT_*` through `#[cold] #[inline(never)] exec_phase2`, monomorphized `invoke_cpi_build::<const VAULT_SIGNED: bool>`, and split `invoke_bounded` (`&[]`) / `invoke_bounded_signed` (`signers`) to preserve SBPF v0's 4 KiB stack bound with zero `__multi3` / `__udivti3` / `__divti3` call sites.
+- **Measured (Phase 2 `target/deploy/ballista.so`, refreshed in `fixtures/{cu-ceilings,cu-profile,cu-phases,benchmark-results,example-ceilings}.json`):**
+  - Stripped SBF ELF (`target/deploy/ballista.so`): **`308,696` bytes** (`sha256: c3b7fa88ffd9bd855ea546427569bca30da09a02bb06e3cced4d736048c725d1`), `0` warnings, `0` stack-frame warnings, `0` `__multi3` / `__udivti3` / `__divti3` call sites.
+  - **Phase 2 instruction & E2E CUs:** `create grant, ai agent vault` (16 B state, 216 B PDA) **4,648 CU**; `run as grant, ai agent payment vault` (`ai-agent-payment-vault.hex` + 16 B state + `BEV2`) **8,606 CU**; `run as grant, dutch bounty, no cpi` **3,814 CU**; `vault owner invoke, system transfer` **2,190 CU**; `revoke grant` **1,103 CU**; `close grant, owner` **1,226 CU**; live mainnet `deferred-squads-swap` (`RunAsGrant` + Jupiter v6 `40,982` CU + Meteora DLMM + Pyth + Lighthouse trailer + auto-close, `868 B` tx) **60,528 CU** Ballista (**60,828 CU** tx total, refunding `2,282,880` lamports to Squads `owner`).
+  - **Marginal Phase 2 op CUs (`fixtures/cu-profile.json`):** `RunAsGrant` empty vault **2,545 CU**; `OP_INVOKE_VAULT_SIGNED` (System transfer) **1,984 CU**; `OP_DUTCH_BOUNTY` (midpoint + clock) **366 CU**; `OP_READ_BOUND_PARAM` (`u64`) **194 CU**; `OP_WRITE_GRANT_STATE` (`u64`) **194 CU**; `OP_READ_GRANT_STATE` (`u64`) **180 CU**.
+  - **Commit 1 hot-path CUs preserved or faster:** `empty template` `653 → 642` (**−11**), `sum 30 rows` `8,741 → 8,648` (**−93**), `math` `3,544 → 3,397` (**−147**), `count loop 30 passes` `5,923 → 5,599` (**−324**), `introspection` `4,622 → 4,399` (**−223**), `merkle 4-level` `2,563 → 2,536` (**−27**), `oracle band` `1,375 → 1,361` (**−14**), `log+return 16B` `2,069 → 2,058` (**−11**); `one system transfer` `2,851 → 2,881` (+30), `one transfer + post-condition` `3,376 → 3,399` (+23), `payroll 8 rows` `13,472 → 13,520` (+48), `payroll 30 rows` `46,110 → 46,158` (+48 fixed, **0.00 CU/row** delta), `inline empty` `2,066 → 2,205`, `inline one transfer` `5,443 → 5,702`, `create template payroll 30` `8,317 → 8,516`.
+- **Checked:** `common` (`49/49` pass), `programs/ballista` (`38/38` host tests pass), `clients/rust` (`72/72` pass), `clients/js` (`241/241` pass), `studio` (`126/126` pass), `tests/protocols` (`236/236` pass including 6 live mainnet Phase 2 tests), `kani` (`19` harnesses migrated, `17/17` offline mirrors pass), `certora` (`54` CVLR rules across 4 `v1.54` confs, `12/12` offline RT/conf tests pass, SBF-clean).
+- **Watch:**
+  - Complete host `cargo kani` and cloud `certoraSolanaProver` runs plus dual Tier-1 audits before any mainnet deployment.
+
+### 2026-11 · `BVM2` 4-byte word VM, fused zero-spill dispatch, typed banks, tiered CPIs & Lighthouse trailers · `refactor/bvm2` (`e82faf1`)
+- **Change:**
+  - Replaced `BVM1`'s 16-byte instruction record and tagged `RegisterValue` enum with a compact 4-byte word ISA (`37` opcodes, `1..=37`), 4 typed register banks (`regs_u64`, `regs_u128`, `regs_key`, `regs_bytes`), and a `#[forbid(unsafe_code)]` kernel in `common/src/kernel.rs`.
+  - Fused zero-spill `dispatch` (`[op, f1, f2, f3]` byte decode with loop state on `Machine` so hot locals stay in SBF callee-saved registers `r6..r9`, inline fast paths for `OP_MOVE` / `READ_U64` / `OP_EQ_FIXED`, 21 colder opcodes routed through `#[inline(never)] exec_extended`).
+  - Eliminated loop-entry register snapshotting (`carry_limit_*` static partitioning → **0.00 CU/iter** per declared register), skipped `account.try_borrow()` in `validate_account` whenever `disc_len == 0`, and split `invoke_cpi_reused` / `invoke_cpi_build` over tiered `invoke_bounded::<8/16/32/64>` monomorphizations with zero `__multi3` call sites.
+  - Added 128-byte `TemplateAccountHeader` v3 + 48-byte `CapabilityManifest`, `CloseTemplate`, `RunChecked`, `RunInline` (0-rent inline templates), and caller-attached Lighthouse post-condition trailers (0-CU fast path when `run_flags == 0`).
+  - Removed permanent rent-bearing `RegistryEntry` accounts and `GROUP_ANY`/`GROUP_COUNT`/`GROUP_LENGTH` opcodes; added stateless `SHA256` + `VERIFY_MERKLE`, `IF`/`ELSE`/`ENDIF`, `BREAK_IF`, `READ_BYTES`/`SLICE_BYTES`/`CAPTURE_RETURN_DATA`, `SIGNED_DELTA`, `REVALIDATE_ACCOUNT`, and `GUARD_SIGNER_GROUP`.
+- **Measured (final optimized `target/deploy/ballista.so`, `fixtures/cu-{ceilings,profile,phases}.json`):**
+  - Stripped SBF ELF (`target/deploy/ballista.so`): **`246,288` bytes** (`sha256: 683366c7528f74d5c54941a083adc9ae108ffa2c364aa0c911793a88cb4be182`), `0` stack-frame warnings, `0` `__multi3` call sites, `4` `invoke_bounded` monomorphizations.
+  - **Loop & throughput wins vs `BVM1`:** `payroll 30 rows` `46,435 → 46,110` (**−325 CU**, interpreter `5,096 → 3,535`, **−31%**); `sum 30 rows, no cpi` `10,357 → 8,741` (**−1,616 CU, −15.6%**); `count loop 30 passes` `8,207 → 5,923` (**−2,284 CU, −27.8%**); `PDA` search `1,300 → 1,222` / supplied bump `769 → 671`.
+  - **Core baselines:** `empty run` **653 CU** (BVM1: 581, interpreter 121 CU); `one system transfer` **2,851 CU** (BVM1: 2,390); `create template, payroll 30 rows` **8,317 CU** (includes `CapabilityManifest` + `callee_set_hash`).
+  - **New `BVM2` primitives:** `RunInline` empty **2,066 CU** / 1 SOL transfer **5,443 CU**; 1 SOL transfer + 2-rule Lighthouse v2 trailer **3,376 CU** (**357 CU** marginal for 1 SOL check, **0 CU** when unused); `GUARD_SIGNER_GROUP` over 8 token accounts **2,065 CU** (**105 CU/member**); 4-level Merkle allowlist **2,563 CU** (`VERIFY_MERKLE` **966 CU**, `SHA256` 32B **369 CU**); `IF`/`ELSE` branch **51 CU**.
+  - **Per-op wins vs `BVM1`:** `REQUIRE` `30 → 28`, `MOVE` `47 → 35`, `ADD` `83 → 80`, `u64` input `25 → 21`, `pubkey` input `46 → 19`, iteration w/ 1 invoke `1,516 → 1,484`, declared register/iter **0.00 CU**.
+  - **Template payload sizes (`fixtures/protocol-examples.json`):** All 12 flagship protocol templates compile identically in TypeScript and Rust to **526–920 bytes** (down up to **44.2%**: `jupiterDailyCapSwap` 1,014 → 566 B, `jupiterOracleCheckedSwap` 1,592 → 920 B, `signedQuoteSettlement` 1,362 → 802 B), so all 12/12 upload in 1 transaction.
+- **Checked:** `tests/ballista` Mollusk SBF suite (`91/91` pass), `tests/protocols` LiteSVM suite (`230/230` pass), `common` + `programs/ballista` (`29/29` pass, incl. `validate_account_and_writable_cpi_target_match_common_kernel`), `fuzz/support` (`9/9` pass, 1,500-program parity), and `fuzz-executor` (`500/500`, 37/37 opcodes).
+- **Watch:**
+  - Re-ratchet `fixtures/cu-ceilings.json`, `fixtures/cu-profile.json`, and `fixtures/example-ceilings.json` whenever the `BVM2` dispatcher or CPI tiers change.
+  - Certora and Kani formal specs must be migrated from `BVM1` to `BVM2`'s typed banks before any mainnet deployment (see `certora/README.md` and `kani/README.md`).
+
+---
+
+## Archived `BVM1` history (2026-09 – 2026-10)
+
+> Historical entries below document `BVM1` (superseded by `BVM2` on `refactor/bvm2`), including retired features such as `RegistryEntry` and `GROUP_ANY`/`GROUP_COUNT`/`GROUP_LENGTH`.
+
 ## Pending: verifier fixes, not merged
 
 ### 2026-10-03 · Group-opcode verification at finalization · `claude/verification`

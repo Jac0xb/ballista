@@ -1,18 +1,15 @@
-//! What a corpus exercises on the CPI side, the part only finalization checks:
+//! What a `BVM2` corpus exercises on the CPI side:
 //!
-//!     cargo run --release --manifest-path fuzz/Cargo.toml -p ballista-fuzz-support \
+//!     cargo run --release --manifest-path fuzz/support/Cargo.toml \
 //!         --example corpus_stats -- TARGET DIRECTORY...
-//!
-//! TARGET says how to read each file: `structured` builds it as that target does; any other name
-//! reads it as a payload. Counts the accepted programs, their invoke sites by scope, the account
-//! records the ceiling pass checked, and the worst-case CPI counts.
 
 use std::{collections::BTreeMap, env, fs};
 
 use ballista_fuzz_support::{
     ceiling::{self, Site},
+    checker::{CPI_ACCOUNT_FLAGS_MASK, NONE},
     harness,
-    model::Program,
+    model::{unpack_b4, Program},
     structured,
 };
 
@@ -52,17 +49,23 @@ fn main() {
                     Site::Repeat => "REPEAT body",
                 };
                 *sites.entry(name).or_default() += 1;
-                let cpi = &program.cpis[program.instrs[*pc].a as usize];
-                groups += usize::from(cpi.group != 0xff);
+                let cpi_idx = unpack_b4(program.code[*pc]).1 as usize;
+                let cpi = &program.cpis[cpi_idx];
+                groups += usize::from(cpi.group != NONE);
                 let start = cpi.account_start as usize;
                 let listed = &program.cpi_accounts[start..start + cpi.account_len as usize];
-                aliased += usize::from(listed.iter().enumerate().any(|(i, a)| listed[..i].iter().any(|b| b.account == a.account)));
-                // A record that uses every privilege its slot declares.
+                aliased += usize::from(
+                    listed
+                        .iter()
+                        .enumerate()
+                        .any(|(i, a)| listed[..i].iter().any(|b| b.account == a.account)),
+                );
                 at_ceiling += listed
                     .iter()
                     .filter(|record| {
-                        ceiling::declared(&program, record.account, *site)
-                            .is_some_and(|declared| record.flags != 0 && record.flags == declared & 3)
+                        ceiling::declared(&program, record.account, *site).is_some_and(|declared| {
+                            record.flags != 0 && record.flags == (declared & CPI_ACCOUNT_FLAGS_MASK)
+                        })
                     })
                     .count();
             }
@@ -70,7 +73,10 @@ fn main() {
     }
     println!("{target}: {files} inputs, {accepted} verify, {invoking} of those invoke");
     println!("invoke sites: {sites:?}; account records checked: {records}");
-    println!("invokes forwarding a group: {groups}; listing one slot twice: {aliased}; records at their slot's full privilege: {at_ceiling}");
+    println!(
+        "invokes forwarding a group: {groups}; listing one slot twice: {aliased}; \
+         records at their slot's full privilege: {at_ceiling}"
+    );
     let top: Vec<_> = worst.iter().rev().take(6).collect();
     println!("worst-case CPI counts, highest first (count: programs): {top:?}");
 }

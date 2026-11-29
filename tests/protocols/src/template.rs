@@ -1,6 +1,7 @@
-//! Upload templates with Ballista's own instructions, and build runs by the account and input
-//! names the TypeScript compiler recorded in `fixtures/protocol-examples.json`, or for the
-//! test-only runtime scenarios in `fixtures/protocol-scenarios.json`.
+//! Upload `BVM2` templates with Ballista's own instructions, close non-immutable ones, and build
+//! `Run`, `RunChecked`, and `RunInline` instructions (with optional Lighthouse v2 post-condition
+//! trailers) by the account and input names the TypeScript compiler recorded in
+//! `fixtures/protocol-examples.json` and `fixtures/protocol-scenarios.json`.
 //!
 //! Binding by name is the point: hand-copied positions are how a runner once came to pass an
 //! extra account.
@@ -9,12 +10,16 @@ use {
     crate::{decode_hex, tx},
     ballista_sdk::{
         ballista_common::template::{
-            ProgramView, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, MAX_INPUT_BYTES, MAX_RUNTIME_ACCOUNTS,
-            NO_INDEX, VALUE_BOOL, VALUE_BYTES, VALUE_I64, VALUE_PUBKEY, VALUE_U128, VALUE_U64,
+            ProgramView, ACCOUNT_DYNAMIC_WRITABLE, ACCOUNT_SIGNER, ACCOUNT_WRITABLE, INPUT_BOOL,
+            INPUT_BYTES, INPUT_I32, INPUT_I64, INPUT_PUBKEY, INPUT_U128, INPUT_U16, INPUT_U32,
+            INPUT_U64, INPUT_U8, MAX_INLINE_PAYLOAD_LEN, MAX_INPUT_BYTES, MAX_RUNTIME_ACCOUNTS,
+            NO_INDEX,
         },
-        begin_template_instruction, create_template_instruction, finalize_template_instruction,
-        find_template_pda, run_instruction, template_hash, write_template_chunk_instruction,
-        RunInputs,
+        begin_template_instruction, close_template_instruction, create_template_instruction,
+        finalize_template_instruction, find_template_pda, run_checked_instruction,
+        run_checked_instruction_with_trailer, run_inline_instruction,
+        run_inline_instruction_with_trailer, run_instruction, run_instruction_with_trailer,
+        template_hash, write_template_chunk_instruction, PostConditionBuilder, RunInputs,
     },
     litesvm::LiteSVM,
     serde::{Deserialize, Deserializer},
@@ -55,7 +60,7 @@ pub struct Example {
     pub row_inputs: Vec<String>,
     pub batch_accounts: Vec<String>,
     pub account_groups: Vec<String>,
-    /// The label of the step each instruction belongs to, by program counter. A step spans
+    /// The label of the step each instruction belongs to, by word program counter. A step spans
     /// several instructions, and unlabelled steps and hoisted loads have none.
     pub labels: BTreeMap<u16, String>,
 }
@@ -115,7 +120,8 @@ fn hex_payload<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D:
     Ok(decode_hex(&String::deserialize(deserializer)?))
 }
 
-/// Uploads `payload` as `creator`'s template `id` and returns the template's address.
+/// Uploads `payload` as `creator`'s closable (`immutable = false`) template `id` and returns the
+/// template's address.
 ///
 /// It uses Ballista's own instructions: one `create_template` when that fits in a transaction,
 /// otherwise `begin_template`, a `write_template_chunk` per 1,000 bytes, and
@@ -125,9 +131,26 @@ fn hex_payload<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D:
 ///
 /// If any of those transactions fails.
 pub fn upload(svm: &mut LiteSVM, creator: &Keypair, id: u16, payload: &[u8]) -> Address {
+    upload_with_flags(svm, creator, id, false, payload)
+}
+
+/// Uploads `payload` as an immutable (`TEMPLATE_FLAG_IMMUTABLE`) template so `CloseTemplate` is
+/// permanently refused and `CAP_IMMUTABLE` is set in the on-chain capability manifest.
+pub fn upload_immutable(svm: &mut LiteSVM, creator: &Keypair, id: u16, payload: &[u8]) -> Address {
+    upload_with_flags(svm, creator, id, true, payload)
+}
+
+/// Uploads `payload` as `creator`'s template `id` with explicit `immutable` flag.
+pub fn upload_with_flags(
+    svm: &mut LiteSVM,
+    creator: &Keypair,
+    id: u16,
+    immutable: bool,
+    payload: &[u8],
+) -> Address {
     let creator_address = creator.pubkey();
     let (template, _) = find_template_pda(&creator_address, id);
-    let create = create_template_instruction(creator_address, id, payload);
+    let create = create_template_instruction(creator_address, id, immutable, payload);
     let one_shot = tx::transaction(svm, creator, &[], std::slice::from_ref(&create), &[]);
     let instructions = if tx::wire_size(&one_shot) <= tx::PACKET_DATA_SIZE {
         vec![create]
@@ -136,6 +159,7 @@ pub fn upload(svm: &mut LiteSVM, creator: &Keypair, id: u16, payload: &[u8]) -> 
         let mut chunked = vec![begin_template_instruction(
             creator_address,
             id,
+            immutable,
             len,
             template_hash(payload),
         )];
@@ -158,10 +182,24 @@ pub fn upload(svm: &mut LiteSVM, creator: &Keypair, id: u16, payload: &[u8]) -> 
     template
 }
 
+/// Closes `creator`'s finalized non-immutable template account and reclaims its rent.
+pub fn close(
+    svm: &mut LiteSVM,
+    creator: &Keypair,
+    template: Address,
+) -> Result<tx::Outcome, tx::Failure> {
+    let ix = close_template_instruction(creator.pubkey(), template);
+    tx::send(svm, creator, &[], &[ix], &[])
+}
+
 /// A run input's value. Its type must be the one the template declares.
 #[derive(Clone, Copy, Debug)]
 pub enum InputValue<'v> {
     Bool(bool),
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    I32(i32),
     U64(u64),
     I64(i64),
     U128(u128),
@@ -170,12 +208,13 @@ pub enum InputValue<'v> {
     Bytes(&'v [u8]),
 }
 
-/// A `run` instruction, bound by name.
+/// A `Run`, `RunChecked`, or `RunInline` instruction, bound by name.
 ///
-/// The accounts are the template, the fixed accounts in `fixedAccounts` order, each batch row's
-/// accounts in `batchAccounts` order, then each account group's members in `accountGroups`
-/// order. The data is one length byte per group in `accountGroups` order, the inputs in `inputs`
-/// order, then each row's inputs in `rowInputs` order.
+/// The accounts are the template (for `Run` / `RunChecked`; omitted for `RunInline`), the fixed
+/// accounts in `fixedAccounts` order, each batch row's accounts in `batchAccounts` order, then
+/// each account group's members in `accountGroups` order. The data is one length byte per group in
+/// `accountGroups` order, the inputs in `inputs` order, then each row's inputs in `rowInputs`
+/// order, optionally followed by a Lighthouse v2 post-condition trailer.
 ///
 /// Every binding is checked against the template: a name it does not declare, a name bound
 /// twice, flags other than the declared ones, an address other than a pinned one, or a value of
@@ -185,18 +224,20 @@ pub enum InputValue<'v> {
 /// ```text
 /// let run = Run::new(template, &examples["tokenSweepIntoSwap"])
 ///     .account("seller", seller, true, true)
+///     .input_bytes("routeArgs", &leg.route_args)
 ///     .input_u64("dustFloor", 1_000)
 ///     .group("routeAccounts", leg.instructions.swap.accounts[4..].to_vec())
 ///     // ... every other name ...
 ///     .build();
 /// ```
 pub struct Run<'a> {
-    template: Address,
+    template: Option<Address>,
     view: ProgramView<'a>,
     accounts: Slots<'a, AccountMeta>,
     inputs: Slots<'a, Vec<u8>>,
     groups: Slots<'a, Vec<AccountMeta>>,
     rows: Vec<(Vec<AccountMeta>, Vec<Vec<u8>>)>,
+    trailer: Option<PostConditionBuilder>,
     example: &'a Example,
 }
 
@@ -208,19 +249,28 @@ pub struct Row<'a> {
 }
 
 impl<'a> Run<'a> {
-    /// Starts a run of the template at `template`, which holds `example`'s payload.
+    /// Starts a stored run of the template at `template`, which holds `example`'s payload.
     ///
     /// # Panics
     ///
     /// If the payload does not parse, or its header counts differ from the fixture's name lists.
     pub fn new(template: Address, example: &'a Example) -> Self {
+        Self::with_template(Some(template), example)
+    }
+
+    /// Starts an ephemeral `RunInline` of `example`'s payload without an on-chain template PDA.
+    pub fn inline(example: &'a Example) -> Self {
+        Self::with_template(None, example)
+    }
+
+    fn with_template(template: Option<Address>, example: &'a Example) -> Self {
         let view = ProgramView::parse(&example.payload)
             .unwrap_or_else(|error| panic!("the example's payload does not parse: {error:?}"));
         let header = view.header;
         assert!(
             header.fixed_account_count() == example.fixed_accounts.len()
                 && header.batch_stride() == example.batch_accounts.len()
-                && header.input_count() == example.inputs.len()
+                && header.fixed_input_count() == example.inputs.len()
                 && header.row_input_count() == example.row_inputs.len()
                 && header.account_group_count() == example.account_groups.len(),
             "the fixture's names do not match its payload's header; regenerate it with `pnpm fixtures`"
@@ -232,12 +282,14 @@ impl<'a> Run<'a> {
             inputs: Slots::new("inputs", &example.inputs),
             groups: Slots::new("account groups", &example.account_groups),
             rows: Vec::new(),
+            trailer: None,
             example,
         }
     }
 
-    /// Binds a fixed account. `writable` and `signer` must be the template's declared flags; they
-    /// are spelled out so a test reads plainly, and checked so they cannot drift.
+    /// Binds a fixed account. `writable` and `signer` must match the template's declared flags
+    /// (unless the slot is declared `ACCOUNT_DYNAMIC_WRITABLE`, in which case `writable` may be
+    /// `true` or `false`).
     pub fn account(mut self, name: &str, address: Address, writable: bool, signer: bool) -> Self {
         let position = self.accounts.position(name);
         let meta = bind_account(&self.view, position, name, address, writable, signer);
@@ -293,14 +345,13 @@ impl<'a> Run<'a> {
         self
     }
 
-    /// The `run` instruction.
-    ///
-    /// # Panics
-    ///
-    /// If a name is unbound, the row count is outside the template's batch bounds, or the run
-    /// passes more than 120 runtime accounts or 1,024 bytes of inputs, the limits the TypeScript
-    /// client enforces too.
-    pub fn build(self) -> Instruction {
+    /// Attaches a caller-supplied Lighthouse v2 post-condition trailer to this run.
+    pub fn post_conditions(mut self, trailer: PostConditionBuilder) -> Self {
+        self.trailer = Some(trailer);
+        self
+    }
+
+    fn finish_parts(self, max_runtime_accounts: usize) -> (Vec<AccountMeta>, Vec<u8>, Option<Vec<u8>>) {
         check_bound(
             "in the run",
             [
@@ -333,8 +384,8 @@ impl<'a> Run<'a> {
         }
         accounts.extend(groups.into_iter().flatten());
         assert!(
-            accounts.len() <= MAX_RUNTIME_ACCOUNTS,
-            "the run passes {} runtime accounts; Ballista takes at most {MAX_RUNTIME_ACCOUNTS}",
+            accounts.len() <= max_runtime_accounts,
+            "the run passes {} runtime accounts; Ballista takes at most {max_runtime_accounts}",
             accounts.len()
         );
         assert!(
@@ -342,7 +393,87 @@ impl<'a> Run<'a> {
             "the run's inputs are {} bytes; Ballista takes at most {MAX_INPUT_BYTES}",
             data.len()
         );
-        run_instruction(self.template, accounts, &data)
+        let trailer = self.trailer.and_then(|builder| {
+            (!builder.is_empty()).then(|| {
+                builder
+                    .encode_for_template(&self.example.fixed_accounts, Some(accounts.len()))
+                    .unwrap_or_else(|error| panic!("invalid post-condition trailer: {error}"))
+            })
+        });
+        (accounts, data, trailer)
+    }
+
+    /// The `Run` (`IX_RUN = 6`) instruction.
+    ///
+    /// # Panics
+    ///
+    /// If started with [`Run::inline`], if a name is unbound, the row count is outside the
+    /// template's batch bounds, or the run passes more than 63 runtime accounts (64 including the
+    /// template account) or 1,024 bytes of inputs.
+    pub fn build(self) -> Instruction {
+        let template = self
+            .template
+            .expect("Run::inline must be finished with build_inline()");
+        let (accounts, data, trailer) = self.finish_parts(MAX_RUNTIME_ACCOUNTS - 1);
+        match trailer {
+            Some(trailer) => run_instruction_with_trailer(template, accounts, &data, &trailer),
+            None => run_instruction(template, accounts, &data),
+        }
+    }
+
+    /// The `RunChecked` (`IX_RUN_CHECKED = 7`) instruction pinning `template_hash(&example.payload)`
+    /// and `required_cap_flags`.
+    pub fn build_checked(self, required_cap_flags: u32) -> Instruction {
+        let hash = template_hash(&self.example.payload);
+        self.build_checked_with_hash(hash, required_cap_flags)
+    }
+
+    /// The `RunChecked` instruction pinning an explicit `expected_payload_hash` and
+    /// `required_cap_flags`.
+    pub fn build_checked_with_hash(
+        self,
+        expected_payload_hash: [u8; 32],
+        required_cap_flags: u32,
+    ) -> Instruction {
+        let template = self
+            .template
+            .expect("Run::inline must be finished with build_inline()");
+        let (accounts, data, trailer) = self.finish_parts(MAX_RUNTIME_ACCOUNTS - 1);
+        match trailer {
+            Some(trailer) => run_checked_instruction_with_trailer(
+                template,
+                accounts,
+                expected_payload_hash,
+                required_cap_flags,
+                &data,
+                &trailer,
+            ),
+            None => run_checked_instruction(
+                template,
+                accounts,
+                expected_payload_hash,
+                required_cap_flags,
+                &data,
+            ),
+        }
+    }
+
+    /// The `RunInline` (`IX_RUN_INLINE = 8`) instruction executing `example.payload` without a
+    /// stored template account (up to 64 runtime accounts).
+    pub fn build_inline(self) -> Instruction {
+        let payload = &self.example.payload;
+        assert!(
+            !payload.is_empty() && payload.len() <= MAX_INLINE_PAYLOAD_LEN,
+            "inline payload is {} bytes; must be 1 to {MAX_INLINE_PAYLOAD_LEN}",
+            payload.len()
+        );
+        let (accounts, data, trailer) = self.finish_parts(MAX_RUNTIME_ACCOUNTS);
+        match trailer {
+            Some(trailer) => {
+                run_inline_instruction_with_trailer(accounts, payload, &data, &trailer)
+            }
+            None => run_inline_instruction(accounts, payload, &data),
+        }
     }
 }
 
@@ -359,7 +490,7 @@ impl<'a> Row<'a> {
     /// Binds one of the row's inputs.
     pub fn input(mut self, name: &str, value: InputValue) -> Self {
         let position = self.inputs.position(name);
-        let descriptor = self.view.header.input_count() + position;
+        let descriptor = self.view.header.fixed_input_count() + position;
         let bytes = encode_input(&self.view, descriptor, name, value);
         self.inputs.set(name, position, bytes);
         self
@@ -372,6 +503,18 @@ macro_rules! typed_inputs {
         impl $builder<'_> {
             pub fn input_bool(self, name: &str, value: bool) -> Self {
                 self.input(name, InputValue::Bool(value))
+            }
+            pub fn input_u8(self, name: &str, value: u8) -> Self {
+                self.input(name, InputValue::U8(value))
+            }
+            pub fn input_u16(self, name: &str, value: u16) -> Self {
+                self.input(name, InputValue::U16(value))
+            }
+            pub fn input_u32(self, name: &str, value: u32) -> Self {
+                self.input(name, InputValue::U32(value))
+            }
+            pub fn input_i32(self, name: &str, value: i32) -> Self {
+                self.input(name, InputValue::I32(value))
             }
             pub fn input_u64(self, name: &str, value: u64) -> Self {
                 self.input(name, InputValue::U64(value))
@@ -471,15 +614,20 @@ fn bind_account(
     signer: bool,
 ) -> AccountMeta {
     let constraint = &view.accounts[constraint];
-    let declared = (
-        constraint.flags & ACCOUNT_WRITABLE != 0,
-        constraint.flags & ACCOUNT_SIGNER != 0,
-    );
-    assert_eq!(
-        (writable, signer),
-        declared,
-        "account {name:?}: (writable, signer) must be the template's declared flags"
-    );
+    let declared_signer = constraint.flags & ACCOUNT_SIGNER != 0;
+    if constraint.flags & ACCOUNT_DYNAMIC_WRITABLE != 0 {
+        assert_eq!(
+            signer, declared_signer,
+            "account {name:?}: signer must be the template's declared flag"
+        );
+    } else {
+        let declared = (constraint.flags & ACCOUNT_WRITABLE != 0, declared_signer);
+        assert_eq!(
+            (writable, signer),
+            declared,
+            "account {name:?}: (writable, signer) must be the template's declared flags"
+        );
+    }
     if constraint.address_index != NO_INDEX {
         let pinned =
             Address::new_from_array(view.pubkeys[usize::from(constraint.address_index)].bytes);
@@ -494,24 +642,32 @@ fn bind_account(
 
 fn encode_input(view: &ProgramView, descriptor: usize, name: &str, value: InputValue) -> Vec<u8> {
     let descriptor = &view.inputs[descriptor];
-    let value_type = match value {
-        InputValue::Bool(_) => VALUE_BOOL,
-        InputValue::U64(_) => VALUE_U64,
-        InputValue::I64(_) => VALUE_I64,
-        InputValue::U128(_) => VALUE_U128,
-        InputValue::Pubkey(_) => VALUE_PUBKEY,
-        InputValue::Bytes(_) => VALUE_BYTES,
+    let input_type = match value {
+        InputValue::Bool(_) => INPUT_BOOL,
+        InputValue::U8(_) => INPUT_U8,
+        InputValue::U16(_) => INPUT_U16,
+        InputValue::U32(_) => INPUT_U32,
+        InputValue::I32(_) => INPUT_I32,
+        InputValue::U64(_) => INPUT_U64,
+        InputValue::I64(_) => INPUT_I64,
+        InputValue::U128(_) => INPUT_U128,
+        InputValue::Pubkey(_) => INPUT_PUBKEY,
+        InputValue::Bytes(_) => INPUT_BYTES,
     };
     // The type first: another type's maximum length says nothing useful.
     assert_eq!(
-        descriptor.value_type,
-        value_type,
+        descriptor.input_type,
+        input_type,
         "input {name:?} is a {}, not a {}",
-        type_name(descriptor.value_type),
-        type_name(value_type)
+        type_name(descriptor.input_type),
+        type_name(input_type)
     );
     let encoded = match value {
         InputValue::Bool(value) => RunInputs::new().bool(value),
+        InputValue::U8(value) => RunInputs::new().u8(value),
+        InputValue::U16(value) => RunInputs::new().u16(value),
+        InputValue::U32(value) => RunInputs::new().u32(value),
+        InputValue::I32(value) => RunInputs::new().i32(value),
         InputValue::U64(value) => RunInputs::new().u64(value),
         InputValue::I64(value) => RunInputs::new().i64(value),
         InputValue::U128(value) => RunInputs::new().u128(value),
@@ -529,14 +685,18 @@ fn encode_input(view: &ProgramView, descriptor: usize, name: &str, value: InputV
     encoded.finish()
 }
 
-fn type_name(value_type: u8) -> &'static str {
-    match value_type {
-        VALUE_BOOL => "bool",
-        VALUE_U64 => "u64",
-        VALUE_I64 => "i64",
-        VALUE_U128 => "u128",
-        VALUE_PUBKEY => "pubkey",
-        VALUE_BYTES => "bytes",
+fn type_name(input_type: u8) -> &'static str {
+    match input_type {
+        INPUT_BOOL => "bool",
+        INPUT_U8 => "u8",
+        INPUT_U16 => "u16",
+        INPUT_U32 => "u32",
+        INPUT_I32 => "i32",
+        INPUT_U64 => "u64",
+        INPUT_I64 => "i64",
+        INPUT_U128 => "u128",
+        INPUT_PUBKEY => "pubkey",
+        INPUT_BYTES => "bytes",
         _ => "value of an unknown type",
     }
 }
@@ -552,8 +712,10 @@ mod tests {
         ballista_sdk::{
             ballista_common::template::{
                 TemplateAccount, ACCOUNT_EXECUTABLE, DATA_REG_U64, MAX_TEMPLATE_PAYLOAD_LEN,
+                TEMPLATE_ACCOUNT_VERSION,
             },
-            ProgramBuilder, Segment, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
+            ProgramBuilder, Segment, CAP_ALL_PROGRAMS_PINNED, CAP_IMMUTABLE, CAP_ZERO_CPI, IX_RUN,
+            SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
         },
     };
 
@@ -568,30 +730,31 @@ mod tests {
     fn every_example_lines_up_with_its_payload() {
         let (examples, scenarios) = (examples(), scenarios());
         assert_eq!(examples.iter().count(), 12);
-        assert_eq!(scenarios.iter().count(), 6);
+        assert_eq!(scenarios.iter().count(), 7);
         for (name, example) in examples.iter().chain(scenarios.iter()) {
             // `Run::new` checks the header's counts against the name lists.
             let view = Run::new(key(1), example).view;
             assert!(!example.labels.is_empty(), "{name} labels no step");
-            let instructions = view.instructions.len();
+            let code_words = view.code.len();
             assert!(
                 example
                     .labels
                     .keys()
-                    .all(|&pc| usize::from(pc) < instructions),
-                "{name} labels a pc past its {instructions} instructions"
+                    .all(|&pc| usize::from(pc) < code_words),
+                "{name} labels a word pc past its {code_words} code words"
             );
         }
     }
 
-    /// Every instruction of a labelled step carries the label, so any pc a failure reports in it
-    /// names the step.
+    /// Every instruction of a labelled step carries the label, so any word pc a failure reports in
+    /// it names the step. `BVM2` instructions occupy 1..=3 words each.
     #[test]
     fn labels_name_the_step_each_pc_belongs_to() {
         let examples = examples();
         // Program counters move whenever a template changes, so this checks the shape of the map
         // rather than particular numbers: the fill check is the last step, one step spans several
-        // consecutive pcs, and the floor it compares against is computed immediately before it.
+        // consecutive variable-width instructions, and the floor it compares against is computed
+        // immediately before it.
         let swap = &examples["jupiterOracleCheckedSwap"];
         let fill: Vec<u16> = swap
             .labels
@@ -604,13 +767,20 @@ mod tests {
             "a labelled step spans several pcs: {fill:?}"
         );
         assert!(
-            fill.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            fill.windows(2)
+                .all(|pair| (1..=3).contains(&(pair[1] - pair[0]))),
             "{fill:?}"
         );
         assert_eq!(fill.last(), swap.labels.keys().max());
-        assert_eq!(swap.label_at(fill[0] - 1), Some("computeOracleFloor"));
+        let before_fill = swap
+            .labels
+            .range(..fill[0])
+            .next_back()
+            .map(|(_, label)| label.as_str());
+        assert_eq!(before_fill, Some("computeOracleFloor"));
         // Inputs and constants are loaded before the first step, unlabelled.
         assert_eq!(swap.label_at(0), None);
+
         let sweep = &examples["tokenSweepIntoSwap"];
         let worth: Vec<u16> = sweep
             .labels
@@ -620,7 +790,9 @@ mod tests {
             .collect();
         assert!(worth.len() > 1, "{worth:?}");
         assert!(
-            worth.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            worth
+                .windows(2)
+                .all(|pair| (1..=3).contains(&(pair[1] - pair[0]))),
             "{worth:?}"
         );
     }
@@ -731,12 +903,13 @@ mod tests {
         let treasury = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let recipient = builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
         builder.batch(3, 1);
-        let enabled = builder.input(VALUE_BOOL, 0);
-        let amount = builder.row_input(VALUE_U64, 0);
+        let enabled = builder.input(INPUT_BOOL, 0);
+        let amount = builder.row_input(INPUT_U64, 0);
         let enabled = builder.load_input(enabled);
         builder.require(enabled);
         let transfer = builder.blob(&[2, 0, 0, 0]);
-        builder.for_each(0, |body| {
+        builder.mark_carry_limits();
+        builder.for_each(|body| {
             let amount = body.load_input(amount);
             let pay = body.cpi_with_group(
                 system,
@@ -814,12 +987,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the run passes 121 runtime accounts; Ballista takes at most 120")]
-    fn more_than_120_runtime_accounts_panic() {
+    #[should_panic(expected = "the run passes 64 runtime accounts; Ballista takes at most 63")]
+    fn more_than_63_runtime_accounts_in_stored_run_panic() {
         let examples = examples();
         let example = &examples["tokenSweepIntoSwap"];
-        // Five fixed accounts and 116 route accounts.
-        let route: Vec<AccountMeta> = (0..116)
+        // Five fixed accounts and 59 route accounts = 64 runtime accounts (65 with template).
+        let route: Vec<AccountMeta> = (0..59)
             .map(|index| AccountMeta::new_readonly(key(index), false))
             .collect();
         let _ = Run::new(key(99), example)
@@ -828,11 +1001,7 @@ mod tests {
             .account("seller", key(1), true, true)
             .account("sourceAta", key(2), true, false)
             .account("destinationAta", key(3), true, false)
-            .input_bytes("routePlan", &[0; 4])
-            .input_u64("quotedInAmount", 1)
-            .input_u64("quotedOutAmount", 1)
-            .input_u64("slippageBps", 50)
-            .input_u64("platformFeeBps", 0)
+            .input_bytes("routeArgs", &[0; 23])
             .input_u64("dustFloor", 0)
             .group("routeAccounts", route)
             .build();
@@ -842,7 +1011,7 @@ mod tests {
     #[should_panic(expected = "the run's inputs are 1026 bytes; Ballista takes at most 1024")]
     fn more_than_1024_input_bytes_panic() {
         let mut builder = ProgramBuilder::new();
-        builder.input(VALUE_BYTES, 1_024);
+        builder.input(INPUT_BYTES, 1_024);
         let example = Example {
             payload: builder.build().unwrap(),
             fixed_accounts: vec![],
@@ -859,11 +1028,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "input \"routePlan\" takes at most 512 bytes; given 513")]
+    #[should_panic(expected = "input \"routeArgs\" takes at most 531 bytes; given 532")]
     fn bytes_longer_than_declared_panic() {
         let examples = examples();
         let _ =
-            deposit_run(&examples["jupiterDepositExactOutput"]).input_bytes("routePlan", &[0; 513]);
+            deposit_run(&examples["jupiterDepositExactOutput"]).input_bytes("routeArgs", &[0; 532]);
     }
 
     /// Another type's maximum length would say "at most 0 bytes", which is no help.
@@ -883,7 +1052,11 @@ mod tests {
         let example = &examples["jupiterDepositExactOutput"];
         let template = key(99);
         let owner = key(4);
-        let route_plan = [1, 0, 0, 0, 2, 3, 4];
+        let mut route_args = vec![1, 0, 0, 0, 2, 3, 4];
+        route_args.extend_from_slice(&1_000_000u64.to_le_bytes());
+        route_args.extend_from_slice(&990_000u64.to_le_bytes());
+        route_args.extend_from_slice(&50u16.to_le_bytes());
+        route_args.push(0u8);
         let route_accounts = vec![
             AccountMeta::new_readonly(JUPITER, false),
             AccountMeta::new(key(21), false),
@@ -901,8 +1074,6 @@ mod tests {
             .group("farmAccounts", farm_accounts)
             .group("routeAccounts", route_accounts)
             .input_u64("minimumOut", 1_234_567)
-            .input_u64("platformFeeBps", 0)
-            .input_u64("slippageBps", 50)
             .account("reserveDestinationDepositCollateral", key(13), true, false)
             .account("reserveCollateralMint", key(12), true, false)
             .account("reserveLiquiditySupply", key(11), true, false)
@@ -920,21 +1091,17 @@ mod tests {
                 false,
                 false,
             )
-            .input_u64("quotedOutAmount", 990_000)
-            .input_u64("inAmount", 1_000_000)
-            .input_bytes("routePlan", &route_plan)
+            .input_bytes("routeArgs", &route_args)
             .account("tokenProgram", TOKEN_PROGRAM_ID, false, false)
             .account("kamino", KAMINO, false, false)
             .account("jupiter", JUPITER, false, false)
             .build();
 
-        // `run`, then routeAccounts' length and farmAccounts'.
-        let mut data = vec![5, 3, 3];
-        data.extend_from_slice(&7u16.to_le_bytes());
-        data.extend_from_slice(&route_plan);
-        for value in [1_000_000u64, 990_000, 50, 0, 1_234_567] {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
+        // `IX_RUN` (6), `run_flags` (0), then routeAccounts' length and farmAccounts'.
+        let mut data = vec![IX_RUN, 0, 3, 3];
+        data.extend_from_slice(&(route_args.len() as u16).to_le_bytes());
+        data.extend_from_slice(&route_args);
+        data.extend_from_slice(&1_234_567u64.to_le_bytes());
         let by_hand = Instruction {
             program_id: ballista_sdk::ID,
             accounts: vec![
@@ -984,7 +1151,7 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "unbound in the run: accounts [\"kamino\", \"tokenProgram\", \"instructionsSysvar\", \"owner\", \"sourceAta\", \"destinationAta\", \"obligation\", \"lendingMarket\", \"lendingMarketAuthority\", \"reserve\", \"reserveLiquidityMint\", \"reserveLiquiditySupply\", \"reserveCollateralMint\", \"reserveDestinationDepositCollateral\"], inputs [\"routePlan\", \"inAmount\", \"quotedOutAmount\", \"slippageBps\", \"platformFeeBps\", \"minimumOut\"], account groups [\"routeAccounts\", \"farmAccounts\"]"
+        expected = "unbound in the run: accounts [\"kamino\", \"tokenProgram\", \"instructionsSysvar\", \"owner\", \"sourceAta\", \"destinationAta\", \"obligation\", \"lendingMarket\", \"lendingMarketAuthority\", \"reserve\", \"reserveLiquidityMint\", \"reserveLiquiditySupply\", \"reserveCollateralMint\", \"reserveDestinationDepositCollateral\"], inputs [\"routeArgs\", \"minimumOut\"], account groups [\"routeAccounts\", \"farmAccounts\"]"
     )]
     fn a_missing_name_panics() {
         let examples = examples();
@@ -1076,10 +1243,11 @@ mod tests {
         }
         let built = run.input_u64("dustFloor", 9).build();
         assert_eq!(built.accounts, expected);
-        assert_eq!(built.data, [&[5][..], &9u64.to_le_bytes()].concat());
+        assert_eq!(built.data, [&[IX_RUN, 0][..], &9u64.to_le_bytes()].concat());
     }
 
-    /// A template too large for one transaction goes up in chunks and runs.
+    /// A template too large for one transaction goes up in chunks, writes a 128-byte v3 header
+    /// with its capability manifest, and runs.
     #[test]
     fn a_large_template_uploads_in_chunks() {
         let mut builder = ProgramBuilder::new();
@@ -1091,7 +1259,7 @@ mod tests {
         );
         let from = builder.account(ACCOUNT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
         let to = builder.account(ACCOUNT_WRITABLE, None, None, 0);
-        let lamports = builder.input(VALUE_U64, 0);
+        let lamports = builder.input(INPUT_U64, 0);
         let amount = builder.load_input(lamports);
         let transfer = builder.blob(&[2, 0, 0, 0]);
         // Unused bytes, there only to make the payload too large for one transaction.
@@ -1121,6 +1289,13 @@ mod tests {
 
         let stored = svm.get_account(&template).unwrap();
         let account = TemplateAccount::parse(&stored.data).unwrap();
+        assert_eq!(account.header().version(), TEMPLATE_ACCOUNT_VERSION);
+        assert_eq!(account.header().as_bytes().len(), 128);
+        assert!(!account.header().is_immutable());
+        assert_ne!(
+            account.header().manifest().cap_flags() & CAP_ALL_PROGRAMS_PINNED,
+            0
+        );
         assert_eq!(account.payload(), payload.as_slice());
         assert!(account.finalized_program().is_ok());
 
@@ -1135,5 +1310,105 @@ mod tests {
         );
         tx::send(&mut svm, &creator, &[], &[run], &[]).unwrap();
         assert_eq!(svm.get_balance(&destination), Some(SOL + 1_000));
+    }
+
+    /// Mutable templates can be closed to reclaim rent; immutable templates set `CAP_IMMUTABLE`
+    /// and refuse `CloseTemplate` with `TemplateImmutable`. `RunChecked`, `RunInline`, and
+    /// caller-attached Lighthouse v2 post-condition trailers enforce their invariants on-chain.
+    #[test]
+    fn lifecycle_checked_inline_and_post_conditions_work() {
+        let transfer = Example {
+            payload: decode_hex(include_str!("../../../fixtures/system-transfer.hex")),
+            fixed_accounts: names(&["systemProgram", "source", "destination"]),
+            inputs: names(&["amount"]),
+            row_inputs: vec![],
+            batch_accounts: vec![],
+            account_groups: vec![],
+            labels: BTreeMap::new(),
+        };
+        let (mut svm, creator) = bare_svm();
+        let sender = keypair(b"ballista-protocol-tests-sender-1");
+        let recipient = keypair(b"ballista-protocol-tests-receiver").pubkey();
+        for key in [sender.pubkey(), recipient] {
+            fund(&mut svm, &key, SOL);
+        }
+
+        // Closable template: upload, verify header, close, reclaim rent.
+        let before_upload = svm.get_balance(&creator.pubkey()).unwrap();
+        let closable = upload(&mut svm, &creator, 1, &transfer.payload);
+        let rent = svm.get_account(&closable).unwrap().lamports;
+        assert!(rent > 0);
+        let close_outcome = close(&mut svm, &creator, closable).unwrap();
+        assert!(svm.get_account(&closable).is_none_or(|a| a.lamports == 0));
+        assert!(
+            svm.get_balance(&creator.pubkey()).unwrap() + close_outcome.fee + 5_000
+                >= before_upload
+        );
+
+        // Immutable template: sets CAP_IMMUTABLE and refuses CloseTemplate.
+        let immutable = upload_immutable(&mut svm, &creator, 2, &transfer.payload);
+        let stored = svm.get_account(&immutable).unwrap();
+        let parsed = TemplateAccount::parse(&stored.data).unwrap();
+        assert!(parsed.header().is_immutable());
+        assert_ne!(parsed.header().manifest().cap_flags() & CAP_IMMUTABLE, 0);
+        let close_err = close(&mut svm, &creator, immutable).unwrap_err();
+        assert_eq!(tx::ballista_error(&close_err), Some(("TemplateImmutable", 0)));
+
+        // RunChecked passes with matching hash + satisfied capability bits.
+        let checked_ok = Run::new(immutable, &transfer)
+            .account("systemProgram", SYSTEM_PROGRAM_ID, false, false)
+            .account("source", sender.pubkey(), true, true)
+            .account("destination", recipient, true, false)
+            .input_u64("amount", 1_000)
+            .post_conditions(
+                PostConditionBuilder::new()
+                    .sol_max_debit("source", 1_000)
+                    .sol_min_delta("destination", 1_000),
+            )
+            .build_checked(CAP_ALL_PROGRAMS_PINNED | CAP_IMMUTABLE);
+        tx::send(&mut svm, &sender, &[], &[checked_ok], &[]).unwrap();
+        assert_eq!(svm.get_balance(&recipient), Some(SOL + 1_000));
+
+        // RunChecked rejects wrong payload hash and unmet capability flag.
+        let wrong_hash = Run::new(immutable, &transfer)
+            .account("systemProgram", SYSTEM_PROGRAM_ID, false, false)
+            .account("source", sender.pubkey(), true, true)
+            .account("destination", recipient, true, false)
+            .input_u64("amount", 1_000)
+            .build_checked_with_hash([0xff; 32], 0);
+        let err = tx::send(&mut svm, &sender, &[], &[wrong_hash], &[]).unwrap_err();
+        assert_eq!(tx::ballista_error(&err), Some(("HashMismatch", 0)));
+
+        let unmet_cap = Run::new(immutable, &transfer)
+            .account("systemProgram", SYSTEM_PROGRAM_ID, false, false)
+            .account("source", sender.pubkey(), true, true)
+            .account("destination", recipient, true, false)
+            .input_u64("amount", 1_000)
+            .build_checked(CAP_ZERO_CPI);
+        let err = tx::send(&mut svm, &sender, &[], &[unmet_cap], &[]).unwrap_err();
+        assert_eq!(tx::ballista_error(&err), Some(("CapabilityMismatch", 0)));
+
+        // Post-condition trailer rolls back the transfer when violated.
+        let bad_post = Run::new(immutable, &transfer)
+            .account("systemProgram", SYSTEM_PROGRAM_ID, false, false)
+            .account("source", sender.pubkey(), true, true)
+            .account("destination", recipient, true, false)
+            .input_u64("amount", 1_000)
+            .post_conditions(PostConditionBuilder::new().sol_max_debit("source", 999))
+            .build();
+        let err = tx::send(&mut svm, &sender, &[], &[bad_post], &[]).unwrap_err();
+        assert_eq!(tx::ballista_error(&err), Some(("PostConditionFailed", 0)));
+        assert_eq!(svm.get_balance(&recipient), Some(SOL + 1_000));
+
+        // RunInline executes with 0 template rent and enforces its post-condition trailer.
+        let inline_ix = Run::inline(&transfer)
+            .account("systemProgram", SYSTEM_PROGRAM_ID, false, false)
+            .account("source", sender.pubkey(), true, true)
+            .account("destination", recipient, true, false)
+            .input_u64("amount", 2_500)
+            .post_conditions(PostConditionBuilder::new().sol_min_delta("destination", 2_500))
+            .build_inline();
+        tx::send(&mut svm, &sender, &[], &[inline_ix], &[]).unwrap();
+        assert_eq!(svm.get_balance(&recipient), Some(SOL + 3_500));
     }
 }

@@ -12,8 +12,6 @@ import {
 } from '@jac0xb/ballista';
 import { BALLISTA_ADDRESS } from '@jac0xb/ballista/kit';
 
-// Stand-ins so the example runs as written: replace them with the swap and vault programs, the
-// vault's deposit discriminator, and the inner template's address (`getTemplateAddress` gives it).
 const SWAP_PROGRAM = SYSTEM_PROGRAM_ADDRESS_BYTES;
 const VAULT_PROGRAM = SYSTEM_PROGRAM_ADDRESS_BYTES;
 const DEPOSIT_DISCRIMINATOR = Uint8Array.of(2, 0, 0, 0);
@@ -21,10 +19,10 @@ const INNER_TEMPLATE = new Uint8Array(32).fill(7);
 
 const BALLISTA = Uint8Array.from(getAddressEncoder().encode(BALLISTA_ADDRESS));
 
-/** Run the inner swap template, then deposit exactly what it returned. */
+/** Run the inner swap template, capture its return data, and deposit exactly what it returned. */
 export const nestedSwapThenDeposit = defineTemplate({
   inputs: {
-    /** The inner run's data after the `run` tag. */
+    /** The inner run's data after `[INSTRUCTION_RUN, run_flags=0]`. */
     innerRun: { type: 'bytes', maxLength: 512 },
   },
   accounts: {
@@ -39,7 +37,6 @@ export const nestedSwapThenDeposit = defineTemplate({
   steps: [
     step.invoke({
       program: account.fixed('ballista'),
-      // The inner template, then the inner run's accounts in the order it declares them.
       accounts: [
         { account: account.fixed('innerTemplate'), signer: false, writable: false },
         { account: account.fixed('swapProgram'), signer: false, writable: false },
@@ -47,10 +44,10 @@ export const nestedSwapThenDeposit = defineTemplate({
         { account: account.fixed('pool'), signer: false, writable: true },
         { account: account.fixed('receivedTokens'), signer: false, writable: true },
       ],
-      data: [data.literal(Uint8Array.of(INSTRUCTION_RUN)), data.encode('bytes', expression.input('innerRun'))],
+      data: [data.literal(Uint8Array.of(INSTRUCTION_RUN, 0)), data.encode('bytes', expression.input('innerRun'))],
     }),
-    // Straight after the call.
-    step.let('received', expression.returnData('u64')),
+    step.captureReturnData('innerReturn', { expectedProgram: account.fixed('ballista') }),
+    step.let('received', expression.readBytes(expression.variable('innerReturn'), 0, 'u64')),
     step.invoke({
       program: account.fixed('vaultProgram'),
       accounts: [
@@ -70,12 +67,10 @@ import { compileTemplate, encodeRunInputs } from '@jac0xb/ballista';
 import { SYSTEM_PROGRAM_ADDRESS, buildKitRunInstruction } from '@jac0xb/ballista/kit';
 import { swapAndReturnWhatArrived } from './swap-and-return-what-arrived.js';
 
-// The same stand-ins as the template.
 const INNER_TEMPLATE_ADDRESS = getAddressDecoder().decode(INNER_TEMPLATE);
 const SWAP_PROGRAM_ADDRESS = SYSTEM_PROGRAM_ADDRESS;
 const VAULT_PROGRAM_ADDRESS = SYSTEM_PROGRAM_ADDRESS;
 
-/** `innerRun` is what the inner template's own run would carry: its inputs, encoded. */
 export function runNestedSwapThenDeposit(run: {
   templateAddress: Address;
   payer: Address;

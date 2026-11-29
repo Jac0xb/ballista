@@ -98,11 +98,7 @@ fn run(svm: &LiteSVM, scene: &Scene, minimum_out: u64) -> Instruction {
             true,
             false,
         )
-        .input_bytes("routePlan", &scene.leg.route.route_plan)
-        .input_u64("inAmount", scene.leg.route.in_amount)
-        .input_u64("quotedOutAmount", scene.leg.route.quoted_out_amount)
-        .input_u64("slippageBps", scene.leg.route.slippage_bps.into())
-        .input_u64("platformFeeBps", scene.leg.route.platform_fee_bps.into())
+        .input_bytes("routeArgs", &scene.leg.route.args)
         .input_u64("minimumOut", minimum_out)
         .group("routeAccounts", lending::route_group(&scene.leg))
         .group(
@@ -234,4 +230,29 @@ fn a_setup_refresh_hides_a_missing_refresh_until_the_slot_moves() {
     let failure =
         tx::send(&mut svm, &scene.owner, &[], &bare, &scene.leg.lookup_tables).unwrap_err();
     kamino::refused(&failure, LendingError::ObligationStale);
+}
+
+/// `guardRouteAccounts` refuses any writable token account owned by `owner` smuggled into
+/// `routeAccounts` outside `[sourceAta, destinationAta]` before Jupiter runs.
+#[test]
+fn an_extra_writable_owner_account_in_route_accounts_fails_at_guard_route_accounts() {
+    let (mut svm, scene) = scene();
+    let examples = template::examples();
+    let example = &examples[NAME];
+    let extra = keypair(b"ballista-protocol-tests-dep-extr");
+    let owner = scene.owner.pubkey();
+    let create = wallet::create_token_account(&svm, &owner, &extra.pubkey(), &USDC_MINT, &owner);
+    tx::send(&mut svm, &scene.owner, &[&extra], &create, &[]).unwrap();
+
+    let mut ix = run(&svm, &scene, 1);
+    let route_len = usize::from(ix.data[2]);
+    // Accounts layout: [template, fixed(15), routeAccounts(route_len), farmAccounts(farm_len)].
+    let insert_at = 1 + example.fixed_accounts.len() + route_len;
+    ix.accounts
+        .insert(insert_at, solana_instruction::AccountMeta::new(extra.pubkey(), false));
+    ix.data[2] += 1;
+
+    let failure = send_run(&mut svm, &scene, ix).unwrap_err();
+    tx::assert_ballista_failure(&failure, example, "SignerGroupViolation", "guardRouteAccounts");
+    assert!(!jupiter_ran(&JUPITER, &failure), "{failure:?}");
 }

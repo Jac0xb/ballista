@@ -193,3 +193,53 @@ fn every_whirlpool_call_passes_the_accounts_orcas_client_does() {
     }
     assert!(differences.is_empty(), "\n{}", differences.join("\n"));
 }
+
+/// Both Orca templates pin the 8-byte Anchor `Position` account discriminator on `position` and
+/// accept both SPL Token and Token-2022 (`[TOKEN, TOKEN_2022]`) on `positionTokenAccount`,
+/// `tokenOwnerAccountA`, and `tokenOwnerAccountB`.
+#[test]
+fn orca_templates_pin_position_discriminator_and_both_token_programs() {
+    use ballista_sdk::{
+        anchor_account_discriminator,
+        ballista_common::template::{NO_INDEX, TOKEN_2022_PROGRAM_ADDRESS, TOKEN_PROGRAM_ADDRESS},
+    };
+    let expected_disc = anchor_account_discriminator("Position");
+    let examples = examples();
+    for name in ["orcaCompoundFees", "orcaHarvestManyPositions"] {
+        let example = &examples[name];
+        let view = ProgramView::parse(&example.payload).unwrap();
+        let all_names: Vec<&str> = example
+            .fixed_accounts
+            .iter()
+            .chain(&example.batch_accounts)
+            .map(String::as_str)
+            .collect();
+
+        let pos_idx = all_names.iter().position(|&n| n == "position").unwrap();
+        let pos = &view.accounts[pos_idx];
+        assert_eq!(pos.disc_offset(), 0, "{name} position disc_offset");
+        assert_eq!(pos.disc_len(), 8, "{name} position disc_len");
+        let disc_start = pos.disc_blob_offset();
+        assert_eq!(
+            &view.blob[disc_start..disc_start + 8],
+            &expected_disc,
+            "{name} position Anchor discriminator"
+        );
+
+        for slot in ["positionTokenAccount", "tokenOwnerAccountA", "tokenOwnerAccountB"] {
+            let idx = all_names.iter().position(|&n| n == slot).unwrap();
+            let constraint = &view.accounts[idx];
+            assert_ne!(constraint.owner_a_index, NO_INDEX, "{name} {slot} owner 1");
+            assert_ne!(constraint.owner_b_index, NO_INDEX, "{name} {slot} owner 2");
+            let owners = [
+                view.pubkeys[usize::from(constraint.owner_a_index)].bytes,
+                view.pubkeys[usize::from(constraint.owner_b_index)].bytes,
+            ];
+            assert_eq!(
+                owners,
+                [TOKEN_PROGRAM_ADDRESS, TOKEN_2022_PROGRAM_ADDRESS],
+                "{name} {slot} owners"
+            );
+        }
+    }
+}

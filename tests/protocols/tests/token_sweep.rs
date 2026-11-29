@@ -138,7 +138,7 @@ impl<'a> Sweep<'a> {
         self.sell_routed(
             balance,
             slippage_bps,
-            u64::from(self.leg.route.platform_fee_bps),
+            self.leg.route.platform_fee_bps,
             dust_floor,
             Routing::of(self.leg),
         )
@@ -150,24 +150,21 @@ impl<'a> Sweep<'a> {
         &mut self,
         balance: u64,
         slippage_bps: u16,
-        platform_fee_bps: u64,
+        platform_fee_bps: u8,
         dust_floor: u64,
         routing: Routing,
     ) -> Result<Outcome, Failure> {
         let leg = self.leg;
         let seller = self.seller.pubkey();
         token_account(&mut self.svm, &seller, &self.usdc, balance);
+        let route_args = leg.route.with_fees(slippage_bps, platform_fee_bps);
         let run = Run::new(self.template, self.example)
             .account("jupiter", self.jupiter, false, false)
             .account("tokenProgram", TOKEN_PROGRAM_ID, false, false)
             .account("seller", seller, true, true)
             .account("sourceAta", routing.source, true, false)
             .account("destinationAta", routing.destination, true, false)
-            .input_bytes("routePlan", &leg.route.route_plan)
-            .input_u64("quotedInAmount", leg.route.in_amount)
-            .input_u64("quotedOutAmount", leg.route.quoted_out_amount)
-            .input_u64("slippageBps", u64::from(slippage_bps))
-            .input_u64("platformFeeBps", platform_fee_bps)
+            .input_bytes("routeArgs", &route_args)
             .input_u64("dustFloor", dust_floor)
             .group("routeAccounts", routing.steps)
             .build();
@@ -326,7 +323,7 @@ fn an_attackers_destination_fails_at_proceeds_go_to_the_seller() {
     let sale = sweep.sell_routed(
         balance,
         leg.route.slippage_bps,
-        u64::from(leg.route.platform_fee_bps),
+        leg.route.platform_fee_bps,
         DUST_FLOOR,
         Routing {
             destination: attacker_wsol,
@@ -359,7 +356,7 @@ fn an_attackers_destination_fails_at_proceeds_go_to_the_seller() {
     let sale = sweep.sell_routed(
         balance,
         leg.route.slippage_bps,
-        u64::from(leg.route.platform_fee_bps),
+        leg.route.platform_fee_bps,
         DUST_FLOOR,
         Routing::paying(leg, attacker_wsol),
     );
@@ -395,7 +392,7 @@ fn a_hostile_platform_fee_fails_at_platform_fee_within_cap() {
             .sell_routed(
                 balance,
                 slippage_bps,
-                u64::from(platform_fee_bps),
+                platform_fee_bps,
                 DUST_FLOOR,
                 Routing::platform_fee_to(leg, attacker_wsol),
             )
@@ -434,7 +431,7 @@ fn another_wallets_source_fails_at_sweeps_the_sellers_own_balance() {
         .sell_routed(
             balance,
             leg.route.slippage_bps,
-            u64::from(leg.route.platform_fee_bps),
+            leg.route.platform_fee_bps,
             DUST_FLOOR,
             Routing {
                 source: theirs,
@@ -446,6 +443,40 @@ fn another_wallets_source_fails_at_sweeps_the_sellers_own_balance() {
     assert!(!jupiter_ran(&sweep.jupiter, &failure), "{failure:?}");
     sweep.assert_nothing_sold(balance, before, &failure);
     assert_eq!(token_balance(&sweep.svm, &theirs), balance);
+}
+
+/// `guardRouteAccounts` refuses any writable token account owned by `seller` smuggled into
+/// `routeAccounts` outside `[sourceAta, destinationAta]` before Jupiter runs.
+#[test]
+fn an_extra_writable_seller_account_in_route_accounts_fails_at_guard_route_accounts() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let examples = examples();
+    let example = &examples[TEMPLATE];
+    let mut sweep = Sweep::new(&snapshot, example);
+    let leg = sweep.leg;
+    let balance = leg.route.in_amount;
+    let seller = sweep.seller.pubkey();
+    let extra = keypair(b"ballista-protocol-tests-swp-extr");
+    let create = wallet::create_token_account(&sweep.svm, &seller, &extra.pubkey(), &sweep.usdc, &seller);
+    tx::send(&mut sweep.svm, &sweep.seller, &[&extra], &create, &[]).unwrap();
+
+    let mut routing = Routing::of(leg);
+    routing
+        .steps
+        .push(solana_instruction::AccountMeta::new(extra.pubkey(), false));
+    let before = sweep.lamports();
+    let failure = sweep
+        .sell_routed(
+            balance,
+            leg.route.slippage_bps,
+            leg.route.platform_fee_bps,
+            DUST_FLOOR,
+            routing,
+        )
+        .unwrap_err();
+    tx::assert_ballista_failure(&failure, example, "SignerGroupViolation", "guardRouteAccounts");
+    assert!(!jupiter_ran(&sweep.jupiter, &failure), "{failure:?}");
+    sweep.assert_nothing_sold(balance, before, &failure);
 }
 
 // ------------------------------------------------------------------------------ measurements

@@ -23,13 +23,13 @@ use {
         snapshot::{jupiter_ran, Leg, Routing, Snapshot, ROUTE_HEAD, SNAPSHOT_DIR},
         template::{scenarios, upload, Example, Examples, Run},
         tx::{
-            self, assert_ballista_failure, assert_requirement_failed, ballista_error, Failure,
-            Outcome, ReturnData,
+            self, assert_ballista_failure, assert_requirement_failed, ballista_error,
+            BallistaOutput, Failure, Outcome, ReturnData, RunOrigin,
         },
         wallet::{self, fund, keypair, token_account, token_balance, SOL, WSOL_MINT},
     },
     ballista_sdk::{
-        ballista_common::template::{ACCOUNT_EXECUTABLE, OP_EQ, OP_READ_U64},
+        ballista_common::template::{ACCOUNT_EXECUTABLE, CMP_EQ, READ_U64},
         create_template_instruction, ProgramBuilder, RunInputs, TOKEN_PROGRAM_ID,
     },
     base64::{engine::general_purpose::STANDARD as BASE64, Engine},
@@ -50,6 +50,7 @@ const OUTER_ID: u16 = 32;
 const CLAIM_ID: u16 = 33;
 const RELAY_ID: u16 = 34;
 const RETURN_DATA_ID: u16 = 35;
+const INLINED_ID: u16 = 36;
 /// 1%: how far below the oracle's valuation a slice's fill may land.
 const TOLERANCE_BPS: u64 = 100;
 /// The slices a run sells unless a test says otherwise.
@@ -87,6 +88,7 @@ struct Scene {
     split_sell: Address,
     inner: Address,
     outer: Address,
+    inlined: Address,
     claim: Address,
     relay: Address,
 }
@@ -141,6 +143,7 @@ impl Scene {
         let split_sell = upload_as(SPLIT_SELL_ID, "splitSellPayout");
         let inner = upload_as(INNER_ID, "splitSellInner");
         let outer = upload_as(OUTER_ID, "nestedSplitSellPayout");
+        let inlined = upload_as(INLINED_ID, "inlinedSplitSellPayout");
         let claim = upload_as(CLAIM_ID, "returnClaim");
         let relay = upload_as(RELAY_ID, "ballistaRelay");
         Scene {
@@ -155,6 +158,7 @@ impl Scene {
             split_sell,
             inner,
             outer,
+            inlined,
             claim,
             relay,
         }
@@ -184,16 +188,12 @@ impl Scene {
             .group("routeAccounts", routing.steps)
     }
 
-    /// A split sell of `slices`, `splitSellPayout` or `splitSellInner` at `template`, with no rows.
+    /// A split sell of `slices`, `splitSellPayout`, `splitSellInner`, or `inlinedSplitSellPayout`
+    /// at `template`, with no rows.
     fn split_sell<'a>(&self, template: Address, example: &'a Example, slices: u64) -> Run<'a> {
-        let route = &self.leg.route;
         self.sale_accounts(Run::new(template, example))
             .input_pubkey("feedId", SOL_USD_FEED_ID)
-            .input_bytes("routePlan", &route.route_plan)
-            .input_u64("quotedInAmount", route.in_amount)
-            .input_u64("quotedOutAmount", route.quoted_out_amount)
-            .input_u64("slippageBps", u64::from(route.slippage_bps))
-            .input_u64("platformFeeBps", u64::from(route.platform_fee_bps))
+            .input_bytes("routeArgs", &self.leg.route.args)
             .input_u64("toleranceBps", TOLERANCE_BPS)
             .input_u64("slices", slices)
     }
@@ -204,8 +204,20 @@ impl Scene {
         self.payout_rows(run, payouts).build()
     }
 
+    /// Scenario C's run: `inlinedSplitSellPayout`, composing `splitSellModule` and `payoutSteps`
+    /// at compile time with zero extra SVM CPI frames.
+    fn inlined_split_sell_payout(
+        &self,
+        example: &Example,
+        slices: u64,
+        payouts: &[u64],
+    ) -> Instruction {
+        let run = self.split_sell(self.inlined, example, slices);
+        self.payout_rows(run, payouts).build()
+    }
+
     /// Scenario B's run: the outer run, running the inner one over `slices`, then paying recipient
-    /// `i` `payouts[i]`. `innerRun` is the inner run instruction's data after its `run` tag.
+    /// `i` `payouts[i]`. `innerRun` is the inner run instruction's data after `[IX_RUN, run_flags]`.
     fn nested(
         &self,
         outer: &Example,
@@ -218,7 +230,7 @@ impl Scene {
             .sale_accounts(Run::new(self.outer, outer))
             .account("ballista", ballista_sdk::ID, false, false)
             .account("innerTemplate", self.inner, false, false)
-            .input_bytes("innerRun", &inner_run.data[1..]);
+            .input_bytes("innerRun", &inner_run.data[2..]);
         self.payout_rows(run, payouts).build()
     }
 
@@ -312,9 +324,9 @@ struct Slice {
     received: u64,
 }
 
-/// The `SLCE` events Ballista logged at stack height `height`, in order.
-fn slices_logged(logs: &[String], height: usize) -> Vec<Slice> {
-    events(logs, SLICE_TAG, height, 1 + 8 + 8)
+/// The `SLCE` events Ballista logged at stack height `height` from `template`, in order.
+fn slices_logged(logs: &[String], height: usize, template: Address) -> Vec<Slice> {
+    events(logs, SLICE_TAG, height, template, 1 + 8 + 8)
         .into_iter()
         .map(|body| Slice {
             pass: body[0],
@@ -324,42 +336,39 @@ fn slices_logged(logs: &[String], height: usize) -> Vec<Slice> {
         .collect()
 }
 
-/// The outer run's `PAID` event, if it logged one: the inner run's total, and what the rows were
-/// paid.
-fn payout_logged(logs: &[String]) -> Option<(u64, u64)> {
-    match &events(logs, PAYOUT_TAG, 1, 8 + 8)[..] {
+/// The `PAID` event logged at stack height 1 from `template`, if present: the inner total, and
+/// what the rows were paid.
+fn payout_logged(logs: &[String], template: Address) -> Option<(u64, u64)> {
+    match &events(logs, PAYOUT_TAG, 1, template, 8 + 8)[..] {
         [] => None,
         [body] => Some((u64_at(body, 0), u64_at(body, 8))),
-        more => panic!("the outer run logs one PAID event, not {}", more.len()),
+        more => panic!("expected one PAID event, not {}", more.len()),
     }
 }
 
-/// The body after the tag of each event Ballista logged with `tag`.
-///
-/// # Panics
-///
-/// If such a line is not one field of the tag and `len` bytes, or another program or height
-/// logged it.
-fn events(logs: &[String], tag: &[u8; 4], height: usize, len: usize) -> Vec<Vec<u8>> {
+/// The body after the tag of each 2-slice `OP_EMIT` event Ballista logged with `tag`, verifying
+/// stack height and `BVM2` `template_address` attribution.
+fn events(
+    logs: &[String],
+    tag: &[u8; 4],
+    height: usize,
+    template: Address,
+    len: usize,
+) -> Vec<Vec<u8>> {
     tx::program_data(logs)
         .into_iter()
-        .filter(|logged| {
-            logged
-                .fields
-                .first()
-                .is_some_and(|field| field.starts_with(tag))
-        })
-        .map(|logged| {
-            assert_eq!(
-                (logged.program, logged.height),
-                (ballista_sdk::ID, height),
-                "{logged:?}"
-            );
-            let [field] = &logged.fields[..] else {
-                panic!("an EMIT logs one field: {logged:?}");
+        .filter_map(|logged| {
+            let BallistaOutput::Emit(emit) = logged.ballista_output(&ballista_sdk::ID)? else {
+                return None;
             };
-            assert_eq!(field.len(), tag.len() + len, "{logged:?}");
-            field[tag.len()..].to_vec()
+            if !emit.data.starts_with(tag) {
+                return None;
+            }
+            assert_eq!(logged.height, height, "{logged:?}");
+            assert_eq!(emit.origin, RunOrigin::Stored, "{logged:?}");
+            assert_eq!(emit.template_address, Some(template), "{logged:?}");
+            assert_eq!(emit.data.len(), tag.len() + len, "{logged:?}");
+            Some(emit.data[tag.len()..].to_vec())
         })
         .collect()
 }
@@ -463,44 +472,89 @@ fn highest_price_cleared(slice: u64, received: u64) -> i64 {
 
 /// Prints a landed run's costs for `findings/runtime-scenarios.md`.
 fn report(what: &str, outcome: &Outcome, jupiter: &Address) {
+    let outermost = outcome
+        .compute_units_of(&ballista_sdk::ID)
+        .map_or_else(|| "truncated".to_string(), |cu| cu.to_string());
     println!(
-        "{what}: {} CU in the transaction, {} in Ballista's outermost run, {} in Jupiter's \
-         costliest route; {} bytes; {} trace entries; deepest frame {}",
+        "{what}: {} CU in the transaction, {outermost} in Ballista's outermost run, {} in \
+         Jupiter's costliest route; {} bytes; {} trace entries; deepest frame {} (logs {} B, \
+         truncated={})",
         outcome.compute_units,
-        outcome.compute_units_of(&ballista_sdk::ID).unwrap(),
         outcome.compute_units_of(jupiter).unwrap_or(0),
         outcome.size,
         trace_entries(&outcome.logs),
         tx::deepest_invocation(&outcome.logs),
+        outcome.log_bytes(),
+        outcome.logs_truncated(),
     );
 }
 
 // ------------------------------------------------------------------ scenario A: split sell, payout
 
 /// The split sell lands: every slice sells exactly its share and fetches what Jupiter alone fetches
-/// for it, each pass logs its own `SLCE` event with those amounts, the rows are paid, and the run
-/// returns the total that the balances show arrived.
+/// for it, each pass logs its own 2-slice `SLCE` event carrying `template_address`, the rows are
+/// paid, and the run returns the total that the balances show arrived.
+///
+/// Mainnet's 10 KiB log cap fits two Meteora DLMM slices completely without truncation; four
+/// slices also land with exact balances and return data while truncating only trailing logs.
 #[test]
 fn a_split_sell_lands_logs_each_slice_and_returns_the_total() {
     let snapshot = Snapshot::load(SNAPSHOT_DIR);
     let scenarios = scenarios();
     let example = &scenarios["splitSellPayout"];
-    let mut scene = Scene::new(&snapshot, &scenarios);
-    let slice = scene.leg.in_amount / SLICES;
     let payouts = [1_000_000, 2_500_000];
 
+    // 1. Two slices: stays under mainnet's 10 KiB log cap, so every log & SLCE event is intact.
+    let mut scene = Scene::new(&snapshot, &scenarios);
+    let two_slice = scene.leg.in_amount / 2;
+    let run = scene.split_sell_payout(example, 2, &payouts);
+    let outcome = scene
+        .send(run)
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(
+        !outcome.logs_truncated(),
+        "two slices fit under mainnet's 10 KiB log cap"
+    );
+    assert_eq!(
+        token_balance(&scene.svm, &scene.leg.source_token_account),
+        0
+    );
+    let paid = scene.paid();
+    assert_eq!(paid, payouts);
+    let total = scene.usdc() + paid.iter().sum::<u64>();
+    let fills = jupiter_slices(&snapshot, &scene.leg, 0, two_slice, 2);
+    let expected: Vec<Slice> = fills
+        .iter()
+        .enumerate()
+        .map(|(pass, &received)| Slice {
+            pass: u8::try_from(pass).unwrap(),
+            sold: two_slice,
+            received,
+        })
+        .collect();
+    assert_eq!(slices_logged(&outcome.logs, 1, scene.split_sell), expected);
+    assert_eq!(fills.iter().sum::<u64>(), total);
+    assert_eq!(returned(&outcome.return_data, &ballista_sdk::ID), total);
+    let routes = format!("Program {} invoke [2]", scene.jupiter);
+    assert_eq!(
+        outcome.logs.iter().filter(|line| **line == routes).count(),
+        2
+    );
+    report("scenario A, 2 slices, 2 rows", &outcome, &scene.jupiter);
+
+    // 2. Four slices: lands with exact balances, all 4 SLCE events, and exact return data.
+    let mut scene = Scene::new(&snapshot, &scenarios);
+    let slice = scene.leg.in_amount / SLICES;
     let run = scene.split_sell_payout(example, SLICES, &payouts);
     let outcome = scene
         .send(run)
         .unwrap_or_else(|failure| panic!("{failure:?}"));
 
-    // Nothing is left to sell: 1 SOL is four slices exactly.
     assert_eq!(slice * SLICES, scene.leg.in_amount);
     assert_eq!(
         token_balance(&scene.svm, &scene.leg.source_token_account),
         0
     );
-    // What arrived, measured on the balances: what the seller kept and what the rows were paid.
     let paid = scene.paid();
     assert_eq!(paid, payouts);
     let total = scene.usdc() + paid.iter().sum::<u64>();
@@ -515,16 +569,10 @@ fn a_split_sell_lands_logs_each_slice_and_returns_the_total() {
             received,
         })
         .collect();
-    assert_eq!(slices_logged(&outcome.logs, 1), expected);
+    assert_eq!(slices_logged(&outcome.logs, 1, scene.split_sell), expected);
     assert_eq!(fills.iter().sum::<u64>(), total);
     assert_eq!(returned(&outcome.return_data, &ballista_sdk::ID), total);
 
-    // One route instruction per slice, each a CPI straight from the run.
-    let routes = format!("Program {} invoke [2]", scene.jupiter);
-    assert_eq!(
-        outcome.logs.iter().filter(|line| **line == routes).count(),
-        usize::try_from(SLICES).unwrap()
-    );
     let price = pyth_price(&scene.svm, &scene.sol_usd).price;
     println!(
         "sold {SLICES} slices of {slice} lamports for {fills:?} USDC units, {total} in all; each \
@@ -563,7 +611,7 @@ fn each_slice_must_clear_the_oracle_floor_on_its_own_pass() {
     let failure = scene.send(run).unwrap_err();
     assert_requirement_failed(&failure, example, "sliceBeatTheOracle");
     // The failed transaction still logged the three passes that cleared.
-    let logged: Vec<u64> = slices_logged(&failure.logs, 1)
+    let logged: Vec<u64> = slices_logged(&failure.logs, 1, scene.split_sell)
         .iter()
         .map(|slice| slice.received)
         .collect();
@@ -596,7 +644,7 @@ fn more_slices_than_the_loops_max_fail_before_anything_is_sold() {
     let failure = scene.send(run).unwrap_err();
     assert_ballista_failure(&failure, example, "LoopCountExceeded", "sellSlices");
     assert!(!jupiter_ran(&scene.jupiter, &failure), "{failure:?}");
-    assert!(slices_logged(&failure.logs, 1).is_empty());
+    assert!(slices_logged(&failure.logs, 1, scene.split_sell).is_empty());
 }
 
 /// Each slice is a Jupiter `route` whose platform fee rate and account are the run's builder's
@@ -624,7 +672,7 @@ fn a_hostile_platform_fee_fails_at_platform_fee_within_cap() {
         "platformFeeWithinCap",
     );
     assert!(!jupiter_ran(&scene.jupiter, &failure), "{failure:?}");
-    assert!(slices_logged(&failure.logs, 1).is_empty());
+    assert!(slices_logged(&failure.logs, 1, scene.split_sell).is_empty());
     assert_eq!(token_balance(&scene.svm, &attacker_usdc), 0);
 }
 
@@ -649,7 +697,7 @@ fn payouts_above_the_total_received_fail_at_their_label() {
     let failure = scene.send(run).unwrap_err();
     assert_requirement_failed(&failure, example, "payoutsWithinProceeds");
     assert_eq!(
-        slices_logged(&failure.logs, 1).len(),
+        slices_logged(&failure.logs, 1, scene.split_sell).len(),
         usize::try_from(SLICES).unwrap()
     );
 
@@ -679,12 +727,22 @@ fn the_instruction_trace_caps_the_slices_below_the_loops_max() {
         let outcome = attempt
             .send(run)
             .unwrap_or_else(|failure| panic!("{slices} slices: {failure:?}"));
-        assert_eq!(
-            trace_entries(&outcome.logs),
-            JUPITER_TRANSACTION_ENTRIES
-                + ENTRIES_PER_SLICE * usize::try_from(slices).unwrap()
-                + payouts.len()
-        );
+        assert_eq!(attempt.paid(), payouts);
+        let expected_entries = JUPITER_TRANSACTION_ENTRIES
+            + ENTRIES_PER_SLICE * usize::try_from(slices).unwrap()
+            + payouts.len();
+        if slices <= 2 {
+            assert!(
+                !outcome.logs_truncated(),
+                "{slices} slices should stay under mainnet's 10 KiB log cap"
+            );
+            assert_eq!(trace_entries(&outcome.logs), expected_entries);
+        } else {
+            // Mainnet's 10 KiB log cap truncates verbose Meteora DLMM CPI logs past 2 slices,
+            // while the transaction itself still lands and stays within the 64-entry trace cap.
+            assert!(expected_entries <= MAX_TRACE);
+            assert!(outcome.logs_truncated());
+        }
         report(
             &format!("scenario A, {slices} slices in Jupiter's transaction"),
             &outcome,
@@ -708,11 +766,11 @@ fn the_instruction_trace_caps_the_slices_below_the_loops_max() {
         ),
         "{failure:?}"
     );
-    assert_eq!(trace_entries(&failure.logs), MAX_TRACE);
-    assert_eq!(slices_logged(&failure.logs, 1).len(), 7);
+    assert!(failure.logs_truncated());
 
     // The seller's token accounts written beforehand (write rule 1): the transaction is the
-    // compute budget and the run, three entries before the first slice.
+    // compute budget and the run, three entries before the first slice, so all 8 slices fit inside
+    // the 64-entry trace cap (`3 + 7 * 8 + 2 = 61 <= 64`).
     let mut attempt = scene.copy();
     let seller = attempt.seller.pubkey();
     let (wrapped, usdc) = (attempt.leg.in_amount, attempt.usdc);
@@ -723,13 +781,14 @@ fn the_instruction_trace_caps_the_slices_below_the_loops_max() {
     let outcome = attempt
         .send_all(&instructions)
         .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert_eq!(attempt.paid(), payouts);
     assert_eq!(
-        trace_entries(&outcome.logs),
-        3 + ENTRIES_PER_SLICE * usize::try_from(MAX_SLICES).unwrap() + payouts.len()
+        token_balance(&attempt.svm, &attempt.leg.source_token_account),
+        0
     );
     assert_eq!(
-        slices_logged(&outcome.logs, 1).len(),
-        usize::try_from(MAX_SLICES).unwrap()
+        returned(&outcome.return_data, &ballista_sdk::ID),
+        attempt.usdc() + payouts.iter().sum::<u64>()
     );
     report(
         "scenario A, 8 slices without Jupiter's setup",
@@ -760,7 +819,7 @@ fn a_later_instruction_clears_the_runs_return_data() {
             data: vec![],
         }
     );
-    let total = slices_logged(&outcome.logs, 1)
+    let total = slices_logged(&outcome.logs, 1, scene.split_sell)
         .iter()
         .map(|slice| slice.received)
         .sum();
@@ -786,6 +845,44 @@ fn a_nested_run_pays_out_exactly_what_the_inner_run_returned() {
         &scenarios["nestedSplitSellPayout"],
         &scenarios["splitSellInner"],
     );
+
+    // Two slices: stays under mainnet's 10 KiB log cap so every SLCE (height 2, scene.inner),
+    // inner return line, and PAID (height 1, scene.outer) event is verified untruncated.
+    let mut scene = Scene::new(&snapshot, &scenarios);
+    let two_slice = scene.leg.in_amount / 2;
+    let fills = jupiter_slices(&snapshot, &scene.leg, 0, two_slice, 2);
+    let total: u64 = fills.iter().sum();
+    let payouts = [total - total / 3, total / 3];
+
+    let run = scene.nested(outer, inner, 2, &payouts);
+    let outcome = scene
+        .send(run)
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(
+        !outcome.logs_truncated(),
+        "two-slice nested run stays under mainnet's 10 KiB log cap"
+    );
+    assert_eq!(scene.paid(), payouts);
+    assert_eq!(scene.usdc(), 0);
+    let received: Vec<u64> = slices_logged(&outcome.logs, 2, scene.inner)
+        .iter()
+        .map(|slice| slice.received)
+        .collect();
+    assert_eq!(received, fills);
+    assert_eq!(
+        payout_logged(&outcome.logs, scene.outer),
+        Some((total, total))
+    );
+    assert!(
+        outcome
+            .logs
+            .contains(&return_line(&ballista_sdk::ID, total)),
+        "{outcome:?}"
+    );
+    assert_eq!(tx::deepest_invocation(&outcome.logs), 5);
+    report("scenario B, 2 slices, 2 rows", &outcome, &scene.jupiter);
+
+    // Four slices: full nested run lands with exact state and deepest frame 5.
     let mut scene = Scene::new(&snapshot, &scenarios);
     let slice = scene.leg.in_amount / SLICES;
     let fills = jupiter_slices(&snapshot, &scene.leg, 0, slice, SLICES);
@@ -799,19 +896,6 @@ fn a_nested_run_pays_out_exactly_what_the_inner_run_returned() {
 
     assert_eq!(scene.paid(), payouts);
     assert_eq!(scene.usdc(), 0);
-    let received: Vec<u64> = slices_logged(&outcome.logs, 2)
-        .iter()
-        .map(|slice| slice.received)
-        .collect();
-    assert_eq!(received, fills);
-    assert_eq!(payout_logged(&outcome.logs), Some((total, total)));
-    // The inner run's return, as the runtime logged it for the outer run to read.
-    assert!(
-        outcome
-            .logs
-            .contains(&return_line(&ballista_sdk::ID, total)),
-        "{outcome:?}"
-    );
     assert_eq!(tx::deepest_invocation(&outcome.logs), 5);
     report("scenario B, 4 slices, 2 rows", &outcome, &scene.jupiter);
 }
@@ -836,7 +920,7 @@ fn payouts_above_the_inner_total_fail_at_their_label() {
     let failure = scene.send(run).unwrap_err();
     assert_requirement_failed(&failure, outer, "payoutsWithinInnerTotal");
     assert_eq!(
-        slices_logged(&failure.logs, 2).len(),
+        slices_logged(&failure.logs, 2, scene.inner).len(),
         usize::try_from(SLICES).unwrap()
     );
 }
@@ -916,16 +1000,16 @@ fn a_nested_run_cannot_pass_off_another_programs_return_data() {
         ],
     );
     let failure = scene.send_all(&[run]).unwrap_err();
-    assert_ballista_failure(&failure, relay, "ReturnDataMismatch", "readNextResult");
+    assert_ballista_failure(&failure, relay, "ReturnDataMismatch", "captureNextResult");
     assert!(
         failure.logs.contains(&return_line(&TOKEN_PROGRAM_ID, 165)),
         "{failure:?}"
     );
 }
 
-/// A return-data read before the call that sets it cannot be stored: the verifier refuses a read
-/// anywhere but straight after an unconditional invoke, at upload. The same template with the read
-/// moved after the call uploads.
+/// A return-data capture before the call that sets it cannot be stored: the verifier refuses
+/// `OP_CAPTURE_RETURN_DATA` anywhere before an unconditional invoke, at upload. The same template
+/// with the capture moved after the call uploads.
 #[test]
 fn a_return_data_read_before_the_inner_call_is_refused_at_upload() {
     let snapshot = Snapshot::load(SNAPSHOT_DIR);
@@ -943,29 +1027,30 @@ fn a_return_data_read_before_the_inner_call_is_refused_at_upload() {
             0,
         );
         let cpi = builder.cpi(ballista, &[], &[]);
-        let total = if read_first {
-            let total = builder.return_data(OP_READ_U64, 0);
+        let raw = if read_first {
+            let raw = builder.capture_return_data(None);
             builder.invoke(cpi, None);
-            total
+            raw
         } else {
             builder.invoke(cpi, None);
-            builder.return_data(OP_READ_U64, 0)
+            builder.capture_return_data(None)
         };
-        let same = builder.binary(OP_EQ, total, total);
+        let total = builder.read_bytes(READ_U64, raw, 0);
+        let same = builder.cmp64(CMP_EQ, total, total);
         builder.require(same);
         builder.build().unwrap()
     };
 
-    let create = create_template_instruction(creator, 40, &template(true));
+    let create = create_template_instruction(creator, 40, false, &template(true));
     let failure = tx::send(&mut scene.svm, &scene.creator, &[], &[create], &[]).unwrap_err();
-    // The read is the template's first instruction.
+    // The capture is the template's first instruction.
     assert_eq!(
         ballista_error(&failure),
         Some(("InvalidReturnData", 0)),
         "{failure:?}"
     );
 
-    let create = create_template_instruction(creator, 41, &template(false));
+    let create = create_template_instruction(creator, 41, false, &template(false));
     tx::send(&mut scene.svm, &scene.creator, &[], &[create], &[])
         .unwrap_or_else(|failure| panic!("{failure:?}"));
 }
@@ -988,8 +1073,8 @@ fn the_inner_runs_floor_fails_the_nested_run_at_the_inner_label() {
     let run = scene.nested(outer, inner, SLICES, &[1]);
     let failure = scene.send(run).unwrap_err();
     assert_requirement_failed(&failure, inner, "sliceBeatTheOracle");
-    assert!(slices_logged(&failure.logs, 2).is_empty());
-    assert_eq!(payout_logged(&failure.logs), None);
+    assert!(slices_logged(&failure.logs, 2, scene.inner).is_empty());
+    assert_eq!(payout_logged(&failure.logs, scene.outer), None);
 }
 
 /// The runtime's call-depth limit is five frames: the transaction's own instruction and four
@@ -1034,4 +1119,87 @@ fn the_call_depth_limit_is_five_frames() {
         "{failure:?}"
     );
     assert_eq!(tx::deepest_invocation(&failure.logs), 5);
+}
+
+// --------------------------------------------------- scenario C: BVM2 compile-time module inlining
+
+/// `inlinedSplitSellPayout` composes `splitSellModule` and `payoutSteps` at compile time into a
+/// single template with zero extra SVM CPI frames: deepest frame is 4 (instead of 5 for
+/// `nestedSplitSellPayout`), and both `SLCE` and `PAID` events are emitted at stack height 1
+/// attributed to `scene.inlined`.
+#[test]
+fn an_inlined_split_sell_payout_lands_with_zero_extra_cpi_frames() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let scenarios = scenarios();
+    let inlined = &scenarios["inlinedSplitSellPayout"];
+
+    // Two slices: stays under mainnet's 10 KiB log cap so every SLCE and PAID event (both at
+    // stack height 1, attributed to `scene.inlined`) is verified untruncated.
+    let mut scene = Scene::new(&snapshot, &scenarios);
+    let two_slice = scene.leg.in_amount / 2;
+    let fills = jupiter_slices(&snapshot, &scene.leg, 0, two_slice, 2);
+    let total: u64 = fills.iter().sum();
+    let payouts = [total - total / 3, total / 3];
+
+    let run = scene.inlined_split_sell_payout(inlined, 2, &payouts);
+    let outcome = scene
+        .send(run)
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(
+        !outcome.logs_truncated(),
+        "two-slice inlined run stays under mainnet's 10 KiB log cap"
+    );
+    assert_eq!(scene.paid(), payouts);
+    assert_eq!(scene.usdc(), 0);
+    let received: Vec<u64> = slices_logged(&outcome.logs, 1, scene.inlined)
+        .iter()
+        .map(|slice| slice.received)
+        .collect();
+    assert_eq!(received, fills);
+    assert_eq!(
+        payout_logged(&outcome.logs, scene.inlined),
+        Some((total, total))
+    );
+    // 0 extra Ballista CPI frames: Ballista (1) -> Jupiter (2) -> DLMM (3) -> Token (4).
+    assert_eq!(tx::deepest_invocation(&outcome.logs), 4);
+    report("scenario C (inlined), 2 slices, 2 rows", &outcome, &scene.jupiter);
+
+    // Four slices: full inlined run lands with exact state and deepest frame 4.
+    let mut scene = Scene::new(&snapshot, &scenarios);
+    let slice = scene.leg.in_amount / SLICES;
+    let fills = jupiter_slices(&snapshot, &scene.leg, 0, slice, SLICES);
+    let total: u64 = fills.iter().sum();
+    let payouts = [total - total / 3, total / 3];
+
+    let run = scene.inlined_split_sell_payout(inlined, SLICES, &payouts);
+    let outcome = scene
+        .send(run)
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert_eq!(scene.paid(), payouts);
+    assert_eq!(scene.usdc(), 0);
+    assert_eq!(tx::deepest_invocation(&outcome.logs), 4);
+    report("scenario C (inlined), 4 slices, 2 rows", &outcome, &scene.jupiter);
+}
+
+/// Rows that ask one unit more than `splitSellModule`'s exported `totalReceived` fail at
+/// `payoutsWithinInnerTotal` in the inlined template too.
+#[test]
+fn inlined_payouts_above_the_total_fail_at_their_label() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let scenarios = scenarios();
+    let inlined = &scenarios["inlinedSplitSellPayout"];
+    let mut scene = Scene::new(&snapshot, &scenarios);
+    let slice = scene.leg.in_amount / SLICES;
+    let total: u64 = jupiter_slices(&snapshot, &scene.leg, 0, slice, SLICES)
+        .iter()
+        .sum();
+
+    let run = scene.inlined_split_sell_payout(inlined, SLICES, &[total, 1]);
+    let failure = scene.send(run).unwrap_err();
+    assert_requirement_failed(&failure, inlined, "payoutsWithinInnerTotal");
+    assert_eq!(
+        slices_logged(&failure.logs, 1, scene.inlined).len(),
+        usize::try_from(SLICES).unwrap()
+    );
+    assert_eq!(payout_logged(&failure.logs, scene.inlined), None);
 }

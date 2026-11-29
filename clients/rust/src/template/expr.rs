@@ -1,14 +1,10 @@
-//! Expressions: the TypeScript SDK's `expression.*`, one function each.
+//! Expressions: the TypeScript SDK's `expression.*` for `BVM2`, one function each.
 //!
-//! Names follow the TypeScript functions in snake case: `expression.accountField(account.fixed(
-//! 'vault'), 'lamports')` is `account_field("vault", AccountField::Lamports)`, or its shorthand
-//! `lamports("vault")`. Inputs, variables, accounts and registries are named by the same
-//! camelCase strings the TypeScript SDK uses, so a template keeps one set of names in both.
-//!
-//! Operators build the binary expressions: `a + b` is `add(a, b)`, and likewise `-` (`subtract`),
-//! `*` (`multiply`), `/` (`divide`), `%` (`remainder`), `&` (`bit_and`), `|` (`bit_or`), `^`
-//! (`bit_xor`), `<<` (`shift_left`), `>>` (`shift_right`) and `!` (`not`). Comparisons and logic
-//! are methods: `.eq()`, `.ne()`, `.lt()`, `.lte()`, `.gt()`, `.gte()`, `.and()`, `.or()`.
+//! Names follow the TypeScript functions in snake case. Operators build the binary expressions:
+//! `a + b` is `add(a, b)`, and likewise `-` (`subtract`), `*` (`multiply`), `/` (`divide`),
+//! `%` (`remainder`), `&` (`bit_and`), `|` (`bit_or`), `^` (`bit_xor`), `<<` (`shift_left`),
+//! `>>` (`shift_right`) and `!` (`not`). Comparisons and logic are methods: `.eq()`, `.ne()`,
+//! `.lt()`, `.lte()`, `.gt()`, `.gte()`, `.and()`, `.or()`.
 
 use core::ops;
 
@@ -40,7 +36,7 @@ pub fn row_input(name: impl Into<String>) -> Expr {
     Expr(Node::RowInput(name.into()))
 }
 
-/// A variable bound by `step::let_`.
+/// A variable bound by `step::let_` or `step::capture_return_data`.
 pub fn variable(name: impl Into<String>) -> Expr {
     Expr(Node::Variable(name.into()))
 }
@@ -69,6 +65,10 @@ pub fn i64(value: i64) -> Expr {
 
 pub fn u128(value: u128) -> Expr {
     Expr(Node::Literal(Literal::U128(value)))
+}
+
+pub fn i128(value: i128) -> Expr {
+    Expr(Node::Literal(Literal::I128(value)))
 }
 
 pub fn pubkey(value: impl Into<Pubkey>) -> Expr {
@@ -117,9 +117,14 @@ pub fn is_empty(account: impl Into<AccountRef>) -> Expr {
     account_field(account, AccountField::IsEmpty)
 }
 
+/// Whether the account was passed writable at runtime, a `bool`.
+pub fn is_writable(account: impl Into<AccountRef>) -> Expr {
+    account_field(account, AccountField::IsWritable)
+}
+
 /// A typed read of the account's data. A fixed offset (an integer) raises the account's minimum
 /// data length to cover the read; an expression offset is a `u64` read at run time. The account
-/// must pin its owner or its address.
+/// must pin its owner(s) or its address.
 pub fn account_data(
     account: impl Into<AccountRef>,
     offset: impl Into<Offset>,
@@ -132,26 +137,51 @@ pub fn account_data(
     })
 }
 
-/// Exactly `length` bytes (1 to 1,024) of a read-only, pinned account's data from a `u64` offset.
+/// Reads `length` bytes (static `1..=1024` or dynamic `u64`) of a read-only, pinned account's
+/// data from `offset` (static `u16` or dynamic `u64`). In templates with CPIs, requires
+/// `strict_readonly()` on `account`.
 pub fn account_data_bytes(
     account: impl Into<AccountRef>,
-    offset: impl Into<Expr>,
-    length: usize,
+    offset: impl Into<Offset>,
+    length: impl Into<Length>,
 ) -> Expr {
     Expr(Node::AccountDataBytes {
         account: account.into(),
-        offset: boxed(offset),
-        length,
+        offset: Box::new(offset.into()),
+        length: Box::new(length.into()),
     })
 }
 
-/// A typed read of the start of the return data the invocation just before this step set. Valid
-/// only as the value of a `step::let_` directly after an unconditional invocation.
+/// Reads a scalar of type `ty` from a `bytes` expression at `offset` (static `u16` or dynamic
+/// `u64`) (`OP_READ_BYTES`).
+pub fn read_bytes(value: impl Into<Expr>, offset: impl Into<Offset>, ty: ReadType) -> Expr {
+    Expr(Node::ReadBytes {
+        value: boxed(value),
+        offset: Box::new(offset.into()),
+        ty,
+    })
+}
+
+/// Zero-copy sub-slice of a `bytes` expression (`OP_SLICE_BYTES`) with static or dynamic `offset`
+/// and `length`.
+pub fn slice_bytes(
+    value: impl Into<Expr>,
+    offset: impl Into<Offset>,
+    length: impl Into<Length>,
+) -> Expr {
+    Expr(Node::SliceBytes {
+        value: boxed(value),
+        offset: Box::new(offset.into()),
+        length: Box::new(length.into()),
+    })
+}
+
+/// Shorthand that captures the last invoked program's return data and reads a scalar at offset 0.
 pub fn return_data(ty: ReadType) -> Expr {
     return_data_at(ty, 0)
 }
 
-/// [`return_data`] read from byte `offset` of the return data.
+/// [`return_data`] read from byte `offset` (`u16`) of the return data.
 pub fn return_data_at(ty: ReadType, offset: u32) -> Expr {
     Expr(Node::ReturnData {
         offset: offset.into(),
@@ -169,12 +199,21 @@ pub fn clock_unix_timestamp() -> Expr {
     Expr(Node::ClockUnixTimestamp)
 }
 
+pub fn clock_epoch() -> Expr {
+    Expr(Node::ClockEpoch)
+}
+
 /// The current pass of the enclosing loop, from 0.
 pub fn loop_index() -> Expr {
     Expr(Node::LoopIndex)
 }
 
-// ----------------------------------------------------------------------------------------- PDAs
+/// How many members the caller supplied in account group `group`, a `u64`.
+pub fn account_group_length(group: impl Into<String>) -> Expr {
+    Expr(Node::AccountGroupLength(group.into()))
+}
+
+// ----------------------------------------------------------------------------- PDAs, hashing
 
 /// The canonical program address of `seeds` (1 to 15, each at most 32 bytes) under `program`,
 /// which must pin its address.
@@ -186,8 +225,7 @@ pub fn pda(program: impl Into<AccountRef>, seeds: impl IntoIterator<Item = Expr>
     })
 }
 
-/// The program address of `seeds` and the `u64` `bump` under `program`: one derivation instead of
-/// the canonical-bump search.
+/// The program address of `seeds` and the `u64` `bump` under `program`.
 pub fn pda_with_bump(
     program: impl Into<AccountRef>,
     seeds: impl IntoIterator<Item = Expr>,
@@ -197,6 +235,46 @@ pub fn pda_with_bump(
         program: program.into(),
         seeds: seeds.into_iter().collect(),
         bump: Some(boxed(bump)),
+    })
+}
+
+/// Computes `sha256(parts...)` (`1..=32` parts, max 1,024 total encoded bytes) returning a 32-byte
+/// `pubkey` (`OP_SHA256`).
+pub fn sha256(parts: impl IntoIterator<Item = DataPart>) -> Expr {
+    Expr(Node::Sha256(parts.into_iter().collect()))
+}
+
+/// Verifies a sorted-pair Merkle proof (`OP_VERIFY_MERKLE`) against `leaf` (`pubkey`), `root`
+/// (`pubkey`), and `proof` (`bytes`), returning `bool`.
+pub fn verify_merkle(
+    leaf: impl Into<Expr>,
+    root: impl Into<Expr>,
+    proof: impl Into<Expr>,
+) -> Expr {
+    verify_merkle_with_mode(leaf, root, proof, MerkleMode::Sorted)
+}
+
+/// Verifies a positional Merkle proof (`33` bytes per level: `side: u8 || sibling: [u8; 32]`).
+pub fn verify_merkle_positional(
+    leaf: impl Into<Expr>,
+    root: impl Into<Expr>,
+    proof: impl Into<Expr>,
+) -> Expr {
+    verify_merkle_with_mode(leaf, root, proof, MerkleMode::Positional)
+}
+
+/// Verifies a Merkle proof with explicit [`MerkleMode`].
+pub fn verify_merkle_with_mode(
+    leaf: impl Into<Expr>,
+    root: impl Into<Expr>,
+    proof: impl Into<Expr>,
+    mode: MerkleMode,
+) -> Expr {
+    Expr(Node::VerifyMerkle {
+        leaf: boxed(leaf),
+        root: boxed(root),
+        proof: boxed(proof),
+        mode,
     })
 }
 
@@ -278,29 +356,77 @@ pub fn multiply_divide_up(
     })
 }
 
-/// `10^exponent` as a `u128`, from a `u64` exponent.
+/// `10^exponent` as a `u128`, from a `u64` exponent (`0..=38`).
 pub fn power_of_ten(exponent: impl Into<Expr>) -> Expr {
-    Expr(Node::PowerOfTen(boxed(exponent)))
+    Expr(Node::PowerOfTen {
+        exponent: boxed(exponent),
+        u64_out: false,
+    })
 }
 
-/// Converts a numeric value to `to`, one of `Type::U64`, `Type::I64` or `Type::U128`. A value that
-/// does not fit fails the run.
-pub fn cast(to: Type, value: impl Into<Expr>) -> Expr {
-    let to = match to {
-        Type::U64 => CastType::U64,
-        Type::I64 => CastType::I64,
-        Type::U128 => CastType::U128,
-        other => {
-            return Expr::invalid(format!(
-                "cast converts to u64, i64 or u128, not {}",
-                other.name()
-            ))
-        }
-    };
-    Expr(Node::Cast {
-        to,
-        value: boxed(value),
+/// `10^exponent` as a `u64`, from a `u64` exponent (`0..=19`).
+pub fn power_of_ten_u64(exponent: impl Into<Expr>) -> Expr {
+    Expr(Node::PowerOfTen {
+        exponent: boxed(exponent),
+        u64_out: true,
     })
+}
+
+/// Exact signed difference `after - before` (`OP_SIGNED_DELTA`), outputting `i128` by default
+/// (valid for `(u64, u64)`, `(i64, i64)`, and `(u128, u128)`).
+pub fn signed_delta(after: impl Into<Expr>, before: impl Into<Expr>) -> Expr {
+    Expr(Node::SignedDelta {
+        after: boxed(after),
+        before: boxed(before),
+        target: None,
+    })
+}
+
+/// Signed difference `after - before` for `(u64, u64)` outputting `i64` (traps on overflow).
+pub fn signed_delta_i64(after: impl Into<Expr>, before: impl Into<Expr>) -> Expr {
+    Expr(Node::SignedDelta {
+        after: boxed(after),
+        before: boxed(before),
+        target: Some(SignedDeltaTarget::I64),
+    })
+}
+
+/// Exact signed difference `after - before` outputting `i128`.
+pub fn signed_delta_i128(after: impl Into<Expr>, before: impl Into<Expr>) -> Expr {
+    Expr(Node::SignedDelta {
+        after: boxed(after),
+        before: boxed(before),
+        target: Some(SignedDeltaTarget::I128),
+    })
+}
+
+/// Checked unary negation of an `i64` or `i128`.
+pub fn neg(value: impl Into<Expr>) -> Expr {
+    Expr(Node::Neg(boxed(value)))
+}
+
+/// Absolute value of an `i64` (returns `u64`) or `i128` (returns `u128`), trapping on `MIN`.
+pub fn abs(value: impl Into<Expr>) -> Expr {
+    Expr(Node::Abs(boxed(value)))
+}
+
+/// Converts a numeric value to `to` (`Type::U64`/`I64`/`U128` or `ValueType::U64`/`I64`/`U128`/`I128`).
+/// A value that does not fit fails the run.
+pub fn cast(to: impl Into<CastTarget>, value: impl Into<Expr>) -> Expr {
+    match to.into() {
+        CastTarget::Valid(to) => Expr(Node::Cast {
+            to,
+            value: boxed(value),
+        }),
+        CastTarget::Invalid(name) => {
+            Expr::invalid(format!("cast converts to u64, i64, u128 or i128, not {name}"))
+        }
+    }
+}
+
+/// Shorthand for `cast(ValueType::I128, value)`.
+pub fn cast_i128(value: impl Into<Expr>) -> Expr {
+    cast(ValueType::I128, value)
 }
 
 // ---------------------------------------------------------------------------------------- logic
@@ -465,18 +591,19 @@ pub fn instruction_data(
     })
 }
 
-/// Exactly `length` bytes (1 to 1,024) of instruction `index`'s data from a `u64` offset.
+/// Reads `length` bytes (static `1..=1024` or dynamic `u64`) of instruction `index`'s data from
+/// a `u64` `offset`.
 pub fn instruction_data_bytes(
     sysvar: impl Into<AccountRef>,
     index: impl Into<Expr>,
     offset: impl Into<Expr>,
-    length: usize,
+    length: impl Into<Length>,
 ) -> Expr {
     Expr(Node::InstructionDataBytes {
         sysvar: sysvar.into(),
         index: boxed(index),
         offset: boxed(offset),
-        length,
+        length: Box::new(length.into()),
     })
 }
 
@@ -485,39 +612,105 @@ pub fn bytes_length(value: impl Into<Expr>) -> Expr {
     Expr(Node::BytesLength(boxed(value)))
 }
 
-// ---------------------------------------------------------------------------------- registries
+// ---------------------------------------------------------------------- PolicyVault & Grant
 
-/// A field of the registry entry in fixed account `account`, which is declared with
-/// `account::registry`. Typed as the field.
-pub fn registry(account: impl Into<String>, field: impl Into<String>) -> Expr {
-    Expr(Node::Registry {
-        account: account.into(),
-        field: field.into(),
+/// Active grant's `owner` pubkey (`OP_ACCOUNT_META(META_GRANT_OWNER)`, `RunAsGrant` only).
+pub fn grant_owner() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::Owner))
+}
+
+/// Active grant's `delegate` pubkey (`[0; 32]` if `PUBLIC_DELEGATE`)
+/// (`OP_ACCOUNT_META(META_GRANT_DELEGATE)`, `RunAsGrant` only).
+pub fn grant_delegate() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::Delegate))
+}
+
+/// Active `RunAsGrant` caller pubkey (`accounts[3]`)
+/// (`OP_ACCOUNT_META(META_GRANT_CALLER)`, `RunAsGrant` only).
+pub fn grant_caller() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::Caller))
+}
+
+/// Active grant's `ready_slot` (`u64`) (`OP_ACCOUNT_META(META_GRANT_READY_SLOT)`, `RunAsGrant`
+/// only).
+pub fn grant_ready_slot() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::ReadySlot))
+}
+
+/// Active grant's `expiry_ts` (`i64`) (`OP_ACCOUNT_META(META_GRANT_EXPIRY_TS)`, `RunAsGrant`
+/// only).
+pub fn grant_expiry_ts() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::ExpiryTs))
+}
+
+/// Active grant's `runs_used` (`u64`) BEFORE this run's increment (`0` on the 1st run)
+/// (`OP_ACCOUNT_META(META_GRANT_RUNS_USED)`, `RunAsGrant` only).
+pub fn grant_runs_used() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::RunsUsed))
+}
+
+/// Active grant's `max_runs` (`u64`, `0` = unlimited)
+/// (`OP_ACCOUNT_META(META_GRANT_MAX_RUNS)`, `RunAsGrant` only).
+pub fn grant_max_runs() -> Expr {
+    Expr(Node::GrantMeta(GrantMetaField::MaxRuns))
+}
+
+/// Reads a typed scalar or pubkey from authenticated `bound_params` at static or dynamic `offset`
+/// (`OP_READ_BOUND_PARAM`, `RunAsGrant` only).
+pub fn read_bound_param(offset: impl Into<Offset>, ty: ReadType) -> Expr {
+    Expr(Node::ReadBoundParam {
+        offset: Box::new(offset.into()),
+        ty,
     })
 }
 
-// ------------------------------------------------------------------------------ account groups
-
-/// How many members the caller supplied in account group `group`, a `u64`.
-pub fn group_length(group: impl Into<String>) -> Expr {
-    Expr(Node::GroupLength(group.into()))
-}
-
-/// Whether any member of account group `group` matches `filter`, a `bool`.
-pub fn group_any(group: impl Into<String>, filter: GroupFilter) -> Expr {
-    Expr(Node::GroupFilter {
-        group: group.into(),
-        count: false,
-        filter,
+/// Reads a zero-copy byte slice (`1..=1_024` bytes) from authenticated `bound_params` at static or
+/// dynamic `offset` and `length` (`OP_READ_BOUND_PARAM(READ_BYTES)`, `RunAsGrant` only).
+pub fn read_bound_param_bytes(offset: impl Into<Offset>, length: impl Into<Length>) -> Expr {
+    Expr(Node::ReadBoundParamBytes {
+        offset: Box::new(offset.into()),
+        length: Box::new(length.into()),
     })
 }
 
-/// How many members of account group `group` match `filter`, a `u64`.
-pub fn group_count(group: impl Into<String>, filter: GroupFilter) -> Expr {
-    Expr(Node::GroupFilter {
-        group: group.into(),
-        count: true,
-        filter,
+/// Reads a typed scalar or pubkey from inline `grant.state` (`0..128` bytes) at static byte
+/// `offset` (`OP_READ_GRANT_STATE`, `RunAsGrant` only).
+pub fn read_grant_state(offset: u16, ty: ReadType) -> Expr {
+    Expr(Node::ReadGrantState {
+        offset: i64::from(offset),
+        ty,
+    })
+}
+
+/// Deterministic linear Dutch-auction bounty (`u64`) ramping from `min` to `max` over `duration`
+/// slots starting at `grant.ready_slot` (`OP_DUTCH_BOUNTY`, `flags = 0`, `RunAsGrant` only).
+pub fn dutch_bounty(
+    min: impl Into<Expr>,
+    max: impl Into<Expr>,
+    duration: impl Into<Expr>,
+) -> Expr {
+    Expr(Node::DutchBounty {
+        min: boxed(min),
+        max: boxed(max),
+        duration: boxed(duration),
+        ready_slot: None,
+    })
+}
+
+/// Deterministic linear Dutch-auction bounty (`u64`) ramping from `min` to `max` over `duration`
+/// slots starting at an explicit `ready_slot` (`u64`) (`OP_DUTCH_BOUNTY`,
+/// `DUTCH_FLAG_EXPLICIT_READY_SLOT`).
+pub fn dutch_bounty_with_ready_slot(
+    min: impl Into<Expr>,
+    max: impl Into<Expr>,
+    duration: impl Into<Expr>,
+    ready_slot: impl Into<Expr>,
+) -> Expr {
+    Expr(Node::DutchBounty {
+        min: boxed(min),
+        max: boxed(max),
+        duration: boxed(duration),
+        ready_slot: Some(boxed(ready_slot)),
     })
 }
 
@@ -562,8 +755,6 @@ impl From<&Expr> for Expr {
 }
 
 impl Expr {
-    // The methods take `&self`, so a value used twice needs no `.clone()`.
-
     /// The `bool` is false. Prefer this to `!` before a method chain: `!a.or(b)` negates the
     /// whole `a.or(b)`.
     #[allow(clippy::should_implement_trait)]
@@ -634,8 +825,23 @@ impl Expr {
     }
 
     /// Converts the value to `to`: see [`cast`].
-    pub fn cast(&self, to: Type) -> Expr {
+    pub fn cast(&self, to: impl Into<CastTarget>) -> Expr {
         cast(to, self.clone())
+    }
+
+    /// Converts the value to `i128`.
+    pub fn cast_i128(&self) -> Expr {
+        cast_i128(self.clone())
+    }
+
+    /// Checked unary negation of an `i64` or `i128`.
+    pub fn neg_val(&self) -> Expr {
+        neg(self.clone())
+    }
+
+    /// Absolute value of an `i64` or `i128`.
+    pub fn abs_val(&self) -> Expr {
+        abs(self.clone())
     }
 }
 

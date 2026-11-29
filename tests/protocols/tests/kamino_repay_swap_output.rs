@@ -134,11 +134,7 @@ fn run_paying(
         .account("repayReserve", USDC_RESERVE, true, false)
         .account("reserveLiquidityMint", usdc.liquidity_mint, false, false)
         .account("reserveLiquiditySupply", usdc.supply_vault, true, false)
-        .input_bytes("routePlan", &scene.leg.route.route_plan)
-        .input_u64("inAmount", scene.leg.route.in_amount)
-        .input_u64("quotedOutAmount", scene.leg.route.quoted_out_amount)
-        .input_u64("slippageBps", scene.leg.route.slippage_bps.into())
-        .input_u64("platformFeeBps", scene.leg.route.platform_fee_bps.into())
+        .input_bytes("routeArgs", &scene.leg.route.args)
         .input_u64("minimumRepayment", minimum_repayment)
         .group("routeAccounts", route_accounts)
         .group(
@@ -288,4 +284,29 @@ fn a_hostile_platform_fee_fails_at_platform_fee_within_cap() {
         "{NAME}: refused a 100 bps fee at platformFeeWithinCap after {} CU in Ballista's run",
         failure.compute_units_of(&ballista_sdk::ID).unwrap()
     );
+}
+
+/// `guardRouteAccounts` refuses any writable token account owned by `borrower` smuggled into
+/// `routeAccounts` outside `[collateralAta, borrowedAssetAta]` before Jupiter runs.
+#[test]
+fn an_extra_writable_borrower_account_in_route_accounts_fails_at_guard_route_accounts() {
+    let (mut svm, scene) = scene();
+    let examples = template::examples();
+    let example = &examples[NAME];
+    let extra = keypair(b"ballista-protocol-tests-rep-extr");
+    let borrower = scene.borrower.pubkey();
+    let create =
+        wallet::create_token_account(&svm, &borrower, &extra.pubkey(), &USDC_MINT, &borrower);
+    tx::send(&mut svm, &scene.borrower, &[&extra], &create, &[]).unwrap();
+
+    let mut ix = run(&svm, &scene, 1);
+    let route_len = usize::from(ix.data[2]);
+    let insert_at = 1 + example.fixed_accounts.len() + route_len;
+    ix.accounts
+        .insert(insert_at, AccountMeta::new(extra.pubkey(), false));
+    ix.data[2] += 1;
+
+    let failure = send_run(&mut svm, &scene, ix).unwrap_err();
+    tx::assert_ballista_failure(&failure, example, "SignerGroupViolation", "guardRouteAccounts");
+    assert!(!jupiter_ran(&JUPITER, &failure), "{failure:?}");
 }

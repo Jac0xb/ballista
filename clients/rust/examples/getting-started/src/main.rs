@@ -76,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The creator uploads the template and pays the rent for its account.
     let creator = funded_signer()?;
-    let create = create_template_instruction(creator.pubkey(), 7, &compiled.bytes);
+    let create = create_template_instruction(creator.pubkey(), 7, false, &compiled.bytes);
     send(&creator, &[create])?;
     // A template's address comes from its creator's address and its template ID.
     let (template, _) = find_template_pda(&creator.pubkey(), 7);
@@ -115,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         error.get_transaction_error()
     {
         println!("{code} {:?}", compiled.explain_error(code));
-        // 202623 Some("RequirementFailed at steps[1] (aboveReserve)")
+        // 202626 Some("RequirementFailed at steps[1] (aboveReserve)")
     }
     // #endregion failure
 

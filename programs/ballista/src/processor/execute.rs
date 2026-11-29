@@ -1,92 +1,210 @@
+//! `BVM2` runtime executor: typed untagged register banks, zero-copy streaming `InputReader`,
+//! two-loop account validation, lazy right-sized `Scratch`, tiered stack trampolines
+//! `invoke_bounded::<8/16/32/64>`, and 42-opcode structured execution (including Phase 2
+//! `PolicyVault` / `Grant` / `OP_DUTCH_BOUNTY` extensions).
+
 use core::mem::MaybeUninit;
 
-use ballista_common::template::*;
+use ballista_common::{
+    instruction::RunFlags,
+    kernel::{
+        authorize_cpi_account_flags_ex, authorize_vault_cpi_signer,
+        check_writable_vault_cpi_target_masked, compute_dutch_bounty, instruction_word_len,
+    },
+    template::*,
+};
 use pinocchio::{
-    cpi::{invoke_signed_unchecked, CpiAccount},
+    cpi::{invoke_signed_unchecked, CpiAccount, Seed, Signer},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
-    sysvars::{clock::Clock, Sysvar},
+    sysvars::clock::Clock,
     AccountView, ProgramResult,
 };
 use solana_address::Address;
 
-use super::{group, introspect, math, registry};
-use crate::error::{vm_error, BallistaError};
-use crate::utils::pda;
+use super::{guard, introspect, math, trailer};
+use crate::{
+    error::{vm_error, BallistaError},
+    utils::{
+        hash::{pubkey_eq, sha256, sha256_pair},
+        pda,
+    },
+};
 
-/// A typed register value. Public for formal specifications; the module is private otherwise.
-///
-/// `repr(C, u8)` puts every payload at offset 8, after the one-byte tag. With Rust's default
-/// layout the byte-array payloads start at offset 1 while the integers start at 8, so the compiler
-/// split every copy and every store of a value into unaligned byte, half, and word pieces.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(C, u8)]
-pub enum RuntimeValue<'data> {
-    Unset,
-    Bool(bool),
-    U64(u64),
-    I64(i64),
-    U128([u8; 16]),
-    Pubkey([u8; 32]),
-    Bytes(&'data [u8]),
+#[cfg(all(test, not(target_os = "solana")))]
+pub(crate) mod test_clock {
+    use core::cell::Cell;
+    use pinocchio::sysvars::clock::Clock;
+
+    std::thread_local! {
+        static SLOT: Cell<u64> = const { Cell::new(0) };
+        static UNIX_TIMESTAMP: Cell<i64> = const { Cell::new(0) };
+        static EPOCH: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub fn set(slot: u64, unix_timestamp: i64, epoch: u64) {
+        SLOT.with(|c| c.set(slot));
+        UNIX_TIMESTAMP.with(|c| c.set(unix_timestamp));
+        EPOCH.with(|c| c.set(epoch));
+    }
+
+    pub fn get() -> Clock {
+        Clock {
+            slot: SLOT.with(Cell::get),
+            epoch_start_timestamp: 0,
+            epoch: EPOCH.with(Cell::get),
+            leader_schedule_epoch: 0,
+            unix_timestamp: UNIX_TIMESTAMP.with(Cell::get),
+        }
+    }
 }
 
-/// A failure raised while running a template, before it is mapped to a program error.
+/// Reads the Solana `Clock` sysvar (or the thread-local clock fixture during host unit tests).
+#[inline(always)]
+pub(crate) fn read_clock() -> Result<Clock, ProgramError> {
+    #[cfg(all(test, not(target_os = "solana")))]
+    {
+        Ok(test_clock::get())
+    }
+    #[cfg(not(all(test, not(target_os = "solana"))))]
+    {
+        use pinocchio::sysvars::Sysvar;
+        Clock::get()
+    }
+}
+
+/// Active `RunAsGrant` context passed to the executor.
 ///
-/// VM failures carry their location into the custom error code so callers can tell which
-/// instruction or account failed. Failures returned by the runtime or by an invoked program pass
-/// through unchanged, including custom codes that fall in Ballista's own range: Anchor programs
-/// number their errors from 6000 too (Orca, Jupiter, Kamino and marginfi among them), so a
-/// callee's 6001 is the same number as Ballista's `InvalidTemplateAccount`. A code on its own
-/// does not say which program raised it; the transaction logs show which program failed.
+/// Holds a 128-byte stack copy of `grant.state` while `grant_pda` is held under a shared borrow
+/// during VM execution; dirty bytes are flushed back to `grant_pda` before Lighthouse
+/// post-conditions run.
+pub struct GrantExecContext<'data> {
+    pub owner: [u8; 32],
+    pub policy_template: [u8; 32],
+    pub delegate: [u8; 32],
+    pub caller: [u8; 32],
+    pub vault_addr: [u8; 32],
+    pub salt_le: [u8; 2],
+    pub vault_bump: [u8; 1],
+    pub max_runs: u32,
+    pub runs_used_before: u32,
+    pub expiry_ts: i64,
+    pub ready_slot: u64,
+    pub state_len: u8,
+    pub state_dirty: bool,
+    pub bound_params: &'data [u8],
+    pub state_buf: [u8; MAX_GRANT_STATE_LEN],
+}
+
+/// Out-of-line metadata for `RunOrigin::Grant`, keeping `size_of::<RunOrigin>() == 16`
+/// (identical to Commit 1 so non-grant `Run` pays zero extra stack/register pressure).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GrantOrigin<'data> {
+    pub template: &'data Address,
+    pub template_writable: bool,
+    pub grant: &'data Address,
+    pub vault: &'data Address,
+}
+
+/// Whether a run originated from a stored `TemplateAccount` (`Run` / `RunChecked`), ephemeral
+/// inline bytecode (`RunInline`), or a capability grant (`RunAsGrant`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunOrigin<'data> {
+    /// Stored template account at `address`. `writable` is `template.is_writable()` (the SVM
+    /// tx-wide writable union): when `false`, no runtime account in the transaction can alias
+    /// `address` with `is_writable == true`, so CPI writable-target checks against `address` can
+    /// be skipped safely.
+    Stored {
+        address: &'data Address,
+        writable: bool,
+    },
+    Inline,
+    /// Capability grant execution (`RunAsGrant`): `grant` is always writable and protected from
+    /// writable CPI aliases; `vault` is the active `PolicyVault` PDA for `ACCOUNT_VAULT_SIGNER`.
+    Grant(&'data GrantOrigin<'data>),
+}
+
+const _: () = assert!(core::mem::size_of::<RunOrigin<'_>>() == 16);
+
+impl<'data> RunOrigin<'data> {
+    #[inline(always)]
+    const fn template_guard_bytes(&self) -> Option<&'data [u8; 32]> {
+        match self {
+            Self::Stored {
+                address,
+                writable: true,
+            } => Some(address.as_array()),
+            Self::Grant(g) if g.template_writable => Some(g.template.as_array()),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    const fn grant_guard_bytes(&self) -> Option<&'data [u8; 32]> {
+        match self {
+            Self::Grant(g) => Some(g.grant.as_array()),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    const fn has_writable_guard(&self) -> bool {
+        matches!(
+            self,
+            Self::Stored { writable: true, .. } | Self::Grant(_)
+        )
+    }
+
+    #[inline(always)]
+    const fn active_vault_bytes(&self) -> Option<&'data [u8; 32]> {
+        match self {
+            Self::Grant(g) => Some(g.vault.as_array()),
+            _ => None,
+        }
+    }
+}
+
+/// A failure raised while running a template, before it is mapped to a `ProgramError`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RunError {
-    /// A VM failure whose context (the program counter) is attached by the dispatch loop.
+    /// A VM failure whose context (word PC) is attached by the dispatch loop.
     Vm(BallistaError),
-    /// A VM failure that already knows its context: an account or input index.
+    /// A VM failure that already knows its context (account index, input index, post-condition
+    /// index, total CPI accounts, or `0xFFFF`).
     VmAt(BallistaError, u16),
-    /// A runtime or invoked-program failure.
+    /// A runtime or invoked-program failure passed through unchanged.
     Program(ProgramError),
 }
 
 impl From<BallistaError> for RunError {
     fn from(kind: BallistaError) -> Self {
-        RunError::Vm(kind)
+        Self::Vm(kind)
     }
 }
 
 impl From<ProgramError> for RunError {
     fn from(error: ProgramError) -> Self {
-        RunError::Program(error)
+        Self::Program(error)
     }
 }
 
 pub type RunResult<T> = Result<T, RunError>;
 
 impl RunError {
-    /// Maps a failure raised while executing `instruction` at `pc`, logging the location.
-    ///
-    /// Out of line and cold: a run fails at most once, so the dispatch loop keeps only a branch to
-    /// here and none of the logging in its own body.
     #[cold]
     #[inline(never)]
-    fn at(self, pc: usize, instruction: &InstructionRecord) -> ProgramError {
+    pub(crate) fn at(self, pc: usize, w0: u32) -> ProgramError {
+        let (op, f1, f2, f3) = unpack_b4(w0);
         match self {
-            RunError::Program(error) => error,
-            RunError::Vm(kind) => {
-                log_failure(
-                    pc as u64,
-                    instruction.opcode as u64,
-                    instruction.a as u64,
-                    instruction.b as u64,
-                    instruction.dst as u64,
-                );
+            Self::Program(error) => error,
+            Self::Vm(kind) => {
+                log_failure(pc as u64, op as u64, f1 as u64, f2 as u64, f3 as u64);
                 vm_error(kind, clamp(pc))
             }
-            RunError::VmAt(kind, context) => {
+            Self::VmAt(kind, context) => {
                 log_failure(
                     pc as u64,
-                    instruction.opcode as u64,
+                    op as u64,
                     kind.code() as u64,
                     context as u64,
                     0,
@@ -96,17 +214,16 @@ impl RunError {
         }
     }
 
-    /// Maps a failure raised before the first instruction runs (input or account validation).
     #[cold]
     #[inline(never)]
-    fn before_execution(self) -> ProgramError {
+    pub(crate) fn before_execution(self) -> ProgramError {
         match self {
-            RunError::Program(error) => error,
-            RunError::Vm(kind) => {
+            Self::Program(error) => error,
+            Self::Vm(kind) => {
                 log_failure(u64::MAX, kind.code() as u64, 0, 0, 0);
                 vm_error(kind, 0)
             }
-            RunError::VmAt(kind, context) => {
+            Self::VmAt(kind, context) => {
                 log_failure(u64::MAX, kind.code() as u64, context as u64, 0, 0);
                 vm_error(kind, context)
             }
@@ -114,14 +231,22 @@ impl RunError {
     }
 }
 
-fn clamp(value: usize) -> u16 {
+#[cold]
+#[inline(never)]
+fn dispatch_err(err: RunError, code: &[[u8; 4]], pc: usize) -> ProgramError {
+    let w0 = code.get(pc).copied().map(u32::from_le_bytes).unwrap_or(0);
+    err.at(pc, w0)
+}
+
+#[inline(always)]
+pub(crate) fn clamp(value: usize) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 
-/// Logs five words on the failure path only. Off-chain this is a no-op.
 #[inline(always)]
 fn log_failure(a: u64, b: u64, c: u64, d: u64, e: u64) {
     #[cfg(target_os = "solana")]
+    // SAFETY: `sol_log_64_` takes five scalar registers and has no pointer preconditions.
     unsafe {
         pinocchio::syscalls::sol_log_64_(a, b, c, d, e);
     }
@@ -129,368 +254,567 @@ fn log_failure(a: u64, b: u64, c: u64, d: u64, e: u64) {
     let _ = (a, b, c, d, e);
 }
 
-/// Per-run state: buffers allocated once and reused by every CPI and every loop, so heap use does
-/// not grow with the number of invocations or loops (the default SBF allocator never frees), plus
-/// the invoke trace.
-pub struct Scratch<'data> {
-    metas: Vec<InstructionAccount<'data>>,
-    views: Vec<&'data AccountView>,
-    data: Vec<u8>,
-    /// The bytes an `EMIT` or `SET_RETURN_DATA` encodes. Never `data`: inside a batch, `data` can
-    /// hold a loop-invariant invocation payload that the next row sends again without encoding
-    /// it, and an output written there would replace it.
-    ///
-    /// `None` until the run's first output, which allocates the buffer at `MAX_RETURN_DATA_LEN`
-    /// bytes, the most any verified output encodes, for every later output to reuse. It is leaked
-    /// rather than owned: the SBF heap never frees, so that costs nothing, and a null reference is
-    /// the cheapest field to initialize. Every run pays for that store, one compute unit here
-    /// against two for an `Option<Vec<u8>>` and three or four for an empty `Vec<u8>`.
-    output: Option<&'data mut Vec<u8>>,
-    /// Program invoked by the most recent executed CPI, for return-data provenance checks. A
-    /// reference into the account, not a copy: an address never changes during a run.
-    last_invoked: Option<&'data Address>,
-    /// Invoke instructions reached so far, counted across loop iterations.
-    expanded: u8,
-    /// Bit `n` is set when the `n`th reached invoke actually ran (its guard was true).
-    executed: u64,
-    /// `(start, len)` of each account group within the runtime accounts, from the run layout.
-    groups: [(u8, u8); MAX_ACCOUNT_GROUPS],
-    /// The one descriptor a batch body invokes, when it invokes exactly one. Resolving an
-    /// account costs about 30 compute units and a batch rebuilds the same list on every row, so
-    /// the repeat pass re-resolves only the slots naming a row account. A body that invokes more
-    /// than one descriptor would overwrite the list each time, so it opts out instead.
-    cache_cpi: Option<usize>,
-    /// Whether `metas` and `views` currently hold that descriptor's accounts.
-    built: bool,
-    /// Whether that descriptor's data bytes are the same on every row, so `data` can be kept as
-    /// well as the account list. Encoding them again costs more than resolving the accounts.
-    data_invariant: bool,
-    /// What the repeat pass needs from that descriptor, taken when its list was built.
-    built_call: Option<BuiltCall<'data>>,
-    /// The registers as the running loop found them, plus every value it has carried so far; each
-    /// pass starts from them. Loops never nest, so at most one runs at a time and one buffer
-    /// serves every loop of a run: the first allocates it, and every later one copies into it.
-    snapshot: Vec<RuntimeValue<'data>>,
+/// Zero-`unsafe` byte-slice register representation: either borrowed directly from instruction
+/// data / blob / read-only account / sysvar, or referencing an immutable captured return buffer
+/// owned by [`Scratch::return_bufs`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BytesSlice<'data> {
+    Borrowed(&'data [u8]),
+    Captured { buf_idx: u16, start: u16, len: u16 },
 }
 
-/// The parts of a cached descriptor the repeat pass reads, looked up and checked once when its
-/// account list is built rather than again on every row.
-#[derive(Clone, Copy)]
-struct BuiltCall<'data> {
-    records: &'data [CpiAccountRecord],
-    segments: &'data [DataSegment],
-    max_data_len: usize,
-    program_account: u8,
-    /// The program account, resolved once when it is not a row account.
-    program: Option<&'data AccountView>,
+impl Default for BytesSlice<'_> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::Borrowed(&[])
+    }
 }
 
-impl<'data> Scratch<'data> {
-    pub fn new(program: &ProgramView<'data>) -> Self {
-        let max_data = program
-            .cpis
-            .iter()
-            .map(CpiDescriptor::max_data_len)
-            .max()
-            .unwrap_or(0)
-            .min(MAX_CPI_DATA_LEN);
-        Self {
-            metas: Vec::with_capacity(MAX_CPI_ACCOUNTS),
-            views: Vec::with_capacity(MAX_CPI_ACCOUNTS),
-            data: Vec::with_capacity(max_data),
-            output: None,
-            last_invoked: None,
-            expanded: 0,
-            executed: 0,
-            groups: [(0, 0); MAX_ACCOUNT_GROUPS],
-            cache_cpi: None,
-            built: false,
-            data_invariant: false,
-            built_call: None,
-            snapshot: Vec::new(),
+impl<'data> BytesSlice<'data> {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match *self {
+            Self::Borrowed(s) => s.len(),
+            Self::Captured { len, .. } => len as usize,
         }
     }
 
-    /// Records where each account group starts, so CPIs can forward them.
-    pub fn set_groups(&mut self, layout: &RunLayout) {
-        self.groups = layout.groups;
+    #[inline(always)]
+    pub fn as_slice<'a>(&self, return_bufs: &'a [Box<[u8]>]) -> RunResult<&'a [u8]>
+    where
+        'data: 'a,
+    {
+        match *self {
+            Self::Borrowed(s) => Ok(s),
+            Self::Captured {
+                buf_idx,
+                start,
+                len,
+            } => {
+                let buf = return_bufs
+                    .get(buf_idx as usize)
+                    .ok_or(BallistaError::InvalidRegister)?;
+                let s = start as usize;
+                let e = s
+                    .checked_add(len as usize)
+                    .ok_or(BallistaError::BytesOutOfRange)?;
+                buf.get(s..e)
+                    .ok_or_else(|| BallistaError::BytesOutOfRange.into())
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn subslice(&self, offset: usize, len: usize) -> RunResult<Self> {
+        match *self {
+            Self::Borrowed(s) => {
+                let end = offset
+                    .checked_add(len)
+                    .ok_or(BallistaError::BytesOutOfRange)?;
+                let sub = s.get(offset..end).ok_or(BallistaError::BytesOutOfRange)?;
+                Ok(Self::Borrowed(sub))
+            }
+            Self::Captured {
+                buf_idx,
+                start,
+                len: cur_len,
+            } => {
+                let end = offset
+                    .checked_add(len)
+                    .ok_or(BallistaError::BytesOutOfRange)?;
+                if end > cur_len as usize {
+                    return Err(BallistaError::BytesOutOfRange.into());
+                }
+                Ok(Self::Captured {
+                    buf_idx,
+                    start: start + offset as u16,
+                    len: len as u16,
+                })
+            }
+        }
     }
 }
 
-/// Where one run's runtime accounts fall: the fixed accounts, `iterations` batch rows, then the
-/// account groups in declaration order.
+/// Borrowed view over the four typed untagged register banks (`w64`, `w128`, `pks`, `slices`).
+pub struct Regs<'run, 'data> {
+    pub w64: &'run mut [u64],
+    pub w128: &'run mut [u128],
+    pub pks: &'run mut [[u8; 32]],
+    pub slices: &'run mut [BytesSlice<'data>],
+}
+
+impl<'run, 'data> Regs<'run, 'data> {
+    #[inline(always)]
+    pub fn new(
+        w64: &'run mut [u64],
+        w128: &'run mut [u128],
+        pks: &'run mut [[u8; 32]],
+        slices: &'run mut [BytesSlice<'data>],
+    ) -> Self {
+        Self {
+            w64,
+            w128,
+            pks,
+            slices,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_w64(&self, reg: u8) -> RunResult<u64> {
+        self.w64
+            .get(reg as usize)
+            .copied()
+            .ok_or_else(|| BallistaError::InvalidRegister.into())
+    }
+
+    #[inline(always)]
+    pub fn set_w64(&mut self, reg: u8, value: u64) -> RunResult<()> {
+        let slot = self
+            .w64
+            .get_mut(reg as usize)
+            .ok_or(BallistaError::InvalidRegister)?;
+        *slot = value;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn get_w128(&self, reg: u8) -> RunResult<u128> {
+        self.w128
+            .get(reg as usize)
+            .copied()
+            .ok_or_else(|| BallistaError::InvalidRegister.into())
+    }
+
+    #[inline(always)]
+    pub fn set_w128(&mut self, reg: u8, value: u128) -> RunResult<()> {
+        let slot = self
+            .w128
+            .get_mut(reg as usize)
+            .ok_or(BallistaError::InvalidRegister)?;
+        *slot = value;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn get_pk(&self, reg: u8) -> RunResult<[u8; 32]> {
+        self.pks
+            .get(reg as usize)
+            .copied()
+            .ok_or_else(|| BallistaError::InvalidRegister.into())
+    }
+
+    #[inline(always)]
+    pub fn set_pk(&mut self, reg: u8, value: [u8; 32]) -> RunResult<()> {
+        let slot = self
+            .pks
+            .get_mut(reg as usize)
+            .ok_or(BallistaError::InvalidRegister)?;
+        *slot = value;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn get_bytes(&self, reg: u8) -> RunResult<BytesSlice<'data>> {
+        self.slices
+            .get(reg as usize)
+            .copied()
+            .ok_or_else(|| BallistaError::InvalidRegister.into())
+    }
+
+    #[inline(always)]
+    pub fn set_bytes(&mut self, reg: u8, value: BytesSlice<'data>) -> RunResult<()> {
+        let slot = self
+            .slices
+            .get_mut(reg as usize)
+            .ok_or(BallistaError::InvalidRegister)?;
+        *slot = value;
+        Ok(())
+    }
+}
+
+/// Zero-copy validated view over `run_inputs` (fixed + batch row inputs).
+///
+/// Stores only `u16` byte offsets into the borrowed instruction slice: zero heap allocation for
+/// fixed inputs and fixed-width row inputs, and at most `256 × 2B = 512B` when a batch row
+/// includes a variable-length `INPUT_BYTES` descriptor.
+pub struct RunInputs<'data> {
+    data: &'data [u8],
+    fixed_offsets: [u16; MAX_INPUTS],
+    row_layout: RowInputOffsets,
+}
+
+enum RowInputOffsets {
+    None,
+    Uniform {
+        base: u16,
+        stride_bytes: u16,
+        field_offsets: [u16; MAX_ROW_INPUTS],
+    },
+    Variable(Vec<u16>),
+}
+
+/// Framing error context sentinel for `InvalidRunInputs`.
+pub const INPUT_FRAMING_CONTEXT: u16 = 0xFFFF;
+
+impl<'data> RunInputs<'data> {
+    const EMPTY: Self = Self {
+        data: &[],
+        fixed_offsets: [0; MAX_INPUTS],
+        row_layout: RowInputOffsets::None,
+    };
+
+    /// Streams and validates fixed + row inputs from `data` (already stripped of `group_lengths`),
+    /// returning `(RunInputs, trailing_bytes)` where `trailing_bytes` is the exact slice starting
+    /// at the optional post-condition trailer.
+    #[inline(always)]
+    pub fn parse(
+        program: &ProgramView<'_>,
+        data: &'data [u8],
+        iterations: usize,
+        group_prefix_len: usize,
+        run_flags: RunFlags,
+    ) -> RunResult<(Self, &'data [u8])> {
+        let fixed_count = program.header.fixed_input_count();
+        let row_count = program.header.row_input_count();
+        if fixed_count == 0 && row_count == 0 {
+            if !run_flags.has_trailer() && !data.is_empty() {
+                return Err(RunError::VmAt(
+                    BallistaError::InvalidRunInputs,
+                    INPUT_FRAMING_CONTEXT,
+                ));
+            }
+            return Ok((Self::EMPTY, data));
+        }
+        Self::parse_nonempty(
+            program,
+            data,
+            iterations,
+            group_prefix_len,
+            run_flags,
+            fixed_count,
+            row_count,
+        )
+    }
+
+    #[inline(never)]
+    fn parse_nonempty(
+        program: &ProgramView<'_>,
+        data: &'data [u8],
+        iterations: usize,
+        group_prefix_len: usize,
+        run_flags: RunFlags,
+        fixed_count: usize,
+        row_count: usize,
+    ) -> RunResult<(Self, &'data [u8])> {
+        if fixed_count + row_count > program.inputs.len()
+            || fixed_count > MAX_INPUTS
+            || row_count > MAX_ROW_INPUTS
+        {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        }
+        let fixed_descs = &program.inputs[..fixed_count];
+        let row_descs = &program.inputs[fixed_count..fixed_count + row_count];
+
+        let mut cursor = 0usize;
+        let mut fixed_offsets = [0u16; MAX_INPUTS];
+        for (i, desc) in fixed_descs.iter().enumerate() {
+            fixed_offsets[i] = cursor as u16;
+            cursor = scan_one_input(data, cursor, desc)
+                .ok_or(RunError::VmAt(BallistaError::InvalidRunInputs, i as u16))?;
+        }
+
+        let row_layout = if row_count == 0 || iterations == 0 {
+            RowInputOffsets::None
+        } else {
+            let has_var_row = row_descs.iter().any(|d| d.input_type == INPUT_BYTES);
+            if !has_var_row {
+                let base = cursor as u16;
+                let mut field_offsets = [0u16; MAX_ROW_INPUTS];
+                let mut stride_bytes = 0usize;
+                for (j, desc) in row_descs.iter().enumerate() {
+                    field_offsets[j] = stride_bytes as u16;
+                    stride_bytes += input_fixed_wire_width(desc.input_type)
+                        .ok_or(BallistaError::InvalidTemplateProgram)?;
+                }
+                for row in 0..iterations {
+                    for (j, desc) in row_descs.iter().enumerate() {
+                        let err_ctx = clamp(fixed_count + row * row_count + j);
+                        cursor = scan_one_input(data, cursor, desc)
+                            .ok_or(RunError::VmAt(BallistaError::InvalidRunInputs, err_ctx))?;
+                    }
+                }
+                RowInputOffsets::Uniform {
+                    base,
+                    stride_bytes: stride_bytes as u16,
+                    field_offsets,
+                }
+            } else {
+                let total_row_vals = iterations.wrapping_mul(row_count);
+                let mut offsets = Vec::with_capacity(total_row_vals.min(MAX_INPUT_VALUES));
+                for row in 0..iterations {
+                    for (j, desc) in row_descs.iter().enumerate() {
+                        let err_ctx = clamp(fixed_count + row * row_count + j);
+                        offsets.push(cursor as u16);
+                        cursor = scan_one_input(data, cursor, desc)
+                            .ok_or(RunError::VmAt(BallistaError::InvalidRunInputs, err_ctx))?;
+                    }
+                }
+                RowInputOffsets::Variable(offsets)
+            }
+        };
+
+        let total_input_bytes = group_prefix_len.wrapping_add(cursor);
+        if total_input_bytes > MAX_INPUT_BYTES {
+            return Err(RunError::VmAt(
+                BallistaError::InvalidRunInputs,
+                INPUT_FRAMING_CONTEXT,
+            ));
+        }
+
+        let (consumed, trailing) = data.split_at(cursor);
+        if !run_flags.has_trailer() && !trailing.is_empty() {
+            return Err(RunError::VmAt(
+                BallistaError::InvalidRunInputs,
+                INPUT_FRAMING_CONTEXT,
+            ));
+        }
+
+        Ok((
+            Self {
+                data: consumed,
+                fixed_offsets,
+                row_layout,
+            },
+            trailing,
+        ))
+    }
+
+    /// Loads fixed or row input `input_ref` directly into `regs` at `dst`.
+    #[inline(always)]
+    fn load_into(
+        &self,
+        program: &ProgramView<'_>,
+        input_ref: u8,
+        dst: u8,
+        row_iter: Option<usize>,
+        regs: &mut Regs<'_, 'data>,
+    ) -> RunResult<()> {
+        let (desc, offset) = if (input_ref & ITERATION_INPUT_BIT) == 0 {
+            let idx = input_ref as usize;
+            if idx >= program.header.fixed_input_count() {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            let desc = program
+                .inputs
+                .get(idx)
+                .ok_or(BallistaError::InvalidTemplateProgram)?;
+            (desc, self.fixed_offsets[idx] as usize)
+        } else {
+            let iter = row_iter.ok_or(BallistaError::InvalidTemplateProgram)?;
+            let j = (input_ref & !ITERATION_INPUT_BIT) as usize;
+            let row_count = program.header.row_input_count();
+            if j >= row_count {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            let desc = program
+                .inputs
+                .get(program.header.fixed_input_count() + j)
+                .ok_or(BallistaError::InvalidTemplateProgram)?;
+            let offset = match &self.row_layout {
+                RowInputOffsets::Uniform {
+                    base,
+                    stride_bytes,
+                    field_offsets,
+                } => {
+                    (*base as usize)
+                        .wrapping_add(iter.wrapping_mul(*stride_bytes as usize))
+                        .wrapping_add(field_offsets[j] as usize)
+                }
+                RowInputOffsets::Variable(offsets) => {
+                    *offsets
+                        .get(iter.wrapping_mul(row_count).wrapping_add(j))
+                        .ok_or(BallistaError::InvalidTemplateProgram)? as usize
+                }
+                RowInputOffsets::None => return Err(BallistaError::InvalidTemplateProgram.into()),
+            };
+            (desc, offset)
+        };
+
+        let bytes = self.data;
+        match desc.input_type {
+            INPUT_BOOL => {
+                let &b = bytes.get(offset).ok_or(BallistaError::InvalidTemplateProgram)?;
+                regs.set_w64(dst, u64::from(b != 0))
+            }
+            INPUT_U8 => {
+                let &b = bytes.get(offset).ok_or(BallistaError::InvalidTemplateProgram)?;
+                regs.set_w64(dst, b as u64)
+            }
+            INPUT_U16 => {
+                let arr = read_arr::<2>(bytes, offset, BallistaError::InvalidTemplateProgram)?;
+                regs.set_w64(dst, u16::from_le_bytes(*arr) as u64)
+            }
+            INPUT_U32 => {
+                let arr = read_arr::<4>(bytes, offset, BallistaError::InvalidTemplateProgram)?;
+                regs.set_w64(dst, u32::from_le_bytes(*arr) as u64)
+            }
+            INPUT_I32 => {
+                let arr = read_arr::<4>(bytes, offset, BallistaError::InvalidTemplateProgram)?;
+                regs.set_w64(dst, (i32::from_le_bytes(*arr) as i64) as u64)
+            }
+            INPUT_U64 => {
+                let arr = read_arr::<8>(bytes, offset, BallistaError::InvalidTemplateProgram)?;
+                regs.set_w64(dst, u64::from_le_bytes(*arr))
+            }
+            INPUT_I64 => {
+                let arr = read_arr::<8>(bytes, offset, BallistaError::InvalidTemplateProgram)?;
+                regs.set_w64(dst, i64::from_le_bytes(*arr) as u64)
+            }
+            INPUT_U128 => {
+                let arr = read_arr::<16>(bytes, offset, BallistaError::InvalidTemplateProgram)?;
+                regs.set_w128(dst, u128::from_le_bytes(*arr))
+            }
+            INPUT_PUBKEY => {
+                let arr = read_arr::<32>(bytes, offset, BallistaError::InvalidTemplateProgram)?;
+                regs.set_pk(dst, *arr)
+            }
+            INPUT_BYTES => {
+                let len_arr = read_arr::<2>(bytes, offset, BallistaError::InvalidTemplateProgram)?;
+                let len = u16::from_le_bytes(*len_arr) as usize;
+                let start = offset + 2;
+                let slice = bytes
+                    .get(start..start + len)
+                    .ok_or(BallistaError::InvalidTemplateProgram)?;
+                regs.set_bytes(dst, BytesSlice::Borrowed(slice))
+            }
+            _ => Err(BallistaError::InvalidTemplateProgram.into()),
+        }
+    }
+}
+
+#[inline(always)]
+fn scan_one_input(data: &[u8], cursor: usize, desc: &InputDescriptor) -> Option<usize> {
+    match desc.input_type {
+        INPUT_BOOL => {
+            let &b = data.get(cursor)?;
+            if b > 1 {
+                return None;
+            }
+            Some(cursor + 1)
+        }
+        INPUT_BYTES => {
+            let len_bytes: &[u8; 2] = data.get(cursor..cursor.checked_add(2)?)?.try_into().ok()?;
+            let len = u16::from_le_bytes(*len_bytes) as usize;
+            if len > desc.max_len() {
+                return None;
+            }
+            let end = cursor.checked_add(2)?.checked_add(len)?;
+            if end > data.len() {
+                return None;
+            }
+            Some(end)
+        }
+        other => {
+            let width = input_fixed_wire_width(other)?;
+            let end = cursor.checked_add(width)?;
+            if end > data.len() {
+                return None;
+            }
+            Some(end)
+        }
+    }
+}
+
+/// Runtime account layout computed by [`validate_runtime_accounts`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RunLayout {
     pub iterations: usize,
-    /// Fixed accounts plus batch rows; the first group starts here.
     pub declared: usize,
-    /// `(start, len)` of each declared group; unused slots are `(0, 0)`.
     pub groups: [(u8, u8); MAX_ACCOUNT_GROUPS],
+    /// Bit `i` (`0..64`) is set iff runtime account `i` was declared with `ACCOUNT_STRICT_READONLY`.
+    pub strict_ro_mask: u64,
 }
 
-/// Splits the account-group length prefix off the run data. Templates without groups have an
-/// empty prefix.
+impl RunLayout {
+    const EMPTY: Self = Self {
+        iterations: 0,
+        declared: 0,
+        groups: [(0, 0); MAX_ACCOUNT_GROUPS],
+        strict_ro_mask: 0,
+    };
+}
+
+/// Splits the account-group length prefix off `run_data`.
+#[inline(always)]
 pub fn split_group_prefix<'data>(
     program: &ProgramView<'_>,
     data: &'data [u8],
 ) -> RunResult<(&'data [u8], &'data [u8])> {
-    data.split_at_checked(program.header.account_group_count())
-        .ok_or(RunError::VmAt(BallistaError::InvalidRunInputs, 0))
-}
-
-/// Runs `program` against `accounts`, the instruction's whole account list: the template's account
-/// first, then the runtime accounts the template names. Taking the list whole keeps the arguments
-/// to five words, all passed in registers. The template's address as a sixth argument went on the
-/// stack, and handing it on cost every run 2 compute units; this costs none, and the runs without
-/// a CPI came out 1 unit cheaper.
-pub fn run<'data>(
-    program: &ProgramView<'data>,
-    input_bytes: &'data [u8],
-    accounts: &'data [AccountView],
-) -> ProgramResult {
-    let [template, runtime_accounts @ ..] = accounts else {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    };
-    let (group_lengths, input_bytes) =
-        split_group_prefix(program, input_bytes).map_err(RunError::before_execution)?;
-    let layout = validate_runtime_accounts(program, runtime_accounts, group_lengths)
-        .map_err(RunError::before_execution)?;
-    crate::profile::mark(crate::profile::TAG_ACCOUNTS_VALIDATED);
-    let inputs = parse_run_inputs(program, input_bytes, layout.iterations)
-        .map_err(RunError::before_execution)?;
-    crate::profile::mark(crate::profile::TAG_INPUTS_PARSED);
-    let mut registers = vec![RuntimeValue::Unset; program.header.register_count()];
-    crate::profile::mark(crate::profile::TAG_REGISTERS_ALLOCATED);
-    let mut scratch = Scratch::new(program);
-    scratch.set_groups(&layout);
-    crate::profile::mark(crate::profile::TAG_STATE_ALLOCATED);
-    execute_root(
-        program,
-        &inputs,
-        runtime_accounts,
-        layout.iterations,
-        &mut registers,
-        &mut scratch,
-        Some(template),
-    )?;
-    crate::profile::mark(crate::profile::TAG_EXECUTED);
-    if program.header.flags() & PROGRAM_FLAG_EMIT_EVENT != 0 {
-        emit_event(&encode_event(
-            layout.iterations,
-            scratch.expanded,
-            scratch.executed,
-            template.address(),
-        ));
+    let group_count = program.header.account_group_count();
+    if group_count == 0 {
+        return Ok((&[], data));
     }
-    Ok(())
+    data.split_at_checked(group_count).ok_or(RunError::VmAt(
+        BallistaError::InvalidRunInputs,
+        INPUT_FRAMING_CONTEXT,
+    ))
 }
 
-/// Magic prefix of the run event emitted through `sol_log_data` when the template opts in. Its
-/// first three bytes are `RUN_EVENT_TAG_FAMILY`, which the verifier refuses as an `EMIT` tag, so no
-/// template can log a line that reads as a run event. A later version keeps them.
-pub const EVENT_MAGIC: [u8; 4] = *b"BEV1";
-/// Size of the run event: magic, bytecode version, iterations, expanded invokes, executed mask,
-/// template address.
-pub const EVENT_LEN: usize = 4 + 1 + 1 + 1 + 8 + 32;
-
-/// Encodes the run event. Indexers decode it from the `Program data:` log line. `iterations` is
-/// the number of batch rows the run was given; a count loop's passes are not counted in it.
-pub fn encode_event(
-    iterations: usize,
-    expanded: u8,
-    executed: u64,
-    template_address: &Address,
-) -> [u8; EVENT_LEN] {
-    let mut event = [0u8; EVENT_LEN];
-    event[..4].copy_from_slice(&EVENT_MAGIC);
-    event[4] = TEMPLATE_PROGRAM_VERSION;
-    event[5] = u8::try_from(iterations).unwrap_or(u8::MAX);
-    event[6] = expanded;
-    event[7..15].copy_from_slice(&executed.to_le_bytes());
-    event[15..].copy_from_slice(template_address.as_ref());
-    event
-}
-
-/// Logs `event` as one `Program data:` field: the run event, and every `EMIT`.
-#[inline(always)]
-fn emit_event(event: &[u8]) {
-    #[cfg(target_os = "solana")]
-    unsafe {
-        let slices: [&[u8]; 1] = [event];
-        pinocchio::syscalls::sol_log_data(slices.as_ptr() as *const u8, 1);
-    }
-    #[cfg(not(target_os = "solana"))]
-    let _ = event;
-}
-
-/// Decodes the fixed inputs followed by `iterations` copies of the row inputs.
-pub fn parse_run_inputs<'data>(
-    program: &ProgramView<'_>,
-    data: &'data [u8],
-    iterations: usize,
-) -> RunResult<Vec<RuntimeValue<'data>>> {
-    let fixed = program.header.input_count();
-    let row = program.inputs.get(fixed..).unwrap_or(&[]);
-    // `iterations` is bounded by the runtime account count, so this cannot overflow. Checked
-    // arithmetic would cost a 128-bit multiply on SBF.
-    let count = fixed.wrapping_add(iterations.wrapping_mul(row.len()));
-    let mut reader = InputReader::new(data, count);
-    reader.read_all(&program.inputs[..fixed.min(program.inputs.len())])?;
-    for _ in 0..iterations {
-        reader.read_all(row)?;
-    }
-    reader.finish(count)
-}
-
-/// Decodes a flat sequence of input values.
-#[cfg(any(test, feature = "spec-api"))]
-pub fn parse_inputs<'data>(
-    descriptors: &[InputDescriptor],
-    data: &'data [u8],
-) -> RunResult<Vec<RuntimeValue<'data>>> {
-    let mut reader = InputReader::new(data, descriptors.len());
-    reader.read_all(descriptors)?;
-    reader.finish(descriptors.len())
-}
-
-/// Decodes run input values in order, each straight into its slot.
-struct InputReader<'data> {
-    data: &'data [u8],
-    values: Vec<RuntimeValue<'data>>,
-}
-
-impl<'data> InputReader<'data> {
-    #[inline(always)]
-    fn new(data: &'data [u8], count: usize) -> Self {
-        // A verified template declares at most `MAX_INPUT_VALUES` values; the cap lets the
-        // compiler drop the allocation's overflow check. Anything past it would still fit, after
-        // one reallocation.
-        Self {
-            data,
-            values: Vec::with_capacity(count.min(MAX_INPUT_VALUES)),
-        }
-    }
-
-    /// Decodes one value per descriptor. A failure names the value's running index.
-    #[inline(always)]
-    fn read_all(&mut self, descriptors: &[InputDescriptor]) -> RunResult<()> {
-        for descriptor in descriptors {
-            if !self.read(descriptor) {
-                return Err(RunError::VmAt(
-                    BallistaError::InvalidRunInputs,
-                    clamp(self.values.len()),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Decodes the value `descriptor` names from the front of the remaining bytes, returning
-    /// false when they do not hold a valid value of that type. Each arm stores its value
-    /// straight into the next slot rather than through a copy of the whole enum.
-    #[inline(always)]
-    fn read(&mut self, descriptor: &InputDescriptor) -> bool {
-        let data = self.data;
-        let rest = match descriptor.value_type {
-            VALUE_U64 => {
-                let Some((bytes, rest)) = data.split_first_chunk::<8>() else {
-                    return false;
-                };
-                self.values
-                    .push(RuntimeValue::U64(u64::from_le_bytes(*bytes)));
-                rest
-            }
-            VALUE_PUBKEY => {
-                let Some((bytes, rest)) = data.split_first_chunk::<32>() else {
-                    return false;
-                };
-                self.values.push(RuntimeValue::Pubkey(*bytes));
-                rest
-            }
-            VALUE_BOOL => {
-                let Some((&byte, rest)) = data.split_first() else {
-                    return false;
-                };
-                let value = match byte {
-                    0 => false,
-                    1 => true,
-                    _ => return false,
-                };
-                self.values.push(RuntimeValue::Bool(value));
-                rest
-            }
-            VALUE_I64 => {
-                let Some((bytes, rest)) = data.split_first_chunk::<8>() else {
-                    return false;
-                };
-                self.values
-                    .push(RuntimeValue::I64(i64::from_le_bytes(*bytes)));
-                rest
-            }
-            VALUE_U128 => {
-                let Some((bytes, rest)) = data.split_first_chunk::<16>() else {
-                    return false;
-                };
-                self.values.push(RuntimeValue::U128(*bytes));
-                rest
-            }
-            VALUE_BYTES => {
-                let Some((len, rest)) = data.split_first_chunk::<2>() else {
-                    return false;
-                };
-                let len = u16::from_le_bytes(*len) as usize;
-                if len > descriptor.max_len() {
-                    return false;
-                }
-                let Some((bytes, rest)) = rest.split_at_checked(len) else {
-                    return false;
-                };
-                self.values.push(RuntimeValue::Bytes(bytes));
-                rest
-            }
-            _ => return false,
-        };
-        self.data = rest;
-        true
-    }
-
-    /// Rejects trailing bytes, naming the index after the last value.
-    #[inline(always)]
-    fn finish(mut self, count: usize) -> RunResult<Vec<RuntimeValue<'data>>> {
-        if !self.data.is_empty() {
-            return Err(RunError::VmAt(
-                BallistaError::InvalidRunInputs,
-                clamp(count),
-            ));
-        }
-        // Only an inputs table shorter than its header leaves values undecoded, and they read as
-        // unset, as they always have.
-        if self.values.len() < count {
-            self.values.resize(count, RuntimeValue::Unset);
-        }
-        Ok(self.values)
-    }
-}
-
-/// Checks the runtime accounts against the schema and returns where everything falls.
-///
-/// `group_lengths` is the run data prefix: one byte per declared account group. Group accounts sit
-/// after the batch rows and carry no constraints; everything before them must match the schema.
+/// Two-loop runtime account validation for non-grant runs (`Run`, `RunChecked`, `RunInline`):
+/// fixed 3-arg signature fits SBF registers without stack spills.
+#[inline(never)]
 pub fn validate_runtime_accounts(
     program: &ProgramView<'_>,
     accounts: &[AccountView],
     group_lengths: &[u8],
 ) -> RunResult<RunLayout> {
-    let range_error = |context: usize| RunError::VmAt(BallistaError::InvalidAccountRange, clamp(context));
+    validate_runtime_accounts_inner(program, accounts, group_lengths, None)
+}
+
+/// Two-loop runtime account validation for `RunAsGrant` with an active `PolicyVault` PDA.
+#[inline(never)]
+pub fn validate_runtime_accounts_grant(
+    program: &ProgramView<'_>,
+    accounts: &[AccountView],
+    group_lengths: &[u8],
+    active_vault: &[u8; 32],
+) -> RunResult<RunLayout> {
+    validate_runtime_accounts_inner(program, accounts, group_lengths, Some(active_vault))
+}
+
+#[inline(always)]
+fn validate_runtime_accounts_inner(
+    program: &ProgramView<'_>,
+    accounts: &[AccountView],
+    group_lengths: &[u8],
+    active_vault: Option<&[u8; 32]>,
+) -> RunResult<RunLayout> {
+    let fixed = program.header.fixed_account_count();
+    let stride = program.header.batch_stride();
+    if accounts.is_empty() && fixed == 0 && stride == 0 && group_lengths.is_empty() {
+        return Ok(RunLayout::EMPTY);
+    }
+
+    let range_error =
+        |context: usize| RunError::VmAt(BallistaError::InvalidAccountRange, clamp(context));
     if accounts.len() > MAX_RUNTIME_ACCOUNTS {
         return Err(range_error(accounts.len()));
     }
     if group_lengths.len() != program.header.account_group_count() {
-        return Err(RunError::VmAt(BallistaError::InvalidRunInputs, 0));
+        return Err(RunError::VmAt(
+            BallistaError::InvalidRunInputs,
+            INPUT_FRAMING_CONTEXT,
+        ));
     }
-    let group_total: usize = group_lengths.iter().map(|len| *len as usize).sum();
-    let fixed = program.header.fixed_account_count();
-    let stride = program.header.batch_stride();
+    let group_total: usize = if group_lengths.is_empty() {
+        0
+    } else {
+        group_lengths.iter().map(|&len| len as usize).sum()
+    };
+    if program.accounts.len() < fixed + stride {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+
     let rows = accounts
         .len()
         .checked_sub(fixed)
@@ -502,7 +826,7 @@ pub fn validate_runtime_accounts(
         }
         0
     } else {
-        if rows % stride != 0 {
+        if !rows.is_multiple_of(stride) {
             return Err(range_error(accounts.len()));
         }
         let iterations = rows / stride;
@@ -513,930 +837,2379 @@ pub fn validate_runtime_accounts(
         }
         iterations
     };
+
     let declared = fixed + rows;
     let mut groups = [(0u8, 0u8); MAX_ACCOUNT_GROUPS];
-    let mut start = declared;
-    for (slot, len) in groups.iter_mut().zip(group_lengths) {
-        *slot = (clamp(start) as u8, *len);
-        start += *len as usize;
+    if !group_lengths.is_empty() {
+        let mut start = declared;
+        for (slot, &len) in groups.iter_mut().zip(group_lengths) {
+            *slot = (clamp(start) as u8, len);
+            start += len as usize;
+        }
     }
 
-    for (index, account) in accounts[..declared].iter().enumerate() {
-        let constraint_index = if index < fixed {
-            index
-        } else {
-            fixed + (index - fixed) % stride
-        };
-        let constraint = program
-            .accounts
-            .get(constraint_index)
-            .ok_or(BallistaError::InvalidTemplateProgram)?;
-        validate_account(program, account, constraint).map_err(|error| match error {
-            RunError::Vm(BallistaError::InvalidRuntimeAccount) => {
-                RunError::VmAt(BallistaError::AccountConstraintFailed, clamp(index))
-            }
-            RunError::Vm(kind) => RunError::VmAt(kind, clamp(index)),
-            other => other,
-        })?;
+    let mut strict_ro_mask: u64 = 0;
+
+    // Loop 1: fixed accounts (`0..fixed`).
+    // Under SVM's transaction lock table, every account sharing a pubkey shares a single
+    // tx-wide `is_writable` bit. Therefore a `STRICT_READONLY` slot with `!account.is_writable()`
+    // can never alias any writable CPI meta, so `strict_ro_mask` only needs to track slots that
+    // are BOTH `ACCOUNT_STRICT_READONLY` and `account.is_writable()`.
+    for (idx, (account, constraint)) in accounts[..fixed]
+        .iter()
+        .zip(&program.accounts[..fixed])
+        .enumerate()
+    {
+        validate_account(program, account, constraint, idx, active_vault)?;
+        if (constraint.flags & ACCOUNT_STRICT_READONLY) != 0 && account.is_writable() {
+            strict_ro_mask |= 1u64 << idx;
+        }
     }
+
+    // Loop 2: batch row accounts (`fixed..declared`), chunked by `stride` (no `% stride`).
+    if stride > 0 && iterations > 0 {
+        let row_constraints = &program.accounts[fixed..fixed + stride];
+        let mut runtime_idx = fixed;
+        for chunk in accounts[fixed..declared].chunks_exact(stride) {
+            for (account, constraint) in chunk.iter().zip(row_constraints) {
+                validate_account(program, account, constraint, runtime_idx, None)?;
+                if (constraint.flags & ACCOUNT_STRICT_READONLY) != 0 && account.is_writable() {
+                    strict_ro_mask |= 1u64 << runtime_idx;
+                }
+                runtime_idx += 1;
+            }
+        }
+    }
+
     Ok(RunLayout {
         iterations,
         declared,
         groups,
+        strict_ro_mask,
     })
 }
 
+/// Validates a single account against its `AccountConstraint` v2 without borrowing account data
+/// unless a discriminator pin (`disc_len > 0`) is declared.
+///
+/// Exact semantic equivalent of `ballista_common::kernel::check_account_constraint_ex`, except
+/// missing `ACCOUNT_VAULT_SIGNER` vault context returns `BallistaError::GrantRequired`, missing
+/// `ACCOUNT_SIGNER` returns `ProgramError::MissingRequiredSignature`, and any other mismatch
+/// returns `AccountConstraintFailed(runtime_idx)`. Never rejects `is_writable()` on
+/// `ACCOUNT_STRICT_READONLY` slots (enforced on CPI writable metas in [`invoke_cpi_build`]).
+#[inline(always)]
 pub fn validate_account(
     program: &ProgramView<'_>,
     account: &AccountView,
     constraint: &AccountConstraint,
+    runtime_idx: usize,
+    active_vault: Option<&[u8; 32]>,
 ) -> RunResult<()> {
-    if constraint.flags & ACCOUNT_SIGNER != 0 && !account.is_signer() {
-        return Err(ProgramError::MissingRequiredSignature.into());
-    }
-    if constraint.flags & ACCOUNT_WRITABLE != 0 && !account.is_writable() {
-        return Err(BallistaError::InvalidRuntimeAccount.into());
-    }
-    if constraint.flags & ACCOUNT_EXECUTABLE != 0 && !account.executable() {
-        return Err(BallistaError::InvalidRuntimeAccount.into());
+    let flags = constraint.flags;
+    if flags != 0 {
+        if (flags & ACCOUNT_VAULT_SIGNER) != 0 {
+            let Some(vault) = active_vault else {
+                return Err(BallistaError::GrantRequired.into());
+            };
+            if !pubkey_eq(account.address().as_array(), vault) {
+                return Err(RunError::VmAt(
+                    BallistaError::AccountConstraintFailed,
+                    clamp(runtime_idx),
+                ));
+            }
+        }
+        if (flags & ACCOUNT_SIGNER) != 0 && !account.is_signer() {
+            return Err(ProgramError::MissingRequiredSignature.into());
+        }
+        if ((flags & ACCOUNT_WRITABLE) != 0 && !account.is_writable())
+            || ((flags & ACCOUNT_EXECUTABLE) != 0 && !account.executable())
+        {
+            return Err(RunError::VmAt(
+                BallistaError::AccountConstraintFailed,
+                clamp(runtime_idx),
+            ));
+        }
     }
     if constraint.address_index != NO_INDEX {
-        let expected = program
-            .pubkeys
-            .get(constraint.address_index as usize)
-            .ok_or(BallistaError::InvalidTemplateProgram)?;
-        if account.address().as_ref() != expected.bytes.as_slice() {
-            return Err(BallistaError::InvalidRuntimeAccount.into());
+        let Some(expected) = program.pubkeys.get(constraint.address_index as usize) else {
+            return Err(RunError::VmAt(
+                BallistaError::AccountConstraintFailed,
+                clamp(runtime_idx),
+            ));
+        };
+        if !pubkey_eq(account.address().as_array(), &expected.bytes) {
+            return Err(RunError::VmAt(
+                BallistaError::AccountConstraintFailed,
+                clamp(runtime_idx),
+            ));
         }
     }
-    if constraint.owner_index != NO_INDEX {
-        let expected = program
-            .pubkeys
-            .get(constraint.owner_index as usize)
-            .ok_or(BallistaError::InvalidTemplateProgram)?;
-        if account.owner().as_ref() != expected.bytes.as_slice() {
-            return Err(BallistaError::InvalidRuntimeAccount.into());
+    if constraint.owner_a_index != NO_INDEX {
+        let Some(owner_a) = program.pubkeys.get(constraint.owner_a_index as usize) else {
+            return Err(RunError::VmAt(
+                BallistaError::AccountConstraintFailed,
+                clamp(runtime_idx),
+            ));
+        };
+        let acct_owner = account.owner().as_array();
+        if !pubkey_eq(acct_owner, &owner_a.bytes) {
+            let matches_b = constraint.owner_b_index != NO_INDEX
+                && program
+                    .pubkeys
+                    .get(constraint.owner_b_index as usize)
+                    .is_some_and(|owner_b| pubkey_eq(acct_owner, &owner_b.bytes));
+            if !matches_b {
+                return Err(RunError::VmAt(
+                    BallistaError::AccountConstraintFailed,
+                    clamp(runtime_idx),
+                ));
+            }
         }
     }
-    if account.data_len() < constraint.min_data_len() {
-        return Err(BallistaError::InvalidRuntimeAccount.into());
+    let min_len = constraint.min_data_len();
+    if min_len != 0 && account.data_len() < min_len {
+        return Err(RunError::VmAt(
+            BallistaError::AccountConstraintFailed,
+            clamp(runtime_idx),
+        ));
+    }
+    if constraint.disc_len != 0 {
+        check_account_discriminator(program, account, constraint, runtime_idx)?;
     }
     Ok(())
 }
 
-/// What every instruction of one run can read or write, gathered so the dispatch loop takes one
-/// pointer instead of seven arguments: SBF passes only five in registers and spills the rest to
-/// the stack on every call.
-struct Machine<'run, 'data> {
-    program: &'run ProgramView<'data>,
-    inputs: &'run [RuntimeValue<'data>],
-    accounts: &'data [AccountView],
-    registers: &'run mut [RuntimeValue<'data>],
-    scratch: &'run mut Scratch<'data>,
-    /// Batch rows supplied to this run.
-    iterations: usize,
-    /// The running template's account, which registry entries are keyed by. `None` when a test or
-    /// a specification runs one instruction on its own through `execute_instruction`; an open then
-    /// fails.
-    template: Option<&'data AccountView>,
-}
-
-fn execute_root<'data>(
-    program: &ProgramView<'data>,
-    inputs: &[RuntimeValue<'data>],
-    accounts: &'data [AccountView],
-    iterations: usize,
-    registers: &mut [RuntimeValue<'data>],
-    scratch: &mut Scratch<'data>,
-    template: Option<&'data AccountView>,
-) -> ProgramResult {
-    let mut machine = Machine {
-        program,
-        inputs,
-        accounts,
-        registers,
-        scratch,
-        iterations,
-        template,
-    };
-    dispatch(&mut machine)
-}
-
-/// The dispatch loop, for the whole program including every loop body. `step` is inlined here, so
-/// an instruction costs a dispatch rather than a call. A loop body runs in this same loop: reaching
-/// the end of the body hands over to `next_pass`, which rewinds to the body's first
-/// instruction until every pass has run, so a pass costs no call and no frame.
+/// Out-of-line discriminator check: only borrows account data when `constraint.disc_len > 0`.
 #[inline(never)]
-fn dispatch<'data>(machine: &mut Machine<'_, 'data>) -> ProgramResult {
-    let instructions = machine.program.instructions;
-    let mut rest = instructions;
-    let mut current: Option<Loop> = None;
-    let mut loop_context: Option<(usize, usize)> = None;
-    loop {
-        let [instruction, tail @ ..] = rest else {
-            // The end of the program, or of one pass over a loop body.
-            let Some(active) = &mut current else {
-                return Ok(());
-            };
-            loop_context = next_pass(machine, active);
-            rest = if loop_context.is_some() {
-                &instructions[active.body_start..active.body_end]
-            } else {
-                let body_end = active.body_end;
-                current = None;
-                &instructions[body_end..]
-            };
-            continue;
-        };
-        if let Err(error) = step(machine, instruction, loop_context) {
-            let pc = index_of(instructions, instruction);
-            // `step` fails a loop instruction, as an opcode it does not run, before reading an
-            // operand. At the root that failure is where the loop starts, which keeps both loop
-            // kinds off the path of every other instruction. Only the root can hold a loop: inside
-            // a body the failure stands.
-            if matches!(instruction.opcode, OP_FOREACH | OP_REPEAT) && loop_context.is_none() {
-                let (start, end) = enter_loop(machine, pc, instruction, &mut current)?;
-                loop_context = current.as_ref().map(|active| (active.pass, active.row_base));
-                rest = &instructions[start..end];
-                continue;
+fn check_account_discriminator(
+    program: &ProgramView<'_>,
+    account: &AccountView,
+    constraint: &AccountConstraint,
+    runtime_idx: usize,
+) -> RunResult<()> {
+    let disc_len = constraint.disc_len();
+    let data_off = constraint.disc_offset();
+    let blob_off = constraint.disc_blob_offset();
+    let data = account.try_borrow()?;
+    let matches = data_off
+        .checked_add(disc_len)
+        .and_then(|data_end| data.get(data_off..data_end))
+        .zip(
+            blob_off
+                .checked_add(disc_len)
+                .and_then(|blob_end| program.blob.get(blob_off..blob_end)),
+        )
+        .is_some_and(|(actual, expected)| actual == expected);
+    if !matches {
+        return Err(RunError::VmAt(
+            BallistaError::AccountConstraintFailed,
+            clamp(runtime_idx),
+        ));
+    }
+    Ok(())
+}
+
+/// Per-run scratch state: lazy right-sized CPI buffers, lazy output/return buffers, invoke trace,
+/// `strict_ro_mask`, and single-CPI loop cache. Zero loop snapshot, zero `Box::leak`.
+pub struct Scratch<'data> {
+    metas: Vec<InstructionAccount<'data>>,
+    views: Vec<&'data AccountView>,
+    data: Vec<u8>,
+    /// Lazy output buffer for `OP_EMIT`, `OP_SET_RETURN_DATA`, and `OP_SHA256`.
+    output: Vec<u8>,
+    /// Lazy captured return-data buffers for `OP_CAPTURE_RETURN_DATA`.
+    return_bufs: Vec<Box<[u8]>>,
+    last_invoked: Option<&'data Address>,
+    expanded: u8,
+    executed: u64,
+    groups: [(u8, u8); MAX_ACCOUNT_GROUPS],
+    strict_ro_mask: u64,
+    cache_cpi: Option<usize>,
+    cache_cpi_vault: bool,
+    check_writable: bool,
+    built: bool,
+    data_invariant: bool,
+    built_call: Option<BuiltCall<'data>>,
+}
+
+#[derive(Clone, Copy)]
+struct BuiltCall<'data> {
+    records: &'data [CpiAccountRecord],
+    segments: &'data [DataSegment],
+    max_data_len: usize,
+    program_account: u8,
+    program: Option<&'data AccountView>,
+}
+
+impl<'data> Scratch<'data> {
+    pub fn new(program: &ProgramView<'data>, layout: &RunLayout, has_writable_guard: bool) -> Self {
+        let (metas, views, data) = if program.cpis.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let mut max_accts = 0usize;
+            let mut max_data = 0usize;
+            for cpi in program.cpis {
+                let c = if cpi.account_group().is_some() {
+                    MAX_CPI_ACCOUNTS
+                } else {
+                    cpi.account_len as usize
+                };
+                if c > max_accts {
+                    max_accts = c;
+                }
+                let d = cpi.max_data_len();
+                if d > max_data {
+                    max_data = d;
+                }
             }
-            return Err(error.at(pc, instruction));
+            let max_accts = max_accts.min(MAX_CPI_ACCOUNTS);
+            let max_data = max_data.min(MAX_CPI_DATA_LEN);
+            (
+                Vec::with_capacity(max_accts),
+                Vec::with_capacity(max_accts),
+                Vec::with_capacity(max_data),
+            )
+        };
+        Self {
+            metas,
+            views,
+            data,
+            output: Vec::new(),
+            return_bufs: Vec::new(),
+            last_invoked: None,
+            expanded: 0,
+            executed: 0,
+            groups: layout.groups,
+            strict_ro_mask: layout.strict_ro_mask,
+            cache_cpi: None,
+            cache_cpi_vault: false,
+            check_writable: has_writable_guard || layout.strict_ro_mask != 0,
+            built: false,
+            data_invariant: false,
+            built_call: None,
         }
-        rest = tail;
     }
 }
 
-/// The index of `instruction` within `instructions`, which holds it. Only a failure or a loop
-/// entry needs it, so the dispatch loop walks a slice instead of counting.
-#[inline(always)]
-fn index_of(instructions: &[InstructionRecord], instruction: &InstructionRecord) -> usize {
-    (instruction as *const InstructionRecord as usize)
-        .wrapping_sub(instructions.as_ptr() as usize)
-        / core::mem::size_of::<InstructionRecord>()
-}
+/// Top-level entry point called by `Run`, `RunChecked`, and `RunInline`.
+pub fn run<'data>(
+    program: &ProgramView<'data>,
+    run_flags: RunFlags,
+    run_data: &'data [u8],
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+) -> ProgramResult {
+    let (group_lengths, after_groups) =
+        split_group_prefix(program, run_data).map_err(RunError::before_execution)?;
+    let layout = validate_runtime_accounts(program, runtime_accounts, group_lengths)
+        .map_err(RunError::before_execution)?;
+    crate::profile::mark(crate::profile::TAG_ACCOUNTS_VALIDATED);
+    let (inputs, trailer_bytes) = RunInputs::parse(
+        program,
+        after_groups,
+        layout.iterations,
+        group_lengths.len(),
+        run_flags,
+    )
+    .map_err(RunError::before_execution)?;
+    crate::profile::mark(crate::profile::TAG_INPUTS_PARSED);
 
-/// The row base of a count loop, which has no rows. It is far past any account index, so a row
-/// account named there resolves to nothing, though the verifier already rejects one; and far
-/// below `usize::MAX`, so adding a row offset cannot wrap it back into range.
-pub const NO_ROWS: usize = usize::MAX / 2;
-
-/// A loop in progress: a FOREACH over the batch rows or a REPEAT over a count. The kind decides
-/// only how the loop starts, as its pass count, first row base and stride, so it is not stored.
-struct Loop {
-    body_start: usize,
-    body_end: usize,
-    /// Passes to run: one per batch row for FOREACH, the count for REPEAT.
-    passes: usize,
-    /// Added to `row_base` after each pass: the batch stride for FOREACH, and zero for REPEAT,
-    /// whose base stays `NO_ROWS`.
-    stride: usize,
-    /// The registers the carry mask names, in ascending order: the first `carried_len` entries.
-    /// Listed once at loop entry so a pass copies just these instead of testing every register.
-    carried: [u8; MAX_REGISTERS],
-    carried_len: usize,
-    /// Whether the body names a destination outside the carry mask. When it does not, every
-    /// register already equals its snapshot at the end of a pass (the carried ones were just
-    /// copied into it), so the restore would copy the file onto itself and is skipped.
-    restore: bool,
-    /// The pass running now, from zero: the value `LOOP_INDEX` reads.
-    pass: usize,
-    /// Where the current pass's row starts among the runtime accounts; `NO_ROWS` for REPEAT.
-    row_base: usize,
-}
-
-/// Starts the loop at `pc`: checks its body range, finds how many passes it makes, snapshots the
-/// registers, and decides what the loop's invocations can reuse between passes. With a pass to
-/// run, fills `slot` in place and returns the body's range; with none, leaves it empty and
-/// returns the code after the loop.
-#[inline(never)]
-fn enter_loop(
-    machine: &mut Machine<'_, '_>,
-    pc: usize,
-    instruction: &InstructionRecord,
-    slot: &mut Option<Loop>,
-) -> Result<(usize, usize), ProgramError> {
-    let program = machine.program;
-    let body_start = pc + 1;
-    let body_end = body_start
-        .checked_add(instruction.a as usize)
-        .filter(|end| *end <= program.instructions.len())
-        .ok_or_else(|| RunError::from(BallistaError::InvalidTemplateProgram).at(pc, instruction))?;
-    // FOREACH makes one pass per batch row, starting at the first row. REPEAT makes as many
-    // passes as its count register holds now, read once so the body cannot change it, and has
-    // no rows.
-    let (passes, row_base, stride) = if instruction.opcode == OP_FOREACH {
-        (
-            machine.iterations,
-            program.header.fixed_account_count(),
-            program.header.batch_stride(),
+    if run_flags.has_trailer() {
+        run_with_trailer(
+            program,
+            &inputs,
+            &layout,
+            runtime_accounts,
+            origin,
+            trailer_bytes,
         )
     } else {
-        let count = loop_count(machine.registers, instruction)
-            .map_err(|error| error.at(pc, instruction))?;
-        (count, NO_ROWS, 0)
-    };
-    // Registers written inside the body are discarded after each pass, except the ones named in
-    // the carry mask, which flow into the next pass and out of the loop.
-    let carry = instruction.immediate();
-    let register_count = machine.registers.len();
-    // Every write goes through an instruction's `dst`, whatever its opcode, so a body whose
-    // destinations are all carried registers, or not registers at all, leaves nothing to restore.
-    let restore = program.instructions[body_start..body_end].iter().any(|record| {
-        let dst = record.dst as usize;
-        dst < register_count && (dst >= MAX_REGISTERS || carry & (1u64 << dst) == 0)
-    });
-    let (cache_cpi, data_invariant) =
-        loop_cache_plan(program, &program.instructions[body_start..body_end]);
-    machine.scratch.cache_cpi = cache_cpi;
-    machine.scratch.data_invariant = data_invariant;
-    machine.scratch.built = false;
-    if passes == 0 {
-        finish_loop(machine);
-        return Ok((body_end, program.instructions.len()));
+        execute_and_emit(program, &inputs, &layout, runtime_accounts, origin)
     }
-    // `run` allocates exactly the header's one-byte count of registers. Sliced by that count
-    // rather than by the file's own length, the copy is visibly small and needs no overflow
-    // check, which on SBF is a 128-bit multiply.
-    let registers = &machine.registers[..program.header.register_count()];
-    let snapshot = &mut machine.scratch.snapshot;
-    if snapshot.len() == registers.len() {
-        snapshot.copy_from_slice(registers);
-    } else {
-        *snapshot = registers.to_vec();
-    }
-    // Built in place: moving a finished loop into the slot would copy it with a syscall.
-    let active = slot.insert(Loop {
-        body_start,
-        body_end,
-        passes,
-        stride,
-        carried: [0; MAX_REGISTERS],
-        carried_len: 0,
-        restore,
-        pass: 0,
-        row_base,
-    });
-    for register in 0..register_count.min(MAX_REGISTERS) {
-        if carry & (1u64 << register) != 0 {
-            active.carried[active.carried_len] = register as u8;
-            active.carried_len += 1;
-        }
-    }
-    // The first pass starts from registers equal to the snapshot, so it needs no restore.
-    Ok((body_start, body_end))
 }
 
-/// The pass count a REPEAT names: register `b`, which must hold a `u64` no greater than the
-/// static maximum in `c`.
-#[inline(always)]
-fn loop_count(registers: &[RuntimeValue<'_>], instruction: &InstructionRecord) -> RunResult<usize> {
-    let count = match registers.get(instruction.b as usize) {
-        Some(RuntimeValue::U64(count)) => *count,
-        Some(RuntimeValue::Unset) | None => return Err(BallistaError::InvalidRegister.into()),
-        Some(_) => return Err(BallistaError::TypeMismatch.into()),
-    };
-    if count > instruction.c as u64 {
-        return Err(BallistaError::LoopCountExceeded.into());
-    }
-    // At most 255, so it fits.
-    Ok(count as usize)
-}
-
-/// Ends one pass over a loop body: keeps the carried registers, then either restores the
-/// snapshot for the next pass and returns its loop context, or restores it for the code after the
-/// loop and returns `None`.
-#[inline(never)]
-fn next_pass(machine: &mut Machine<'_, '_>, active: &mut Loop) -> Option<(usize, usize)> {
-    let snapshot = &mut machine.scratch.snapshot;
-    for &register in &active.carried[..active.carried_len] {
-        let register = register as usize;
-        snapshot[register] = machine.registers[register];
-    }
-    if active.restore {
-        machine.registers.copy_from_slice(snapshot);
-    }
-    // Neither add wraps: a loop makes at most 255 passes, a FOREACH's row base stays below the
-    // runtime account count, and a REPEAT's stays `NO_ROWS`, since its stride is zero.
-    active.pass = active.pass.wrapping_add(1);
-    if active.pass < active.passes {
-        // Row `n` starts at `fixed + n * stride`; stepping by the stride avoids a checked
-        // multiplication, which SBF implements with a 128-bit multiply routine of about fifty
-        // instructions. A REPEAT's stride is zero.
-        active.row_base = active.row_base.wrapping_add(active.stride);
-        return Some((active.pass, active.row_base));
-    }
-    finish_loop(machine);
-    None
-}
-
-/// Clears the loop's invocation cache once the loop is over.
-fn finish_loop(machine: &mut Machine<'_, '_>) {
-    machine.scratch.cache_cpi = None;
-    machine.scratch.built = false;
-    machine.scratch.data_invariant = false;
-}
-
-/// Executes one instruction from its parts, for the unit tests and the formal specifications. The
-/// dispatch loop calls `step` directly. `iterations` is only read by the loop's own batch
-/// handling, never by `step`, so zero stands in for it here.
-#[cfg(any(test, feature = "spec-api"))]
+/// Top-level execution helper for `RunAsGrant`: holds a shared borrow of `grant_pda` throughout
+/// VM execution, flushes dirty `grant.state` back to `grant_pda` BEFORE verifying Lighthouse
+/// post-conditions, and returns `(iterations, expanded, executed)` so the caller can auto-close
+/// `grant_pda` and emit `BEV2` afterwards.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-pub fn execute_instruction<'data>(
+#[inline(never)]
+pub fn run_grant<'data>(
     program: &ProgramView<'data>,
-    inputs: &[RuntimeValue<'data>],
-    accounts: &'data [AccountView],
-    registers: &mut [RuntimeValue<'data>],
-    scratch: &mut Scratch<'data>,
-    instruction: &InstructionRecord,
-    loop_context: Option<(usize, usize)>,
-) -> RunResult<()> {
+    run_flags: RunFlags,
+    run_data: &'data [u8],
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+    grant_pda: &mut AccountView,
+    grant_ctx: &mut GrantExecContext<'data>,
+) -> Result<(usize, u8, u64), ProgramError> {
+    let (group_lengths, after_groups) =
+        split_group_prefix(program, run_data).map_err(RunError::before_execution)?;
+    let layout = validate_runtime_accounts_grant(
+        program,
+        runtime_accounts,
+        group_lengths,
+        &grant_ctx.vault_addr,
+    )
+    .map_err(RunError::before_execution)?;
+    crate::profile::mark(crate::profile::TAG_ACCOUNTS_VALIDATED);
+    let (inputs, trailer_bytes) = RunInputs::parse(
+        program,
+        after_groups,
+        layout.iterations,
+        group_lengths.len(),
+        run_flags,
+    )
+    .map_err(RunError::before_execution)?;
+    crate::profile::mark(crate::profile::TAG_INPUTS_PARSED);
+
+    let (expanded, executed) = if run_flags.has_trailer() {
+        run_grant_with_trailer(
+            program,
+            &inputs,
+            &layout,
+            runtime_accounts,
+            origin,
+            grant_pda,
+            grant_ctx,
+            trailer_bytes,
+        )?
+    } else {
+        let pair = {
+            let _grant_borrow = grant_pda.try_borrow()?;
+            execute_program_grant(
+                program,
+                &inputs,
+                &layout,
+                runtime_accounts,
+                origin,
+                grant_ctx,
+            )?
+        };
+        flush_grant_state_if_dirty(grant_pda, grant_ctx)?;
+        pair
+    };
+    Ok((layout.iterations, expanded, executed))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_grant_with_trailer<'data>(
+    program: &ProgramView<'data>,
+    inputs: &RunInputs<'data>,
+    layout: &RunLayout,
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+    grant_pda: &mut AccountView,
+    grant_ctx: &mut GrantExecContext<'data>,
+    trailer_bytes: &'data [u8],
+) -> Result<(u8, u64), ProgramError> {
+    let (parsed_trailer, snapshots) = trailer::parse_and_snapshot(trailer_bytes, runtime_accounts)
+        .map_err(RunError::before_execution)?;
+    let pair = {
+        let _grant_borrow = grant_pda.try_borrow()?;
+        execute_program_grant(
+            program,
+            inputs,
+            layout,
+            runtime_accounts,
+            origin,
+            grant_ctx,
+        )?
+    };
+    // Flush dirty `grant.state` BEFORE Lighthouse post-conditions verify account state.
+    flush_grant_state_if_dirty(grant_pda, grant_ctx)?;
+    trailer::verify_post_conditions(&parsed_trailer, &snapshots, runtime_accounts)
+        .map_err(RunError::before_execution)?;
+    Ok(pair)
+}
+
+#[inline(never)]
+fn flush_grant_state_if_dirty(
+    grant_pda: &mut AccountView,
+    grant_ctx: &GrantExecContext<'_>,
+) -> ProgramResult {
+    if !grant_ctx.state_dirty {
+        return Ok(());
+    }
+    let state_len = grant_ctx.state_len as usize;
+    let mut data = grant_pda.try_borrow_mut()?;
+    let end = GRANT_ACCOUNT_HEADER_LEN + state_len;
+    let dst = data
+        .get_mut(GRANT_ACCOUNT_HEADER_LEN..end)
+        .ok_or(BallistaError::InvalidGrantAccount)?;
+    dst.copy_from_slice(&grant_ctx.state_buf[..state_len]);
+    Ok(())
+}
+
+/// Out-of-line wrapper entered ONLY when `RUN_FLAG_HAS_TRAILER != 0`, isolating the 512B
+/// `Snapshots` stack frame so non-trailer runs pay 0B stack and 0 CU.
+#[inline(never)]
+fn run_with_trailer<'data>(
+    program: &ProgramView<'data>,
+    inputs: &RunInputs<'data>,
+    layout: &RunLayout,
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+    trailer_bytes: &'data [u8],
+) -> ProgramResult {
+    let (parsed_trailer, snapshots) = trailer::parse_and_snapshot(trailer_bytes, runtime_accounts)
+        .map_err(RunError::before_execution)?;
+    let (expanded, executed) =
+        execute_program(program, inputs, layout, runtime_accounts, origin)?;
+    trailer::verify_post_conditions(&parsed_trailer, &snapshots, runtime_accounts)
+        .map_err(RunError::before_execution)?;
+    if (program.header.flags() & PROGRAM_FLAG_EMIT_EVENT) != 0 {
+        emit_run_event(&encode_event(layout.iterations, expanded, executed, origin));
+    }
+    Ok(())
+}
+
+fn execute_and_emit<'data>(
+    program: &ProgramView<'data>,
+    inputs: &RunInputs<'data>,
+    layout: &RunLayout,
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+) -> ProgramResult {
+    let (expanded, executed) =
+        execute_program(program, inputs, layout, runtime_accounts, origin)?;
+    if (program.header.flags() & PROGRAM_FLAG_EMIT_EVENT) != 0 {
+        emit_run_event(&encode_event(layout.iterations, expanded, executed, origin));
+    }
+    Ok(())
+}
+
+fn execute_program<'data>(
+    program: &ProgramView<'data>,
+    inputs: &RunInputs<'data>,
+    layout: &RunLayout,
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+) -> Result<(u8, u64), ProgramError> {
+    let h = program.header;
+    let nw64 = h.regs_w64();
+    if nw64 <= 16 && h.regs_w128() == 0 && h.regs_pk() == 0 && h.regs_bytes() == 0 {
+        let mut w64 = [0u64; 16];
+        crate::profile::mark(crate::profile::TAG_REGISTERS_ALLOCATED);
+        let mut scratch = Scratch::new(program, layout, origin.has_writable_guard());
+        crate::profile::mark(crate::profile::TAG_STATE_ALLOCATED);
+        let mut machine = Machine {
+            program,
+            inputs,
+            accounts: runtime_accounts,
+            regs: Regs::new(&mut w64[..nw64], &mut [], &mut [], &mut []),
+            scratch: &mut scratch,
+            iterations: layout.iterations,
+            origin,
+            grant: None,
+            loop_remaining: 0,
+            loop_start: 0,
+            loop_pass: 0,
+            row_base: NO_ROWS,
+            row_stride: 0,
+        };
+        dispatch(&mut machine)?;
+        crate::profile::mark(crate::profile::TAG_EXECUTED);
+        return Ok((scratch.expanded, scratch.executed));
+    }
+    execute_program_heap(program, inputs, layout, runtime_accounts, origin, None)
+}
+
+#[inline(never)]
+fn execute_program_grant<'data>(
+    program: &ProgramView<'data>,
+    inputs: &RunInputs<'data>,
+    layout: &RunLayout,
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+    grant: &mut GrantExecContext<'data>,
+) -> Result<(u8, u64), ProgramError> {
+    execute_program_heap(
+        program,
+        inputs,
+        layout,
+        runtime_accounts,
+        origin,
+        Some(grant),
+    )
+}
+
+#[inline(never)]
+fn execute_program_heap<'data>(
+    program: &ProgramView<'data>,
+    inputs: &RunInputs<'data>,
+    layout: &RunLayout,
+    runtime_accounts: &'data [AccountView],
+    origin: RunOrigin<'data>,
+    grant: Option<&mut GrantExecContext<'data>>,
+) -> Result<(u8, u64), ProgramError> {
+    let h = program.header;
+    let mut w64 = if h.regs_w64() == 0 {
+        Vec::new()
+    } else {
+        vec![0u64; h.regs_w64()]
+    };
+    let mut w128 = if h.regs_w128() == 0 {
+        Vec::new()
+    } else {
+        vec![0u128; h.regs_w128()]
+    };
+    let mut pks = if h.regs_pk() == 0 {
+        Vec::new()
+    } else {
+        vec![[0u8; 32]; h.regs_pk()]
+    };
+    let mut slices = if h.regs_bytes() == 0 {
+        Vec::new()
+    } else {
+        vec![BytesSlice::default(); h.regs_bytes()]
+    };
+    crate::profile::mark(crate::profile::TAG_REGISTERS_ALLOCATED);
+
+    let mut scratch = Scratch::new(program, layout, origin.has_writable_guard());
+    crate::profile::mark(crate::profile::TAG_STATE_ALLOCATED);
+
     let mut machine = Machine {
         program,
         inputs,
-        accounts,
-        registers,
-        scratch,
-        iterations: 0,
-        template: None,
+        accounts: runtime_accounts,
+        regs: Regs::new(&mut w64, &mut w128, &mut pks, &mut slices),
+        scratch: &mut scratch,
+        iterations: layout.iterations,
+        origin,
+        grant,
+        loop_remaining: 0,
+        loop_start: 0,
+        loop_pass: 0,
+        row_base: NO_ROWS,
+        row_stride: 0,
     };
-    step(&mut machine, instruction, loop_context)
+    dispatch(&mut machine)?;
+    crate::profile::mark(crate::profile::TAG_EXECUTED);
+    Ok((scratch.expanded, scratch.executed))
 }
 
-/// Executes one instruction; `dispatch` inlines it. It takes the whole `Machine` so that its call
-/// to `extended_instruction` can pass one pointer: the machine's fields, the instruction and the
-/// loop context came to nine words, too many for registers, and five went on the stack.
-#[inline(always)]
-fn step<'data>(
-    machine: &mut Machine<'_, 'data>,
-    instruction: &InstructionRecord,
-    loop_context: Option<(usize, usize)>,
-) -> RunResult<()> {
-    let program = machine.program;
-    let inputs = machine.inputs;
-    let accounts = machine.accounts;
-    let registers = &mut *machine.registers;
-    let scratch = &mut *machine.scratch;
-    let dst = instruction.dst as usize;
-    match instruction.opcode {
-        OP_LOAD_INPUT => {
-            let index = if instruction.a & ITERATION_INPUT_BIT == 0 {
-                instruction.a as usize
-            } else {
-                let (iteration, _) = loop_context.ok_or(BallistaError::InvalidTemplateProgram)?;
-                let offset = (instruction.a & !ITERATION_INPUT_BIT) as usize;
-                if offset >= program.header.row_input_count() {
-                    return Err(BallistaError::InvalidTemplateProgram.into());
-                }
-                // The row count, the input counts, and so the index are all below 256 × 256, so
-                // none of this can wrap, and `get` bounds-checks the result regardless. A checked
-                // multiplication would call SBF's 128-bit multiply routine on every row input load.
-                program
-                    .header
-                    .input_count()
-                    .wrapping_add(iteration.wrapping_mul(program.header.row_input_count()))
-                    .wrapping_add(offset)
-            };
-            let value = *inputs
-                .get(index)
-                .ok_or(BallistaError::InvalidTemplateProgram)?;
-            set(registers, dst, value)?;
-        }
-        OP_CONST_BOOL => set(registers, dst, RuntimeValue::Bool(instruction.a != 0))?,
-        OP_CONST_U64 => set(registers, dst, RuntimeValue::U64(instruction.immediate()))?,
-        OP_CONST_I64 => set(
-            registers,
-            dst,
-            RuntimeValue::I64(i64::from_le_bytes(instruction.immediate_le)),
-        )?,
-        OP_CONST_U128 => {
-            let bytes: &[u8; 16] = blob_range(program, instruction)?
-                .try_into()
-                .map_err(|_| BallistaError::InvalidTemplateProgram)?;
-            set(registers, dst, RuntimeValue::U128(*bytes))?;
-        }
-        OP_CONST_PUBKEY => {
-            let pubkey = program
-                .pubkeys
-                .get(instruction.a as usize)
-                .ok_or(BallistaError::InvalidTemplateProgram)?;
-            set(registers, dst, RuntimeValue::Pubkey(pubkey.bytes))?;
-        }
-        OP_CONST_BYTES => {
-            let bytes = blob_range(program, instruction)?;
-            set(registers, dst, RuntimeValue::Bytes(bytes))?;
-        }
-        OP_ACCOUNT_KEY => {
-            let account = resolve(program, accounts, instruction.a, loop_context)?;
-            set(
-                registers,
-                dst,
-                RuntimeValue::Pubkey(account.address().to_bytes()),
-            )?;
-        }
-        OP_ACCOUNT_OWNER => {
-            let account = resolve(program, accounts, instruction.a, loop_context)?;
-            set(
-                registers,
-                dst,
-                RuntimeValue::Pubkey(account.owner().to_bytes()),
-            )?;
-        }
-        OP_ACCOUNT_LAMPORTS => {
-            let account = resolve(program, accounts, instruction.a, loop_context)?;
-            set(registers, dst, RuntimeValue::U64(account.lamports()))?;
-        }
-        OP_ACCOUNT_DATA_LEN => {
-            let account = resolve(program, accounts, instruction.a, loop_context)?;
-            set(registers, dst, RuntimeValue::U64(account.data_len() as u64))?;
-        }
-        OP_ACCOUNT_IS_EMPTY => {
-            let account = resolve(program, accounts, instruction.a, loop_context)?;
-            set(registers, dst, RuntimeValue::Bool(account.is_data_empty()))?;
-        }
-        // `OP_READ_I32` is left out of this arm on purpose and reaches `read_account` through `_`.
-        // A case of its own reshapes the comparison tree this match compiles to (see `_` below):
-        // it cost "run, sum 30 rows" 60 compute units, a template that never reads an i32.
-        OP_READ_U8 | OP_READ_U16 | OP_READ_U32 | OP_READ_U64 | OP_READ_I64 | OP_READ_U128
-        | OP_READ_PUBKEY | OP_READ_BOOL => {
-            read_account(program, accounts, registers, instruction, loop_context)?
-        }
-        OP_CLOCK_SLOT => set(registers, dst, RuntimeValue::U64(Clock::get()?.slot))?,
-        OP_CLOCK_TIMESTAMP => set(
-            registers,
-            dst,
-            RuntimeValue::I64(Clock::get()?.unix_timestamp),
-        )?,
-        OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_MIN | OP_MAX => {
-            let left = operand(registers, instruction.a)?;
-            let right = operand(registers, instruction.b)?;
-            let value = arithmetic(instruction.opcode, *left, *right)
-                .map_err(|error| unset_first(error, left, right))?;
-            set(registers, dst, value)?;
-        }
-        OP_EQ | OP_NE | OP_LT | OP_LTE | OP_GT | OP_GTE => {
-            let left = operand(registers, instruction.a)?;
-            let right = operand(registers, instruction.b)?;
-            let result = compare(instruction.opcode, *left, *right)
-                .map_err(|error| unset_first(error, left, right))?;
-            set(registers, dst, RuntimeValue::Bool(result))?;
-        }
-        OP_AND | OP_OR => {
-            let left = read_bool(registers, instruction.a)?;
-            let right = read_bool(registers, instruction.b)?;
-            set(
-                registers,
-                dst,
-                RuntimeValue::Bool(if instruction.opcode == OP_AND {
-                    left && right
-                } else {
-                    left || right
-                }),
-            )?;
-        }
-        OP_NOT => set(
-            registers,
-            dst,
-            RuntimeValue::Bool(!read_bool(registers, instruction.a)?),
-        )?,
-        OP_SELECT => {
-            let condition = read_bool(registers, instruction.a)?;
-            let selected = if condition {
-                *read(registers, instruction.b)?
-            } else {
-                *read(registers, instruction.c)?
-            };
-            set(registers, dst, selected)?;
-        }
-        OP_CAST_U64 | OP_CAST_I64 | OP_CAST_U128 => {
-            let source = operand(registers, instruction.a)?;
-            let value = cast(instruction.opcode, *source)
-                .map_err(|error| unset_first(error, source, source))?;
-            set(registers, dst, value)?;
-        }
-        OP_LOOP_INDEX => {
-            let (iteration, _) = loop_context.ok_or(BallistaError::InvalidTemplateProgram)?;
-            set(registers, dst, RuntimeValue::U64(iteration as u64))?;
-        }
-        OP_MOVE => {
-            let value = *read(registers, instruction.a)?;
-            set(registers, dst, value)?;
-        }
-        OP_DERIVE_PDA | OP_CREATE_PDA => {
-            let derived = derive_pda(program, accounts, registers, instruction, loop_context)?;
-            set(registers, dst, RuntimeValue::Pubkey(derived))?;
-        }
-        OP_REQUIRE => {
-            if !read_bool(registers, instruction.a)? {
-                return Err(BallistaError::RequirementFailed.into());
-            }
-        }
-        OP_RETURN_DATA => read_return_data(scratch, instruction, registers)?,
-        OP_INVOKE => {
-            let slot = scratch.expanded;
-            scratch.expanded = scratch.expanded.saturating_add(1);
-            scratch.last_invoked = None;
-            if instruction.b != NO_INDEX && !read_bool(registers, instruction.b)? {
-                return Ok(());
-            }
-            invoke_cpi(
-                program,
-                accounts,
-                registers,
-                instruction.a as usize,
-                loop_context,
-                scratch,
-            )?;
-            if slot < 64 {
-                scratch.executed |= 1u64 << slot;
-            }
-        }
-        // Every opcode from `OP_MUL_DIV` up, and any the executor does not run. SBF has no
-        // indirect jump, so this match compiles to a tree of comparisons, and a case added here
-        // reshapes the tree for every other opcode. Keep this arm one unconditional call: LLVM
-        // folds a guard or an `if` on the opcode back into the match as a case of its own, and
-        // that measured exactly as badly as giving the math opcodes an arm. Add new opcodes
-        // inside `extended_instruction`, never as an arm here. The commits "Keep the math opcodes
-        // out of the dispatch loop's way" and "Route new opcodes through a thin out-of-line
-        // helper" measure the alternatives; `fixtures/cu-ceilings.json` and
-        // `fixtures/example-ceilings.json` hold the line.
-        _ => extended_instruction(machine, instruction, loop_context)?,
+/// Encodes the 48-byte `BEV2` run event (spec §5.4 and Phase 2 §4.6).
+pub fn encode_event(
+    iterations: usize,
+    expanded: u8,
+    executed: u64,
+    origin: RunOrigin<'_>,
+) -> [u8; RUN_EVENT_LEN] {
+    let mut event = [0u8; RUN_EVENT_LEN];
+    event[0..4].copy_from_slice(&RUN_EVENT_MAGIC);
+    event[4] = RUN_EVENT_VERSION;
+    event[5] = match origin {
+        RunOrigin::Stored { .. } => RUN_EVENT_ORIGIN_STORED,
+        RunOrigin::Inline => RUN_EVENT_ORIGIN_INLINE,
+        RunOrigin::Grant { .. } => RUN_EVENT_ORIGIN_GRANT,
+    };
+    event[6] = u8::try_from(iterations).unwrap_or(u8::MAX);
+    event[7] = expanded;
+    event[8..16].copy_from_slice(&executed.to_le_bytes());
+    match origin {
+        RunOrigin::Stored { address, .. } => event[16..48].copy_from_slice(address.as_ref()),
+        RunOrigin::Grant(g) => event[16..48].copy_from_slice(g.grant.as_ref()),
+        RunOrigin::Inline => {}
     }
-    Ok(())
+    event
 }
 
-/// Runs every opcode from `OP_MUL_DIV` up out of line, the introspection and byte opcodes among
-/// them; any other opcode it sees is one the executor does not run, and fails. As arms of the
-/// dispatch loop, the math opcodes cost every run compute units whether it used them or not; behind
-/// this call they cost only the templates that use them.
-///
-/// It returns `RunResult<()>` and writes the destination register itself. Returning the value
-/// instead would give the dispatch loop a return slot of its own for this call, and LLVM hoists
-/// such a slot's address to the loop's entry, where every run pays for it: that is how
-/// `#[inline(never)]` on `math::integer` and `math::pow10` cost 12 more units per run. Each arm
-/// also stores its own result: a value merged from the arms into one store after the match is
-/// written piecewise, which cost each opcode 4 to 18 units.
+/// C-layout slice descriptor for `sol_log_data`.
+#[cfg(target_os = "solana")]
+#[repr(C)]
+struct LogSlice {
+    ptr: *const u8,
+    len: u64,
+}
+
+/// Logs the single-slice 48-byte `BEV2` run event via `sol_log_data`.
+#[inline(always)]
+pub(crate) fn emit_run_event(event: &[u8]) {
+    #[cfg(target_os = "solana")]
+    // SAFETY: `slice` points to the live `event` buffer.
+    unsafe {
+        let slice = LogSlice {
+            ptr: event.as_ptr(),
+            len: event.len() as u64,
+        };
+        pinocchio::syscalls::sol_log_data((&slice as *const LogSlice).cast(), 1);
+    }
+    #[cfg(not(target_os = "solana"))]
+    let _ = event;
+}
+
+/// Logs `OP_EMIT` as a 2-slice `sol_log_data(&[origin, bytes])`.
+#[inline(always)]
+fn emit_two_slices(origin: &[u8], bytes: &[u8]) {
+    #[cfg(target_os = "solana")]
+    // SAFETY: both `LogSlice` descriptors point to live borrowed slices.
+    unsafe {
+        let slices = [
+            LogSlice {
+                ptr: origin.as_ptr(),
+                len: origin.len() as u64,
+            },
+            LogSlice {
+                ptr: bytes.as_ptr(),
+                len: bytes.len() as u64,
+            },
+        ];
+        pinocchio::syscalls::sol_log_data(slices.as_ptr().cast(), 2);
+    }
+    #[cfg(not(target_os = "solana"))]
+    let _ = (origin, bytes);
+}
+
+struct Machine<'run, 'data> {
+    program: &'run ProgramView<'data>,
+    inputs: &'run RunInputs<'data>,
+    accounts: &'data [AccountView],
+    regs: Regs<'run, 'data>,
+    scratch: &'run mut Scratch<'data>,
+    iterations: usize,
+    origin: RunOrigin<'data>,
+    grant: Option<&'run mut GrantExecContext<'data>>,
+    /// Active loop state lives on `Machine` so `dispatch` keeps its 4 hot loop values
+    /// (`machine`, `pc`, `cur_code.ptr`, `cur_code.len`) in SBF's 4 callee-saved registers
+    /// `r6..r9` without stack spills.
+    loop_remaining: usize,
+    loop_start: usize,
+    loop_pass: usize,
+    row_base: usize,
+    row_stride: usize,
+}
+
+impl Machine<'_, '_> {
+    #[inline(always)]
+    const fn row_opt(&self) -> Option<usize> {
+        if self.row_base != NO_ROWS {
+            Some(self.row_base)
+        } else {
+            None
+        }
+    }
+}
+
+/// Sentinel `row_base` when not inside a `FOREACH` row loop (`REPEAT` or root).
+const NO_ROWS: usize = usize::MAX / 2;
+
+/// Single-match 37-opcode `BVM2` dispatch loop: decodes `[op, f1, f2, f3]` directly with zero
+/// `w0` reconstruction on the hot path, keeps only 4 live locals (`machine`, `pc`, `cur_code`)
+/// across calls to fit SBF's 4 callee-saved registers `r6..r9`, and uses zero register snapshots.
 #[inline(never)]
-fn extended_instruction<'data>(
+fn dispatch<'data>(machine: &mut Machine<'_, 'data>) -> ProgramResult {
+    let mut cur_code = machine.program.code;
+    let mut pc = 0usize;
+
+    loop {
+        let Some(&[op, f1, f2, f3]) = cur_code.get(pc) else {
+            let rem = machine.loop_remaining;
+            if rem <= 1 {
+                if rem == 0 {
+                    return Ok(());
+                }
+                finish_loop(machine.scratch);
+                let body_end = cur_code.len();
+                machine.loop_remaining = 0;
+                machine.row_base = NO_ROWS;
+                pc = body_end;
+                cur_code = machine.program.code;
+                continue;
+            }
+            machine.loop_remaining = rem - 1;
+            machine.loop_pass = machine.loop_pass.wrapping_add(1);
+            machine.row_base = machine.row_base.wrapping_add(machine.row_stride);
+            pc = machine.loop_start;
+            continue;
+        };
+
+        match op {
+            OP_LOAD_INPUT => {
+                let row_iter = if machine.row_base != NO_ROWS {
+                    Some(machine.loop_pass)
+                } else {
+                    None
+                };
+                if let Err(e) =
+                    machine
+                        .inputs
+                        .load_into(machine.program, f2, f1, row_iter, &mut machine.regs)
+                {
+                    return Err(dispatch_err(e, cur_code, pc));
+                }
+                pc = pc.wrapping_add(1);
+            }
+
+            OP_CONST => match f1 {
+                CONST_BOOL => {
+                    if f3 > 1 {
+                        return Err(dispatch_err(
+                            RunError::Vm(BallistaError::InvalidTemplateProgram),
+                            cur_code,
+                            pc,
+                        ));
+                    }
+                    if let Err(e) = machine.regs.set_w64(f2, f3 as u64) {
+                        return Err(dispatch_err(e, cur_code, pc));
+                    }
+                    pc = pc.wrapping_add(1);
+                }
+                CONST_U64 | CONST_I64 => {
+                    let Some(c) = machine.program.consts_u64.get(f3 as usize) else {
+                        return Err(dispatch_err(
+                            RunError::Vm(BallistaError::InvalidTemplateProgram),
+                            cur_code,
+                            pc,
+                        ));
+                    };
+                    if let Err(e) = machine.regs.set_w64(f2, c.value()) {
+                        return Err(dispatch_err(e, cur_code, pc));
+                    }
+                    pc = pc.wrapping_add(1);
+                }
+                CONST_PUBKEY => {
+                    let Some(pk) = machine.program.pubkeys.get(f3 as usize) else {
+                        return Err(dispatch_err(
+                            RunError::Vm(BallistaError::InvalidTemplateProgram),
+                            cur_code,
+                            pc,
+                        ));
+                    };
+                    if let Err(e) = machine.regs.set_pk(f2, pk.bytes) {
+                        return Err(dispatch_err(e, cur_code, pc));
+                    }
+                    pc = pc.wrapping_add(1);
+                }
+                _ => {
+                    let Some(&raw1) = cur_code.get(pc.wrapping_add(1)) else {
+                        return Err(dispatch_err(
+                            RunError::Vm(BallistaError::InvalidTemplateProgram),
+                            cur_code,
+                            pc,
+                        ));
+                    };
+                    if let Err(e) = exec_const_wide(
+                        machine.program,
+                        f1,
+                        f2,
+                        u32::from_le_bytes(raw1),
+                        &mut machine.regs,
+                    ) {
+                        return Err(dispatch_err(e, cur_code, pc));
+                    }
+                    pc = pc.wrapping_add(2);
+                }
+            },
+
+            OP_MOVE => {
+                let res = if f1 == BANK_W64 {
+                    machine
+                        .regs
+                        .get_w64(f3)
+                        .and_then(|v| machine.regs.set_w64(f2, v))
+                } else {
+                    exec_move_other(f1, f2, f3, &mut machine.regs)
+                };
+                if let Err(e) = res {
+                    return Err(dispatch_err(e, cur_code, pc));
+                }
+                pc = pc.wrapping_add(1);
+            }
+
+            OP_ALU_64 => {
+                let dst = f1 & 0x3F;
+                let a_reg = (f1 >> 6) | ((f2 & 0x0F) << 2);
+                let b_reg = (f2 >> 4) | ((f3 & 0x03) << 4);
+                let sub = f3 >> 2;
+                let imm = (sub & ALU_FLAG_IMM_RHS) != 0;
+                let w1 = if imm {
+                    let Some(&raw1) = cur_code.get(pc.wrapping_add(1)) else {
+                        return Err(dispatch_err(
+                            RunError::Vm(BallistaError::InvalidTemplateProgram),
+                            cur_code,
+                            pc,
+                        ));
+                    };
+                    u32::from_le_bytes(raw1)
+                } else {
+                    0
+                };
+                if let Err(e) = exec_alu_64(dst, a_reg, b_reg, sub, w1, &mut machine.regs) {
+                    return Err(dispatch_err(e, cur_code, pc));
+                }
+                pc = pc.wrapping_add(1 + usize::from(imm));
+            }
+
+            OP_CMP_64 => {
+                let dst = f1 & 0x3F;
+                let a_reg = (f1 >> 6) | ((f2 & 0x0F) << 2);
+                let b_reg = (f2 >> 4) | ((f3 & 0x03) << 4);
+                let sub = f3 >> 2;
+                let imm = (sub & CMP_FLAG_IMM_RHS) != 0;
+                let w1 = if imm {
+                    let Some(&raw1) = cur_code.get(pc.wrapping_add(1)) else {
+                        return Err(dispatch_err(
+                            RunError::Vm(BallistaError::InvalidTemplateProgram),
+                            cur_code,
+                            pc,
+                        ));
+                    };
+                    u32::from_le_bytes(raw1)
+                } else {
+                    0
+                };
+                if let Err(e) = exec_cmp_64(dst, a_reg, b_reg, sub, w1, &mut machine.regs) {
+                    return Err(dispatch_err(e, cur_code, pc));
+                }
+                pc = pc.wrapping_add(1 + usize::from(imm));
+            }
+
+            OP_EQ_FIXED => {
+                let dst = f1 & 0x3F;
+                let a_reg = (f1 >> 6) | ((f2 & 0x0F) << 2);
+                let b_reg = (f2 >> 4) | ((f3 & 0x03) << 4);
+                let sub = f3 >> 2;
+                let res = if (sub & EQ_FIXED_FLAG_BYTES) == 0 {
+                    let is_ne = (sub & EQ_FIXED_FLAG_NE) != 0;
+                    machine.regs.get_pk(a_reg).and_then(|pa| {
+                        let pb = machine.regs.get_pk(b_reg)?;
+                        machine.regs.set_w64(dst, u64::from(pubkey_eq(&pa, &pb) ^ is_ne))
+                    })
+                } else {
+                    exec_eq_fixed_bytes(
+                        dst,
+                        a_reg,
+                        b_reg,
+                        sub,
+                        &mut machine.regs,
+                        &machine.scratch.return_bufs,
+                    )
+                };
+                if let Err(e) = res {
+                    return Err(dispatch_err(e, cur_code, pc));
+                }
+                pc = pc.wrapping_add(1);
+            }
+
+            OP_REQUIRE => {
+                let v = match machine.regs.get_w64(f1) {
+                    Ok(v) => v,
+                    Err(e) => return Err(dispatch_err(e, cur_code, pc)),
+                };
+                if v == 0 {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::RequirementFailed),
+                        cur_code,
+                        pc,
+                    ));
+                }
+                pc = pc.wrapping_add(1);
+            }
+
+            OP_IF => {
+                let cond = match machine.regs.get_w64(f1) {
+                    Ok(v) => v,
+                    Err(e) => return Err(dispatch_err(e, cur_code, pc)),
+                };
+                if cond == 0 {
+                    let skip = u16::from_le_bytes([f2, f3]) as usize;
+                    let target = pc.wrapping_add(skip);
+                    if skip < 3 || target > cur_code.len() {
+                        return Err(dispatch_err(
+                            RunError::Vm(BallistaError::InvalidTemplateProgram),
+                            cur_code,
+                            pc,
+                        ));
+                    }
+                    pc = target;
+                } else {
+                    pc = pc.wrapping_add(1);
+                }
+            }
+
+            OP_ELSE => {
+                let skip = u16::from_le_bytes([f2, f3]) as usize;
+                let target = pc.wrapping_add(skip);
+                if skip < 3 || target > cur_code.len() {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::InvalidTemplateProgram),
+                        cur_code,
+                        pc,
+                    ));
+                }
+                pc = target;
+            }
+
+            OP_ENDIF => {
+                pc = pc.wrapping_add(1);
+            }
+
+            OP_FOREACH => {
+                if machine.loop_remaining != 0 {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::InvalidTemplateProgram),
+                        cur_code,
+                        pc,
+                    ));
+                }
+                let body_words = u16::from_le_bytes([f2, f3]) as usize;
+                let body_start = pc.wrapping_add(1);
+                let body_end = body_start.wrapping_add(body_words);
+                let full_code = machine.program.code;
+                if body_words == 0 || body_end > full_code.len() {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::InvalidTemplateProgram),
+                        cur_code,
+                        pc,
+                    ));
+                }
+                if machine.iterations == 0 {
+                    pc = body_end;
+                } else {
+                    setup_loop_cache(
+                        machine.program,
+                        &full_code[body_start..body_end],
+                        machine.scratch,
+                    );
+                    machine.loop_start = body_start;
+                    machine.loop_remaining = machine.iterations;
+                    machine.loop_pass = 0;
+                    machine.row_base = machine.program.header.fixed_account_count();
+                    machine.row_stride = machine.program.header.batch_stride();
+                    cur_code = &full_code[..body_end];
+                    pc = body_start;
+                }
+            }
+
+            OP_REPEAT => {
+                if machine.loop_remaining != 0 {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::InvalidTemplateProgram),
+                        cur_code,
+                        pc,
+                    ));
+                }
+                let Some(&raw1) = cur_code.get(pc.wrapping_add(1)) else {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::InvalidTemplateProgram),
+                        cur_code,
+                        pc,
+                    ));
+                };
+                let body_words = u16::from_le_bytes([raw1[0], raw1[1]]) as usize;
+                let body_start = pc.wrapping_add(2);
+                let body_end = body_start.wrapping_add(body_words);
+                let full_code = machine.program.code;
+                if f2 == 0 || body_words == 0 || body_end > full_code.len() {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::InvalidTemplateProgram),
+                        cur_code,
+                        pc,
+                    ));
+                }
+                let count = match machine.regs.get_w64(f1) {
+                    Ok(v) => v,
+                    Err(e) => return Err(dispatch_err(e, cur_code, pc)),
+                };
+                if count > f2 as u64 {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::LoopCountExceeded),
+                        cur_code,
+                        pc,
+                    ));
+                }
+                if count == 0 {
+                    pc = body_end;
+                } else {
+                    setup_loop_cache(
+                        machine.program,
+                        &full_code[body_start..body_end],
+                        machine.scratch,
+                    );
+                    machine.loop_start = body_start;
+                    machine.loop_remaining = count as usize;
+                    machine.loop_pass = 0;
+                    machine.row_base = NO_ROWS;
+                    machine.row_stride = 0;
+                    cur_code = &full_code[..body_end];
+                    pc = body_start;
+                }
+            }
+
+            OP_BREAK_IF => {
+                if machine.loop_remaining == 0 {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::InvalidTemplateProgram),
+                        cur_code,
+                        pc,
+                    ));
+                }
+                let cond = match machine.regs.get_w64(f1) {
+                    Ok(v) => v,
+                    Err(e) => return Err(dispatch_err(e, cur_code, pc)),
+                };
+                if cond != 0 {
+                    finish_loop(machine.scratch);
+                    let body_end = cur_code.len();
+                    machine.loop_remaining = 0;
+                    machine.row_base = NO_ROWS;
+                    pc = body_end;
+                    cur_code = machine.program.code;
+                } else {
+                    pc = pc.wrapping_add(1);
+                }
+            }
+
+            OP_ACCOUNT_META => {
+                if f1 >= META_GRANT_OWNER {
+                    pc = exec_phase2(machine, pc, cur_code.len())?;
+                    continue;
+                }
+                let res = match f1 {
+                    META_LOOP_INDEX => {
+                        if machine.loop_remaining == 0 {
+                            Err(BallistaError::InvalidTemplateProgram.into())
+                        } else {
+                            machine.regs.set_w64(f2, machine.loop_pass as u64)
+                        }
+                    }
+                    META_GROUP_LEN => {
+                        let group = f3 as usize;
+                        if group >= machine.program.header.account_group_count() {
+                            Err(BallistaError::InvalidTemplateProgram.into())
+                        } else {
+                            machine
+                                .regs
+                                .set_w64(f2, machine.scratch.groups[group].1 as u64)
+                        }
+                    }
+                    _ => resolve_account(machine.program, machine.accounts, f3, machine.row_opt())
+                        .and_then(|a| match f1 {
+                            META_KEY => machine.regs.set_pk(f2, a.address().to_bytes()),
+                            META_OWNER => machine.regs.set_pk(f2, a.owner().to_bytes()),
+                            META_LAMPORTS => machine.regs.set_w64(f2, a.lamports()),
+                            META_DATA_LEN => machine.regs.set_w64(f2, a.data_len() as u64),
+                            META_IS_EMPTY => {
+                                machine.regs.set_w64(f2, u64::from(a.is_data_empty()))
+                            }
+                            META_IS_WRITABLE => {
+                                machine.regs.set_w64(f2, u64::from(a.is_writable()))
+                            }
+                            _ => Err(BallistaError::InvalidTemplateProgram.into()),
+                        }),
+                };
+                if let Err(e) = res {
+                    return Err(dispatch_err(e, cur_code, pc));
+                }
+                pc = pc.wrapping_add(1);
+            }
+
+            OP_READ_ACCOUNT => {
+                let Some(&raw1) = cur_code.get(pc.wrapping_add(1)) else {
+                    return Err(dispatch_err(
+                        RunError::Vm(BallistaError::InvalidTemplateProgram),
+                        cur_code,
+                        pc,
+                    ));
+                };
+                if let Err(e) = exec_read_account(
+                    machine.program,
+                    machine.accounts,
+                    f1,
+                    f2,
+                    f3,
+                    raw1,
+                    machine.row_opt(),
+                    &mut machine.regs,
+                ) {
+                    return Err(dispatch_err(e, cur_code, pc));
+                }
+                pc = pc.wrapping_add(2);
+            }
+
+            OP_INVOKE => {
+                let slot = machine.scratch.expanded;
+                machine.scratch.expanded = machine.scratch.expanded.saturating_add(1);
+                machine.scratch.last_invoked = None;
+                let run_cpi = if f2 == NO_INDEX {
+                    true
+                } else {
+                    match machine.regs.get_w64(f2) {
+                        Ok(v) => v != 0,
+                        Err(e) => return Err(dispatch_err(e, cur_code, pc)),
+                    }
+                };
+                if run_cpi {
+                    let cpi_idx = f1 as usize;
+                    let cpi_res = if machine.scratch.built
+                        && !machine.scratch.cache_cpi_vault
+                        && machine.scratch.cache_cpi == Some(cpi_idx)
+                    {
+                        invoke_cpi_reused(machine)
+                    } else {
+                        invoke_cpi_build::<false>(machine, cpi_idx)
+                    };
+                    if let Err(e) = cpi_res {
+                        return Err(dispatch_err(e, cur_code, pc));
+                    }
+                    if slot < 64 {
+                        machine.scratch.executed |= 1u64 << slot;
+                    }
+                }
+                pc = pc.wrapping_add(1);
+            }
+
+            _ => {
+                pc = exec_extended(machine, pc, cur_code.len())?;
+            }
+        }
+    }
+}
+
+/// Out-of-line router for the 21 colder/wider opcodes, taking 3 scalar registers (`r1..r3`) so
+/// `dispatch` incurs zero stack spills and keeps a compact comparison tree for hot instructions.
+#[inline(never)]
+fn exec_extended<'data>(
     machine: &mut Machine<'_, 'data>,
-    instruction: &InstructionRecord,
-    loop_context: Option<(usize, usize)>,
-) -> RunResult<()> {
-    let registers = &mut *machine.registers;
-    let dst = instruction.dst as usize;
-    match instruction.opcode {
-        OP_MUL_DIV | OP_MUL_DIV_CEIL => mul_div_instruction(registers, instruction),
+    pc: usize,
+    cur_end: usize,
+) -> Result<usize, ProgramError> {
+    let cur_code = &machine.program.code[..cur_end];
+    let w0 = u32::from_le_bytes(cur_code[pc]);
+    let (op, f1, f2, f3) = unpack_b4(w0);
+    let row_base = machine.row_opt();
+
+    let load_w = |idx: usize| -> RunResult<u32> {
+        cur_code
+            .get(idx)
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| BallistaError::InvalidTemplateProgram.into())
+    };
+
+    let (res, words): (RunResult<()>, usize) = match op {
+        OP_ALU_128 => {
+            let (_, _, _, _, sub) = unpack_r3(w0);
+            let imm = (sub & ALU_FLAG_IMM_RHS) != 0;
+            let r = if imm {
+                load_w(pc.wrapping_add(1)).and_then(|w1| exec_alu_128(w0, w1, &mut machine.regs))
+            } else {
+                exec_alu_128(w0, 0, &mut machine.regs)
+            };
+            (r, 1 + usize::from(imm))
+        }
+        OP_CMP_128 => {
+            let (_, _, _, _, sub) = unpack_r3(w0);
+            let imm = (sub & CMP_FLAG_IMM_RHS) != 0;
+            let r = if imm {
+                load_w(pc.wrapping_add(1)).and_then(|w1| exec_cmp_128(w0, w1, &mut machine.regs))
+            } else {
+                exec_cmp_128(w0, 0, &mut machine.regs)
+            };
+            (r, 1 + usize::from(imm))
+        }
+        OP_MUL_DIV => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                let (b_reg, c_reg, _, _) = unpack_b4(w1);
+                let round_up = (f1 & MUL_DIV_FLAG_ROUND_UP) != 0;
+                if (f1 & MUL_DIV_FLAG_IS_U128) != 0 {
+                    let a = machine.regs.get_w128(f3)?;
+                    let b = machine.regs.get_w128(b_reg)?;
+                    let c = machine.regs.get_w128(c_reg)?;
+                    let q = math::mul_div_u128(a, b, c, round_up)?;
+                    machine.regs.set_w128(f2, q)
+                } else {
+                    let a = machine.regs.get_w64(f3)?;
+                    let b = machine.regs.get_w64(b_reg)?;
+                    let c = machine.regs.get_w64(c_reg)?;
+                    let q = math::mul_div_u64(a, b, c, round_up)?;
+                    machine.regs.set_w64(f2, q)
+                }
+            });
+            (r, 2)
+        }
         OP_POW10 => {
-            let exponent = operand(registers, instruction.a)?;
-            let value =
-                math::pow10(*exponent).map_err(|error| unset_first(error, exponent, exponent))?;
-            set(registers, dst, value)
+            let r = machine.regs.get_w64(f3).and_then(|exp| match f1 {
+                POW10_FLAG_U128 => machine.regs.set_w128(f2, math::pow10_u128(exp)?),
+                POW10_FLAG_U64 => machine.regs.set_w64(f2, math::pow10_u64(exp)?),
+                _ => Err(BallistaError::InvalidTemplateProgram.into()),
+            });
+            (r, 1)
         }
-        OP_REM | OP_SHL | OP_SHR | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR => {
-            let left = operand(registers, instruction.a)?;
-            let right = operand(registers, instruction.b)?;
-            let value = math::integer(instruction.opcode, *left, *right)
-                .map_err(|error| unset_first(error, left, right))?;
-            set(registers, dst, value)
+        OP_SIGNED_DELTA => (exec_signed_delta(w0, &mut machine.regs), 1),
+        OP_SELECT => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                let (if_true, if_false, _, _) = unpack_b4(w1);
+                let src = if machine.regs.get_w64(f3)? != 0 {
+                    if_true
+                } else {
+                    if_false
+                };
+                exec_move(f1, f2, src, &mut machine.regs)
+            });
+            (r, 2)
         }
-        OP_READ_I32 => read_account(
-            machine.program,
-            machine.accounts,
-            registers,
-            instruction,
-            loop_context,
-        ),
-        // Introspection names a fixed account, so it resolves without the loop context. The count
-        // and the index are two bytes at either end of the sysvar and need no parsing.
-        OP_INSTRUCTION_COUNT | OP_INSTRUCTION_INDEX => {
-            let sysvar = resolve(machine.program, machine.accounts, instruction.a, None)?;
-            let value = introspect::count_or_index(instruction.opcode, sysvar)?;
-            set(registers, dst, RuntimeValue::U64(value))
+        OP_REVALIDATE_ACCOUNT => {
+            let r = resolve_account_with_index(machine.program, machine.accounts, f1, row_base)
+                .and_then(|(account, runtime_idx)| {
+                    let constraint = machine
+                        .program
+                        .account_constraint(f1, row_base.is_some())
+                        .ok_or(BallistaError::InvalidRuntimeAccount)?;
+                    let active_vault = if (f1 & ITERATION_ACCOUNT_BIT) == 0 {
+                        machine.origin.active_vault_bytes()
+                    } else {
+                        None
+                    };
+                    validate_account(
+                        machine.program,
+                        account,
+                        constraint,
+                        runtime_idx,
+                        active_vault,
+                    )
+                });
+            (r, 1)
         }
-        // Parsing the sysvar and reading byte ranges run in their own frames. Each helper takes
-        // four words, all passed in registers: one that took the loop context as well would take
-        // words from the stack, and their loads would run on entry here, for every opcode.
-        //
-        // The seven reads are listed, not written as a range. rustc tests a range pattern apart
-        // from the match's switch, on the way to the fallback arm, where it cost every loop entry
-        // and every output 5 compute units.
-        OP_INSTRUCTION_PROGRAM
-        | OP_INSTRUCTION_ACCOUNT_COUNT
-        | OP_INSTRUCTION_ACCOUNT
-        | OP_INSTRUCTION_ACCOUNT_FLAGS
-        | OP_INSTRUCTION_DATA_LEN
-        | OP_READ_INSTRUCTION_DATA
-        | OP_READ_INSTRUCTION_BYTES => {
-            let sysvar = resolve(machine.program, machine.accounts, instruction.a, None)?;
-            introspect::read_instruction(sysvar, registers, instruction)
+        OP_READ_BYTES => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_read_bytes(
+                    f1,
+                    f2,
+                    f3,
+                    w1,
+                    &mut machine.regs,
+                    &machine.scratch.return_bufs,
+                )
+            });
+            (r, 2)
         }
-        OP_READ_ACCOUNT_BYTES => {
-            let account = resolve(machine.program, machine.accounts, instruction.a, loop_context)?;
-            introspect::read_account_bytes(account, registers, instruction)
+        OP_SLICE_BYTES => {
+            let r = load_w(pc.wrapping_add(1))
+                .and_then(|w1| exec_slice_bytes(f1, f2, f3, w1, &mut machine.regs));
+            (r, 2)
         }
         OP_BYTES_LEN => {
-            let length = introspect::bytes_len(operand(registers, instruction.a)?)?;
-            set(registers, dst, RuntimeValue::U64(length))
+            let r = machine
+                .regs
+                .get_bytes(f2)
+                .and_then(|b| machine.regs.set_w64(f1, b.len() as u64));
+            (r, 1)
         }
-        // A registry opcode names its entry by account, and all its work runs in one cold helper
-        // that takes the machine and the instruction, two words in registers.
-        OP_OPEN_REGISTRY | OP_READ_REGISTRY | OP_WRITE_REGISTRY => {
-            registry_instruction(machine, instruction)
+        OP_CAPTURE_RETURN_DATA => (
+            exec_capture_return_data(
+                machine.program,
+                machine.accounts,
+                f1,
+                f2,
+                row_base,
+                &mut machine.regs,
+                machine.scratch,
+            ),
+            1,
+        ),
+        OP_SHA256 => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_sha256(
+                    machine.program,
+                    f1,
+                    f2,
+                    w1,
+                    &mut machine.regs,
+                    machine.scratch,
+                )
+            });
+            (r, 2)
         }
-        // A group opcode names its group by index, and its work runs in one cold helper, as the
-        // registry's does.
-        OP_GROUP_LENGTH | OP_GROUP_ANY | OP_GROUP_COUNT => group_instruction(machine, instruction),
-        _ => write_output(machine, instruction),
+        OP_VERIFY_MERKLE => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_verify_merkle(w0, w1, &mut machine.regs, &machine.scratch.return_bufs)
+            });
+            (r, 2)
+        }
+        OP_DERIVE_PDA | OP_CREATE_PDA => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_pda(
+                    machine.program,
+                    machine.accounts,
+                    op == OP_CREATE_PDA,
+                    f2,
+                    f3,
+                    w1,
+                    row_base,
+                    &mut machine.regs,
+                    &machine.scratch.return_bufs,
+                )
+            });
+            (r, 2)
+        }
+        OP_CLOCK => {
+            let r = read_clock()
+                .map_err(RunError::from)
+                .and_then(|clock| {
+                    let value = match f1 {
+                        CLOCK_SLOT => clock.slot,
+                        CLOCK_UNIX_TIMESTAMP => clock.unix_timestamp as u64,
+                        CLOCK_EPOCH => clock.epoch,
+                        _ => return Err(BallistaError::InvalidTemplateProgram.into()),
+                    };
+                    machine.regs.set_w64(f2, value)
+                });
+            (r, 1)
+        }
+        OP_IX_META => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                let sysvar = resolve_account(machine.program, machine.accounts, f3, None)?;
+                introspect::ix_meta(sysvar, w0, w1, &mut machine.regs)
+            });
+            (r, 2)
+        }
+        OP_IX_READ => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                let sysvar = resolve_account(machine.program, machine.accounts, f3, None)?;
+                introspect::ix_read(sysvar, w0, w1, &mut machine.regs)
+            });
+            (r, 2)
+        }
+        OP_GUARD_SIGNER_GROUP => {
+            let r = load_w(pc.wrapping_add(1))
+                .and_then(|w1| load_w(pc.wrapping_add(2)).map(|w2| (w1, w2)))
+                .and_then(|(w1, w2)| {
+                    let group = f2 as usize;
+                    if group >= machine.program.header.account_group_count() {
+                        return Err(BallistaError::InvalidTemplateProgram.into());
+                    }
+                    let (start, len) = machine.scratch.groups[group];
+                    let signer = resolve_account(machine.program, machine.accounts, f3, row_base)?;
+                    let allowed_mask = (w1 as u64) | ((w2 as u64) << 32);
+                    guard::guard_signer_group(&guard::GuardContext {
+                        accounts: machine.accounts,
+                        group_start: start as usize,
+                        group_len: len as usize,
+                        signer,
+                        flags: f1,
+                        allowed_mask,
+                        fixed_count: machine.program.header.fixed_account_count(),
+                        batch_stride: machine.program.header.batch_stride(),
+                        row_base,
+                    })
+                });
+            (r, 3)
+        }
+        OP_EMIT | OP_SET_RETURN_DATA => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_output(
+                    machine.program,
+                    op == OP_EMIT,
+                    f2,
+                    w1,
+                    machine.origin,
+                    &machine.regs,
+                    machine.scratch,
+                )
+            });
+            (r, 2)
+        }
+        _ => return exec_phase2(machine, pc, cur_end),
+    };
+
+    if let Err(e) = res {
+        return Err(e.at(pc, w0));
+    }
+    Ok(pc.wrapping_add(words))
+}
+
+/// Dedicated out-of-line router for Phase 2 opcodes (`OP_ACCOUNT_META` `8..=14` and `38..=42`),
+/// keeping `exec_extended` register pressure and prologue cost identical to Commit 1.
+#[cold]
+#[inline(never)]
+fn exec_phase2<'data>(
+    machine: &mut Machine<'_, 'data>,
+    pc: usize,
+    cur_end: usize,
+) -> Result<usize, ProgramError> {
+    let cur_code = &machine.program.code[..cur_end];
+    let w0 = u32::from_le_bytes(cur_code[pc]);
+    let (op, f1, f2, f3) = unpack_b4(w0);
+    let load_w = |idx: usize| -> RunResult<u32> {
+        cur_code
+            .get(idx)
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| BallistaError::InvalidTemplateProgram.into())
+    };
+
+    let (res, words): (RunResult<()>, usize) = match op {
+        OP_ACCOUNT_META => (
+            exec_grant_meta(f1, f2, f3, machine.grant.as_deref(), &mut machine.regs),
+            1,
+        ),
+        OP_INVOKE_VAULT_SIGNED => {
+            let r = if f3 != 0 {
+                Err(BallistaError::InvalidTemplateProgram.into())
+            } else if machine.grant.is_none() {
+                Err(BallistaError::GrantRequired.into())
+            } else {
+                let slot = machine.scratch.expanded;
+                machine.scratch.expanded = machine.scratch.expanded.saturating_add(1);
+                machine.scratch.last_invoked = None;
+                let run_cpi = if f2 == NO_INDEX {
+                    Ok(true)
+                } else {
+                    machine.regs.get_w64(f2).map(|v| v != 0)
+                };
+                run_cpi.and_then(|do_run| {
+                    if do_run {
+                        let cpi_idx = f1 as usize;
+                        if machine.scratch.built
+                            && machine.scratch.cache_cpi_vault
+                            && machine.scratch.cache_cpi == Some(cpi_idx)
+                        {
+                            invoke_cpi_reused_vault(machine)?;
+                        } else {
+                            invoke_cpi_build::<true>(machine, cpi_idx)?;
+                        }
+                        if slot < 64 {
+                            machine.scratch.executed |= 1u64 << slot;
+                        }
+                    }
+                    Ok(())
+                })
+            };
+            (r, 1)
+        }
+        OP_READ_BOUND_PARAM => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_read_bound_param(f1, f2, f3, w1, machine.grant.as_deref(), &mut machine.regs)
+            });
+            (r, 2)
+        }
+        OP_READ_GRANT_STATE => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_read_grant_state(f1, f2, f3, w1, machine.grant.as_deref(), &mut machine.regs)
+            });
+            (r, 2)
+        }
+        OP_WRITE_GRANT_STATE => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_write_grant_state(
+                    f1,
+                    f2,
+                    f3,
+                    w1,
+                    machine.grant.as_deref_mut(),
+                    &machine.regs,
+                )
+            });
+            (r, 2)
+        }
+        OP_DUTCH_BOUNTY => {
+            let r = load_w(pc.wrapping_add(1)).and_then(|w1| {
+                exec_dutch_bounty(f1, f2, f3, w1, machine.grant.as_deref(), &mut machine.regs)
+            });
+            (r, 2)
+        }
+        _ => (Err(BallistaError::InvalidTemplateProgram.into()), 1),
+    };
+
+    if let Err(e) = res {
+        return Err(e.at(pc, w0));
+    }
+    Ok(pc.wrapping_add(words))
+}
+
+#[cold]
+#[inline(never)]
+fn exec_grant_meta(
+    sub: u8,
+    dst: u8,
+    arg: u8,
+    grant: Option<&GrantExecContext<'_>>,
+    regs: &mut Regs<'_, '_>,
+) -> RunResult<()> {
+    if !(META_GRANT_OWNER..=META_GRANT_MAX_RUNS).contains(&sub) || arg != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let ctx = grant.ok_or(BallistaError::GrantRequired)?;
+    match sub {
+        META_GRANT_OWNER => regs.set_pk(dst, ctx.owner),
+        META_GRANT_DELEGATE => regs.set_pk(dst, ctx.delegate),
+        META_GRANT_CALLER => regs.set_pk(dst, ctx.caller),
+        META_GRANT_READY_SLOT => regs.set_w64(dst, ctx.ready_slot),
+        META_GRANT_EXPIRY_TS => regs.set_w64(dst, ctx.expiry_ts as u64),
+        META_GRANT_RUNS_USED => regs.set_w64(dst, ctx.runs_used_before as u64),
+        META_GRANT_MAX_RUNS => regs.set_w64(dst, ctx.max_runs as u64),
+        _ => unreachable!(),
     }
 }
 
-/// `EMIT` and `SET_RETURN_DATA`, reached through `extended_instruction`'s fallback arm so that
-/// its match keeps its shape. Every opcode the executor does not run arrives here too, and fails
-/// before anything is read.
-///
-/// The output's parts are encoded into the run's output buffer, exactly as invocation data is,
-/// then logged as one `Program data:` field or set as the run's return data. The verifier bounds
-/// every output at `MAX_RETURN_DATA_LEN` bytes, and admits one `SET_RETURN_DATA`, outside every
-/// loop and after the last invoke, because the runtime clears return data whenever a program is
-/// invoked. It also requires every `EMIT` to start with a literal tag outside the run event's
-/// family, so no log reads as a run event; nothing here checks that again. A `cu-profile` build
-/// replaces the return data with the profile record once the run ends; see `profile::report`.
-///
-/// Cold, so the register allocator charges this call rather than the math arms beside it. Without
-/// that, keeping `instruction` alive for the call cost the math opcodes spills, and the math
-/// fixture cost 37 compute units more. A loop still passes through here on entry, as an opcode
-/// the executor does not run, which costs each loop 8 compute units.
-#[cold]
 #[inline(never)]
-fn write_output(machine: &mut Machine<'_, '_>, instruction: &InstructionRecord) -> RunResult<()> {
-    let emit = match instruction.opcode {
-        OP_EMIT => true,
-        OP_SET_RETURN_DATA => false,
-        _ => return Err(BallistaError::InvalidTemplateProgram.into()),
-    };
-    let (start, count) = instruction.blob_range();
-    let segments = start
-        .checked_add(count)
-        .and_then(|end| machine.program.data_segments.get(start..end))
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    let buffer = machine
-        .scratch
-        .output
-        .get_or_insert_with(|| Box::leak(Box::new(Vec::with_capacity(MAX_RETURN_DATA_LEN))));
-    buffer.clear();
-    let mut sink = OutputSink(buffer);
-    for segment in segments {
-        encode_segment(machine.program, machine.registers, segment, &mut sink)?;
-    }
-    let bytes = sink.0.as_slice();
-    if bytes.len() > MAX_RETURN_DATA_LEN {
+fn exec_read_bound_param<'data>(
+    sub_flags: u8,
+    dst: u8,
+    arg3: u8,
+    w1: u32,
+    grant: Option<&GrantExecContext<'data>>,
+    regs: &mut Regs<'_, 'data>,
+) -> RunResult<()> {
+    if arg3 != 0 || (sub_flags & 0x30) != 0 {
         return Err(BallistaError::InvalidTemplateProgram.into());
     }
-    if emit {
-        emit_event(bytes);
-    } else {
-        pinocchio::cpi::set_return_data(bytes);
+    let kind = sub_flags & READ_KIND_MASK;
+    if kind > READ_BYTES {
+        return Err(BallistaError::InvalidTemplateProgram.into());
     }
+    let dyn_off = (sub_flags & READ_FLAG_DYN_OFFSET) != 0;
+    let dyn_len = (sub_flags & READ_FLAG_DYN_LEN) != 0;
+    if kind != READ_BYTES && dyn_len {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let ctx = grant.ok_or(BallistaError::GrantRequired)?;
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+    let offset = if dyn_off {
+        if w1_1 != 0 {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        }
+        usize::try_from(regs.get_w64(w1_0)?).map_err(|_| BallistaError::BoundParamsOutOfRange)?
+    } else {
+        u16::from_le_bytes([w1_0, w1_1]) as usize
+    };
+    if kind == READ_BYTES {
+        let len = if dyn_len {
+            if w1_3 != 0 {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            let d = usize::try_from(regs.get_w64(w1_2)?)
+                .map_err(|_| BallistaError::BoundParamsOutOfRange)?;
+            if d == 0 || d > MAX_BOUND_PARAMS_BYTES {
+                return Err(BallistaError::BoundParamsOutOfRange.into());
+            }
+            d
+        } else {
+            let s = u16::from_le_bytes([w1_2, w1_3]) as usize;
+            if s == 0 || s > MAX_BOUND_PARAMS_BYTES {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            s
+        };
+        let slice = offset
+            .checked_add(len)
+            .and_then(|end| ctx.bound_params.get(offset..end))
+            .ok_or(BallistaError::BoundParamsOutOfRange)?;
+        return regs.set_bytes(dst, BytesSlice::Borrowed(slice));
+    }
+    if w1_2 != 0 || w1_3 != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    decode_scalar_into(
+        kind,
+        ctx.bound_params,
+        offset,
+        dst,
+        regs,
+        BallistaError::BoundParamsOutOfRange,
+    )
+}
+
+#[inline(never)]
+fn exec_read_grant_state(
+    kind: u8,
+    dst: u8,
+    arg3: u8,
+    w1: u32,
+    grant: Option<&GrantExecContext<'_>>,
+    regs: &mut Regs<'_, '_>,
+) -> RunResult<()> {
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+    if kind >= READ_BYTES || arg3 != 0 || w1_2 != 0 || w1_3 != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let ctx = grant.ok_or(BallistaError::GrantRequired)?;
+    let offset = u16::from_le_bytes([w1_0, w1_1]) as usize;
+    let state = &ctx.state_buf[..ctx.state_len as usize];
+    decode_scalar_into(
+        kind,
+        state,
+        offset,
+        dst,
+        regs,
+        BallistaError::GrantStateOutOfBounds,
+    )
+}
+
+#[inline(never)]
+fn exec_write_grant_state(
+    kind: u8,
+    src: u8,
+    arg3: u8,
+    w1: u32,
+    grant: Option<&mut GrantExecContext<'_>>,
+    regs: &Regs<'_, '_>,
+) -> RunResult<()> {
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+    if kind >= READ_BYTES || arg3 != 0 || w1_2 != 0 || w1_3 != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let Some((_, width)) = read_scalar_spec(kind) else {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    };
+    let ctx = grant.ok_or(BallistaError::GrantRequired)?;
+    let offset = u16::from_le_bytes([w1_0, w1_1]) as usize;
+    let state_len = ctx.state_len as usize;
+    let end = offset
+        .checked_add(width)
+        .filter(|&e| e <= state_len)
+        .ok_or(BallistaError::GrantStateOutOfBounds)?;
+    let dst = &mut ctx.state_buf[offset..end];
+    match kind {
+        READ_BOOL => dst[0] = u8::from(regs.get_w64(src)? != 0),
+        READ_U8 => {
+            dst[0] = u8::try_from(regs.get_w64(src)?).map_err(|_| BallistaError::ArithmeticOverflow)?;
+        }
+        READ_U16 => {
+            let v = u16::try_from(regs.get_w64(src)?)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        READ_U32 => {
+            let v = u32::try_from(regs.get_w64(src)?)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        READ_I32 => {
+            let v = i32::try_from(regs.get_w64(src)? as i64)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        READ_U64 | READ_I64 => {
+            dst.copy_from_slice(&regs.get_w64(src)?.to_le_bytes());
+        }
+        READ_U128 | READ_I128 => {
+            dst.copy_from_slice(&regs.get_w128(src)?.to_le_bytes());
+        }
+        READ_PUBKEY => {
+            dst.copy_from_slice(&regs.get_pk(src)?);
+        }
+        _ => return Err(BallistaError::InvalidTemplateProgram.into()),
+    }
+    ctx.state_dirty = true;
     Ok(())
 }
 
-/// `OPEN_REGISTRY`, `READ_REGISTRY` and `WRITE_REGISTRY`, reached through `extended_instruction`.
-/// Cold and out of line, as `write_output` is: measured on `65c9b45`, the arm and this helper
-/// cost no fixed case and no cookbook example anything.
-///
-/// An open checks or creates its entry and marks it open (see `registry::open`). A read or a write
-/// requires that mark, which only an open in this run sets, then touches only its field. The
-/// verifier guarantees the open before it, the field's range and the value's type; the checks
-/// here keep memory safe regardless.
-#[cold]
 #[inline(never)]
-fn registry_instruction(
-    machine: &mut Machine<'_, '_>,
-    instruction: &InstructionRecord,
+fn exec_dutch_bounty(
+    flags: u8,
+    dst: u8,
+    min_reg: u8,
+    w1: u32,
+    grant: Option<&GrantExecContext<'_>>,
+    regs: &mut Regs<'_, '_>,
 ) -> RunResult<()> {
-    let immediate = instruction.immediate();
-    if instruction.opcode == OP_OPEN_REGISTRY {
-        let template = machine
-            .template
-            .ok_or(BallistaError::InvalidTemplateProgram)?;
-        let open = RegistryOpen::decode(immediate).ok_or(BallistaError::InvalidTemplateProgram)?;
-        let entry = resolve(machine.program, machine.accounts, instruction.a, None)?;
-        let payer = resolve(machine.program, machine.accounts, instruction.c, None)?;
-        let key = if instruction.b == NO_INDEX {
-            [0; 32]
-        } else {
-            match get(machine.registers, instruction.b)? {
-                RuntimeValue::Pubkey(key) => key,
-                _ => return Err(BallistaError::TypeMismatch.into()),
-            }
-        };
-        let id = registry::EntryId {
-            template: template.address(),
-            index: open.index,
-            key,
-        };
-        return registry::open(entry, payer, &id, usize::from(open.size));
-    }
-    let account = if instruction.opcode == OP_READ_REGISTRY {
-        instruction.a
-    } else {
-        instruction.b
-    };
-    let entry = resolve(machine.program, machine.accounts, account, None)?;
-    if !entry.is_borrowed_mut() {
+    let (max_reg, dur_reg, ready_reg, w1_3) = unpack_b4(w1);
+    if (flags & !DUTCH_FLAGS_MASK) != 0 || w1_3 != 0 {
         return Err(BallistaError::InvalidTemplateProgram.into());
     }
-    let offset = REGISTRY_ENTRY_HEADER_LEN + usize::from(immediate as u16);
-    let selector = (immediate >> 16) as u8;
-    if instruction.opcode == OP_READ_REGISTRY {
-        // SAFETY: no reference into the entry's data outlives the opcode that took it.
-        let data = unsafe { entry.borrow_unchecked() };
-        let value = read_value(selector, data, offset)?;
-        return set(machine.registers, instruction.dst as usize, value);
-    }
-    let value = operand(machine.registers, instruction.a)?;
-    registry::write_field(entry, offset, selector, value)
-}
-
-/// `GROUP_LENGTH`, `GROUP_ANY` and `GROUP_COUNT`, reached through `extended_instruction`. Cold and
-/// out of line, as `registry_instruction` is. The group's range comes from the run layout, which
-/// placed it inside the runtime accounts; the filter's work is in `group::count_matches`.
-#[cold]
-#[inline(never)]
-fn group_instruction(machine: &mut Machine<'_, '_>, instruction: &InstructionRecord) -> RunResult<()> {
-    let group = instruction.a as usize;
-    if group >= machine.program.header.account_group_count() {
-        return Err(BallistaError::InvalidTemplateProgram.into());
-    }
-    let (start, len) = *machine
-        .scratch
-        .groups
-        .get(group)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    let value = if instruction.opcode == OP_GROUP_LENGTH {
-        RuntimeValue::U64(len.into())
+    let explicit_ready = (flags & DUTCH_FLAG_EXPLICIT_READY_SLOT) != 0;
+    let ready_slot = if explicit_ready {
+        regs.get_w64(ready_reg)?
     } else {
-        let start = start as usize;
-        let members = machine
-            .accounts
-            .get(start..start + len as usize)
-            .ok_or(BallistaError::InvalidRuntimeAccount)?;
-        let any = instruction.opcode == OP_GROUP_ANY;
-        let count = group::count_matches(machine.program, machine.registers, instruction, members, any)?;
-        if any {
-            RuntimeValue::Bool(count != 0)
-        } else {
-            RuntimeValue::U64(count)
+        if ready_reg != 0 {
+            return Err(BallistaError::InvalidTemplateProgram.into());
         }
+        grant.ok_or(BallistaError::GrantRequired)?.ready_slot
     };
-    set(machine.registers, instruction.dst as usize, value)
+    let min_bounty = regs.get_w64(min_reg)?;
+    let max_bounty = regs.get_w64(max_reg)?;
+    let duration_slots = regs.get_w64(dur_reg)?;
+    let current_slot = read_clock().map_err(RunError::from)?.slot;
+    let bounty = compute_dutch_bounty(
+        min_bounty,
+        max_bounty,
+        ready_slot,
+        duration_slots,
+        current_slot,
+    )
+    .ok_or(BallistaError::InvalidDutchBounty)?;
+    regs.set_w64(dst, bounty)
 }
 
-/// `MUL_DIV` and `MUL_DIV_CEIL`, out of line from `extended_instruction`. Inside it, their three
-/// operands and the call to `math::mul_div` nearly doubled the helper's stack use, 160 bytes to
-/// 312, and each multiply-divide cost about 25 units more than it does from here.
 #[inline(never)]
-fn mul_div_instruction<'data>(
-    registers: &mut [RuntimeValue<'data>],
-    instruction: &InstructionRecord,
-) -> RunResult<()> {
-    let a = operand(registers, instruction.a)?;
-    let b = operand(registers, instruction.b)?;
-    let c = operand(registers, instruction.c)?;
-    // `c` fills both slots: `unset_first` only needs to know whether it is `Unset`.
-    let value = math::mul_div(instruction.opcode == OP_MUL_DIV_CEIL, *a, *b, *c)
-        .map_err(|error| unset_first(unset_first(error, a, b), c, c))?;
-    set(registers, instruction.dst as usize, value)
-}
-
-/// Reads a typed value from an account's data into the destination register, for the read arm of
-/// the dispatch loop and for `READ_I32` in `extended_instruction`. Inlined into both: out of line,
-/// it would add a call to every read in every template.
-#[inline(always)]
-fn read_account<'data>(
+fn exec_const_wide<'data>(
     program: &ProgramView<'data>,
-    accounts: &'data [AccountView],
-    registers: &mut [RuntimeValue<'data>],
-    instruction: &InstructionRecord,
-    loop_context: Option<(usize, usize)>,
+    kind: u8,
+    dst: u8,
+    w1: u32,
+    regs: &mut Regs<'_, 'data>,
 ) -> RunResult<()> {
-    let account = resolve(program, accounts, instruction.a, loop_context)?;
-    let offset = if instruction.flags & INSTRUCTION_FLAG_DYNAMIC_OFFSET != 0 {
-        match registers.get(instruction.b as usize) {
-            Some(RuntimeValue::U64(value)) => {
-                usize::try_from(*value).map_err(|_| BallistaError::InvalidRuntimeAccount)?
+    match kind {
+        CONST_U128 | CONST_I128 => {
+            let (o0, o1, l0, l1) = unpack_b4(w1);
+            let off = u16::from_le_bytes([o0, o1]) as usize;
+            let len = u16::from_le_bytes([l0, l1]) as usize;
+            if len != 16 {
+                return Err(BallistaError::InvalidTemplateProgram.into());
             }
-            Some(RuntimeValue::Unset) | None => return Err(BallistaError::InvalidRegister.into()),
-            Some(_) => return Err(BallistaError::TypeMismatch.into()),
+            let arr = read_arr::<16>(program.blob, off, BallistaError::InvalidTemplateProgram)?;
+            regs.set_w128(dst, u128::from_le_bytes(*arr))
+        }
+        CONST_BYTES => {
+            let (o0, o1, l0, l1) = unpack_b4(w1);
+            let off = u16::from_le_bytes([o0, o1]) as usize;
+            let len = u16::from_le_bytes([l0, l1]) as usize;
+            if len > MAX_RETURN_DATA_LEN {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            let end = off
+                .checked_add(len)
+                .ok_or(BallistaError::InvalidTemplateProgram)?;
+            let slice = program
+                .blob
+                .get(off..end)
+                .ok_or(BallistaError::InvalidTemplateProgram)?;
+            regs.set_bytes(dst, BytesSlice::Borrowed(slice))
+        }
+        _ => Err(BallistaError::InvalidTemplateProgram.into()),
+    }
+}
+
+#[inline(never)]
+fn exec_move_other<'data>(bank: u8, dst: u8, src: u8, regs: &mut Regs<'_, 'data>) -> RunResult<()> {
+    match bank {
+        BANK_W128 => regs.set_w128(dst, regs.get_w128(src)?),
+        BANK_PK => regs.set_pk(dst, regs.get_pk(src)?),
+        BANK_BYTES => regs.set_bytes(dst, regs.get_bytes(src)?),
+        _ => Err(BallistaError::InvalidTemplateProgram.into()),
+    }
+}
+
+#[inline(always)]
+fn exec_move<'data>(bank: u8, dst: u8, src: u8, regs: &mut Regs<'_, 'data>) -> RunResult<()> {
+    if bank == BANK_W64 {
+        regs.set_w64(dst, regs.get_w64(src)?)
+    } else {
+        exec_move_other(bank, dst, src, regs)
+    }
+}
+
+#[inline(always)]
+fn exec_alu_64(
+    dst: u8,
+    a_reg: u8,
+    b_reg: u8,
+    sub: u8,
+    w1: u32,
+    regs: &mut Regs<'_, '_>,
+) -> RunResult<()> {
+    let imm = (sub & ALU_FLAG_IMM_RHS) != 0;
+    let alu_op = sub & ALU_SUB_MASK;
+    let a = regs.get_w64(a_reg)?;
+
+    let out = if alu_op <= ALU64_MAX_U64 {
+        let b = if imm { w1 as u64 } else { regs.get_w64(b_reg)? };
+        match alu_op {
+            ALU64_ADD_U64 => a.checked_add(b).ok_or(BallistaError::ArithmeticOverflow)?,
+            ALU64_SUB_U64 => a.checked_sub(b).ok_or(BallistaError::ArithmeticOverflow)?,
+            ALU64_MUL_U64 => a.checked_mul(b).ok_or(BallistaError::ArithmeticOverflow)?,
+            ALU64_DIV_U64 => {
+                if b == 0 {
+                    return Err(BallistaError::DivisionByZero.into());
+                }
+                a / b
+            }
+            ALU64_REM_U64 => {
+                if b == 0 {
+                    return Err(BallistaError::DivisionByZero.into());
+                }
+                a % b
+            }
+            ALU64_MIN_U64 => a.min(b),
+            ALU64_MAX_U64 => a.max(b),
+            _ => unreachable!(),
         }
     } else {
-        instruction.immediate() as usize
+        match alu_op {
+            ALU64_BOOL_AND => u64::from(a != 0 && regs.get_w64(b_reg)? != 0),
+            ALU64_BOOL_OR => u64::from(a != 0 || regs.get_w64(b_reg)? != 0),
+            ALU64_BOOL_NOT => u64::from(a == 0),
+            _ => return exec_alu_64_slow(dst, a, b_reg, alu_op, imm, w1, regs),
+        }
     };
-    let data = account.try_borrow()?;
-    decode_value(instruction.opcode, &data, offset, |value| {
-        set(registers, instruction.dst as usize, value)
+    regs.set_w64(dst, out)
+}
+
+#[inline(never)]
+fn exec_alu_64_slow(
+    dst: u8,
+    a: u64,
+    b_reg: u8,
+    alu_op: u8,
+    imm: bool,
+    w1: u32,
+    regs: &mut Regs<'_, '_>,
+) -> RunResult<()> {
+    let out = match alu_op {
+        ALU64_SHL_U64..=ALU64_BIT_XOR_U64 => {
+            let b = if imm { w1 as u64 } else { regs.get_w64(b_reg)? };
+            match alu_op {
+                ALU64_SHL_U64 => math::shl_u64(a, b)?,
+                ALU64_SHR_U64 => math::shr_u64(a, b),
+                ALU64_BIT_AND_U64 => a & b,
+                ALU64_BIT_OR_U64 => a | b,
+                ALU64_BIT_XOR_U64 => a ^ b,
+                _ => unreachable!(),
+            }
+        }
+        ALU64_ADD_I64..=ALU64_MAX_I64 => {
+            let sa = a as i64;
+            let sb = if imm {
+                (w1 as i32) as i64
+            } else {
+                regs.get_w64(b_reg)? as i64
+            };
+            let res = match alu_op {
+                ALU64_ADD_I64 => sa.checked_add(sb).ok_or(BallistaError::ArithmeticOverflow)?,
+                ALU64_SUB_I64 => sa.checked_sub(sb).ok_or(BallistaError::ArithmeticOverflow)?,
+                ALU64_MUL_I64 => sa.checked_mul(sb).ok_or(BallistaError::ArithmeticOverflow)?,
+                ALU64_DIV_I64 => {
+                    if sb == 0 {
+                        return Err(BallistaError::DivisionByZero.into());
+                    }
+                    sa.checked_div(sb).ok_or(BallistaError::ArithmeticOverflow)?
+                }
+                ALU64_REM_I64 => {
+                    if sb == 0 {
+                        return Err(BallistaError::DivisionByZero.into());
+                    }
+                    sa.checked_rem(sb).ok_or(BallistaError::ArithmeticOverflow)?
+                }
+                ALU64_MIN_I64 => sa.min(sb),
+                ALU64_MAX_I64 => sa.max(sb),
+                _ => unreachable!(),
+            };
+            res as u64
+        }
+        ALU64_CAST_U64_TO_I64 => {
+            i64::try_from(a).map_err(|_| BallistaError::ArithmeticOverflow)? as u64
+        }
+        ALU64_CAST_I64_TO_U64 => {
+            u64::try_from(a as i64).map_err(|_| BallistaError::ArithmeticOverflow)?
+        }
+        ALU64_NEG_I64 => (a as i64)
+            .checked_neg()
+            .ok_or(BallistaError::ArithmeticOverflow)? as u64,
+        ALU64_ABS_I64 => (a as i64).unsigned_abs(),
+        _ => return Err(BallistaError::InvalidTemplateProgram.into()),
+    };
+    regs.set_w64(dst, out)
+}
+
+#[inline(never)]
+fn exec_alu_128(w0: u32, w1: u32, regs: &mut Regs<'_, '_>) -> RunResult<()> {
+    let (_, dst, a_reg, b_reg, sub) = unpack_r3(w0);
+    let imm = (sub & ALU_FLAG_IMM_RHS) != 0;
+    let alu_op = sub & ALU_SUB_MASK;
+
+    match alu_op {
+        ALU128_ADD_U128..=ALU128_MAX_U128 | ALU128_BIT_AND_U128..=ALU128_BIT_XOR_U128 => {
+            let a = regs.get_w128(a_reg)?;
+            let b = if imm {
+                w1 as u128
+            } else {
+                regs.get_w128(b_reg)?
+            };
+            let out = match alu_op {
+                ALU128_ADD_U128 => a.checked_add(b).ok_or(BallistaError::ArithmeticOverflow)?,
+                ALU128_SUB_U128 => a.checked_sub(b).ok_or(BallistaError::ArithmeticOverflow)?,
+                ALU128_MUL_U128 => math::checked_mul_u128(a, b)?,
+                ALU128_DIV_U128 => math::div_rem_u128(a, b)?.0,
+                ALU128_REM_U128 => math::div_rem_u128(a, b)?.1,
+                ALU128_MIN_U128 => a.min(b),
+                ALU128_MAX_U128 => a.max(b),
+                ALU128_BIT_AND_U128 => a & b,
+                ALU128_BIT_OR_U128 => a | b,
+                ALU128_BIT_XOR_U128 => a ^ b,
+                _ => unreachable!(),
+            };
+            regs.set_w128(dst, out)
+        }
+        ALU128_SHL_U128 | ALU128_SHR_U128 => {
+            let a = regs.get_w128(a_reg)?;
+            let bits = if imm { w1 as u64 } else { regs.get_w64(b_reg)? };
+            let out = if alu_op == ALU128_SHL_U128 {
+                math::shl_u128(a, bits)?
+            } else {
+                math::shr_u128(a, bits)
+            };
+            regs.set_w128(dst, out)
+        }
+        ALU128_ADD_I128..=ALU128_MAX_I128 => {
+            let sa = regs.get_w128(a_reg)? as i128;
+            let sb = if imm {
+                (w1 as i32) as i128
+            } else {
+                regs.get_w128(b_reg)? as i128
+            };
+            let out = match alu_op {
+                ALU128_ADD_I128 => sa.checked_add(sb).ok_or(BallistaError::ArithmeticOverflow)?,
+                ALU128_SUB_I128 => sa.checked_sub(sb).ok_or(BallistaError::ArithmeticOverflow)?,
+                ALU128_MUL_I128 => math::checked_mul_i128(sa, sb)?,
+                ALU128_DIV_I128 => math::div_rem_i128(sa, sb)?.0,
+                ALU128_REM_I128 => math::div_rem_i128(sa, sb)?.1,
+                ALU128_MIN_I128 => sa.min(sb),
+                ALU128_MAX_I128 => sa.max(sb),
+                _ => unreachable!(),
+            };
+            regs.set_w128(dst, out as u128)
+        }
+        ALU128_CAST_U64_TO_U128 => regs.set_w128(dst, regs.get_w64(a_reg)? as u128),
+        ALU128_CAST_I64_TO_U128 => {
+            let v = u128::try_from(regs.get_w64(a_reg)? as i64)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            regs.set_w128(dst, v)
+        }
+        ALU128_CAST_U64_TO_I128 => regs.set_w128(dst, (regs.get_w64(a_reg)? as i128) as u128),
+        ALU128_CAST_I64_TO_I128 => {
+            regs.set_w128(dst, ((regs.get_w64(a_reg)? as i64) as i128) as u128)
+        }
+        ALU128_CAST_U128_TO_U64 => {
+            let v = u64::try_from(regs.get_w128(a_reg)?)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            regs.set_w64(dst, v)
+        }
+        ALU128_CAST_U128_TO_I64 => {
+            let v = i64::try_from(regs.get_w128(a_reg)?)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            regs.set_w64(dst, v as u64)
+        }
+        ALU128_CAST_I128_TO_I64 => {
+            let v = i64::try_from(regs.get_w128(a_reg)? as i128)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            regs.set_w64(dst, v as u64)
+        }
+        ALU128_CAST_I128_TO_U64 => {
+            let v = u64::try_from(regs.get_w128(a_reg)? as i128)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            regs.set_w64(dst, v)
+        }
+        ALU128_CAST_U128_TO_I128 => {
+            let v = i128::try_from(regs.get_w128(a_reg)?)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            regs.set_w128(dst, v as u128)
+        }
+        ALU128_CAST_I128_TO_U128 => {
+            let v = u128::try_from(regs.get_w128(a_reg)? as i128)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            regs.set_w128(dst, v)
+        }
+        ALU128_NEG_I128 => {
+            let v = (regs.get_w128(a_reg)? as i128)
+                .checked_neg()
+                .ok_or(BallistaError::ArithmeticOverflow)?;
+            regs.set_w128(dst, v as u128)
+        }
+        ALU128_ABS_I128 => regs.set_w128(dst, (regs.get_w128(a_reg)? as i128).unsigned_abs()),
+        _ => Err(BallistaError::InvalidTemplateProgram.into()),
+    }
+}
+
+#[inline(always)]
+fn exec_signed_delta(w0: u32, regs: &mut Regs<'_, '_>) -> RunResult<()> {
+    let (_, dst, after_reg, before_reg, mode) = unpack_r3(w0);
+    match mode {
+        DELTA_U64_TO_I64 => {
+            let diff = (regs.get_w64(after_reg)? as i128) - (regs.get_w64(before_reg)? as i128);
+            let narrowed = i64::try_from(diff).map_err(|_| BallistaError::ArithmeticOverflow)?;
+            regs.set_w64(dst, narrowed as u64)
+        }
+        DELTA_U64_TO_I128 => {
+            let diff = (regs.get_w64(after_reg)? as i128) - (regs.get_w64(before_reg)? as i128);
+            regs.set_w128(dst, diff as u128)
+        }
+        DELTA_I64_TO_I128 => {
+            let diff = ((regs.get_w64(after_reg)? as i64) as i128)
+                - ((regs.get_w64(before_reg)? as i64) as i128);
+            regs.set_w128(dst, diff as u128)
+        }
+        DELTA_U128_TO_I128 => {
+            let after = regs.get_w128(after_reg)?;
+            let before = regs.get_w128(before_reg)?;
+            let res = if after >= before {
+                let diff = after - before;
+                if diff > i128::MAX as u128 {
+                    return Err(BallistaError::ArithmeticOverflow.into());
+                }
+                diff
+            } else {
+                let diff = before - after;
+                if diff > (1u128 << 127) {
+                    return Err(BallistaError::ArithmeticOverflow.into());
+                }
+                diff.wrapping_neg()
+            };
+            regs.set_w128(dst, res)
+        }
+        _ => Err(BallistaError::InvalidTemplateProgram.into()),
+    }
+}
+
+#[inline(always)]
+fn cmp_ord<T: Ord>(cc: u8, a: T, b: T) -> RunResult<bool> {
+    Ok(match cc {
+        CMP_EQ => a == b,
+        CMP_NE => a != b,
+        CMP_LT => a < b,
+        CMP_LTE => a <= b,
+        CMP_GT => a > b,
+        CMP_GTE => a >= b,
+        _ => return Err(BallistaError::InvalidTemplateProgram.into()),
     })
 }
 
-/// Derives the address a `DERIVE_PDA` or `CREATE_PDA` names. Out of line: its seed buffers are
-/// most of a kilobyte, and inlined into the dispatch loop they cost every other instruction a
-/// larger frame to set up.
-#[inline(never)]
-fn derive_pda<'data>(
-    program: &ProgramView<'data>,
-    accounts: &'data [AccountView],
-    registers: &[RuntimeValue<'data>],
-    instruction: &InstructionRecord,
-    loop_context: Option<(usize, usize)>,
-) -> RunResult<[u8; 32]> {
-    let program_account = resolve_account(program, accounts, instruction.a, loop_context)?;
-    let (start, count) = instruction.blob_range();
-    if count == 0 || count > MAX_PDA_SEEDS {
-        return Err(BallistaError::InvalidTemplateProgram.into());
-    }
-    let end = start
-        .checked_add(count)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    let segments = program
-        .data_segments
-        .get(start..end)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    let mut storage = [[0u8; MAX_PDA_SEED_LEN]; MAX_PDA_SEEDS];
-    let mut lengths = [0usize; MAX_PDA_SEEDS];
-    for (slot, segment) in segments.iter().enumerate() {
-        let mut sink = FixedSink::new(&mut storage[slot]);
-        encode_segment(program, registers, segment, &mut sink)?;
-        lengths[slot] = sink.len;
-    }
-    // One extra slot holds the caller-supplied bump for CREATE_PDA.
-    let mut bump = [0u8; 1];
-    let mut seeds: [&[u8]; MAX_PDA_SEEDS + 1] = [&[]; MAX_PDA_SEEDS + 1];
-    let derived = if instruction.opcode == OP_CREATE_PDA {
-        let RuntimeValue::U64(value) = get(registers, instruction.b)? else {
-            return Err(BallistaError::TypeMismatch.into());
+#[inline(always)]
+fn exec_cmp_64(
+    dst: u8,
+    a_reg: u8,
+    b_reg: u8,
+    sub: u8,
+    w1: u32,
+    regs: &mut Regs<'_, '_>,
+) -> RunResult<()> {
+    let cc = sub & CMP_CC_MASK;
+    let signed = (sub & CMP_FLAG_SIGNED) != 0;
+    let is_bool = (sub & CMP_FLAG_BOOL) != 0;
+    let imm = (sub & CMP_FLAG_IMM_RHS) != 0;
+
+    let res = if is_bool {
+        let a = regs.get_w64(a_reg)? != 0;
+        let b = regs.get_w64(b_reg)? != 0;
+        match cc {
+            CMP_EQ => a == b,
+            CMP_NE => a != b,
+            _ => return Err(BallistaError::InvalidTemplateProgram.into()),
+        }
+    } else if signed {
+        let a = regs.get_w64(a_reg)? as i64;
+        let b = if imm {
+            (w1 as i32) as i64
+        } else {
+            regs.get_w64(b_reg)? as i64
         };
-        bump[0] = u8::try_from(value).map_err(|_| BallistaError::InvalidPdaDerivation)?;
-        for slot in 0..count {
-            seeds[slot] = &storage[slot][..lengths[slot]];
-        }
-        seeds[count] = &bump;
-        pda::create_program_address(&seeds[..count + 1], program_account.address())
-            .ok_or(BallistaError::InvalidPdaDerivation)?
+        cmp_ord(cc, a, b)?
     } else {
-        for slot in 0..count {
-            seeds[slot] = &storage[slot][..lengths[slot]];
-        }
-        let (derived, _) =
-            pda::try_find_program_address(&seeds[..count], program_account.address())
-                .ok_or(BallistaError::InvalidPdaDerivation)?;
-        derived
+        let a = regs.get_w64(a_reg)?;
+        let b = if imm { w1 as u64 } else { regs.get_w64(b_reg)? };
+        cmp_ord(cc, a, b)?
     };
-    Ok(derived.to_bytes())
+    regs.set_w64(dst, u64::from(res))
 }
 
-/// Reads a typed value from the return data of the CPI that just ran.
-///
-/// Kept out of line, and reading through the syscall directly into one buffer: SBPF version 0
-/// gives every function a fixed 4 KiB frame, and pinocchio's `get_return_data` returns a
-/// kilobyte-sized struct by value, which the compiler copied several times and overflowed that
-/// frame.
 #[inline(never)]
-fn read_return_data<'data>(
-    scratch: &Scratch<'data>,
-    instruction: &InstructionRecord,
-    registers: &mut [RuntimeValue<'data>],
+fn exec_cmp_128(w0: u32, w1: u32, regs: &mut Regs<'_, '_>) -> RunResult<()> {
+    let (_, dst, a_reg, b_reg, sub) = unpack_r3(w0);
+    let cc = sub & CMP_CC_MASK;
+    let signed = (sub & CMP_FLAG_SIGNED) != 0;
+    let imm = (sub & CMP_FLAG_IMM_RHS) != 0;
+
+    let res = if signed {
+        let a = regs.get_w128(a_reg)? as i128;
+        let b = if imm {
+            (w1 as i32) as i128
+        } else {
+            regs.get_w128(b_reg)? as i128
+        };
+        cmp_ord(cc, a, b)?
+    } else {
+        let a = regs.get_w128(a_reg)?;
+        let b = if imm {
+            w1 as u128
+        } else {
+            regs.get_w128(b_reg)?
+        };
+        cmp_ord(cc, a, b)?
+    };
+    regs.set_w64(dst, u64::from(res))
+}
+
+#[inline(never)]
+fn exec_eq_fixed_bytes<'data>(
+    dst: u8,
+    a_reg: u8,
+    b_reg: u8,
+    sub: u8,
+    regs: &mut Regs<'_, 'data>,
+    return_bufs: &[Box<[u8]>],
 ) -> RunResult<()> {
-    let expected_program = scratch
-        .last_invoked
-        .ok_or(BallistaError::MissingReturnData)?;
+    let is_ne = (sub & EQ_FIXED_FLAG_NE) != 0;
+    let sa = regs.get_bytes(a_reg)?;
+    let sb = regs.get_bytes(b_reg)?;
+    let eq = sa.as_slice(return_bufs)? == sb.as_slice(return_bufs)?;
+    regs.set_w64(dst, u64::from(eq ^ is_ne))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn exec_read_account<'data>(
+    program: &ProgramView<'_>,
+    accounts: &'data [AccountView],
+    sub_flags: u8,
+    dst: u8,
+    acct_ref: u8,
+    raw1: [u8; 4],
+    row_base: Option<usize>,
+    regs: &mut Regs<'_, 'data>,
+) -> RunResult<()> {
+    let kind = sub_flags & READ_KIND_MASK;
+    if kind == READ_BYTES {
+        return exec_read_account_bytes(
+            program,
+            accounts,
+            sub_flags,
+            dst,
+            acct_ref,
+            u32::from_le_bytes(raw1),
+            row_base,
+            regs,
+        );
+    }
+    let account = resolve_account(program, accounts, acct_ref, row_base)?;
+    let offset = if (sub_flags & READ_FLAG_DYN_OFFSET) != 0 {
+        usize::try_from(regs.get_w64(raw1[0])?).map_err(|_| BallistaError::InvalidRuntimeAccount)?
+    } else {
+        u16::from_le_bytes([raw1[0], raw1[1]]) as usize
+    };
+    let data = account.try_borrow()?;
+    if kind == READ_U64 {
+        let bytes = read_arr::<8>(&data, offset, BallistaError::InvalidRuntimeAccount)?;
+        return regs.set_w64(dst, u64::from_le_bytes(*bytes));
+    }
+    decode_scalar_into(
+        kind,
+        &data,
+        offset,
+        dst,
+        regs,
+        BallistaError::InvalidRuntimeAccount,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn exec_read_account_bytes<'data>(
+    program: &ProgramView<'_>,
+    accounts: &'data [AccountView],
+    sub_flags: u8,
+    dst: u8,
+    acct_ref: u8,
+    w1: u32,
+    row_base: Option<usize>,
+    regs: &mut Regs<'_, 'data>,
+) -> RunResult<()> {
+    let account = resolve_account(program, accounts, acct_ref, row_base)?;
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+    let offset = if (sub_flags & READ_FLAG_DYN_OFFSET) != 0 {
+        usize::try_from(regs.get_w64(w1_0)?).map_err(|_| BallistaError::InvalidRuntimeAccount)?
+    } else {
+        u16::from_le_bytes([w1_0, w1_1]) as usize
+    };
+    let constraint = program
+        .account_constraint(acct_ref, row_base.is_some())
+        .ok_or(BallistaError::InvalidRuntimeAccount)?;
+    let safe_borrow = (constraint.flags & ACCOUNT_STRICT_READONLY) != 0
+        || (program.cpis.is_empty()
+            && (constraint.flags & (ACCOUNT_WRITABLE | ACCOUNT_DYNAMIC_WRITABLE)) == 0);
+    if !safe_borrow {
+        return Err(BallistaError::WritableAccountBytesRead.into());
+    }
+    let len = if (sub_flags & READ_FLAG_DYN_LEN) != 0 {
+        let dyn_len = usize::try_from(regs.get_w64(w1_2)?)
+            .map_err(|_| BallistaError::InvalidRuntimeAccount)?;
+        if dyn_len == 0 || dyn_len > MAX_RETURN_DATA_LEN {
+            return Err(BallistaError::InvalidRuntimeAccount.into());
+        }
+        dyn_len
+    } else {
+        let static_len = u16::from_le_bytes([w1_2, w1_3]) as usize;
+        if static_len == 0 || static_len > MAX_RETURN_DATA_LEN {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        }
+        static_len
+    };
+    // SAFETY: `safe_borrow` guarantees either (a) `program.cpis.is_empty()` so nothing can
+    // write or resize any runtime account during this run, or (b) this slot has
+    // `ACCOUNT_STRICT_READONLY`, so `validate_runtime_accounts` recorded it in `strict_ro_mask`
+    // and `invoke_cpi` refuses any writable CPI meta aliasing its address. `borrow_unchecked`
+    // leaves the borrow flag untouched so read-only CPIs can still borrow the account.
+    let data = unsafe { account.borrow_unchecked() };
+    let slice = offset
+        .checked_add(len)
+        .and_then(|end| data.get(offset..end))
+        .ok_or(BallistaError::InvalidRuntimeAccount)?;
+    regs.set_bytes(dst, BytesSlice::Borrowed(slice))
+}
+
+#[inline(always)]
+fn exec_read_bytes<'data>(
+    sub_flags: u8,
+    dst: u8,
+    src_reg: u8,
+    w1: u32,
+    regs: &mut Regs<'_, 'data>,
+    return_bufs: &[Box<[u8]>],
+) -> RunResult<()> {
+    let (w1_0, w1_1, _, _) = unpack_b4(w1);
+    let kind = sub_flags & READ_KIND_MASK;
+    let offset = if (sub_flags & READ_FLAG_DYN_OFFSET) != 0 {
+        usize::try_from(regs.get_w64(w1_0)?).map_err(|_| BallistaError::BytesOutOfRange)?
+    } else {
+        u16::from_le_bytes([w1_0, w1_1]) as usize
+    };
+    let src = regs.get_bytes(src_reg)?;
+    let slice = src.as_slice(return_bufs)?;
+    decode_scalar_into(kind, slice, offset, dst, regs, BallistaError::BytesOutOfRange)
+}
+
+#[inline(always)]
+fn exec_slice_bytes<'data>(
+    flags: u8,
+    dst: u8,
+    src_reg: u8,
+    w1: u32,
+    regs: &mut Regs<'_, 'data>,
+) -> RunResult<()> {
+    let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
+    let offset = if (flags & SLICE_FLAG_DYN_OFFSET) != 0 {
+        usize::try_from(regs.get_w64(w1_0)?).map_err(|_| BallistaError::BytesOutOfRange)?
+    } else {
+        u16::from_le_bytes([w1_0, w1_1]) as usize
+    };
+    let len = if (flags & SLICE_FLAG_DYN_LEN) != 0 {
+        usize::try_from(regs.get_w64(w1_2)?).map_err(|_| BallistaError::BytesOutOfRange)?
+    } else {
+        u16::from_le_bytes([w1_2, w1_3]) as usize
+    };
+    if len > MAX_RETURN_DATA_LEN {
+        return Err(BallistaError::BytesOutOfRange.into());
+    }
+    let src = regs.get_bytes(src_reg)?;
+    let sub = src.subslice(offset, len)?;
+    regs.set_bytes(dst, sub)
+}
+
+/// Decodes a `ReadKind` scalar (`0..=9`) at `offset` directly into `regs[dst]`.
+#[inline(never)]
+pub(crate) fn decode_scalar_into<'data>(
+    kind: u8,
+    data: &[u8],
+    offset: usize,
+    dst: u8,
+    regs: &mut Regs<'_, 'data>,
+    oob_error: BallistaError,
+) -> RunResult<()> {
+    match kind {
+        READ_BOOL => {
+            let &[byte] = read_arr::<1>(data, offset, oob_error)?;
+            match byte {
+                0 | 1 => regs.set_w64(dst, byte as u64),
+                _ => Err(BallistaError::InvalidBoolData.into()),
+            }
+        }
+        READ_U8 => regs.set_w64(dst, read_arr::<1>(data, offset, oob_error)?[0] as u64),
+        READ_U16 => regs.set_w64(
+            dst,
+            u16::from_le_bytes(*read_arr::<2>(data, offset, oob_error)?) as u64,
+        ),
+        READ_U32 => regs.set_w64(
+            dst,
+            u32::from_le_bytes(*read_arr::<4>(data, offset, oob_error)?) as u64,
+        ),
+        READ_I32 => regs.set_w64(
+            dst,
+            (i32::from_le_bytes(*read_arr::<4>(data, offset, oob_error)?) as i64) as u64,
+        ),
+        READ_U64 => regs.set_w64(dst, u64::from_le_bytes(*read_arr::<8>(data, offset, oob_error)?)),
+        READ_I64 => regs.set_w64(
+            dst,
+            i64::from_le_bytes(*read_arr::<8>(data, offset, oob_error)?) as u64,
+        ),
+        READ_U128 => regs.set_w128(
+            dst,
+            u128::from_le_bytes(*read_arr::<16>(data, offset, oob_error)?),
+        ),
+        READ_I128 => regs.set_w128(
+            dst,
+            i128::from_le_bytes(*read_arr::<16>(data, offset, oob_error)?) as u128,
+        ),
+        READ_PUBKEY => regs.set_pk(dst, *read_arr::<32>(data, offset, oob_error)?),
+        _ => Err(BallistaError::InvalidTemplateProgram.into()),
+    }
+}
+
+#[inline(always)]
+fn read_arr<const N: usize>(
+    data: &[u8],
+    offset: usize,
+    oob_error: BallistaError,
+) -> RunResult<&[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| data.get(offset..end))
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| oob_error.into())
+}
+
+/// `OP_CAPTURE_RETURN_DATA` in its own frame (isolates the 1 KiB syscall buffer from `dispatch`).
+#[inline(never)]
+fn exec_capture_return_data<'data>(
+    program: &ProgramView<'_>,
+    accounts: &'data [AccountView],
+    dst: u8,
+    expected_prog: u8,
+    row_base: Option<usize>,
+    regs: &mut Regs<'_, 'data>,
+    scratch: &mut Scratch<'data>,
+) -> RunResult<()> {
+    let expected_addr: &[u8; 32] = if expected_prog == NO_INDEX {
+        scratch
+            .last_invoked
+            .ok_or(BallistaError::MissingReturnData)?
+            .as_array()
+    } else {
+        resolve_account(program, accounts, expected_prog, row_base)?
+            .address()
+            .as_array()
+    };
+
     let mut buffer = [0u8; MAX_RETURN_DATA_LEN];
     let mut program_id = [0u8; 32];
     let size = fetch_return_data(&mut buffer, &mut program_id);
     if size == 0 {
         return Err(BallistaError::MissingReturnData.into());
     }
-    if &program_id != expected_program.as_array() {
+    if !pubkey_eq(&program_id, expected_addr) {
         return Err(BallistaError::ReturnDataMismatch.into());
     }
-    let bytes = &buffer[..size.min(MAX_RETURN_DATA_LEN)];
-    let offset = instruction.immediate() as usize;
-    let width = read_width(instruction.a);
-    if width == 0
-        || offset
-            .checked_add(width)
-            .is_none_or(|end| end > bytes.len())
-    {
-        return Err(BallistaError::MissingReturnData.into());
-    }
-    let value = read_value(instruction.a, bytes, offset)?;
-    set(registers, instruction.dst as usize, value)
+    let actual = size.min(MAX_RETURN_DATA_LEN);
+    let buf_idx = u16::try_from(scratch.return_bufs.len())
+        .map_err(|_| BallistaError::InvalidTemplateProgram)?;
+    scratch
+        .return_bufs
+        .push(buffer[..actual].to_vec().into_boxed_slice());
+    regs.set_bytes(
+        dst,
+        BytesSlice::Captured {
+            buf_idx,
+            start: 0,
+            len: actual as u16,
+        },
+    )
 }
 
-/// Copies the current return data into `buffer` and its setter into `program_id`, returning the
-/// full size the runtime reports (zero when no return data is set). Off-chain there is none.
 #[inline(always)]
 fn fetch_return_data(buffer: &mut [u8; MAX_RETURN_DATA_LEN], program_id: &mut [u8; 32]) -> usize {
     #[cfg(target_os = "solana")]
+    // SAFETY: `buffer` is valid for `MAX_RETURN_DATA_LEN` writable bytes and `program_id` for 32B.
     {
         let size = unsafe {
             pinocchio::syscalls::sol_get_return_data(
@@ -1454,205 +3227,562 @@ fn fetch_return_data(buffer: &mut [u8; MAX_RETURN_DATA_LEN], program_id: &mut [u
     }
 }
 
-/// The blob slice addressed by an instruction's packed `(offset, len)` immediate.
-fn blob_range<'data>(
-    program: &ProgramView<'data>,
-    instruction: &InstructionRecord,
-) -> RunResult<&'data [u8]> {
-    let (offset, len) = instruction.blob_range();
-    let end = offset
-        .checked_add(len)
-        .ok_or(BallistaError::InvalidTemplateProgram)?;
-    program
-        .blob
-        .get(offset..end)
-        .ok_or_else(|| BallistaError::InvalidTemplateProgram.into())
-}
-
-#[inline(always)]
-pub fn read_value<'data>(opcode: u8, data: &[u8], offset: usize) -> RunResult<RuntimeValue<'data>> {
-    decode_value(opcode, data, offset, Ok)
-}
-
-/// Decodes the value a read opcode names at `offset` and hands it to `sink`. Each opcode calls
-/// `sink` with its own variant, so a sink that stores to a register writes only that variant's
-/// bytes instead of a whole value merged from all eight.
-#[inline(always)]
-fn decode_value<'data, T>(
-    opcode: u8,
-    data: &[u8],
-    offset: usize,
-    sink: impl FnOnce(RuntimeValue<'data>) -> RunResult<T>,
-) -> RunResult<T> {
-    match opcode {
-        OP_READ_U8 => sink(RuntimeValue::U64(read_array::<1>(data, offset)?[0] as u64)),
-        OP_READ_U16 => sink(RuntimeValue::U64(
-            u16::from_le_bytes(*read_array(data, offset)?) as u64,
-        )),
-        OP_READ_U32 => sink(RuntimeValue::U64(
-            u32::from_le_bytes(*read_array(data, offset)?) as u64,
-        )),
-        OP_READ_U64 => sink(RuntimeValue::U64(u64::from_le_bytes(*read_array(data, offset)?))),
-        OP_READ_I64 => sink(RuntimeValue::I64(i64::from_le_bytes(*read_array(data, offset)?))),
-        OP_READ_I32 => sink(RuntimeValue::I64(
-            i32::from_le_bytes(*read_array(data, offset)?) as i64,
-        )),
-        OP_READ_U128 => sink(RuntimeValue::U128(*read_array(data, offset)?)),
-        OP_READ_PUBKEY => sink(RuntimeValue::Pubkey(*read_array(data, offset)?)),
-        OP_READ_BOOL => match read_array::<1>(data, offset)?[0] {
-            0 => sink(RuntimeValue::Bool(false)),
-            1 => sink(RuntimeValue::Bool(true)),
-            _ => Err(BallistaError::TypeMismatch.into()),
-        },
-        _ => Err(BallistaError::InvalidTemplateProgram.into()),
-    }
-}
-
-// Out of line so the invocation's setup is never inlined into the dispatch loop, where its locals
-// and register pressure would weigh on every other instruction.
 #[inline(never)]
-fn invoke_cpi<'data>(
+fn exec_sha256<'data>(
     program: &ProgramView<'data>,
-    accounts: &'data [AccountView],
-    registers: &[RuntimeValue<'data>],
-    cpi_index: usize,
-    loop_context: Option<(usize, usize)>,
+    dst_pk: u8,
+    seg_len: u8,
+    w1: u32,
+    regs: &mut Regs<'_, 'data>,
     scratch: &mut Scratch<'data>,
 ) -> RunResult<()> {
-    crate::profile::setup_begin();
-    // A batch invoking the same descriptor every row rebuilds an account list whose fixed entries
-    // are identical each time. Resolving one costs about 93 compute units, so the repeat pass
-    // touches only the slots that name a row account, and takes what it needs from the descriptor
-    // from the pass that built the list, where the lookups were already checked.
-    let cacheable = scratch.cache_cpi == Some(cpi_index);
-    // Set together with `built`, once the list is complete, so present exactly when it can be
-    // reused.
-    let built_call = if cacheable && scratch.built {
-        scratch.built_call
-    } else {
-        None
-    };
-    let reused = built_call.is_some();
-    let (records, segments, max_data_len, program_reference, known_program) =
-        if let Some(call) = built_call {
-            rebind_row_accounts(program, accounts, call.records, loop_context, scratch)?;
-            (
-                call.records,
-                call.segments,
-                call.max_data_len,
-                call.program_account,
-                call.program,
-            )
-        } else {
-            let descriptor = program
-                .cpis
-                .get(cpi_index)
-                .ok_or(BallistaError::InvalidTemplateProgram)?;
-            let account_len = descriptor.account_len as usize;
-            if account_len > MAX_CPI_ACCOUNTS {
-                return Err(BallistaError::InvalidTemplateProgram.into());
-            }
-            let account_end = descriptor
-                .account_start()
-                .checked_add(account_len)
-                .ok_or(BallistaError::InvalidTemplateProgram)?;
-            let records = program
-                .cpi_accounts
-                .get(descriptor.account_start()..account_end)
-                .ok_or(BallistaError::InvalidTemplateProgram)?;
-            let segment_end = descriptor
-                .segment_start()
-                .checked_add(descriptor.segment_len as usize)
-                .ok_or(BallistaError::InvalidTemplateProgram)?;
-            let segments = program
-                .data_segments
-                .get(descriptor.segment_start()..segment_end)
-                .ok_or(BallistaError::InvalidTemplateProgram)?;
+    let seg_len = seg_len as usize;
+    if seg_len == 0 || seg_len > MAX_SHA256_SEGMENTS {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let (s0, s1, _, _) = unpack_b4(w1);
+    let seg_start = u16::from_le_bytes([s0, s1]) as usize;
+    let seg_end = seg_start
+        .checked_add(seg_len)
+        .ok_or(BallistaError::InvalidTemplateProgram)?;
+    let segments = program
+        .data_segments
+        .get(seg_start..seg_end)
+        .ok_or(BallistaError::InvalidTemplateProgram)?;
 
-            scratch.built = false;
-            scratch.metas.clear();
-            scratch.views.clear();
-            // Both lists hold `MAX_CPI_ACCOUNTS` and `account_len` is at most that, so the records
-            // fit; writing the slots directly skips a capacity check and a length update per push.
-            let mut count = 0;
-            let slots = records
-                .iter()
-                .zip(scratch.metas.spare_capacity_mut())
-                .zip(scratch.views.spare_capacity_mut());
-            for ((record, meta), view) in slots {
-                let account = resolve_account(program, accounts, record.account, loop_context)?;
-                meta.write(InstructionAccount::new(
-                    account.address(),
-                    record.flags & ACCOUNT_WRITABLE != 0,
-                    record.flags & ACCOUNT_SIGNER != 0,
-                ));
-                view.write(account);
-                count += 1;
-            }
-            if count < records.len() {
-                return Err(BallistaError::InvalidTemplateProgram.into());
-            }
-            // SAFETY: the loop initialized the first `count` slots of both lists, which were empty.
-            unsafe {
-                scratch.metas.set_len(count);
-                scratch.views.set_len(count);
-            }
-            if let Some(group) = descriptor.account_group() {
-                // Group accounts are forwarded with the transaction's writable flag and never as
-                // signers: a template delegates signatures only through declared slots. Their range
-                // comes from the run layout, so it is the same on every iteration.
-                let (start, len) = *scratch
-                    .groups
-                    .get(group)
-                    .ok_or(BallistaError::InvalidTemplateProgram)?;
-                let total = account_len + len as usize;
-                if total > MAX_CPI_ACCOUNTS {
-                    return Err(RunError::VmAt(
-                        BallistaError::CpiAccountLimitExceeded,
-                        clamp(total),
-                    ));
-                }
-                let range = start as usize..start as usize + len as usize;
-                let group_accounts = accounts
-                    .get(range)
-                    .ok_or(BallistaError::InvalidRuntimeAccount)?;
-                for account in group_accounts {
-                    scratch.metas.push(InstructionAccount::new(
-                        account.address(),
-                        account.is_writable(),
-                        false,
-                    ));
-                    scratch.views.push(account);
-                }
-            }
-            (
-                records,
-                segments,
-                descriptor.max_data_len(),
-                descriptor.program_account,
-                None,
-            )
-        };
+    let Scratch {
+        output,
+        return_bufs,
+        ..
+    } = scratch;
+    if output.capacity() == 0 {
+        output.reserve_exact(MAX_RETURN_DATA_LEN);
+    }
+    output.clear();
+    for seg in segments {
+        encode_segment(program, regs, return_bufs, seg, output)?;
+    }
+    if output.len() > MAX_RETURN_DATA_LEN {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let digest = sha256(output);
+    regs.set_pk(dst_pk, digest)
+}
 
-    if !(reused && scratch.data_invariant) {
-        scratch.data.clear();
-        for segment in segments {
-            encode_segment(program, registers, segment, &mut scratch.data)?;
+#[inline(never)]
+fn exec_verify_merkle<'data>(
+    w0: u32,
+    w1: u32,
+    regs: &mut Regs<'_, 'data>,
+    return_bufs: &[Box<[u8]>],
+) -> RunResult<()> {
+    let (_, flags, dst_w64, leaf_pk) = unpack_b4(w0);
+    let (root_pk, proof_bytes, _, _) = unpack_b4(w1);
+    if (flags & !MERKLE_FLAGS_MASK) != 0 {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let mut h = regs.get_pk(leaf_pk)?;
+    let root = regs.get_pk(root_pk)?;
+    let proof_ref = regs.get_bytes(proof_bytes)?;
+    let proof = proof_ref.as_slice(return_bufs)?;
+
+    if (flags & MERKLE_FLAG_POSITIONAL) == 0 {
+        // SORTED_PAIR: N × 32B, 0 <= N <= 32.
+        if !proof.len().is_multiple_of(32) || proof.len() / 32 > MAX_MERKLE_DEPTH {
+            return regs.set_w64(dst_w64, 0);
         }
-        if scratch.data.len() > max_data_len || scratch.data.len() > MAX_CPI_DATA_LEN {
-            return Err(BallistaError::CpiDataTooLarge.into());
+        for sib in proof.chunks_exact(32) {
+            h = if h.as_slice() <= sib {
+                sha256_pair(&h, sib)
+            } else {
+                sha256_pair(sib, &h)
+            };
+        }
+    } else {
+        // POSITIONAL: N × 33B, 0 <= N <= 31; [side: u8, sib: [u8; 32]].
+        if !proof.len().is_multiple_of(33) || proof.len() / 33 > 31 {
+            return regs.set_w64(dst_w64, 0);
+        }
+        for entry in proof.chunks_exact(33) {
+            let side = entry[0];
+            let sib = &entry[1..33];
+            match side {
+                0 => h = sha256_pair(sib, &h),
+                1 => h = sha256_pair(&h, sib),
+                _ => return regs.set_w64(dst_w64, 0),
+            }
         }
     }
 
-    // The program account is resolved on every invocation except a batch's repeat pass, which
-    // remembers it when it is not a row account.
-    let program_account = match known_program {
-        Some(account) => account,
-        None => resolve_account(program, accounts, program_reference, loop_context)?,
+    regs.set_w64(dst_w64, u64::from(pubkey_eq(&h, &root)))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn exec_pda<'data>(
+    program: &ProgramView<'data>,
+    accounts: &'data [AccountView],
+    create_with_bump: bool,
+    dst_pk: u8,
+    prog_acct: u8,
+    w1: u32,
+    row_base: Option<usize>,
+    regs: &mut Regs<'_, 'data>,
+    return_bufs: &[Box<[u8]>],
+) -> RunResult<()> {
+    let program_account = resolve_account(program, accounts, prog_acct, row_base)?;
+    let (s0, s1, seg_len, bump_reg) = unpack_b4(w1);
+    let seg_start = u16::from_le_bytes([s0, s1]) as usize;
+    let seg_len = seg_len as usize;
+    if seg_len == 0 || seg_len > MAX_PDA_SEEDS {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let seg_end = seg_start
+        .checked_add(seg_len)
+        .ok_or(BallistaError::InvalidTemplateProgram)?;
+    let segments = program
+        .data_segments
+        .get(seg_start..seg_end)
+        .ok_or(BallistaError::InvalidTemplateProgram)?;
+
+    let mut preimage = pda::Preimage::<{ pda::GENERAL_PREIMAGE_LEN }>::new();
+    let mut seed_buf = [0u8; MAX_PDA_SEED_LEN];
+    for seg in segments {
+        let seed_len = {
+            let mut sink = FixedSink::new(&mut seed_buf);
+            encode_segment(program, regs, return_bufs, seg, &mut sink)?;
+            sink.len
+        };
+        preimage
+            .push_seed(&seed_buf[..seed_len])
+            .ok_or(BallistaError::InvalidPdaDerivation)?;
+    }
+
+    let derived = if create_with_bump {
+        let bump = u8::try_from(regs.get_w64(bump_reg)?)
+            .map_err(|_| BallistaError::InvalidPdaDerivation)?;
+        preimage
+            .push_seed(&[bump])
+            .ok_or(BallistaError::InvalidPdaDerivation)?;
+        preimage
+            .create(program_account.address())
+            .ok_or(BallistaError::InvalidPdaDerivation)?
+    } else {
+        let (addr, _) = preimage
+            .find(program_account.address())
+            .ok_or(BallistaError::InvalidPdaDerivation)?;
+        addr
     };
-    if cacheable && !reused {
-        scratch.built = true;
-        scratch.built_call = Some(BuiltCall {
+    regs.set_pk(dst_pk, derived.to_bytes())
+}
+
+#[cold]
+#[inline(never)]
+fn exec_output<'data>(
+    program: &ProgramView<'data>,
+    is_emit: bool,
+    seg_len: u8,
+    w1: u32,
+    origin: RunOrigin<'data>,
+    regs: &Regs<'_, 'data>,
+    scratch: &mut Scratch<'data>,
+) -> RunResult<()> {
+    let seg_len = seg_len as usize;
+    if seg_len == 0 || seg_len > MAX_OUTPUT_SEGMENTS {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    let (s0, s1, _, _) = unpack_b4(w1);
+    let seg_start = u16::from_le_bytes([s0, s1]) as usize;
+    let seg_end = seg_start
+        .checked_add(seg_len)
+        .ok_or(BallistaError::InvalidTemplateProgram)?;
+    let segments = program
+        .data_segments
+        .get(seg_start..seg_end)
+        .ok_or(BallistaError::InvalidTemplateProgram)?;
+
+    let Scratch {
+        output,
+        return_bufs,
+        ..
+    } = scratch;
+    if output.capacity() == 0 {
+        output.reserve_exact(MAX_RETURN_DATA_LEN);
+    }
+    output.clear();
+    for seg in segments {
+        encode_segment(program, regs, return_bufs, seg, output)?;
+    }
+    if output.len() > MAX_RETURN_DATA_LEN {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    }
+    if is_emit {
+        match origin {
+            RunOrigin::Stored { address, .. } => emit_two_slices(address.as_ref(), output),
+            RunOrigin::Inline => emit_two_slices(&INLINE_EMIT_ORIGIN, output),
+            RunOrigin::Grant(g) => {
+                let mut origin_buf = [0u8; GRANT_EMIT_ORIGIN_LEN];
+                origin_buf[..32].copy_from_slice(g.template.as_ref());
+                origin_buf[32..64].copy_from_slice(g.grant.as_ref());
+                emit_two_slices(&origin_buf, output);
+            }
+        }
+    } else {
+        pinocchio::cpi::set_return_data(output);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn is_writable_cpi_target_allowed_origin(
+    addr: &[u8; 32],
+    origin: &RunOrigin<'_>,
+    strict_ro_mask: u64,
+    accounts: &[AccountView],
+) -> bool {
+    check_writable_vault_cpi_target_masked(
+        addr,
+        true,
+        origin.template_guard_bytes(),
+        origin.grant_guard_bytes(),
+        strict_ro_mask,
+        |idx| accounts.get(idx).map(|ro| ro.address().as_array()),
+    )
+}
+
+#[cfg(test)]
+fn is_writable_cpi_target_allowed(
+    addr: &[u8; 32],
+    template_addr: Option<&[u8; 32]>,
+    grant_addr: Option<&[u8; 32]>,
+    strict_ro_mask: u64,
+    accounts: &[AccountView],
+) -> bool {
+    let tpl_addr = template_addr.map(|b| Address::new_from_array(*b));
+    let grt_addr = grant_addr.map(|b| Address::new_from_array(*b));
+    let zero_addr = Address::new_from_array([0u8; 32]);
+    let grant_origin = grt_addr.as_ref().map(|g| GrantOrigin {
+        template: tpl_addr.as_ref().unwrap_or(&zero_addr),
+        template_writable: tpl_addr.is_some(),
+        grant: g,
+        vault: &zero_addr,
+    });
+    let origin = match (&grant_origin, &tpl_addr) {
+        (Some(g), _) => RunOrigin::Grant(g),
+        (None, Some(t)) => RunOrigin::Stored {
+            address: t,
+            writable: true,
+        },
+        (None, None) => RunOrigin::Inline,
+    };
+    is_writable_cpi_target_allowed_origin(addr, &origin, strict_ro_mask, accounts)
+}
+
+/// Encodes CPI instruction data segments into `machine.scratch.data` (5 scalar regs, 0 stack args).
+#[inline(never)]
+fn encode_cpi_data<'data>(
+    machine: &mut Machine<'_, 'data>,
+    segments: &[DataSegment],
+    max_data_len: usize,
+) -> RunResult<()> {
+    let Machine {
+        program,
+        regs,
+        scratch,
+        ..
+    } = machine;
+    let Scratch {
+        data, return_bufs, ..
+    } = scratch;
+    data.clear();
+    for segment in segments {
+        encode_segment(program, regs, return_bufs, segment, data)?;
+    }
+    if data.len() > max_data_len || data.len() > MAX_CPI_DATA_LEN {
+        return Err(BallistaError::CpiDataTooLarge.into());
+    }
+    Ok(())
+}
+
+/// Lean cached-loop CPI path for standard `OP_INVOKE` (`signers = &[]`): zero `Vec::reserve`,
+/// zero group/authorization/segment-encoding code in its frame so SBF register pressure stays
+/// minimal on repeated batch invocations.
+#[inline(never)]
+fn invoke_cpi_reused<'data>(machine: &mut Machine<'_, 'data>) -> RunResult<()> {
+    crate::profile::setup_begin();
+    let row_base = machine.row_opt();
+    let Some(call) = machine.scratch.built_call else {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    };
+    rebind_row_accounts(
+        machine.program,
+        machine.accounts,
+        call.records,
+        row_base,
+        &machine.origin,
+        machine.scratch,
+    )?;
+    if !machine.scratch.data_invariant {
+        encode_cpi_data(machine, call.segments, call.max_data_len)?;
+    }
+    let program_account = match call.program {
+        Some(account) => account,
+        None => resolve_account(
+            machine.program,
+            machine.accounts,
+            call.program_account,
+            row_base,
+        )?,
+    };
+    let instruction = InstructionView {
+        program_id: program_account.address(),
+        accounts: machine.scratch.metas.as_slice(),
+        data: machine.scratch.data.as_slice(),
+    };
+    crate::profile::setup_end();
+    crate::profile::cpi_begin();
+    let invoked = dispatch_invoke(&instruction, machine.scratch.views.as_slice());
+    crate::profile::cpi_end();
+    invoked?;
+    machine.scratch.last_invoked = Some(program_account.address());
+    Ok(())
+}
+
+/// Cached-loop CPI path for `OP_INVOKE_VAULT_SIGNED` (signs strictly with active vault seeds).
+#[inline(never)]
+fn invoke_cpi_reused_vault<'data>(machine: &mut Machine<'_, 'data>) -> RunResult<()> {
+    crate::profile::setup_begin();
+    let row_base = machine.row_opt();
+    if machine.grant.is_none() {
+        return Err(BallistaError::GrantRequired.into());
+    }
+    let Some(call) = machine.scratch.built_call else {
+        return Err(BallistaError::InvalidTemplateProgram.into());
+    };
+    rebind_row_accounts(
+        machine.program,
+        machine.accounts,
+        call.records,
+        row_base,
+        &machine.origin,
+        machine.scratch,
+    )?;
+    if !machine.scratch.data_invariant {
+        encode_cpi_data(machine, call.segments, call.max_data_len)?;
+    }
+    let program_account = match call.program {
+        Some(account) => account,
+        None => resolve_account(
+            machine.program,
+            machine.accounts,
+            call.program_account,
+            row_base,
+        )?,
+    };
+    let instruction = InstructionView {
+        program_id: program_account.address(),
+        accounts: machine.scratch.metas.as_slice(),
+        data: machine.scratch.data.as_slice(),
+    };
+    let grant_ctx = machine
+        .grant
+        .as_deref()
+        .ok_or(BallistaError::GrantRequired)?;
+    crate::profile::setup_end();
+    crate::profile::cpi_begin();
+    let invoked = invoke_with_vault_signer(&instruction, machine.scratch.views.as_slice(), grant_ctx);
+    crate::profile::cpi_end();
+    invoked?;
+    machine.scratch.last_invoked = Some(program_account.address());
+    Ok(())
+}
+
+#[inline(never)]
+fn invoke_cpi_build<'data, const VAULT_SIGNED: bool>(
+    machine: &mut Machine<'_, 'data>,
+    cpi_index: usize,
+) -> RunResult<()> {
+    crate::profile::setup_begin();
+    let row_base = machine.row_opt();
+    let (records, segments, max_data_len, program_reference, cacheable) = {
+        let Machine {
+            program,
+            accounts,
+            scratch,
+            origin,
+            grant,
+            ..
+        } = machine;
+        let active_vault = if VAULT_SIGNED {
+            Some(&grant.as_deref().ok_or(BallistaError::GrantRequired)?.vault_addr)
+        } else {
+            None
+        };
+        let strict_ro_mask = scratch.strict_ro_mask;
+        let check_writable = scratch.check_writable;
+        let cacheable =
+            scratch.cache_cpi_vault == VAULT_SIGNED && scratch.cache_cpi == Some(cpi_index);
+
+        let descriptor = program
+            .cpis
+            .get(cpi_index)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+        let account_len = descriptor.account_len as usize;
+        if account_len > MAX_CPI_ACCOUNTS {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        }
+        let account_end = descriptor
+            .account_start()
+            .checked_add(account_len)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+        let records = program
+            .cpi_accounts
+            .get(descriptor.account_start()..account_end)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+        let segment_end = descriptor
+            .segment_start()
+            .checked_add(descriptor.segment_len as usize)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+        let segments = program
+            .data_segments
+            .get(descriptor.segment_start()..segment_end)
+            .ok_or(BallistaError::InvalidTemplateProgram)?;
+
+        scratch.built = false;
+        scratch.metas.clear();
+        scratch.views.clear();
+
+        if scratch.metas.capacity() < account_len {
+            scratch.metas.reserve(account_len);
+            scratch.views.reserve(account_len);
+        }
+        let fixed_count = program.header.fixed_account_count();
+        let stride = program.header.batch_stride();
+        let metas_spare = &mut scratch.metas.spare_capacity_mut()[..account_len];
+        let views_spare = &mut scratch.views.spare_capacity_mut()[..account_len];
+        let mut has_vault_signer = false;
+        for (i, record) in records.iter().enumerate() {
+            let (acct_idx, constraint_idx) = if (record.account & ITERATION_ACCOUNT_BIT) == 0 {
+                let idx = record.account as usize;
+                if idx >= fixed_count {
+                    return Err(BallistaError::InvalidRuntimeAccount.into());
+                }
+                (idx, idx)
+            } else {
+                let base = row_base.ok_or(BallistaError::InvalidRuntimeAccount)?;
+                let off = (record.account & !ITERATION_ACCOUNT_BIT) as usize;
+                if off >= stride {
+                    return Err(BallistaError::InvalidRuntimeAccount.into());
+                }
+                (base.wrapping_add(off), fixed_count.wrapping_add(off))
+            };
+            let account = accounts
+                .get(acct_idx)
+                .ok_or(BallistaError::InvalidRuntimeAccount)?;
+            let constraint = program
+                .accounts
+                .get(constraint_idx)
+                .ok_or(BallistaError::InvalidTemplateProgram)?;
+            let dyn_w = (record.flags & ACCOUNT_DYNAMIC_WRITABLE) != 0;
+            let auth = authorize_cpi_account_flags_ex(
+                constraint.flags,
+                record.flags,
+                if dyn_w { account.is_writable() } else { false },
+                VAULT_SIGNED,
+            )
+            .map_err(|_| BallistaError::InvalidTemplateProgram)?;
+            if VAULT_SIGNED {
+                authorize_vault_cpi_signer(
+                    account.address().as_array(),
+                    record.flags,
+                    active_vault,
+                )
+                .map_err(|_| BallistaError::InvalidVaultAccount)?;
+                if (record.flags & ACCOUNT_VAULT_SIGNER) != 0 {
+                    has_vault_signer = true;
+                }
+            }
+            if auth.is_writable
+                && check_writable
+                && !is_writable_cpi_target_allowed_origin(
+                    account.address().as_array(),
+                    origin,
+                    strict_ro_mask,
+                    accounts,
+                )
+            {
+                return Err(BallistaError::StrictReadonlyViolation.into());
+            }
+            metas_spare[i].write(InstructionAccount::new(
+                account.address(),
+                auth.is_writable,
+                auth.is_signer,
+            ));
+            views_spare[i].write(account);
+        }
+        if VAULT_SIGNED && !has_vault_signer {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        }
+        // SAFETY: the loop initialized `0..account_len` in both empty `Vec`s.
+        unsafe {
+            scratch.metas.set_len(account_len);
+            scratch.views.set_len(account_len);
+        }
+
+        if let Some(group) = descriptor.account_group() {
+            if group >= program.header.account_group_count() {
+                return Err(BallistaError::InvalidTemplateProgram.into());
+            }
+            let (start, len) = scratch.groups[group];
+            let total = account_len + len as usize;
+            if total > MAX_CPI_ACCOUNTS {
+                return Err(RunError::VmAt(
+                    BallistaError::CpiAccountLimitExceeded,
+                    clamp(total),
+                ));
+            }
+            let range = start as usize..start as usize + len as usize;
+            let group_accounts = accounts
+                .get(range)
+                .ok_or(BallistaError::InvalidRuntimeAccount)?;
+            for account in group_accounts {
+                let is_w = account.is_writable();
+                if is_w
+                    && check_writable
+                    && !is_writable_cpi_target_allowed_origin(
+                        account.address().as_array(),
+                        origin,
+                        strict_ro_mask,
+                        accounts,
+                    )
+                {
+                    return Err(BallistaError::StrictReadonlyViolation.into());
+                }
+                scratch.metas.push(InstructionAccount::new(
+                    account.address(),
+                    is_w,
+                    false,
+                ));
+                scratch.views.push(account);
+            }
+        }
+
+        (
+            records,
+            segments,
+            descriptor.max_data_len(),
+            descriptor.program_account,
+            cacheable,
+        )
+    };
+
+    encode_cpi_data(machine, segments, max_data_len)?;
+
+    let program_account = resolve_account(machine.program, machine.accounts, program_reference, row_base)?;
+    if cacheable {
+        machine.scratch.built = true;
+        machine.scratch.built_call = Some(BuiltCall {
             records,
             segments,
             max_data_len,
@@ -1660,162 +3790,102 @@ fn invoke_cpi<'data>(
             program: (program_reference & ITERATION_ACCOUNT_BIT == 0).then_some(program_account),
         });
     }
+
     let instruction = InstructionView {
         program_id: program_account.address(),
-        accounts: scratch.metas.as_slice(),
-        data: scratch.data.as_slice(),
+        accounts: machine.scratch.metas.as_slice(),
+        data: machine.scratch.data.as_slice(),
     };
     crate::profile::setup_end();
     crate::profile::cpi_begin();
-    let invoked = bounded_invoke(&instruction, scratch.views.as_slice());
+    let invoked = if VAULT_SIGNED {
+        let ctx = machine
+            .grant
+            .as_deref()
+            .ok_or(BallistaError::GrantRequired)?;
+        invoke_with_vault_signer(&instruction, machine.scratch.views.as_slice(), ctx)
+    } else {
+        dispatch_invoke(&instruction, machine.scratch.views.as_slice())
+    };
     crate::profile::cpi_end();
-    invoked.map_err(|error| reentry_or(error, scratch.views.as_slice()))?;
-    scratch.last_invoked = Some(program_account.address());
+    invoked?;
+    machine.scratch.last_invoked = Some(program_account.address());
     Ok(())
 }
 
-/// What a CPI that `bounded_invoke` refused reports. It refuses a writable account whose data is
-/// borrowed, and during a run only a registry open marks an account's data exclusively borrowed,
-/// so a refusal of a CPI that passes such an account is one that could let a nested run write an
-/// open entry: `RegistryReentry`. Anything else passes through. (A CPI that passes an open entry
-/// read-only and some other borrowed account writable, which only the template's own account can
-/// be, reports `RegistryReentry` too; both fail the run.)
-///
-/// This is the whole reentry check. It runs only when an invocation fails, so a CPI that succeeds
-/// pays nothing for it; a check of the invoked program before every CPI measured 3 compute units a
-/// CPI, 89 on `run, payroll 30 rows`. It takes the views alone: given the whole `Scratch`, to
-/// look at the metas' writable flags as well, the invocation path cost 14 units more per CPI.
-#[cold]
+/// Out-of-line vault-signed CPI helper so `[Seed; 5]` stays off `invoke_cpi_build`'s stack frame.
 #[inline(never)]
-fn reentry_or(error: ProgramError, views: &[&AccountView]) -> RunError {
-    if error == ProgramError::AccountBorrowFailed && views.iter().any(|view| view.is_borrowed_mut()) {
-        return BallistaError::RegistryReentry.into();
-    }
-    error.into()
+fn invoke_with_vault_signer(
+    instruction: &InstructionView,
+    views: &[&AccountView],
+    grant_ctx: &GrantExecContext<'_>,
+) -> ProgramResult {
+    let seeds = [
+        Seed::from(VAULT_SEED),
+        Seed::from(grant_ctx.owner.as_ref()),
+        Seed::from(grant_ctx.policy_template.as_ref()),
+        Seed::from(grant_ctx.salt_le.as_ref()),
+        Seed::from(grant_ctx.vault_bump.as_ref()),
+    ];
+    let signer = Signer::from(seeds.as_slice());
+    dispatch_invoke_signed(instruction, views, &[signer])
 }
 
-/// The descriptor a loop body invokes, when every invoke in it names the same one. A body with
-/// two invocations would rebuild the shared account list on each, so caching would cost without
-/// ever paying back.
-fn sole_invoked_cpi(body: &[InstructionRecord]) -> Option<usize> {
-    let mut only = None;
-    for record in body {
-        if record.opcode != OP_INVOKE {
-            continue;
-        }
-        match only {
-            None => only = Some(record.a as usize),
-            Some(index) if index == record.a as usize => {}
-            Some(_) => return None,
-        }
+/// Tiered stack trampolines (`<8>`, `<16>`, `<32>`, `<64>`) pulling 95% of CPIs away from the
+/// 4 KiB SBF stack cliff. Standard `OP_INVOKE` NEVER passes PDA signer seeds (`&[]`).
+#[cfg_attr(feature = "spec-api", inline(never))]
+#[cfg_attr(not(feature = "spec-api"), inline(always))]
+pub fn dispatch_invoke(instruction: &InstructionView, views: &[&AccountView]) -> ProgramResult {
+    match instruction.accounts.len() {
+        0..=8 => invoke_bounded::<8>(instruction, views),
+        9..=16 => invoke_bounded::<16>(instruction, views),
+        17..=32 => invoke_bounded::<32>(instruction, views),
+        33..=MAX_CPI_ACCOUNTS => invoke_bounded::<MAX_CPI_ACCOUNTS>(instruction, views),
+        _ => Err(ProgramError::InvalidArgument),
     }
-    only
 }
 
-/// What a loop can reuse between passes: the descriptor every invoke in the body names, if they
-/// all name the same one, and whether its data bytes are the same on every pass. Decided once, at
-/// loop entry, and out of line so the decision does not bloat the interpreter's own loop.
+/// Tiered stack trampolines (`<8>`, `<16>`, `<32>`, `<64>`) with explicit PDA `signers`.
+/// Used by `OP_INVOKE_VAULT_SIGNED` and `VaultOwnerInvoke` with `PolicyVault` seeds only.
+#[cfg_attr(feature = "spec-api", inline(never))]
+#[cfg_attr(not(feature = "spec-api"), inline(always))]
+pub fn dispatch_invoke_signed(
+    instruction: &InstructionView,
+    views: &[&AccountView],
+    signers: &[Signer],
+) -> ProgramResult {
+    match instruction.accounts.len() {
+        0..=8 => invoke_bounded_signed::<8>(instruction, views, signers),
+        9..=16 => invoke_bounded_signed::<16>(instruction, views, signers),
+        17..=32 => invoke_bounded_signed::<32>(instruction, views, signers),
+        33..=MAX_CPI_ACCOUNTS => {
+            invoke_bounded_signed::<MAX_CPI_ACCOUNTS>(instruction, views, signers)
+        }
+        _ => Err(ProgramError::InvalidArgument),
+    }
+}
+
 #[inline(never)]
-fn loop_cache_plan(program: &ProgramView<'_>, body: &[InstructionRecord]) -> (Option<usize>, bool) {
-    let Some(index) = sole_invoked_cpi(body) else {
-        return (None, false);
-    };
-    let invariant = program
-        .cpis
-        .get(index)
-        .is_some_and(|descriptor| {
-            cpi_data_is_loop_invariant(program, descriptor, registers_written(body))
-        });
-    (Some(index), invariant)
-}
-
-/// The registers a loop body can write. Every other register is restored from the pre-loop
-/// snapshot after each pass, so its value is the same on every pass.
-fn registers_written(body: &[InstructionRecord]) -> u64 {
-    let mut written = 0u64;
-    for record in body {
-        if record.dst != NO_INDEX && (record.dst as usize) < MAX_REGISTERS {
-            written |= 1u64 << record.dst;
-        }
-    }
-    written
-}
-
-/// Whether a descriptor's data bytes are identical on every pass: each segment is either a
-/// literal, or reads a register the body never writes.
-fn cpi_data_is_loop_invariant(
-    program: &ProgramView<'_>,
-    descriptor: &CpiDescriptor,
-    written: u64,
-) -> bool {
-    let Some(end) = descriptor
-        .segment_start()
-        .checked_add(descriptor.segment_len as usize)
-    else {
-        return false;
-    };
-    let Some(segments) = program.data_segments.get(descriptor.segment_start()..end) else {
-        return false;
-    };
-    segments.iter().all(|segment| {
-        segment.kind == DATA_LITERAL
-            || ((segment.register as usize) < MAX_REGISTERS
-                && written & (1u64 << segment.register) == 0)
-    })
-}
-
-/// The repeat pass over a cached account list: only the slots naming a row account can differ
-/// from the previous iteration.
-#[inline(always)]
-fn rebind_row_accounts<'data>(
-    program: &ProgramView<'data>,
-    accounts: &'data [AccountView],
-    records: &[CpiAccountRecord],
-    loop_context: Option<(usize, usize)>,
-    scratch: &mut Scratch<'data>,
-) -> RunResult<()> {
-    // The list was built from these same records, one entry each, so the three walk in step. A
-    // slot's flags come from its record and do not change between rows; only the account does.
-    let slots = records
-        .iter()
-        .zip(scratch.metas.iter_mut())
-        .zip(scratch.views.iter_mut());
-    for ((record, meta), view) in slots {
-        if record.account & ITERATION_ACCOUNT_BIT == 0 {
-            continue;
-        }
-        let account = resolve_account(program, accounts, record.account, loop_context)?;
-        meta.address = account.address();
-        *view = account;
-    }
-    Ok(())
-}
-
-/// Performs the CPI in its own stack frame. The call needs a `MAX_CPI_ACCOUNTS`-slot account
-/// array on the stack; combined with the caller's locals that exceeded the fixed 4 KiB frame of
-/// SBPF version 0, so the array gets a frame to itself.
-///
-/// This is `invoke_with_bounds` without its first check on each account: that the view's address
-/// matches the meta's. Ballista writes each meta from the very view beside it, so the pair always
-/// matches. A writable account whose data is borrowed is still refused, with the same error.
-#[inline(never)]
-fn bounded_invoke(instruction: &InstructionView, views: &[&AccountView]) -> ProgramResult {
+fn invoke_bounded<const N: usize>(
+    instruction: &InstructionView,
+    views: &[&AccountView],
+) -> ProgramResult {
     let count = instruction.accounts.len();
-    if count > MAX_CPI_ACCOUNTS {
+    if count > N {
         return Err(ProgramError::InvalidArgument);
     }
     if views.len() < count {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let mut infos = [const { MaybeUninit::<CpiAccount>::uninit() }; MAX_CPI_ACCOUNTS];
+    let mut infos = [const { MaybeUninit::<CpiAccount>::uninit() }; N];
     for ((info, meta), view) in infos.iter_mut().zip(instruction.accounts).zip(views) {
         if meta.is_writable {
             view.check_borrow_mut()?;
         }
         CpiAccount::init_from_account_view(view, info);
     }
-    // SAFETY: the loop initialized the first `count` slots, since `count` is at most the length
-    // of all three sequences, and no writable account's data is borrowed.
+    // SAFETY: the loop initialized `0..count` (`count <= N`), no writable account is borrowed,
+    // and standard `OP_INVOKE` NEVER passes PDA signer seeds (`&[]`).
     unsafe {
         invoke_signed_unchecked(
             instruction,
@@ -1826,9 +3896,287 @@ fn bounded_invoke(instruction: &InstructionView, views: &[&AccountView]) -> Prog
     Ok(())
 }
 
-/// Destination for encoded segment bytes: a `Vec` for CPI data, the output buffer for `EMIT` and
-/// `SET_RETURN_DATA`, or a fixed stack buffer for PDA seeds. Spec builds keep `push_bytes` out of
-/// line so the prover can summarize the copy inside.
+#[inline(never)]
+fn invoke_bounded_signed<const N: usize>(
+    instruction: &InstructionView,
+    views: &[&AccountView],
+    signers: &[Signer],
+) -> ProgramResult {
+    let count = instruction.accounts.len();
+    if count > N {
+        return Err(ProgramError::InvalidArgument);
+    }
+    if views.len() < count {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let mut infos = [const { MaybeUninit::<CpiAccount>::uninit() }; N];
+    for ((info, meta), view) in infos.iter_mut().zip(instruction.accounts).zip(views) {
+        if meta.is_writable {
+            view.check_borrow_mut()?;
+        }
+        CpiAccount::init_from_account_view(view, info);
+    }
+    // SAFETY: the loop initialized `0..count` (`count <= N`), no writable account is borrowed,
+    // and `signers` carries `PolicyVault` seeds for `OP_INVOKE_VAULT_SIGNED` / `VaultOwnerInvoke`.
+    unsafe {
+        invoke_signed_unchecked(
+            instruction,
+            core::slice::from_raw_parts(infos.as_ptr().cast::<CpiAccount>(), count),
+            signers,
+        );
+    }
+    Ok(())
+}
+
+/// Rebinds row-account slots on a cached single-CPI loop iteration, refreshing
+/// `ACCOUNT_DYNAMIC_WRITABLE` flags and enforcing `template` / `grant` / `STRICT_READONLY`
+/// protection ONLY on newly rebound writable row slots (fixed & group slots were validated on
+/// pass 0).
+#[inline(always)]
+fn rebind_row_accounts<'data>(
+    program: &ProgramView<'data>,
+    accounts: &'data [AccountView],
+    records: &[CpiAccountRecord],
+    row_base: Option<usize>,
+    origin: &RunOrigin<'data>,
+    scratch: &mut Scratch<'data>,
+) -> RunResult<()> {
+    let strict_ro_mask = scratch.strict_ro_mask;
+    let check_writable = scratch.check_writable;
+    let metas = scratch.metas.as_mut_slice();
+    let views = scratch.views.as_mut_slice();
+    for (i, record) in records.iter().enumerate() {
+        if (record.account & ITERATION_ACCOUNT_BIT) == 0 {
+            continue;
+        }
+        let account = resolve_account(program, accounts, record.account, row_base)?;
+        let Some(meta) = metas.get_mut(i) else {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        };
+        let Some(view) = views.get_mut(i) else {
+            return Err(BallistaError::InvalidTemplateProgram.into());
+        };
+        if (record.flags & ACCOUNT_DYNAMIC_WRITABLE) != 0 {
+            meta.is_writable = account.is_writable();
+        }
+        if meta.is_writable
+            && check_writable
+            && !is_writable_cpi_target_allowed_origin(
+                account.address().as_array(),
+                origin,
+                strict_ro_mask,
+                accounts,
+            )
+        {
+            return Err(BallistaError::StrictReadonlyViolation.into());
+        }
+        meta.address = account.address();
+        *view = account;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn setup_loop_cache(program: &ProgramView<'_>, body: &[[u8; 4]], scratch: &mut Scratch<'_>) {
+    let (cache_entry, data_invariant) = loop_cache_plan(program, body);
+    match cache_entry {
+        Some((cpi_idx, is_vault)) => {
+            scratch.cache_cpi = Some(cpi_idx);
+            scratch.cache_cpi_vault = is_vault;
+        }
+        None => {
+            scratch.cache_cpi = None;
+            scratch.cache_cpi_vault = false;
+        }
+    }
+    scratch.data_invariant = data_invariant;
+    scratch.built = false;
+    scratch.built_call = None;
+}
+
+#[inline(always)]
+fn finish_loop(scratch: &mut Scratch<'_>) {
+    scratch.cache_cpi = None;
+    scratch.cache_cpi_vault = false;
+    scratch.built = false;
+    scratch.data_invariant = false;
+    scratch.built_call = None;
+}
+
+#[derive(Default)]
+struct WrittenRegs {
+    w64: u64,
+    w128: u32,
+    pk: u32,
+    bytes: u32,
+}
+
+impl WrittenRegs {
+    fn mark(&mut self, bank: u8, reg: u8) {
+        match bank {
+            BANK_W64 if (reg as usize) < MAX_REGS_W64 => self.w64 |= 1u64 << reg,
+            BANK_W128 if (reg as usize) < MAX_REGS_W128 => self.w128 |= 1u32 << reg,
+            BANK_PK if (reg as usize) < MAX_REGS_PK => self.pk |= 1u32 << reg,
+            BANK_BYTES if (reg as usize) < MAX_REGS_BYTES => self.bytes |= 1u32 << reg,
+            _ => {}
+        }
+    }
+
+    fn is_written(&self, bank: u8, reg: u8) -> bool {
+        match bank {
+            BANK_W64 => (reg as usize) >= MAX_REGS_W64 || (self.w64 & (1u64 << reg)) != 0,
+            BANK_W128 => (reg as usize) >= MAX_REGS_W128 || (self.w128 & (1u32 << reg)) != 0,
+            BANK_PK => (reg as usize) >= MAX_REGS_PK || (self.pk & (1u32 << reg)) != 0,
+            BANK_BYTES => (reg as usize) >= MAX_REGS_BYTES || (self.bytes & (1u32 << reg)) != 0,
+            _ => true,
+        }
+    }
+}
+
+fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<(usize, bool)>, bool) {
+    let mut only_cpi: Option<(usize, bool)> = None;
+    let mut written = WrittenRegs::default();
+    let mut pc = 0usize;
+
+    while pc < body.len() {
+        let w0 = u32::from_le_bytes(body[pc]);
+        let Some(word_len) = instruction_word_len(w0) else {
+            return (None, false);
+        };
+        let (op, f1, f2, _) = unpack_b4(w0);
+        let (_, dst_r3, _, _, sub_r3) = unpack_r3(w0);
+
+        match op {
+            OP_INVOKE | OP_INVOKE_VAULT_SIGNED => {
+                let idx = f1 as usize;
+                let is_vault = op == OP_INVOKE_VAULT_SIGNED;
+                match only_cpi {
+                    None => only_cpi = Some((idx, is_vault)),
+                    Some((prev, prev_vault)) if prev == idx && prev_vault == is_vault => {}
+                    Some(_) => return (None, false),
+                }
+            }
+            OP_LOAD_INPUT => {
+                if let Some(desc) = program.input_descriptor(f2, true) {
+                    if let Some(ty) = input_type_reg_type(desc.input_type) {
+                        written.mark(ty.bank(), f1);
+                    }
+                }
+            }
+            OP_CONST => match f1 {
+                CONST_BOOL | CONST_U64 | CONST_I64 => written.mark(BANK_W64, f2),
+                CONST_PUBKEY => written.mark(BANK_PK, f2),
+                CONST_U128 | CONST_I128 => written.mark(BANK_W128, f2),
+                CONST_BYTES => written.mark(BANK_BYTES, f2),
+                _ => {}
+            },
+            OP_MOVE | OP_SELECT => written.mark(f1, f2),
+            OP_ALU_64 | OP_CMP_64 | OP_CMP_128 | OP_EQ_FIXED => written.mark(BANK_W64, dst_r3),
+            OP_ALU_128 => {
+                let alu_op = sub_r3 & ALU_SUB_MASK;
+                let bank = match alu_op {
+                    ALU128_CAST_U128_TO_U64
+                    | ALU128_CAST_U128_TO_I64
+                    | ALU128_CAST_I128_TO_I64
+                    | ALU128_CAST_I128_TO_U64 => BANK_W64,
+                    _ => BANK_W128,
+                };
+                written.mark(bank, dst_r3);
+            }
+            OP_MUL_DIV => {
+                let bank = if (f1 & MUL_DIV_FLAG_IS_U128) != 0 {
+                    BANK_W128
+                } else {
+                    BANK_W64
+                };
+                written.mark(bank, f2);
+            }
+            OP_POW10 => {
+                let bank = if f1 == POW10_FLAG_U64 {
+                    BANK_W64
+                } else {
+                    BANK_W128
+                };
+                written.mark(bank, f2);
+            }
+            OP_SIGNED_DELTA => {
+                let bank = if sub_r3 == DELTA_U64_TO_I64 {
+                    BANK_W64
+                } else {
+                    BANK_W128
+                };
+                written.mark(bank, dst_r3);
+            }
+            OP_ACCOUNT_META => {
+                let bank = match f1 {
+                    META_KEY | META_OWNER | META_GRANT_OWNER | META_GRANT_DELEGATE
+                    | META_GRANT_CALLER => BANK_PK,
+                    _ => BANK_W64,
+                };
+                written.mark(bank, f2);
+            }
+            OP_READ_ACCOUNT | OP_READ_BYTES | OP_IX_READ | OP_READ_BOUND_PARAM => {
+                let kind = f1 & READ_KIND_MASK;
+                let bank = match kind {
+                    READ_BYTES => BANK_BYTES,
+                    READ_PUBKEY => BANK_PK,
+                    READ_U128 | READ_I128 => BANK_W128,
+                    _ => BANK_W64,
+                };
+                written.mark(bank, f2);
+            }
+            OP_READ_GRANT_STATE => {
+                let bank = match f1 {
+                    READ_PUBKEY => BANK_PK,
+                    READ_U128 | READ_I128 => BANK_W128,
+                    _ => BANK_W64,
+                };
+                written.mark(bank, f2);
+            }
+            OP_SLICE_BYTES => written.mark(BANK_BYTES, f2),
+            OP_BYTES_LEN => written.mark(BANK_W64, f1),
+            OP_CAPTURE_RETURN_DATA => written.mark(BANK_BYTES, f1),
+            OP_SHA256 => written.mark(BANK_PK, f1),
+            OP_VERIFY_MERKLE => written.mark(BANK_W64, f2),
+            OP_DERIVE_PDA | OP_CREATE_PDA => written.mark(BANK_PK, f2),
+            OP_CLOCK | OP_DUTCH_BOUNTY => written.mark(BANK_W64, f2),
+            OP_IX_META => {
+                let bank = match f1 {
+                    IX_META_PROGRAM | IX_META_ACCT_KEY => BANK_PK,
+                    _ => BANK_W64,
+                };
+                written.mark(bank, f2);
+            }
+            _ => {}
+        }
+        pc = pc.wrapping_add(word_len);
+    }
+
+    let Some((cpi_idx, is_vault)) = only_cpi else {
+        return (None, false);
+    };
+    let invariant = program.cpis.get(cpi_idx).is_some_and(|desc| {
+        let Some(end) = desc.segment_start().checked_add(desc.segment_len as usize) else {
+            return false;
+        };
+        let Some(segs) = program.data_segments.get(desc.segment_start()..end) else {
+            return false;
+        };
+        segs.iter().all(|seg| {
+            if seg.kind == DATA_LITERAL {
+                true
+            } else if let Some((ty, _)) = data_segment_reg_spec(seg.kind) {
+                !written.is_written(ty.bank(), seg.register)
+            } else {
+                false
+            }
+        })
+    });
+    (Some((cpi_idx, is_vault)), invariant)
+}
+
+/// Destination for encoded segment bytes: `Vec<u8>` (CPI / SHA-256 / EMIT / SET_RETURN_DATA)
+/// or [`FixedSink`] (PDA seeds). Zero `OutputSink` LLVM workaround needed.
 pub trait ByteSink {
     fn push_bytes(&mut self, bytes: &[u8]) -> RunResult<()>;
 }
@@ -1842,34 +4190,21 @@ impl ByteSink for Vec<u8> {
     }
 }
 
-/// The output buffer as a byte sink. A type of its own rather than the `Vec<u8>` sink, so the
-/// output opcodes get their own copy of the segment encoder: sharing the invocation's copy made
-/// the compiler stop inlining it into `invoke_cpi`, which cost every invocation about 50 compute
-/// units.
-struct OutputSink<'buffer>(&'buffer mut Vec<u8>);
-
-impl ByteSink for OutputSink<'_> {
-    #[cfg_attr(feature = "spec-api", inline(never))]
-    #[cfg_attr(not(feature = "spec-api"), inline(always))]
-    fn push_bytes(&mut self, bytes: &[u8]) -> RunResult<()> {
-        self.0.extend_from_slice(bytes);
-        Ok(())
-    }
-}
-
 pub struct FixedSink<'buffer> {
     buffer: &'buffer mut [u8],
     pub len: usize,
 }
 
 impl<'buffer> FixedSink<'buffer> {
+    #[inline(always)]
     pub fn new(buffer: &'buffer mut [u8]) -> Self {
         Self { buffer, len: 0 }
     }
 }
 
 impl ByteSink for FixedSink<'_> {
-    #[cfg_attr(feature = "spec-api", inline(never))] fn push_bytes(&mut self, bytes: &[u8]) -> RunResult<()> {
+    #[cfg_attr(feature = "spec-api", inline(never))]
+    fn push_bytes(&mut self, bytes: &[u8]) -> RunResult<()> {
         let end = self
             .len
             .checked_add(bytes.len())
@@ -1881,1365 +4216,980 @@ impl ByteSink for FixedSink<'_> {
     }
 }
 
-/// Encodes one CPI data segment or PDA seed into `sink`.
+/// Encodes one `DataSegment` (`DATA_LITERAL` or `DATA_REG_*`) into `sink`.
+#[inline(always)]
 pub fn encode_segment<'data, S: ByteSink>(
     program: &ProgramView<'data>,
-    registers: &[RuntimeValue<'data>],
-    segment: &DataSegment,
-    sink: &mut S,
-) -> RunResult<()> {
-    if segment.kind == DATA_LITERAL {
-        let end = segment
-            .offset()
-            .checked_add(segment.len())
-            .ok_or(BallistaError::InvalidTemplateProgram)?;
-        let bytes = program
-            .blob
-            .get(segment.offset()..end)
-            .ok_or(BallistaError::InvalidTemplateProgram)?;
-        return sink.push_bytes(bytes);
-    }
-    encode_register_segment(registers, segment, sink)
-}
-
-/// Encodes a register-backed data segment. Literal segments are handled by `encode_segment`.
-pub fn encode_register_segment<'data, S: ByteSink>(
-    registers: &[RuntimeValue<'data>],
+    regs: &Regs<'_, 'data>,
+    return_bufs: &[Box<[u8]>],
     segment: &DataSegment,
     sink: &mut S,
 ) -> RunResult<()> {
     match segment.kind {
+        DATA_LITERAL => {
+            let end = segment
+                .offset()
+                .checked_add(segment.len())
+                .ok_or(BallistaError::InvalidTemplateProgram)?;
+            let bytes = program
+                .blob
+                .get(segment.offset()..end)
+                .ok_or(BallistaError::InvalidTemplateProgram)?;
+            sink.push_bytes(bytes)
+        }
         DATA_REG_U8 => {
-            let value = as_u128(get(registers, segment.register)?)?;
-            let byte = u8::try_from(value).map_err(|_| BallistaError::ArithmeticOverflow)?;
-            sink.push_bytes(&[byte])
+            let v = u8::try_from(regs.get_w64(segment.register)?)
+                .map_err(|_| BallistaError::ArithmeticOverflow)?;
+            sink.push_bytes(&[v])
         }
         DATA_REG_U16 => {
-            let value = u16::try_from(as_u128(get(registers, segment.register)?)?)
+            let v = u16::try_from(regs.get_w64(segment.register)?)
                 .map_err(|_| BallistaError::ArithmeticOverflow)?;
-            sink.push_bytes(&value.to_le_bytes())
+            sink.push_bytes(&v.to_le_bytes())
         }
         DATA_REG_U32 => {
-            let value = u32::try_from(as_u128(get(registers, segment.register)?)?)
+            let v = u32::try_from(regs.get_w64(segment.register)?)
                 .map_err(|_| BallistaError::ArithmeticOverflow)?;
-            sink.push_bytes(&value.to_le_bytes())
+            sink.push_bytes(&v.to_le_bytes())
         }
-        DATA_REG_U64 => {
-            let value = u64::try_from(as_u128(get(registers, segment.register)?)?)
+        DATA_REG_I32 => {
+            let v = i32::try_from(regs.get_w64(segment.register)? as i64)
                 .map_err(|_| BallistaError::ArithmeticOverflow)?;
-            sink.push_bytes(&value.to_le_bytes())
+            sink.push_bytes(&v.to_le_bytes())
         }
-        DATA_REG_I64 => match get(registers, segment.register)? {
-            RuntimeValue::I64(value) => sink.push_bytes(&value.to_le_bytes()),
-            _ => Err(BallistaError::TypeMismatch.into()),
-        },
-        DATA_REG_U128 => match get(registers, segment.register)? {
-            RuntimeValue::U128(value) => sink.push_bytes(&value),
-            _ => Err(BallistaError::TypeMismatch.into()),
-        },
-        DATA_REG_PUBKEY => match get(registers, segment.register)? {
-            RuntimeValue::Pubkey(value) => sink.push_bytes(&value),
-            _ => Err(BallistaError::TypeMismatch.into()),
-        },
+        DATA_REG_U64 | DATA_REG_I64 => {
+            let v = regs.get_w64(segment.register)?;
+            sink.push_bytes(&v.to_le_bytes())
+        }
+        DATA_REG_U128 | DATA_REG_I128 => {
+            let v = regs.get_w128(segment.register)?;
+            sink.push_bytes(&v.to_le_bytes())
+        }
+        DATA_REG_PUBKEY => {
+            let pk = regs.get_pk(segment.register)?;
+            sink.push_bytes(&pk)
+        }
         DATA_REG_BOOL => {
-            let flag = as_bool(get(registers, segment.register)?)?;
+            let flag = regs.get_w64(segment.register)? != 0;
             sink.push_bytes(&[u8::from(flag)])
         }
-        DATA_REG_BYTES => match get(registers, segment.register)? {
-            RuntimeValue::Bytes(value) => sink.push_bytes(value),
-            _ => Err(BallistaError::TypeMismatch.into()),
-        },
+        DATA_REG_BYTES => {
+            let b = regs.get_bytes(segment.register)?;
+            sink.push_bytes(b.as_slice(return_bufs)?)
+        }
         _ => Err(BallistaError::InvalidTemplateProgram.into()),
     }
 }
 
+#[inline(always)]
 pub fn resolve_account<'data>(
     program: &ProgramView<'_>,
     accounts: &'data [AccountView],
     reference: u8,
-    loop_context: Option<(usize, usize)>,
+    row_base: Option<usize>,
 ) -> RunResult<&'data AccountView> {
-    resolve(program, accounts, reference, loop_context)
+    resolve_account_with_index(program, accounts, reference, row_base).map(|(a, _)| a)
 }
 
-/// `resolve_account`, always inlined, for the dispatch loop's account instructions. The
-/// invocation builder keeps calling `resolve_account` and its own inlining.
 #[inline(always)]
-fn resolve<'data>(
+fn resolve_account_with_index<'data>(
     program: &ProgramView<'_>,
     accounts: &'data [AccountView],
     reference: u8,
-    loop_context: Option<(usize, usize)>,
-) -> RunResult<&'data AccountView> {
-    let index = if reference & ITERATION_ACCOUNT_BIT == 0 {
-        let index = reference as usize;
-        if index >= program.header.fixed_account_count() {
+    row_base: Option<usize>,
+) -> RunResult<(&'data AccountView, usize)> {
+    let index = if (reference & ITERATION_ACCOUNT_BIT) == 0 {
+        let idx = reference as usize;
+        if idx >= program.header.fixed_account_count() {
             return Err(BallistaError::InvalidRuntimeAccount.into());
         }
-        index
+        idx
     } else {
-        let (_, row_base) = loop_context.ok_or(BallistaError::InvalidRuntimeAccount)?;
+        let base = row_base.ok_or(BallistaError::InvalidRuntimeAccount)?;
         let offset = (reference & !ITERATION_ACCOUNT_BIT) as usize;
         if offset >= program.header.batch_stride() {
             return Err(BallistaError::InvalidRuntimeAccount.into());
         }
-        // In a FOREACH a row starts below the runtime account count, which is at most 120; in a
-        // REPEAT the base is `NO_ROWS`, far below `usize::MAX`. The offset is below the stride, so
-        // neither add wraps, and the lookup below bounds-checks the index regardless.
-        row_base.wrapping_add(offset)
+        base.wrapping_add(offset)
     };
-    accounts
+    let account = accounts
         .get(index)
-        .ok_or_else(|| BallistaError::InvalidRuntimeAccount.into())
-}
-
-#[inline(always)]
-pub fn arithmetic<'data>(
-    opcode: u8,
-    left: RuntimeValue<'data>,
-    right: RuntimeValue<'data>,
-) -> RunResult<RuntimeValue<'data>> {
-    macro_rules! checked {
-        ($left:expr, $right:expr) => {{
-            let value = match opcode {
-                OP_ADD => $left.checked_add($right),
-                OP_SUB => $left.checked_sub($right),
-                OP_MUL => $left.checked_mul($right),
-                OP_DIV => $left.checked_div($right),
-                OP_MIN => Some($left.min($right)),
-                OP_MAX => Some($left.max($right)),
-                _ => None,
-            };
-            value.ok_or_else(|| {
-                RunError::from(if opcode == OP_DIV && $right == 0 {
-                    BallistaError::DivisionByZero
-                } else {
-                    BallistaError::ArithmeticOverflow
-                })
-            })?
-        }};
-    }
-    Ok(match (left, right) {
-        (RuntimeValue::U64(left), RuntimeValue::U64(right)) => {
-            RuntimeValue::U64(checked!(left, right))
-        }
-        (RuntimeValue::I64(left), RuntimeValue::I64(right)) => {
-            RuntimeValue::I64(checked!(left, right))
-        }
-        (RuntimeValue::U128(left), RuntimeValue::U128(right)) => {
-            let left = u128::from_le_bytes(left);
-            let right = u128::from_le_bytes(right);
-            RuntimeValue::U128(checked!(left, right).to_le_bytes())
-        }
-        _ => return Err(BallistaError::TypeMismatch.into()),
-    })
-}
-
-#[inline(always)]
-pub fn compare(opcode: u8, left: RuntimeValue<'_>, right: RuntimeValue<'_>) -> RunResult<bool> {
-    macro_rules! compare_values {
-        ($left:expr, $right:expr) => {
-            match opcode {
-                OP_EQ => $left == $right,
-                OP_NE => $left != $right,
-                OP_LT => $left < $right,
-                OP_LTE => $left <= $right,
-                OP_GT => $left > $right,
-                OP_GTE => $left >= $right,
-                _ => return Err(BallistaError::InvalidTemplateProgram.into()),
-            }
-        };
-    }
-    Ok(match (left, right) {
-        (RuntimeValue::Bool(left), RuntimeValue::Bool(right)) => {
-            if !matches!(opcode, OP_EQ | OP_NE) {
-                return Err(BallistaError::TypeMismatch.into());
-            }
-            compare_values!(left, right)
-        }
-        (RuntimeValue::U64(left), RuntimeValue::U64(right)) => compare_values!(left, right),
-        (RuntimeValue::I64(left), RuntimeValue::I64(right)) => compare_values!(left, right),
-        (RuntimeValue::U128(left), RuntimeValue::U128(right)) => {
-            compare_values!(u128::from_le_bytes(left), u128::from_le_bytes(right))
-        }
-        (RuntimeValue::Pubkey(left), RuntimeValue::Pubkey(right)) => {
-            if !matches!(opcode, OP_EQ | OP_NE) {
-                return Err(BallistaError::TypeMismatch.into());
-            }
-            compare_values!(left, right)
-        }
-        (RuntimeValue::Bytes(left), RuntimeValue::Bytes(right)) => {
-            if !matches!(opcode, OP_EQ | OP_NE) {
-                return Err(BallistaError::TypeMismatch.into());
-            }
-            compare_values!(left, right)
-        }
-        _ => return Err(BallistaError::TypeMismatch.into()),
-    })
-}
-
-#[inline(always)]
-pub fn cast(opcode: u8, value: RuntimeValue<'_>) -> RunResult<RuntimeValue<'_>> {
-    match opcode {
-        OP_CAST_U64 => Ok(RuntimeValue::U64(match value {
-            RuntimeValue::U64(value) => value,
-            RuntimeValue::I64(value) => {
-                u64::try_from(value).map_err(|_| BallistaError::ArithmeticOverflow)?
-            }
-            RuntimeValue::U128(value) => u64::try_from(u128::from_le_bytes(value))
-                .map_err(|_| BallistaError::ArithmeticOverflow)?,
-            _ => return Err(BallistaError::TypeMismatch.into()),
-        })),
-        OP_CAST_I64 => Ok(RuntimeValue::I64(match value {
-            RuntimeValue::U64(value) => {
-                i64::try_from(value).map_err(|_| BallistaError::ArithmeticOverflow)?
-            }
-            RuntimeValue::I64(value) => value,
-            RuntimeValue::U128(value) => i64::try_from(u128::from_le_bytes(value))
-                .map_err(|_| BallistaError::ArithmeticOverflow)?,
-            _ => return Err(BallistaError::TypeMismatch.into()),
-        })),
-        OP_CAST_U128 => Ok(RuntimeValue::U128(match value {
-            RuntimeValue::U64(value) => (value as u128).to_le_bytes(),
-            RuntimeValue::I64(value) => u128::try_from(value)
-                .map_err(|_| BallistaError::ArithmeticOverflow)?
-                .to_le_bytes(),
-            RuntimeValue::U128(value) => value,
-            _ => return Err(BallistaError::TypeMismatch.into()),
-        })),
-        _ => Err(BallistaError::InvalidTemplateProgram.into()),
-    }
-}
-
-#[inline(always)]
-pub fn set<'data>(
-    registers: &mut [RuntimeValue<'data>],
-    index: usize,
-    value: RuntimeValue<'data>,
-) -> RunResult<()> {
-    let register = registers
-        .get_mut(index)
-        .ok_or(BallistaError::InvalidRegister)?;
-    *register = value;
-    Ok(())
-}
-
-pub fn get<'data>(registers: &[RuntimeValue<'data>], index: u8) -> RunResult<RuntimeValue<'data>> {
-    match registers.get(index as usize).copied() {
-        Some(RuntimeValue::Unset) | None => Err(BallistaError::InvalidRegister.into()),
-        Some(value) => Ok(value),
-    }
-}
-
-/// The initialized register at `index`, borrowed where it lives. Handlers match on the reference,
-/// so they load only the tag and the payload they use instead of copying a whole value out.
-#[inline(always)]
-fn read<'registers, 'data>(
-    registers: &'registers [RuntimeValue<'data>],
-    index: u8,
-) -> RunResult<&'registers RuntimeValue<'data>> {
-    match registers.get(index as usize) {
-        Some(RuntimeValue::Unset) | None => Err(BallistaError::InvalidRegister.into()),
-        Some(value) => Ok(value),
-    }
-}
-
-/// The boolean in register `index`: `InvalidRegister` if it is unset or out of range, then
-/// `TypeMismatch` if it holds another type, the same order `as_bool(get(..)?)` reports them in.
-#[inline(always)]
-fn read_bool(registers: &[RuntimeValue<'_>], index: u8) -> RunResult<bool> {
-    match registers.get(index as usize) {
-        Some(RuntimeValue::Bool(value)) => Ok(*value),
-        other => Err(not_a_bool(other)),
-    }
-}
-
-/// Why a register that `read_bool` expected to hold a boolean does not.
-#[cold]
-#[inline(never)]
-fn not_a_bool(register: Option<&RuntimeValue<'_>>) -> RunError {
-    match register {
-        Some(RuntimeValue::Unset) | None => BallistaError::InvalidRegister.into(),
-        Some(_) => BallistaError::TypeMismatch.into(),
-    }
-}
-
-/// The register at `index`, unset or not; out of range is `InvalidRegister`. For handlers whose
-/// type match already rejects an unset value: they test the type they expect first and sort out
-/// an unset operand only once that test fails, through `unset_first`.
-#[inline(always)]
-fn operand<'registers, 'data>(
-    registers: &'registers [RuntimeValue<'data>],
-    index: u8,
-) -> RunResult<&'registers RuntimeValue<'data>> {
-    registers
-        .get(index as usize)
-        .ok_or_else(|| BallistaError::InvalidRegister.into())
-}
-
-/// The error an operation on `left` and `right` reports once it has failed. Reading an unset
-/// operand fails before the operation runs, with `InvalidRegister`, exactly as `get` would have.
-#[cold]
-#[inline(never)]
-fn unset_first(error: RunError, left: &RuntimeValue<'_>, right: &RuntimeValue<'_>) -> RunError {
-    if matches!(left, RuntimeValue::Unset) || matches!(right, RuntimeValue::Unset) {
-        BallistaError::InvalidRegister.into()
-    } else {
-        error
-    }
-}
-
-pub fn as_bool(value: RuntimeValue<'_>) -> RunResult<bool> {
-    match value {
-        RuntimeValue::Bool(value) => Ok(value),
-        _ => Err(BallistaError::TypeMismatch.into()),
-    }
-}
-
-pub fn as_u128(value: RuntimeValue<'_>) -> RunResult<u128> {
-    match value {
-        RuntimeValue::U64(value) => Ok(value as u128),
-        RuntimeValue::U128(value) => Ok(u128::from_le_bytes(value)),
-        _ => Err(BallistaError::TypeMismatch.into()),
-    }
-}
-
-#[inline(always)]
-pub fn read_array<const N: usize>(data: &[u8], offset: usize) -> RunResult<&[u8; N]> {
-    offset
-        .checked_add(N)
-        .and_then(|end| data.get(offset..end))
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| BallistaError::InvalidRuntimeAccount.into())
+        .ok_or(BallistaError::InvalidRuntimeAccount)?;
+    Ok((account, index))
 }
 
 #[cfg(test)]
-fn take<const N: usize>(data: &[u8]) -> RunResult<(&[u8; N], &[u8])> {
-    let (bytes, remaining) = data
-        .split_at_checked(N)
-        .ok_or(BallistaError::InvalidRunInputs)?;
-    Ok((
-        bytes
-            .try_into()
-            .map_err(|_| BallistaError::InvalidRunInputs)?,
-        remaining,
-    ))
+pub(crate) mod tests_support {
+    use pinocchio::{
+        account::{RuntimeAccount, NOT_BORROWED},
+        AccountView, Address,
+    };
+
+    /// Owned test `AccountView` backing buffer matching the SVM entrypoint memory layout.
+    pub struct TestAccount {
+        buffer: Vec<u64>,
+    }
+
+    impl TestAccount {
+        pub fn new(
+            address: [u8; 32],
+            owner: [u8; 32],
+            is_signer: bool,
+            is_writable: bool,
+            lamports: u64,
+            data: &[u8],
+        ) -> Self {
+            Self::new_full(address, owner, is_signer, is_writable, false, lamports, data)
+        }
+
+        pub fn new_full(
+            address: [u8; 32],
+            owner: [u8; 32],
+            is_signer: bool,
+            is_writable: bool,
+            executable: bool,
+            lamports: u64,
+            data: &[u8],
+        ) -> Self {
+            let header = core::mem::size_of::<RuntimeAccount>();
+            let mut buffer = vec![0u64; (header + data.len()).div_ceil(8)];
+            let account = RuntimeAccount {
+                borrow_state: NOT_BORROWED,
+                is_signer: u8::from(is_signer),
+                is_writable: u8::from(is_writable),
+                executable: u8::from(executable),
+                padding: [0; 4],
+                address: Address::new_from_array(address),
+                owner: Address::new_from_array(owner),
+                lamports,
+                data_len: data.len() as u64,
+            };
+            // SAFETY: `buffer` is 8-byte aligned and sized for `RuntimeAccount` + `data`.
+            unsafe {
+                core::ptr::write(buffer.as_mut_ptr().cast::<RuntimeAccount>(), account);
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    buffer.as_mut_ptr().cast::<u8>().add(header),
+                    data.len(),
+                );
+            }
+            Self { buffer }
+        }
+
+        pub fn view(&mut self) -> AccountView {
+            // SAFETY: `new_full` wrote a valid `RuntimeAccount` header followed by its data.
+            unsafe { AccountView::new_unchecked(self.buffer.as_mut_ptr().cast()) }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::tests_support::TestAccount;
     use super::*;
-    use RuntimeValue::*;
+    use ballista_common::template::{ProgramBuilder, Segment};
 
-    fn err(kind: BallistaError) -> RunError {
-        RunError::Vm(kind)
-    }
-
-    fn input_err(index: u16) -> RunError {
-        RunError::VmAt(BallistaError::InvalidRunInputs, index)
-    }
-
-    fn segment(kind: u8, register: u8) -> DataSegment {
-        DataSegment {
-            kind,
-            register,
-            offset_le: [0; 2],
-            len_le: [0; 2],
-            reserved: [0; 2],
-        }
-    }
-
-    fn descriptor(value_type: u8, max_len: u16) -> InputDescriptor {
-        InputDescriptor {
-            value_type,
-            reserved: 0,
-            max_len_le: max_len.to_le_bytes(),
-        }
-    }
-
-    fn instruction(opcode: u8) -> InstructionRecord {
-        record(opcode, NO_INDEX, 0, 0, 0, 0, 0)
+    fn verify_and_run(
+        bytes: &[u8],
+        run_flags: RunFlags,
+        run_data: &[u8],
+        accounts: &[AccountView],
+        origin: RunOrigin<'_>,
+    ) -> ProgramResult {
+        let program = ProgramView::parse(bytes).expect("parse");
+        program
+            .verify(crate::ID.as_array(), TEMPLATE_FLAG_IMMUTABLE, Some(&crate::utils::hash::sha256_slice_list))
+            .expect("verify");
+        run(&program, run_flags, run_data, accounts, origin)
     }
 
     #[test]
-    fn runtime_value_storage_is_bounded() {
-        let value_size = core::mem::size_of::<RuntimeValue<'static>>();
-        assert!(value_size <= 40);
-    }
+    fn bev2_run_event_has_exact_48_byte_layout() {
+        let tpl = Address::new_from_array([0x77; 32]);
+        let stored = encode_event(
+            4,
+            7,
+            0b10110,
+            RunOrigin::Stored {
+                address: &tpl,
+                writable: false,
+            },
+        );
+        assert_eq!(stored.len(), 48);
+        assert_eq!(&stored[0..4], b"BEV2");
+        assert_eq!(stored[4], 2);
+        assert_eq!(stored[5], 0);
+        assert_eq!(stored[6], 4);
+        assert_eq!(stored[7], 7);
+        assert_eq!(&stored[8..16], &0b10110u64.to_le_bytes());
+        assert_eq!(&stored[16..48], &[0x77; 32]);
 
-    #[test]
-    fn run_events_have_a_fixed_documented_layout() {
-        let template = Address::new_from_array([7; 32]);
-        let event = encode_event(3, 5, 0b10110, &template);
-        assert_eq!(event.len(), EVENT_LEN);
-        assert_eq!(&event[..4], b"BEV1");
-        assert!(
-            EVENT_MAGIC.starts_with(&RUN_EVENT_TAG_FAMILY),
-            "the verifier reserves this family, so no EMIT can log a line that reads as the event"
-        );
-        assert_eq!(event[4], TEMPLATE_PROGRAM_VERSION);
-        assert_eq!(event[5], 3, "iterations");
-        assert_eq!(event[6], 5, "expanded invokes");
-        assert_eq!(&event[7..15], &0b10110u64.to_le_bytes(), "executed mask");
-        assert_eq!(&event[15..], &[7; 32]);
-        assert_eq!(encode_event(300, 0, 0, &template)[5], u8::MAX, "iterations clamp");
-    }
+        let inline = encode_event(0, 1, 1, RunOrigin::Inline);
+        assert_eq!(&inline[0..4], b"BEV2");
+        assert_eq!(inline[5], 1);
+        assert_eq!(&inline[16..48], &[0u8; 32]);
 
-    #[test]
-    fn vm_errors_carry_the_program_counter_and_pass_callee_errors_through() {
-        let require = instruction(OP_REQUIRE);
-        assert_eq!(
-            err(BallistaError::RequirementFailed).at(7, &require),
-            ProgramError::Custom((7 << 16) | BallistaError::RequirementFailed.code())
-        );
-        assert_eq!(
-            RunError::VmAt(BallistaError::InvalidRuntimeAccount, 3).at(7, &require),
-            ProgramError::Custom((3 << 16) | BallistaError::InvalidRuntimeAccount.code())
-        );
-        assert_eq!(
-            RunError::Program(ProgramError::Custom(6001)).at(7, &require),
-            ProgramError::Custom(6001),
-            "an invoked program's own 6001 must not be rewritten"
-        );
-        assert_eq!(
-            RunError::Program(ProgramError::MissingRequiredSignature).before_execution(),
-            ProgramError::MissingRequiredSignature
-        );
-        assert_eq!(
-            input_err(2).before_execution(),
-            ProgramError::Custom((2 << 16) | BallistaError::InvalidRunInputs.code())
-        );
-        assert_eq!(
-            err(BallistaError::InvalidAccountRange).at(70_000, &require),
-            ProgramError::Custom((0xffff << 16) | BallistaError::InvalidAccountRange.code()),
-            "program counters clamp to 16 bits"
-        );
-    }
-
-    #[test]
-    fn arithmetic_checks_every_numeric_type() {
-        assert_eq!(arithmetic(OP_ADD, U64(1), U64(2)), Ok(U64(3)));
-        assert_eq!(
-            arithmetic(OP_ADD, U64(u64::MAX), U64(1)),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(
-            arithmetic(OP_SUB, U64(1), U64(2)),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(arithmetic(OP_MUL, I64(-3), I64(4)), Ok(I64(-12)));
-        assert_eq!(
-            arithmetic(OP_MUL, I64(i64::MIN), I64(-1)),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(arithmetic(OP_DIV, I64(7), I64(-2)), Ok(I64(-3)));
-        assert_eq!(
-            arithmetic(OP_DIV, U64(7), U64(0)),
-            Err(err(BallistaError::DivisionByZero))
-        );
-        assert_eq!(
-            arithmetic(OP_DIV, I64(i64::MIN), I64(-1)),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(arithmetic(OP_MIN, I64(-1), I64(1)), Ok(I64(-1)));
-        assert_eq!(arithmetic(OP_MAX, U64(1), U64(9)), Ok(U64(9)));
-        let max = U128(u128::MAX.to_le_bytes());
-        let one = U128(1u128.to_le_bytes());
-        assert_eq!(
-            arithmetic(OP_ADD, max, one),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(
-            arithmetic(OP_SUB, max, one),
-            Ok(U128((u128::MAX - 1).to_le_bytes()))
-        );
-        assert_eq!(
-            arithmetic(OP_ADD, U64(1), I64(1)),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            arithmetic(OP_ADD, Bool(true), Bool(true)),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            arithmetic(OP_ADD, Pubkey([1; 32]), Pubkey([1; 32])),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            arithmetic(OP_EQ, U64(1), U64(1)),
-            Err(err(BallistaError::ArithmeticOverflow)),
-            "a non-arithmetic opcode falls through the checked macro as overflow"
-        );
-    }
-
-    #[test]
-    fn comparisons_restrict_ordering_to_numbers() {
-        assert_eq!(compare(OP_LT, I64(-5), I64(3)), Ok(true));
-        assert_eq!(compare(OP_GTE, U64(3), U64(3)), Ok(true));
-        assert_eq!(compare(OP_GT, U64(3), U64(3)), Ok(false));
-        assert_eq!(
-            compare(
-                OP_LTE,
-                U128(2u128.to_le_bytes()),
-                U128(3u128.to_le_bytes())
-            ),
-            Ok(true)
-        );
-        assert_eq!(compare(OP_NE, Bool(true), Bool(false)), Ok(true));
-        assert_eq!(
-            compare(OP_LT, Bool(false), Bool(true)),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(compare(OP_EQ, Pubkey([1; 32]), Pubkey([1; 32])), Ok(true));
-        assert_eq!(
-            compare(OP_GT, Pubkey([2; 32]), Pubkey([1; 32])),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(compare(OP_EQ, Bytes(&[1, 2]), Bytes(&[1, 2])), Ok(true));
-        assert_eq!(compare(OP_NE, Bytes(&[1, 2]), Bytes(&[1, 2, 3])), Ok(true));
-        assert_eq!(
-            compare(OP_LTE, Bytes(&[1]), Bytes(&[2])),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            compare(OP_EQ, U64(1), U128(1u128.to_le_bytes())),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            compare(OP_ADD, U64(1), U64(1)),
-            Err(err(BallistaError::InvalidTemplateProgram))
-        );
-    }
-
-    #[test]
-    fn casts_cover_every_pair_and_reject_out_of_range() {
-        assert_eq!(
-            cast(OP_CAST_U64, I64(-1)),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(cast(OP_CAST_U64, I64(5)), Ok(U64(5)));
-        assert_eq!(cast(OP_CAST_U64, U64(5)), Ok(U64(5)));
-        assert_eq!(
-            cast(OP_CAST_U64, U128((u64::MAX as u128 + 1).to_le_bytes())),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(
-            cast(OP_CAST_U64, U128((u64::MAX as u128).to_le_bytes())),
-            Ok(U64(u64::MAX))
-        );
-        assert_eq!(
-            cast(OP_CAST_I64, U64(u64::MAX)),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(cast(OP_CAST_I64, U64(7)), Ok(I64(7)));
-        assert_eq!(cast(OP_CAST_I64, I64(-7)), Ok(I64(-7)));
-        assert_eq!(cast(OP_CAST_I64, U128(7u128.to_le_bytes())), Ok(I64(7)));
-        assert_eq!(
-            cast(OP_CAST_U128, I64(-1)),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(cast(OP_CAST_U128, I64(1)), Ok(U128(1u128.to_le_bytes())));
-        assert_eq!(cast(OP_CAST_U128, U64(9)), Ok(U128(9u128.to_le_bytes())));
-        assert_eq!(cast(OP_CAST_U128, U128([3; 16])), Ok(U128([3; 16])));
-        assert_eq!(
-            cast(OP_CAST_U64, Bool(true)),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            cast(OP_CAST_I64, Pubkey([0; 32])),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            cast(OP_CAST_U128, Bytes(&[1])),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            cast(OP_ADD, U64(1)),
-            Err(err(BallistaError::InvalidTemplateProgram))
-        );
-    }
-
-    #[test]
-    fn data_segments_encode_each_kind_and_reject_narrowing_overflow() {
-        let registers = [
-            U64(300),
-            U128(1u128.to_le_bytes()),
-            I64(-2),
-            Pubkey([7; 32]),
-            Bool(true),
-            Bytes(&[9, 9]),
-            U64(5),
-            U128((u64::MAX as u128 + 1).to_le_bytes()),
-        ];
-        let encode = |kind: u8, register: u8| {
-            let mut output = Vec::new();
-            encode_register_segment(&registers, &segment(kind, register), &mut output)
-                .map(|_| output)
+        let grant_addr = Address::new_from_array([0x55; 32]);
+        let vault_addr = Address::new_from_array([0x66; 32]);
+        let g_origin = GrantOrigin {
+            template: &tpl,
+            template_writable: false,
+            grant: &grant_addr,
+            vault: &vault_addr,
         };
-        assert_eq!(
-            encode(DATA_REG_U8, 0),
-            Err(err(BallistaError::ArithmeticOverflow))
-        );
-        assert_eq!(encode(DATA_REG_U8, 6), Ok(vec![5]));
-        assert_eq!(encode(DATA_REG_U16, 0), Ok(vec![44, 1]));
-        assert_eq!(encode(DATA_REG_U32, 6), Ok(vec![5, 0, 0, 0]));
-        assert_eq!(encode(DATA_REG_U64, 1), Ok(1u64.to_le_bytes().to_vec()));
-        assert_eq!(
-            encode(DATA_REG_U64, 7),
-            Err(err(BallistaError::ArithmeticOverflow)),
-            "a u128 above u64::MAX cannot narrow to a u64 segment"
-        );
-        assert_eq!(encode(DATA_REG_I64, 2), Ok((-2i64).to_le_bytes().to_vec()));
-        assert_eq!(encode(DATA_REG_PUBKEY, 3), Ok(vec![7; 32]));
-        assert_eq!(encode(DATA_REG_BOOL, 4), Ok(vec![1]));
-        assert_eq!(encode(DATA_REG_BYTES, 5), Ok(vec![9, 9]));
-        assert_eq!(
-            encode(DATA_REG_U128, 1),
-            Ok(1u128.to_le_bytes().to_vec())
-        );
-        assert_eq!(
-            encode(DATA_REG_I64, 0),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            encode(DATA_REG_U64, 2),
-            Err(err(BallistaError::TypeMismatch)),
-            "signed registers never encode as unsigned"
-        );
-        assert_eq!(
-            encode(DATA_REG_U128, 0),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            encode(DATA_REG_PUBKEY, 5),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            encode(DATA_REG_BOOL, 0),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            encode(DATA_REG_BYTES, 0),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            encode(DATA_REG_U8, 9),
-            Err(err(BallistaError::InvalidRegister)),
-            "out-of-range register"
-        );
-        assert_eq!(
-            encode(0xfe, 0),
-            Err(err(BallistaError::InvalidTemplateProgram))
-        );
+        let grant_ev = encode_event(2, 3, 0b101, RunOrigin::Grant(&g_origin));
+        assert_eq!(grant_ev.len(), 48);
+        assert_eq!(&grant_ev[0..4], b"BEV2");
+        assert_eq!(grant_ev[4], 2);
+        assert_eq!(grant_ev[5], RUN_EVENT_ORIGIN_GRANT);
+        assert_eq!(grant_ev[6], 2);
+        assert_eq!(grant_ev[7], 3);
+        assert_eq!(&grant_ev[8..16], &0b101u64.to_le_bytes());
+        assert_eq!(&grant_ev[16..48], &[0x55; 32]);
     }
 
     #[test]
-    fn fixed_sinks_reject_seeds_over_thirty_two_bytes() {
-        let registers = [Bytes(&[1; 20]), Pubkey([2; 32])];
-        let mut buffer = [0u8; MAX_PDA_SEED_LEN];
-        let mut sink = FixedSink::new(&mut buffer);
-        encode_register_segment(&registers, &segment(DATA_REG_BYTES, 0), &mut sink).unwrap();
-        assert_eq!(sink.len, 20);
-        assert_eq!(
-            encode_register_segment(&registers, &segment(DATA_REG_BYTES, 0), &mut sink),
-            Err(err(BallistaError::InvalidPdaDerivation)),
-            "a second twenty-byte push overflows the seed"
-        );
-        let mut buffer = [0u8; MAX_PDA_SEED_LEN];
-        let mut sink = FixedSink::new(&mut buffer);
-        encode_register_segment(&registers, &segment(DATA_REG_PUBKEY, 1), &mut sink).unwrap();
-        assert_eq!(sink.len, 32);
-        assert_eq!(buffer, [2; 32]);
-    }
+    fn streaming_inputs_decode_all_ten_types_and_trailer_split() {
+        let mut b = ProgramBuilder::new();
+        let _a0 = b.account(0, None, None, 0);
+        let i_bool = b.input(INPUT_BOOL, 0);
+        let i_u8 = b.input(INPUT_U8, 0);
+        let i_u16 = b.input(INPUT_U16, 0);
+        let i_u32 = b.input(INPUT_U32, 0);
+        let i_i32 = b.input(INPUT_I32, 0);
+        let i_u64 = b.input(INPUT_U64, 0);
+        let i_i64 = b.input(INPUT_I64, 0);
+        let i_u128 = b.input(INPUT_U128, 0);
+        let i_pk = b.input(INPUT_PUBKEY, 0);
+        let i_bytes = b.input(INPUT_BYTES, 16);
 
-    #[test]
-    fn input_parsing_covers_each_type_and_rejects_malformed_bytes() {
+        let r_bool = b.load_input(i_bool);
+        b.require(r_bool);
+        let r_u8 = b.load_input(i_u8);
+        let r_u16 = b.load_input(i_u16);
+        let r_u32 = b.load_input(i_u32);
+        let r_i32 = b.load_input(i_i32);
+        let r_u64 = b.load_input(i_u64);
+        let r_i64 = b.load_input(i_i64);
+        let r_u128 = b.load_input(i_u128);
+        let r_pk = b.load_input(i_pk);
+        let r_bytes = b.load_input(i_bytes);
+
+        // Verify exact decoded values via VM ops + REQUIRE!
+        let sum1 = b.alu64(ALU64_ADD_U64, r_u8, r_u16);
+        let sum2 = b.alu64(ALU64_ADD_U64, sum1, r_u32);
+        let sum3 = b.alu64(ALU64_ADD_U64, sum2, r_u64);
+        let c_sum = b.cmp64_imm(CMP_EQ, sum3, 7 + 500 + 70_000 + 1_000_000);
+        b.require(c_sum);
+
+        // i32 (-42) sign-extended to i64 + i64 (-8) == -50
+        let isum = b.alu64(ALU64_ADD_I64, r_i32, r_i64);
+        let c_neg = b.cmp64_imm(CMP_EQ | CMP_FLAG_SIGNED, isum, (-50i32) as u32);
+        b.require(c_neg);
+
+        // u128 equality
+        let exp128 = b.const_u128((1u128 << 100) + 99);
+        let c_128 = b.cmp128(CMP_EQ, r_u128, exp128);
+        b.require(c_128);
+
+        // pubkey equality
+        let exp_pk = b.const_pubkey([0xCD; 32]);
+        let c_pk = b.eq_fixed(false, false, r_pk, exp_pk);
+        b.require(c_pk);
+
+        // bytes length & slice & read_bytes
+        let blen = b.bytes_len(r_bytes);
+        let c_len = b.cmp64_imm(CMP_EQ, blen, 6);
+        b.require(c_len);
+        let sub = b.slice_bytes(r_bytes, 2, 4);
+        let val = b.read_bytes(READ_U32, sub, 0);
+        let c_val = b.cmp64_imm(CMP_EQ, val, u32::from_le_bytes(*b"cdef"));
+        b.require(c_val);
+
+        let bytes = b.build().expect("build");
+
+        let mut run_data = Vec::new();
+        run_data.push(1u8); // bool true
+        run_data.push(7u8); // u8
+        run_data.extend_from_slice(&500u16.to_le_bytes());
+        run_data.extend_from_slice(&70_000u32.to_le_bytes());
+        run_data.extend_from_slice(&(-42i32).to_le_bytes());
+        run_data.extend_from_slice(&1_000_000u64.to_le_bytes());
+        run_data.extend_from_slice(&(-8i64).to_le_bytes());
+        run_data.extend_from_slice(&((1u128 << 100) + 99).to_le_bytes());
+        run_data.extend_from_slice(&[0xCD; 32]);
+        run_data.extend_from_slice(&6u16.to_le_bytes());
+        run_data.extend_from_slice(b"abcdef");
+
+        let mut acct0 = TestAccount::new([1; 32], SYSTEM_PROGRAM_ADDRESS, false, false, 100, &[]);
+        let accounts = [acct0.view()];
+
         assert_eq!(
-            parse_inputs(&[descriptor(VALUE_BOOL, 0)], &[1]).unwrap()[0],
-            Bool(true)
+            verify_and_run(&bytes, RunFlags::NONE, &run_data, &accounts, RunOrigin::Inline),
+            Ok(())
         );
+
+        // Extra trailing byte without HAS_TRAILER fails with InvalidRunInputs(0xFFFF).
+        let mut with_extra = run_data.clone();
+        with_extra.push(0xAA);
         assert_eq!(
-            parse_inputs(&[descriptor(VALUE_BOOL, 0)], &[0]).unwrap()[0],
-            Bool(false)
+            verify_and_run(&bytes, RunFlags::NONE, &with_extra, &accounts, RunOrigin::Inline),
+            Err(vm_error(BallistaError::InvalidRunInputs, INPUT_FRAMING_CONTEXT))
         );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_BOOL, 0)], &[2]),
-            Err(input_err(0))
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_U64, 0)], &7u64.to_le_bytes()).unwrap()[0],
-            U64(7)
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_I64, 0)], &(-7i64).to_le_bytes()).unwrap()[0],
-            I64(-7)
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_U128, 0)], &[4; 16]).unwrap()[0],
-            U128([4; 16])
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_PUBKEY, 0)], &[5; 32]).unwrap()[0],
-            Pubkey([5; 32])
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_BYTES, 4)], &[2, 0, 8, 9]).unwrap()[0],
-            Bytes(&[8, 9])
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_BYTES, 4)], &[0, 0]).unwrap()[0],
-            Bytes(&[])
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_BYTES, 1)], &[2, 0, 8, 9]),
-            Err(input_err(0)),
-            "longer than the declared maximum"
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_BYTES, 4)], &[5, 0, 8, 9]),
-            Err(input_err(0)),
-            "length prefix past the end"
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_U64, 0)], &[1, 2, 3]),
-            Err(input_err(0)),
-            "truncated"
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_U64, 0)], &[0; 9]),
-            Err(input_err(1)),
-            "trailing byte is reported after the last input"
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(VALUE_U64, 0), descriptor(VALUE_BOOL, 0)], &[0; 8]),
-            Err(input_err(1)),
-            "the missing second input is named"
-        );
-        assert_eq!(
-            parse_inputs(&[descriptor(0xfe, 0)], &[0]),
-            Err(input_err(0))
-        );
-        let two = parse_inputs(
-            &[descriptor(VALUE_BOOL, 0), descriptor(VALUE_U64, 0)],
-            &[1, 9, 0, 0, 0, 0, 0, 0, 0],
-        )
+
+        // With HAS_TRAILER and valid SolMinDelta post-condition passes.
+        let mut with_trailer = run_data.clone();
+        let trailer_bytes = encode_post_conditions(&[PostCondition::SolMinDelta {
+            account_index: 0,
+            min_delta: 0,
+        }])
         .unwrap();
-        assert_eq!(two, vec![Bool(true), U64(9)]);
-        assert!(parse_inputs(&[], &[]).unwrap().is_empty());
+        with_trailer.extend_from_slice(&trailer_bytes);
+        assert_eq!(
+            verify_and_run(
+                &bytes,
+                RunFlags::HAS_TRAILER,
+                &with_trailer,
+                &accounts,
+                RunOrigin::Inline
+            ),
+            Ok(())
+        );
+
+        // With HAS_TRAILER and empty trailer fails with InvalidPostCondition(0xFFFF).
+        assert_eq!(
+            verify_and_run(
+                &bytes,
+                RunFlags::HAS_TRAILER,
+                &run_data,
+                &accounts,
+                RunOrigin::Inline
+            ),
+            Err(vm_error(
+                BallistaError::InvalidPostCondition,
+                POST_CONDITION_FRAMING_CONTEXT
+            ))
+        );
     }
 
     #[test]
-    fn run_inputs_carry_a_row_per_iteration() {
-        let mut builder = ProgramBuilder::new();
-        builder.row_account(0, None, None, 0);
-        builder.batch(4, 0);
-        let fee = builder.input(VALUE_U64, 0);
-        let amount = builder.row_input(VALUE_U64, 0);
-        let memo = builder.row_input(VALUE_BYTES, 4);
-        builder.for_each(0, |body| {
-            body.load_input(fee);
-            body.load_input(amount);
-            body.load_input(memo);
+    fn structured_if_else_and_repeat_break_if_with_carried_registers() {
+        let mut b = ProgramBuilder::new();
+        let inp_n = b.input(INPUT_U64, 0);
+        let inp_stop = b.input(INPUT_U64, 0);
+        let inp_expected = b.input(INPUT_U64, 0);
+
+        let n = b.load_input(inp_n);
+        let stop = b.load_input(inp_stop);
+        let expected = b.load_input(inp_expected);
+        let acc = b.const_u64(0);
+        b.mark_carry_limits();
+
+        // Loop `n` times (max 20): break when idx == stop; if idx is even add 10 else add 1.
+        b.repeat(n, 20, |b| {
+            let idx = b.loop_index();
+            let at_stop = b.cmp64(CMP_EQ, idx, stop);
+            b.break_if(at_stop);
+            let rem = b.alu64_imm(ALU64_REM_U64, idx, 2);
+            let is_even = b.cmp64_imm(CMP_EQ, rem, 0);
+            b.if_else(
+                is_even,
+                |b| {
+                    let acc_even = b.alu64_imm(ALU64_ADD_U64, acc, 10);
+                    b.mov(BANK_W64, acc, acc_even);
+                },
+                |b| {
+                    let acc_odd = b.alu64_imm(ALU64_ADD_U64, acc, 1);
+                    b.mov(BANK_W64, acc, acc_odd);
+                },
+            );
         });
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
 
-        let mut data = 7u64.to_le_bytes().to_vec();
-        data.extend_from_slice(&10u64.to_le_bytes());
-        data.extend_from_slice(&[1, 0, 0xaa]);
-        data.extend_from_slice(&20u64.to_le_bytes());
-        data.extend_from_slice(&[0, 0]);
-        let inputs = parse_run_inputs(&program, &data, 2).unwrap();
-        assert_eq!(
-            inputs,
-            vec![U64(7), U64(10), Bytes(&[0xaa]), U64(20), Bytes(&[])]
-        );
-        assert_eq!(parse_run_inputs(&program, &7u64.to_le_bytes(), 0).unwrap(), vec![U64(7)]);
-        assert_eq!(
-            parse_run_inputs(&program, &data[..8 + 8 + 3 + 8], 2),
-            Err(input_err(4)),
-            "the missing value is named by its running index"
-        );
-        assert_eq!(
-            parse_run_inputs(&program, &data, 1),
-            Err(input_err(3)),
-            "a spare row is trailing data"
-        );
+        let ok = b.cmp64(CMP_EQ, acc, expected);
+        b.require(ok);
+        let prog = b.build().expect("build");
 
-        // Inside the loop a row reference resolves against the current iteration; outside it is a
-        // structural error, as is an offset past the row.
-        let mut registers = vec![Unset; 3];
-        let mut scratch = Scratch::new(&program);
-        let load = record(OP_LOAD_INPUT, 0, amount, NO_INDEX, NO_INDEX, 0, 0);
-        execute_instruction(&program, &inputs, &[], &mut registers, &mut scratch, &load, Some((1, 0)))
-            .unwrap();
-        assert_eq!(registers[0], U64(20));
-        assert_eq!(
-            execute_instruction(&program, &inputs, &[], &mut registers, &mut scratch, &load, None),
-            Err(err(BallistaError::InvalidTemplateProgram))
-        );
-        let past = record(OP_LOAD_INPUT, 0, ITERATION_INPUT_BIT | 2, NO_INDEX, NO_INDEX, 0, 0);
-        assert_eq!(
-            execute_instruction(&program, &inputs, &[], &mut registers, &mut scratch, &past, Some((0, 0))),
-            Err(err(BallistaError::InvalidTemplateProgram))
-        );
-        let fixed = record(OP_LOAD_INPUT, 1, fee, NO_INDEX, NO_INDEX, 0, 0);
-        execute_instruction(&program, &inputs, &[], &mut registers, &mut scratch, &fixed, None).unwrap();
-        assert_eq!(registers[1], U64(7));
+        // n=5, stop=5 => indices 0(+10), 1(+1), 2(+10), 3(+1), 4(+10) = 32
+        let mut d = Vec::new();
+        d.extend_from_slice(&5u64.to_le_bytes());
+        d.extend_from_slice(&5u64.to_le_bytes());
+        d.extend_from_slice(&32u64.to_le_bytes());
+        assert_eq!(verify_and_run(&prog, RunFlags::NONE, &d, &[], RunOrigin::Inline), Ok(()));
+
+        // n=10, stop=3 => indices 0(+10), 1(+1), 2(+10), break at 3 => 21
+        let mut d2 = Vec::new();
+        d2.extend_from_slice(&10u64.to_le_bytes());
+        d2.extend_from_slice(&3u64.to_le_bytes());
+        d2.extend_from_slice(&21u64.to_le_bytes());
+        assert_eq!(verify_and_run(&prog, RunFlags::NONE, &d2, &[], RunOrigin::Inline), Ok(()));
+
+        // n=0 => 0 passes => acc stays 0
+        let mut d0 = Vec::new();
+        d0.extend_from_slice(&0u64.to_le_bytes());
+        d0.extend_from_slice(&5u64.to_le_bytes());
+        d0.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(verify_and_run(&prog, RunFlags::NONE, &d0, &[], RunOrigin::Inline), Ok(()));
+
+        // n=21 > max_passes(20) => LoopCountExceeded!
+        let mut d_over = Vec::new();
+        d_over.extend_from_slice(&21u64.to_le_bytes());
+        d_over.extend_from_slice(&5u64.to_le_bytes());
+        d_over.extend_from_slice(&0u64.to_le_bytes());
+        let err = verify_and_run(&prog, RunFlags::NONE, &d_over, &[], RunOrigin::Inline).unwrap_err();
+        let ProgramError::Custom(code) = err else { panic!("{err:?}") };
+        assert_eq!(decode_error(code).0, BallistaError::LoopCountExceeded.code());
     }
 
     #[test]
-    fn group_prefix_is_one_byte_per_declared_group() {
-        let mut builder = ProgramBuilder::new();
-        builder.account_groups(2);
-        builder.const_bool(true);
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        assert_eq!(
-            split_group_prefix(&program, &[3, 0, 9]).unwrap(),
-            (&[3u8, 0][..], &[9u8][..])
-        );
-        assert_eq!(split_group_prefix(&program, &[3]), Err(input_err(0)));
+    fn sha256_merkle_and_signed_delta_execute_exact_semantics() {
+        let leaf = sha256(b"leaf-a");
+        let sib1 = sha256(b"leaf-b");
+        let sib2 = sha256(b"node-cd");
 
-        let mut builder = ProgramBuilder::new();
-        builder.const_bool(true);
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        assert_eq!(
-            split_group_prefix(&program, &[9]).unwrap(),
-            (&[][..], &[9u8][..])
-        );
-    }
-
-    #[test]
-    fn register_and_byte_access_reject_unset_and_out_of_range() {
-        let mut registers = vec![Unset; 2];
-        assert_eq!(get(&registers, 0), Err(err(BallistaError::InvalidRegister)));
-        assert_eq!(get(&registers, 2), Err(err(BallistaError::InvalidRegister)));
-        set(&mut registers, 1, U64(1)).unwrap();
-        assert_eq!(get(&registers, 1), Ok(U64(1)));
-        assert_eq!(
-            set(&mut registers, 2, U64(1)),
-            Err(err(BallistaError::InvalidRegister))
-        );
-        assert_eq!(as_bool(Bool(true)), Ok(true));
-        assert_eq!(as_bool(U64(1)), Err(err(BallistaError::TypeMismatch)));
-        assert_eq!(as_u128(U64(3)), Ok(3));
-        assert_eq!(as_u128(U128(4u128.to_le_bytes())), Ok(4));
-        assert_eq!(as_u128(I64(1)), Err(err(BallistaError::TypeMismatch)));
-        assert_eq!(
-            read_array::<4>(&[1, 2, 3], 0),
-            Err(err(BallistaError::InvalidRuntimeAccount))
-        );
-        assert_eq!(
-            read_array::<2>(&[1, 2, 3], usize::MAX),
-            Err(err(BallistaError::InvalidRuntimeAccount)),
-            "offset overflow is not a panic"
-        );
-        assert_eq!(read_array::<2>(&[1, 2, 3], 1), Ok(&[2, 3]));
-        assert_eq!(
-            take::<2>(&[1]),
-            Err(err(BallistaError::InvalidRunInputs))
-        );
-        assert_eq!(take::<1>(&[1, 2]), Ok((&[1], &[2][..])));
-    }
-
-    /// The typed handlers test the type they expect before looking for an unset operand, so this
-    /// pins what they report: an unset or out-of-range operand is `InvalidRegister`, as reading it
-    /// with `get` first always was, and only a set operand of the wrong type is `TypeMismatch`.
-    #[test]
-    fn unset_operands_report_invalid_register_before_type_mismatch() {
-        let mut builder = ProgramBuilder::new();
-        builder.account(0, None, None, 0);
-        for _ in 0..4 {
-            builder.register();
-        }
-        builder.const_bool(true);
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let mut scratch = Scratch::new(&program);
-        let accounts = [];
-        // r0 unset, r1 u64, r2 bool, r3 i64; register 4 is out of range.
-        let mut registers = vec![Unset, U64(7), Bool(true), I64(-1)];
-        let mut run = |record: InstructionRecord| {
-            execute_instruction(&program, &[], &accounts, &mut registers, &mut scratch, &record, None)
+        // Sorted-pair root.
+        let p1 = if leaf <= sib1 {
+            sha256_pair(&leaf, &sib1)
+        } else {
+            sha256_pair(&sib1, &leaf)
         };
-        let invalid = Err(err(BallistaError::InvalidRegister));
-        let mismatch = Err(err(BallistaError::TypeMismatch));
-        for opcode in [
-            OP_ADD, OP_EQ, OP_LT, OP_REM, OP_SHL, OP_SHR, OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR,
-        ] {
-            assert_eq!(run(record(opcode, 1, 0, 1, NO_INDEX, 0, 0)), invalid, "unset left, {opcode}");
-            assert_eq!(run(record(opcode, 1, 1, 0, NO_INDEX, 0, 0)), invalid, "unset right, {opcode}");
-            assert_eq!(run(record(opcode, 1, 0, 2, NO_INDEX, 0, 0)), invalid, "unset beside a bool, {opcode}");
-            assert_eq!(run(record(opcode, 1, 3, 0, NO_INDEX, 0, 0)), invalid, "a mismatched left does not win, {opcode}");
-            assert_eq!(run(record(opcode, 1, 4, 1, NO_INDEX, 0, 0)), invalid, "out of range, {opcode}");
-            assert_eq!(run(record(opcode, 1, 1, 3, NO_INDEX, 0, 0)), mismatch, "u64 against i64, {opcode}");
-        }
-        assert_eq!(run(record(OP_POW10, 1, 0, NO_INDEX, NO_INDEX, 0, 0)), invalid);
-        assert_eq!(run(record(OP_POW10, 1, 2, NO_INDEX, NO_INDEX, 0, 0)), mismatch);
-        for opcode in [OP_MUL_DIV, OP_MUL_DIV_CEIL] {
-            assert_eq!(run(record(opcode, 1, 0, 1, 1, 0, 0)), invalid, "unset a, {opcode}");
-            assert_eq!(run(record(opcode, 1, 1, 0, 1, 0, 0)), invalid, "unset b, {opcode}");
-            assert_eq!(run(record(opcode, 1, 1, 1, 0, 0, 0)), invalid, "unset c, {opcode}");
-            assert_eq!(run(record(opcode, 1, 1, 1, 3, 0, 0)), mismatch, "u64 against i64 in c, {opcode}");
-        }
-        assert_eq!(run(record(OP_CAST_U128, 1, 0, NO_INDEX, NO_INDEX, 0, 0)), invalid);
-        assert_eq!(run(record(OP_CAST_U128, 1, 2, NO_INDEX, NO_INDEX, 0, 0)), mismatch);
-        for opcode in [OP_AND, OP_OR] {
-            assert_eq!(run(record(opcode, 1, 0, 2, NO_INDEX, 0, 0)), invalid);
-            assert_eq!(run(record(opcode, 1, 2, 0, NO_INDEX, 0, 0)), invalid);
-            assert_eq!(run(record(opcode, 1, 1, 0, NO_INDEX, 0, 0)), mismatch, "the left operand is read first");
-        }
-        assert_eq!(run(record(OP_NOT, 1, 0, NO_INDEX, NO_INDEX, 0, 0)), invalid);
-        assert_eq!(run(record(OP_NOT, 1, 1, NO_INDEX, NO_INDEX, 0, 0)), mismatch);
-        assert_eq!(run(record(OP_REQUIRE, NO_INDEX, 0, NO_INDEX, NO_INDEX, 0, 0)), invalid);
-        assert_eq!(run(record(OP_REQUIRE, NO_INDEX, 3, NO_INDEX, NO_INDEX, 0, 0)), mismatch);
-        assert_eq!(run(record(OP_SELECT, 1, 0, 1, 1, 0, 0)), invalid);
-        assert_eq!(run(record(OP_SELECT, 1, 2, 0, 1, 0, 0)), invalid, "the selected operand is unset");
-        assert_eq!(run(record(OP_MOVE, 1, 0, NO_INDEX, NO_INDEX, 0, 0)), invalid);
-        assert_eq!(registers[1], U64(7), "no failed instruction wrote its destination");
-    }
-
-    /// The group opcodes read the run layout's group ranges; without a run, every declared group
-    /// is empty. An undeclared group, or a filter the verifier would refuse, fails as an invalid
-    /// program and writes nothing.
-    #[test]
-    fn group_opcodes_read_the_layout_and_refuse_an_unverified_shape() {
-        let mut builder = ProgramBuilder::new();
-        builder.account_groups(1);
-        let key = builder.const_pubkey([1; 32]);
-        builder.group_filter(true, 0, &[[6; 32]], &[(32, DATA_REG_PUBKEY, key)], &[], 64);
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let filter = program.instructions[1];
-        let mut scratch = Scratch::new(&program);
-        let mut registers = vec![Pubkey([1; 32]), Unset, Unset];
-        let mut run = |instruction: InstructionRecord| {
-            execute_instruction(&program, &[], &[], &mut registers, &mut scratch, &instruction, None)
+        let sorted_root = if p1 <= sib2 {
+            sha256_pair(&p1, &sib2)
+        } else {
+            sha256_pair(&sib2, &p1)
         };
-        assert_eq!(run(record(OP_GROUP_LENGTH, 2, 0, NO_INDEX, NO_INDEX, 0, 0)), Ok(()));
-        assert_eq!(run(filter), Ok(()));
-        let mut any = filter;
-        any.opcode = OP_GROUP_ANY;
-        any.dst = 2;
-        assert_eq!(run(any), Ok(()));
-        let invalid = Err(err(BallistaError::InvalidTemplateProgram));
-        assert_eq!(run(record(OP_GROUP_LENGTH, 2, 1, NO_INDEX, NO_INDEX, 0, 0)), invalid);
-        let mut unknown_program = filter;
-        unknown_program.b = 9;
-        assert_eq!(run(unknown_program), invalid);
-        let mut no_match = filter;
-        no_match.immediate_le = GroupScan { segment_start: 0, matches: 0, excepts: 0, min_data_len: 64 }
-            .encode()
-            .to_le_bytes();
-        assert_eq!(run(no_match), invalid);
-        let mut past_the_segments = filter;
-        past_the_segments.immediate_le[0] = 1;
-        assert_eq!(run(past_the_segments), invalid);
-        assert_eq!(registers[1], U64(0));
-        assert_eq!(registers[2], Bool(false));
+
+        // Positional root: side 0 (sib1 || leaf), side 1 (h || sib2).
+        let pos1 = sha256_pair(&sib1, &leaf);
+        let pos_root = sha256_pair(&pos1, &sib2);
+
+        let mut b = ProgramBuilder::new();
+        let in_proof_sorted = b.input(INPUT_BYTES, 128);
+        let in_proof_pos = b.input(INPUT_BYTES, 128);
+        let lit = b.blob(b"leaf-a");
+        let hashed_leaf = b.sha256(&[Segment::Literal(lit)]);
+        let exp_sorted = b.const_pubkey(sorted_root);
+        let exp_pos = b.const_pubkey(pos_root);
+        let proof_s = b.load_input(in_proof_sorted);
+        let proof_p = b.load_input(in_proof_pos);
+
+        let ok_s = b.verify_merkle(false, hashed_leaf, exp_sorted, proof_s);
+        b.require(ok_s);
+        let ok_p = b.verify_merkle(true, hashed_leaf, exp_pos, proof_p);
+        b.require(ok_p);
+
+        // Signed delta U64_TO_I128: 5 - 12 = -7
+        let after = b.const_u64(5);
+        let before = b.const_u64(12);
+        let delta = b.signed_delta(DELTA_U64_TO_I128, after, before);
+        let exp_delta = b.const_i128(-7);
+        let ok_d = b.cmp128(CMP_EQ | CMP_FLAG_SIGNED, delta, exp_delta);
+        b.require(ok_d);
+
+        // ALU_128, MUL_DIV, POW10, SELECT
+        let p10 = b.pow10(false, after); // 10^5 u128
+        let p10_64 = b.pow10(true, after); // 10^5 u64
+        let prod = b.alu128_imm(ALU128_MUL_U128, p10, 3);
+        let div = b.alu128_imm(ALU128_DIV_U128, prod, 10);
+        let ok_128 = b.cmp128_imm(CMP_EQ, div, 30_000);
+        b.require(ok_128);
+        let md = b.mul_div(MUL_DIV_FLAG_ROUND_UP, p10_64, before, after); // ceil(100_000 * 12 / 5) = 240_000
+        let ok_md = b.cmp64_imm(CMP_EQ, md, 240_000);
+        b.require(ok_md);
+        let chosen = b.select(BANK_W64, ok_md, p10_64, after);
+        let ok_sel = b.cmp64_imm(CMP_EQ, chosen, 100_000);
+        b.require(ok_sel);
+
+        let prog = b.build().expect("build");
+
+        let mut proof_sorted_bytes = Vec::new();
+        proof_sorted_bytes.extend_from_slice(&sib1);
+        proof_sorted_bytes.extend_from_slice(&sib2);
+
+        let mut proof_pos_bytes = Vec::new();
+        proof_pos_bytes.push(0);
+        proof_pos_bytes.extend_from_slice(&sib1);
+        proof_pos_bytes.push(1);
+        proof_pos_bytes.extend_from_slice(&sib2);
+
+        let mut run_data = Vec::new();
+        run_data.extend_from_slice(&(proof_sorted_bytes.len() as u16).to_le_bytes());
+        run_data.extend_from_slice(&proof_sorted_bytes);
+        run_data.extend_from_slice(&(proof_pos_bytes.len() as u16).to_le_bytes());
+        run_data.extend_from_slice(&proof_pos_bytes);
+
+        assert_eq!(verify_and_run(&prog, RunFlags::NONE, &run_data, &[], RunOrigin::Inline), Ok(()));
     }
 
-    /// An opcode the executor does not run reaches `extended_instruction` through the fallback
-    /// arm, as every opcode from `OP_MUL_DIV` up does. It must still fail as an invalid program
-    /// before anything else is checked: an operand or destination out of range must not turn the
-    /// failure into `InvalidRegister`, and nothing may be written.
     #[test]
-    fn opcodes_the_executor_does_not_run_fail_before_reading_operands() {
-        let mut builder = ProgramBuilder::new();
-        builder.register();
-        builder.const_bool(true);
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let mut scratch = Scratch::new(&program);
-        let mut registers = vec![U64(7)];
-        // 39 is unassigned, and so is every number after `OP_GROUP_COUNT`, 80, the last opcode
-        // the account groups take. FOREACH and REPEAT fail here too: at the root, the dispatch
-        // loop starts a loop from that failure, and inside a body the failure stands.
-        for opcode in [0, 39, OP_FOREACH, OP_REPEAT, OP_GROUP_COUNT + 1, 0xfe, u8::MAX] {
-            for dst in [0, 9] {
-                assert_eq!(
-                    execute_instruction(
-                        &program,
-                        &[],
-                        &[],
-                        &mut registers,
-                        &mut scratch,
-                        &record(opcode, dst, 9, 9, 9, 0, 0),
-                        None,
-                    ),
-                    Err(err(BallistaError::InvalidTemplateProgram)),
-                    "opcode {opcode}, destination {dst}"
-                );
+    fn two_owner_discriminator_strict_readonly_and_read_account_bytes() {
+        let disc = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22];
+        let mut b = ProgramBuilder::new();
+        // Fixed slot 0: STRICT_READONLY, 2 owners (TOKEN / TOKEN_2022), 8B discriminator at offset 0.
+        let a0 = b.account_full(
+            ACCOUNT_STRICT_READONLY,
+            None,
+            Some(TOKEN_PROGRAM_ADDRESS),
+            Some(TOKEN_2022_PROGRAM_ADDRESS),
+            16,
+            Some((0, &disc)),
+        );
+        // Batch row slot r0: also reads bytes cleanly (BVM2 uniform fixed+row rule).
+        b.batch(4, 1);
+        let r0 = b.row_account(ACCOUNT_STRICT_READONLY, None, Some(SYSTEM_PROGRAM_ADDRESS), 8);
+
+        let slice0 = b.read_account_bytes(a0, 8, 8);
+        let val0 = b.read_bytes(READ_U64, slice0, 0);
+        let ok0 = b.cmp64_imm(CMP_EQ, val0, 42);
+        b.require(ok0);
+
+        let sum = b.const_u64(0);
+        b.mark_carry_limits();
+        b.for_each(|b| {
+            b.revalidate_account(r0);
+            let row_bytes = b.read_account_bytes(r0, 0, 8);
+            let row_val = b.read_bytes(READ_U64, row_bytes, 0);
+            let next_sum = b.alu64(ALU64_ADD_U64, sum, row_val);
+            b.mov(BANK_W64, sum, next_sum);
+        });
+
+        let ok_sum = b.cmp64_imm(CMP_EQ, sum, 30);
+        b.require(ok_sum);
+        let prog = b.build().expect("build");
+
+        let mut d0 = [0u8; 16];
+        d0[0..8].copy_from_slice(&disc);
+        d0[8..16].copy_from_slice(&42u64.to_le_bytes());
+
+        // Account 0 is owned by TOKEN_2022 (owner_b!) AND marked writable (tx-wide union) — MUST PASS!
+        let mut acc0 = TestAccount::new([1; 32], TOKEN_2022_PROGRAM_ADDRESS, false, true, 0, &d0);
+        let mut row1 = TestAccount::new([2; 32], SYSTEM_PROGRAM_ADDRESS, false, true, 0, &10u64.to_le_bytes());
+        let mut row2 = TestAccount::new([3; 32], SYSTEM_PROGRAM_ADDRESS, false, false, 0, &20u64.to_le_bytes());
+        let accounts = [acc0.view(), row1.view(), row2.view()];
+        assert_eq!(verify_and_run(&prog, RunFlags::NONE, &[], &accounts, RunOrigin::Inline), Ok(()));
+
+        // Bad discriminator on account 0 fails with AccountConstraintFailed(0).
+        let mut bad_d0 = d0;
+        bad_d0[7] ^= 1;
+        let mut bad_acc0 = TestAccount::new([1; 32], TOKEN_2022_PROGRAM_ADDRESS, false, false, 0, &bad_d0);
+        let bad_accounts = [bad_acc0.view(), row1.view(), row2.view()];
+        assert_eq!(
+            verify_and_run(&prog, RunFlags::NONE, &[], &bad_accounts, RunOrigin::Inline),
+            Err(vm_error(BallistaError::AccountConstraintFailed, 0))
+        );
+    }
+
+    #[test]
+    fn invalid_bool_byte_in_account_returns_invalid_bool_data() {
+        let mut b = ProgramBuilder::new();
+        let a0 = b.account(0, None, None, 1);
+        let _r = b.read_account_scalar(READ_BOOL, a0, 0);
+        let prog = b.build().expect("build");
+
+        let mut acc = TestAccount::new([1; 32], SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[2u8]);
+        let accounts = [acc.view()];
+        let err = verify_and_run(&prog, RunFlags::NONE, &[], &accounts, RunOrigin::Inline).unwrap_err();
+        let ProgramError::Custom(code) = err else { panic!("{err:?}") };
+        assert_eq!(decode_error(code).0, BallistaError::InvalidBoolData.code());
+    }
+
+    #[test]
+    fn pda_derivation_and_strict_readonly_cpi_target_enforcement() {
+        let prog_id = [0x42; 32];
+        let mut b = ProgramBuilder::new();
+        let p_acct = b.account(ACCOUNT_EXECUTABLE, Some(prog_id), None, 0);
+        let seed_lit = b.blob(b"vault");
+        let derived = b.derive_pda(p_acct, &[Segment::Literal(seed_lit)]);
+        let (expected_pda, bump) = Address::find_program_address(&[b"vault"], &Address::new_from_array(prog_id));
+        let exp_reg = b.const_pubkey(expected_pda.to_bytes());
+        let ok1 = b.eq_fixed(false, false, derived, exp_reg);
+        b.require(ok1);
+        let bump_reg = b.const_u64(bump as u64);
+        let created = b.create_pda(p_acct, bump_reg, &[Segment::Literal(seed_lit)]);
+        let ok2 = b.eq_fixed(false, false, created, exp_reg);
+        b.require(ok2);
+        let prog = b.build().expect("build");
+
+        let mut p_view = TestAccount::new_full(prog_id, [0; 32], false, false, true, 0, &[]);
+        let accounts = [p_view.view()];
+        assert_eq!(verify_and_run(&prog, RunFlags::NONE, &[], &accounts, RunOrigin::Inline), Ok(()));
+
+        // StrictReadonlyViolation: writable CPI slot aliases a STRICT_READONLY slot -> rejected
+        // BEFORE crossing the CPI boundary!
+        let aliased_key = [0x77; 32];
+        let mut b2 = ProgramBuilder::new();
+        let ro_slot = b2.account(ACCOUNT_STRICT_READONLY, None, None, 0);
+        let wr_slot = b2.account(ACCOUNT_WRITABLE, None, None, 0);
+        let callee = b2.account(ACCOUNT_EXECUTABLE, Some(prog_id), None, 0);
+        let lit = b2.blob(&[1, 2, 3, 4]);
+        let cpi_idx = b2.cpi(callee, &[(wr_slot, ACCOUNT_WRITABLE)], &[Segment::Literal(lit)]);
+        let _k = b2.account_key(ro_slot);
+        b2.invoke(cpi_idx, None);
+        let prog2 = b2.build().expect("build");
+
+        let mut a_ro = TestAccount::new(aliased_key, [0; 32], false, true, 0, &[]);
+        let mut a_wr = TestAccount::new(aliased_key, [0; 32], false, true, 0, &[]);
+        let mut a_callee = TestAccount::new_full(prog_id, [0; 32], false, false, true, 0, &[]);
+        let accts2 = [a_ro.view(), a_wr.view(), a_callee.view()];
+        let err = verify_and_run(&prog2, RunFlags::NONE, &[], &accts2, RunOrigin::Inline).unwrap_err();
+        let ProgramError::Custom(code) = err else { panic!("{err:?}") };
+        assert_eq!(decode_error(code).0, BallistaError::StrictReadonlyViolation.code());
+
+        // Template immutability (P69): writable CPI slot aliases Stored template address!
+        let tpl_addr = Address::new_from_array(aliased_key);
+        let mut a_other = TestAccount::new([0x88; 32], [0; 32], false, false, 0, &[]);
+        let accts3 = [a_other.view(), a_wr.view(), a_callee.view()];
+        let err_tpl = verify_and_run(
+            &prog2,
+            RunFlags::NONE,
+            &[],
+            &accts3,
+            RunOrigin::Stored {
+                address: &tpl_addr,
+                writable: true,
+            },
+        )
+        .unwrap_err();
+        let ProgramError::Custom(code_tpl) = err_tpl else { panic!("{err_tpl:?}") };
+        assert_eq!(decode_error(code_tpl).0, BallistaError::StrictReadonlyViolation.code());
+    }
+
+    #[test]
+    fn validate_account_and_writable_cpi_target_match_common_kernel() {
+        use ballista_common::kernel::{
+            check_account_constraint_ex, check_writable_vault_cpi_target_masked,
+        };
+
+        let disc = [0x11, 0x22, 0x33, 0x44];
+        let pinned_addr = [0x10; 32];
+        let vault_addr = [0x55; 32];
+        let owner_a = TOKEN_PROGRAM_ADDRESS;
+        let owner_b = TOKEN_2022_PROGRAM_ADDRESS;
+        let other = [0x99; 32];
+
+        let mut b = ProgramBuilder::new();
+        // Slot 0: unconstrained
+        let _s0 = b.account(0, None, None, 0);
+        // Slot 1: signer + writable + address pin + 2-owner pin + min_data_len + 4B disc at off 2
+        let _s1 = b.account_full(
+            ACCOUNT_SIGNER | ACCOUNT_WRITABLE,
+            Some(pinned_addr),
+            Some(owner_a),
+            Some(owner_b),
+            8,
+            Some((2, &disc)),
+        );
+        // Slot 2: executable + STRICT_READONLY
+        let _s2 = b.account(ACCOUNT_EXECUTABLE | ACCOUNT_STRICT_READONLY, None, None, 0);
+        // Slot 3: ACCOUNT_VAULT_SIGNER + ACCOUNT_WRITABLE
+        let _s3 = b.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+        let bytes = b.build().expect("build");
+        let prog = ProgramView::parse(&bytes).expect("parse");
+
+        let good_data = [0, 0, 0x11, 0x22, 0x33, 0x44, 0, 0];
+        let bad_disc = [0, 0, 0x11, 0x22, 0x33, 0xFF, 0, 0];
+        let short_data = [0, 0, 0x11, 0x22];
+
+        let cases: &[([u8; 32], [u8; 32], bool, bool, bool, &[u8])] = &[
+            (pinned_addr, owner_a, true, true, false, &good_data),
+            (pinned_addr, owner_b, true, true, false, &good_data),
+            (pinned_addr, owner_a, false, true, false, &good_data),
+            (pinned_addr, owner_a, true, false, false, &good_data),
+            (other, owner_a, true, true, false, &good_data),
+            (pinned_addr, other, true, true, false, &good_data),
+            (pinned_addr, owner_a, true, true, false, &short_data),
+            (pinned_addr, owner_a, true, true, false, &bad_disc),
+            (vault_addr, SYSTEM_PROGRAM_ADDRESS, false, true, false, &[]),
+            (vault_addr, SYSTEM_PROGRAM_ADDRESS, false, false, false, &[]),
+            (other, other, false, false, true, &[]),
+            (other, other, false, true, true, &[]),
+            (other, other, false, false, false, &[]),
+        ];
+
+        for vault_opt in [None, Some(&vault_addr), Some(&other)] {
+            for (slot_idx, constraint) in prog.accounts.iter().enumerate() {
+                for &(addr, owner, signer, writable, exec, data) in cases {
+                    let mut acct =
+                        TestAccount::new_full(addr, owner, signer, writable, exec, 0, data);
+                    let view = acct.view();
+                    let runtime_res = validate_account(&prog, &view, constraint, slot_idx, vault_opt);
+                    let kernel_ok = check_account_constraint_ex(
+                        constraint,
+                        signer,
+                        writable,
+                        exec,
+                        &addr,
+                        &owner,
+                        data,
+                        prog.pubkeys,
+                        prog.blob,
+                        vault_opt,
+                    );
+                    if kernel_ok {
+                        assert_eq!(runtime_res, Ok(()));
+                    } else if (constraint.flags & ACCOUNT_VAULT_SIGNER) != 0 && vault_opt.is_none()
+                    {
+                        assert_eq!(runtime_res, Err(RunError::Vm(BallistaError::GrantRequired)));
+                    } else if (constraint.flags & ACCOUNT_SIGNER) != 0 && !signer {
+                        assert_eq!(
+                            runtime_res,
+                            Err(ProgramError::MissingRequiredSignature.into())
+                        );
+                    } else {
+                        assert_eq!(
+                            runtime_res,
+                            Err(RunError::VmAt(
+                                BallistaError::AccountConstraintFailed,
+                                slot_idx as u16
+                            ))
+                        );
+                    }
+                }
             }
         }
-        // An open run on its own has no template to key its entry by.
+
+        // Check `is_writable_cpi_target_allowed` == `kernel::check_writable_vault_cpi_target_masked`.
+        let k0 = [0xAA; 32];
+        let k1 = [0xBB; 32];
+        let k2 = [0xCC; 32];
+        let tpl = [0xDD; 32];
+        let grant = [0xEE; 32];
+        let mut a0 = TestAccount::new(k0, SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
+        let mut a1 = TestAccount::new(k1, SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
+        let mut a2 = TestAccount::new(k2, SYSTEM_PROGRAM_ADDRESS, false, false, 0, &[]);
+        let views = [a0.view(), a1.view(), a2.view()];
+        let all_addrs = [&k0, &k1, &k2];
+
+        for mask in 0u64..8 {
+            for tpl_opt in [None, Some(&tpl)] {
+                for grant_opt in [None, Some(&grant)] {
+                    for probe in [&k0, &k1, &k2, &tpl, &grant, &other] {
+                        let runtime_ok =
+                            is_writable_cpi_target_allowed(probe, tpl_opt, grant_opt, mask, &views);
+                        let kernel_ok = check_writable_vault_cpi_target_masked(
+                            probe,
+                            true,
+                            tpl_opt,
+                            grant_opt,
+                            mask,
+                            |idx| all_addrs.get(idx).copied(),
+                        );
+                        assert_eq!(
+                            runtime_ok, kernel_ok,
+                            "mask={mask} tpl={tpl_opt:?} grant={grant_opt:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dutch_bounty_explicit_ready_slot_and_loop_cache_plan() {
+        let mut b = ProgramBuilder::new();
+        let in_min = b.input(INPUT_U64, 0);
+        let in_max = b.input(INPUT_U64, 0);
+        let in_dur = b.input(INPUT_U64, 0);
+        let in_ready = b.input(INPUT_U64, 0);
+        let in_exp = b.input(INPUT_U64, 0);
+
+        let min = b.load_input(in_min);
+        let max = b.load_input(in_max);
+        let dur = b.load_input(in_dur);
+        let ready = b.load_input(in_ready);
+        let exp = b.load_input(in_exp);
+        let bounty = b.dutch_bounty(min, max, dur, Some(ready));
+        let ok = b.cmp64(CMP_EQ, bounty, exp);
+        b.require(ok);
+        let prog = b.build().expect("build");
+
+        let run_case = |slot: u64, min: u64, max: u64, dur: u64, ready: u64, exp: u64| {
+            test_clock::set(slot, 1_700_000_000, 1);
+            let mut data = Vec::with_capacity(40);
+            data.extend_from_slice(&min.to_le_bytes());
+            data.extend_from_slice(&max.to_le_bytes());
+            data.extend_from_slice(&dur.to_le_bytes());
+            data.extend_from_slice(&ready.to_le_bytes());
+            data.extend_from_slice(&exp.to_le_bytes());
+            verify_and_run(&prog, RunFlags::NONE, &data, &[], RunOrigin::Inline)
+        };
+
+        // slot < ready -> min
+        assert_eq!(run_case(90, 100, 1_100, 100, 100, 100), Ok(()));
+        // slot == ready -> min
+        assert_eq!(run_case(100, 100, 1_100, 100, 100, 100), Ok(()));
+        // mid-ramp: 100 + floor(1000 * 37 / 100) = 470
+        assert_eq!(run_case(137, 100, 1_100, 100, 100, 470), Ok(()));
+        // slot >= ready + dur -> max
+        assert_eq!(run_case(250, 100, 1_100, 100, 100, 1_100), Ok(()));
+        // dur == 0 -> max (even when slot < ready)
+        assert_eq!(run_case(50, 100, 1_100, 0, 100, 1_100), Ok(()));
+        // large 64-bit values forcing `mul64` + `divlu` (high != 0)
+        let large_min = 1_000_000_000_000u64;
+        let large_max = u64::MAX - 10;
+        let large_dur = 1_000_000_000u64;
+        let large_ready = u64::MAX - 500_000_000;
+        let large_slot = large_ready + 123_456_789;
+        let expected_large = large_min
+            + (((large_max - large_min) as u128 * 123_456_789u128) / large_dur as u128) as u64;
         assert_eq!(
-            execute_instruction(
-                &program,
-                &[],
-                &[],
-                &mut registers,
-                &mut scratch,
-                &record(OP_OPEN_REGISTRY, NO_INDEX, 0, NO_INDEX, 0, 0, 1 << 8),
-                None,
+            run_case(
+                large_slot,
+                large_min,
+                large_max,
+                large_dur,
+                large_ready,
+                expected_large
             ),
-            Err(err(BallistaError::InvalidTemplateProgram))
+            Ok(())
         );
-        assert_eq!(registers[0], U64(7));
-        assert!(
-            scratch.output.is_none(),
-            "the reject path, which every loop entry takes, allocates no output buffer"
+        // min > max -> InvalidDutchBounty
+        let err = run_case(150, 200, 100, 50, 100, 0).unwrap_err();
+        let ProgramError::Custom(code) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(
+            decode_error(code).0,
+            BallistaError::InvalidDutchBounty.code()
+        );
+
+        // Verify `loop_cache_plan` refuses mixing OP_INVOKE and OP_INVOKE_VAULT_SIGNED, and tracks
+        // Phase 2 opcode register writes for `data_invariant`.
+        let mut lb = ProgramBuilder::new();
+        let callee = lb.account(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ADDRESS), None, 0);
+        let vault = lb.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+        let amt = lb.const_u64(1);
+        let cnt = lb.const_u64(2);
+        let lit = lb.blob(&[2, 0, 0, 0]);
+        let cpi_plain = lb.cpi(
+            callee,
+            &[(vault, ACCOUNT_WRITABLE)],
+            &[Segment::Literal(lit), Segment::Register(DATA_REG_U64, amt)],
+        );
+        let cpi_vault = lb.cpi(
+            callee,
+            &[(vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE)],
+            &[Segment::Literal(lit), Segment::Register(DATA_REG_U64, amt)],
+        );
+        lb.mark_carry_limits();
+        let start1 = lb.pc();
+        lb.repeat(cnt, 4, |b| {
+            b.invoke_vault_signed(cpi_vault, None);
+        });
+        let end1 = lb.pc();
+        let start2 = lb.pc();
+        lb.repeat(cnt, 4, |b| {
+            b.invoke(cpi_plain, None);
+            b.invoke_vault_signed(cpi_vault, None);
+        });
+        let end2 = lb.pc();
+        let bytes = lb.build().expect("build");
+        let pv = ProgramView::parse(&bytes).expect("parse");
+        // Pure vault-signed single-CPI loop with invariant register -> cached as vault_signed=true.
+        assert_eq!(
+            loop_cache_plan(&pv, &pv.code[start1 + 2..end1]),
+            (Some((cpi_vault as usize, true)), true)
+        );
+        // Mixed OP_INVOKE + OP_INVOKE_VAULT_SIGNED -> never cached.
+        assert_eq!(
+            loop_cache_plan(&pv, &pv.code[start2 + 2..end2]),
+            (None, false)
         );
     }
 
-    /// `EMIT` and `SET_RETURN_DATA` encode into their own buffer. `data` may hold an invocation
-    /// payload that a batch sends again without encoding it, so an output must never write there.
     #[test]
-    fn outputs_encode_into_their_own_buffer() {
-        let mut builder = ProgramBuilder::new();
-        let amount = builder.const_u64(0x0102);
-        let key = builder.const_pubkey([7; 32]);
-        let tag = builder.blob(b"OUT1");
-        let logged = builder.emit_data(&[
-            Segment::Literal(tag),
-            Segment::Register(DATA_REG_U16, amount),
-            Segment::Register(DATA_REG_PUBKEY, key),
-        ]);
-        let returned = builder.set_return_data(&[Segment::Register(DATA_REG_U64, amount)]);
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let mut scratch = Scratch::new(&program);
-        assert!(
-            scratch.output.is_none(),
-            "no buffer before the run's first output"
+    fn vault_and_grant_opcodes_require_grant_context_when_executed_directly() {
+        let vault_key = [0x44; 32];
+        let mut b = ProgramBuilder::new();
+        let callee = b.account(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ADDRESS), None, 0);
+        let vault = b.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+        let lit = b.blob(&[1, 2, 3, 4]);
+        let cpi = b.cpi(
+            callee,
+            &[(vault, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE)],
+            &[Segment::Literal(lit)],
         );
-        scratch.data.extend_from_slice(b"cached payload");
-        let mut registers = vec![U64(0x0102), Pubkey([7; 32])];
+        b.invoke_vault_signed(cpi, None);
+        let prog = b.build().expect("build");
+        let pv = ProgramView::parse(&prog).expect("parse");
+        pv.verify(crate::ID.as_array(), TEMPLATE_FLAG_IMMUTABLE, None)
+            .expect("verify");
 
-        execute_instruction(
-            &program,
+        // Direct `run()` without Grant origin rejects ACCOUNT_VAULT_SIGNER with GrantRequired(0).
+        let mut c_view = TestAccount::new_full(SYSTEM_PROGRAM_ADDRESS, [0; 32], false, false, true, 0, &[]);
+        let mut v_view = TestAccount::new(vault_key, SYSTEM_PROGRAM_ADDRESS, false, true, 0, &[]);
+        let accts = [c_view.view(), v_view.view()];
+        assert_eq!(
+            run(&pv, RunFlags::NONE, &[], &accts, RunOrigin::Inline),
+            Err(vm_error(BallistaError::GrantRequired, 0))
+        );
+
+        // OP_INVOKE_VAULT_SIGNED also enforces grant_pda immutability (StrictReadonlyViolation).
+        let grant_key = [0x77; 32];
+        let mut b2 = ProgramBuilder::new();
+        let callee2 = b2.account(ACCOUNT_EXECUTABLE, Some(SYSTEM_PROGRAM_ADDRESS), None, 0);
+        let vault2 = b2.account(ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE, None, None, 0);
+        let victim = b2.account(ACCOUNT_WRITABLE, None, None, 0);
+        let lit2 = b2.blob(&[1, 2, 3, 4]);
+        let cpi2 = b2.cpi(
+            callee2,
+            &[
+                (vault2, ACCOUNT_VAULT_SIGNER | ACCOUNT_WRITABLE),
+                (victim, ACCOUNT_WRITABLE),
+            ],
+            &[Segment::Literal(lit2)],
+        );
+        b2.invoke_vault_signed(cpi2, None);
+        let prog2 = b2.build().expect("build");
+        let pv2 = ProgramView::parse(&prog2).expect("parse");
+        pv2.verify(crate::ID.as_array(), TEMPLATE_FLAG_IMMUTABLE, None)
+            .expect("verify");
+
+        let tpl_addr = Address::new_from_array([0x11; 32]);
+        let grant_addr = Address::new_from_array(grant_key);
+        let vault_addr = Address::new_from_array(vault_key);
+        let mut grant_acct = TestAccount::new(grant_key, crate::ID.to_bytes(), false, true, 1000, &[0u8; 200]);
+        let mut victim_acct = TestAccount::new(grant_key, crate::ID.to_bytes(), false, true, 1000, &[0u8; 200]);
+        let mut grant_ctx = GrantExecContext {
+            owner: [0x22; 32],
+            policy_template: [0x11; 32],
+            delegate: [0x33; 32],
+            caller: [0x33; 32],
+            vault_addr: vault_key,
+            salt_le: [0, 0],
+            vault_bump: [255],
+            max_runs: 1,
+            runs_used_before: 0,
+            expiry_ts: 0,
+            ready_slot: 0,
+            state_len: 0,
+            state_dirty: false,
+            bound_params: &[],
+            state_buf: [0u8; MAX_GRANT_STATE_LEN],
+        };
+        let mut grant_view = grant_acct.view();
+        let rt_accts = [c_view.view(), v_view.view(), victim_acct.view()];
+        let g_origin = GrantOrigin {
+            template: &tpl_addr,
+            template_writable: false,
+            grant: &grant_addr,
+            vault: &vault_addr,
+        };
+        let err = run_grant(
+            &pv2,
+            RunFlags::NONE,
             &[],
-            &[],
-            &mut registers,
-            &mut scratch,
-            &program.instructions[logged],
-            None,
+            &rt_accts,
+            RunOrigin::Grant(&g_origin),
+            &mut grant_view,
+            &mut grant_ctx,
         )
-        .unwrap();
-        let mut expected = b"OUT1".to_vec();
-        expected.extend_from_slice(&0x0102u16.to_le_bytes());
-        expected.extend_from_slice(&[7; 32]);
-        assert_eq!(scratch.output.as_deref(), Some(&expected));
-        assert_eq!(scratch.data, b"cached payload", "the invocation buffer is untouched");
-        // The first output allocates the most any output encodes; later ones reuse it.
-        let buffer = scratch.output.as_ref().unwrap();
-        assert_eq!(buffer.capacity(), MAX_RETURN_DATA_LEN);
-        let allocated = buffer.as_ptr();
-
-        execute_instruction(
-            &program,
-            &[],
-            &[],
-            &mut registers,
-            &mut scratch,
-            &program.instructions[returned],
-            None,
-        )
-        .unwrap();
-        assert_eq!(scratch.output.as_deref(), Some(&0x0102u64.to_le_bytes().to_vec()));
-        assert_eq!(scratch.output.as_ref().unwrap().as_ptr(), allocated, "no second allocation");
-        assert_eq!(scratch.data, b"cached payload");
-        assert_eq!(registers, vec![U64(0x0102), Pubkey([7; 32])], "outputs write no register");
-    }
-
-    /// Outputs fail like invocation data does on a bad register, and as an invalid program on a
-    /// shape the verifier rules out.
-    #[test]
-    fn outputs_reject_bad_operands_and_unverified_shapes() {
-        let mut builder = ProgramBuilder::new();
-        for _ in 0..3 {
-            builder.register();
-        }
-        // r0 is unset, r1 holds a u64 too wide for a u8, r2 holds an i64.
-        let unset = builder.emit_data(&[Segment::Register(DATA_REG_U64, 0)]);
-        let narrow = builder.emit_data(&[Segment::Register(DATA_REG_U8, 1)]);
-        let mistyped = builder.set_return_data(&[Segment::Register(DATA_REG_U64, 2)]);
-        let long = builder.blob(&[0; MAX_RETURN_DATA_LEN + 1]);
-        let too_long = builder.emit_data(&[Segment::Literal(long)]);
-        let past_the_table = builder.emit(record(
-            OP_EMIT,
-            NO_INDEX,
-            NO_INDEX,
-            NO_INDEX,
-            NO_INDEX,
-            0,
-            range_immediate(4, 1),
-        ));
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let mut scratch = Scratch::new(&program);
-        let mut registers = vec![Unset, U64(256), I64(-1)];
-        let mut run = |index: usize| {
-            execute_instruction(
-                &program,
-                &[],
-                &[],
-                &mut registers,
-                &mut scratch,
-                &program.instructions[index],
-                None,
-            )
+        .unwrap_err();
+        let ProgramError::Custom(code) = err else {
+            panic!("{err:?}")
         };
-        assert_eq!(run(unset), Err(err(BallistaError::InvalidRegister)));
-        assert_eq!(run(narrow), Err(err(BallistaError::ArithmeticOverflow)));
-        assert_eq!(run(mistyped), Err(err(BallistaError::TypeMismatch)));
-        assert_eq!(run(too_long), Err(err(BallistaError::InvalidTemplateProgram)));
-        assert_eq!(run(past_the_table), Err(err(BallistaError::InvalidTemplateProgram)));
-    }
-
-    #[test]
-    fn typed_reads_cover_every_width_and_reject_unknown_opcodes() {
-        let data = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
-        assert_eq!(read_value(OP_READ_U8, &data, 2), Ok(U64(3)));
-        assert_eq!(read_value(OP_READ_U16, &data, 0), Ok(U64(0x0201)));
-        assert_eq!(read_value(OP_READ_U32, &data, 0), Ok(U64(0x0403_0201)));
         assert_eq!(
-            read_value(OP_READ_U64, &data, 1),
-            Ok(U64(u64::from_le_bytes([2, 3, 4, 5, 6, 7, 8, 9])))
-        );
-        assert_eq!(
-            read_value(OP_READ_I64, &data, 0),
-            Ok(I64(i64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8])))
-        );
-        assert_eq!(read_value(OP_READ_U128, &data, 1), Ok(U128([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])));
-        assert_eq!(
-            read_value(OP_READ_U128, &data, 2),
-            Err(err(BallistaError::InvalidRuntimeAccount))
-        );
-        assert_eq!(
-            read_value(OP_READ_PUBKEY, &data, 0),
-            Err(err(BallistaError::InvalidRuntimeAccount))
-        );
-        assert_eq!(read_value(OP_READ_BOOL, &data, 0), Ok(Bool(true)));
-        assert_eq!(
-            read_value(OP_READ_BOOL, &data, 1),
-            Err(err(BallistaError::TypeMismatch))
-        );
-        assert_eq!(
-            read_value(OP_ADD, &data, 0),
-            Err(err(BallistaError::InvalidTemplateProgram))
+            decode_error(code).0,
+            BallistaError::StrictReadonlyViolation.code()
         );
     }
-
-    /// A REPEAT runs its body as many times as its count register held when the loop started, and
-    /// a carried register leaves the loop with the last pass's value.
-    #[test]
-    fn count_loops_run_their_body_count_times_and_carry_values_out() {
-        let mut builder = ProgramBuilder::new();
-        let rounds_input = builder.input(VALUE_U64, 0);
-        let total = builder.const_u64(0);
-        let rounds = builder.load_input(rounds_input);
-        let repeat = builder.repeat(rounds, 4, 1 << total, |body| {
-            let index = body.loop_index();
-            let sum = body.binary(OP_ADD, total, index);
-            body.mov(total, sum);
-        });
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let run = |rounds: RuntimeValue<'static>| {
-            let inputs = [rounds];
-            let mut registers = vec![Unset; program.header.register_count()];
-            let mut scratch = Scratch::new(&program);
-            let result = execute_root(&program, &inputs, &[], 0, &mut registers, &mut scratch, None);
-            (result, registers[total as usize])
-        };
-        // 0 + 1 + … + (rounds − 1), and no pass at all for zero rounds.
-        for (rounds, expected) in [(0u64, 0u64), (1, 0), (3, 3), (4, 6)] {
-            assert_eq!(run(U64(rounds)), (Ok(()), U64(expected)), "{rounds} rounds");
-        }
-        let at_repeat = |kind: BallistaError| {
-            Err(ProgramError::Custom(encode_error(kind.code(), repeat as u16)))
-        };
-        // A count above the maximum fails at the REPEAT, before its body runs.
-        assert_eq!(run(U64(5)).0, at_repeat(BallistaError::LoopCountExceeded));
-        assert_eq!(run(U64(u64::MAX)).0, at_repeat(BallistaError::LoopCountExceeded));
-        // The count is an operand like any other: it must be set and be a u64.
-        assert_eq!(run(I64(1)).0, at_repeat(BallistaError::TypeMismatch));
-        assert_eq!(run(Unset).0, at_repeat(BallistaError::InvalidRegister));
-    }
-
-    /// A REPEAT reads its count once, when the loop starts. A body that carries the count register
-    /// and rewrites it, up or down, still makes as many passes as the count held then, and the
-    /// rewritten value leaves the loop.
-    #[test]
-    fn rewriting_the_count_in_the_body_leaves_the_passes_unchanged() {
-        for (raise, count_after) in [(true, 6), (false, 0)] {
-            let mut builder = ProgramBuilder::new();
-            let count = builder.const_u64(3);
-            let passes = builder.const_u64(0);
-            builder.repeat(count, 8, (1 << count) | (1 << passes), |body| {
-                let one = body.const_u64(1);
-                let next = body.binary(OP_ADD, passes, one);
-                body.mov(passes, next);
-                // One more on every pass, or zero.
-                let rewritten = if raise {
-                    body.binary(OP_ADD, count, one)
-                } else {
-                    body.const_u64(0)
-                };
-                body.mov(count, rewritten);
-            });
-            let bytes = builder.build().unwrap();
-            let program = ProgramView::parse(&bytes).unwrap();
-            assert!(program.verify().is_ok());
-            let mut registers = vec![Unset; program.header.register_count()];
-            let mut scratch = Scratch::new(&program);
-            assert_eq!(
-                execute_root(&program, &[], &[], 0, &mut registers, &mut scratch, None),
-                Ok(())
-            );
-            assert_eq!(registers[passes as usize], U64(3), "raise {raise}");
-            assert_eq!(registers[count as usize], U64(count_after), "raise {raise}");
-        }
-    }
-
-    /// Loops run one after another, and each FOREACH starts again at the first row.
-    #[test]
-    fn loops_run_in_sequence_and_every_foreach_starts_at_the_first_row() {
-        let mut builder = ProgramBuilder::new();
-        builder.row_account(0, None, None, 0);
-        builder.batch(3, 0);
-        let amount = builder.row_input(VALUE_U64, 0);
-        let first = builder.const_u64(0);
-        let passes = builder.const_u64(0);
-        let second = builder.const_u64(0);
-        let three = builder.const_u64(3);
-        builder.for_each(1 << first, |body| {
-            let value = body.load_input(amount);
-            let sum = body.binary(OP_ADD, first, value);
-            body.mov(first, sum);
-        });
-        builder.repeat(three, 3, 1 << passes, |body| {
-            let one = body.const_u64(1);
-            let sum = body.binary(OP_ADD, passes, one);
-            body.mov(passes, sum);
-        });
-        builder.for_each(1 << second, |body| {
-            let value = body.load_input(amount);
-            let index = body.loop_index();
-            let weighted = body.binary(OP_MUL, value, index);
-            let sum = body.binary(OP_ADD, second, weighted);
-            body.mov(second, sum);
-        });
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let inputs = [U64(10), U64(20), U64(30)];
-        let mut registers = vec![Unset; program.header.register_count()];
-        let mut scratch = Scratch::new(&program);
-        execute_root(&program, &inputs, &[], 3, &mut registers, &mut scratch, None).unwrap();
-        assert_eq!(registers[first as usize], U64(60));
-        assert_eq!(registers[passes as usize], U64(3));
-        // 10 × 0 + 20 × 1 + 30 × 2: the second FOREACH read every row again, with its index.
-        assert_eq!(registers[second as usize], U64(80));
-    }
-
-    /// The bump heap never frees, so every loop of a run snapshots its registers into the buffer
-    /// the first loop allocated.
-    #[test]
-    fn every_loop_of_a_run_snapshots_into_one_buffer() {
-        let mut builder = ProgramBuilder::new();
-        let count = builder.const_u64(2);
-        let first = builder.repeat(count, 2, 0, |body| {
-            body.loop_index();
-        });
-        let second = builder.repeat(count, 2, 0, |body| {
-            body.loop_index();
-        });
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let mut registers = vec![Unset; program.header.register_count()];
-        registers[count as usize] = U64(2);
-        let mut scratch = Scratch::new(&program);
-        let mut machine = Machine {
-            program: &program,
-            inputs: &[],
-            accounts: &[],
-            registers: &mut registers,
-            scratch: &mut scratch,
-            iterations: 0,
-            template: None,
-        };
-        let mut slot = None;
-        let body = enter_loop(&mut machine, first, &program.instructions[first], &mut slot);
-        assert_eq!(body, Ok((first + 1, first + 2)));
-        // A count loop has an index and no rows.
-        assert_eq!(slot.as_ref().map(|active| (active.pass, active.row_base)), Some((0, NO_ROWS)));
-        let buffer = machine.scratch.snapshot.as_ptr();
-        slot = None;
-        enter_loop(&mut machine, second, &program.instructions[second], &mut slot).unwrap();
-        assert_eq!(machine.scratch.snapshot.as_ptr(), buffer, "the second loop reuses the first one's buffer");
-    }
-
-    /// Loops never nest: a loop instruction inside a body is an opcode the executor does not run.
-    #[test]
-    fn a_loop_inside_a_loop_body_fails_as_an_invalid_program() {
-        let mut builder = ProgramBuilder::new();
-        let count = builder.const_u64(1);
-        let mut inner = 0;
-        builder.repeat(count, 1, 0, |body| {
-            inner = body.repeat(count, 1, 0, |inner_body| {
-                inner_body.loop_index();
-            });
-        });
-        let bytes = builder.build().unwrap();
-        let program = ProgramView::parse(&bytes).unwrap();
-        let mut registers = vec![Unset; program.header.register_count()];
-        let mut scratch = Scratch::new(&program);
-        assert_eq!(
-            execute_root(&program, &[], &[], 0, &mut registers, &mut scratch, None),
-            Err(ProgramError::Custom(encode_error(
-                BallistaError::InvalidTemplateProgram.code(),
-                inner as u16
-            )))
-        );
-    }
-
-    #[test]
-    fn i32_reads_sign_extend() {
-        let data = [0xf8, 0xff, 0xff, 0xff, 0x2a, 0x00, 0x00, 0x00];
-        assert_eq!(read_value(OP_READ_I32, &data, 0), Ok(RuntimeValue::I64(-8)));
-        assert_eq!(read_value(OP_READ_I32, &data, 4), Ok(RuntimeValue::I64(42)));
-        assert!(read_value(OP_READ_I32, &data, 5).is_err());
-    }
-}
-
-/// Formal specifications only: the `spec-api` feature compiles this, and the program never does.
-/// It sits at the end of the file so it moves no line the release binary's panic locations record.
-#[cfg(feature = "spec-api")]
-impl<'data> Scratch<'data> {
-    /// Records `program` as the program the most recent CPI invoked, as a successful `INVOKE`
-    /// does, so a specification can check `RETURN_DATA` without modelling a CPI.
-    pub fn set_last_invoked_for_spec(&mut self, program: &'data Address) {
-        self.last_invoked = Some(program);
-    }
-}
-
-/// Runs a whole program, loops included, against a register file the caller owns, for the formal
-/// specifications (see `kani/`): `run` without its account checks, input decoding and run event, so
-/// a proof can read every register afterwards. The dispatch loop is the one `run` uses.
-///
-/// Kept at the end of the file: panic locations carry line numbers into the binary, so code added
-/// above would change the release build even when this function is compiled out.
-#[cfg(feature = "spec-api")]
-pub fn execute_program<'data>(
-    program: &ProgramView<'data>,
-    inputs: &[RuntimeValue<'data>],
-    accounts: &'data [AccountView],
-    iterations: usize,
-    registers: &mut [RuntimeValue<'data>],
-    scratch: &mut Scratch<'data>,
-) -> ProgramResult {
-    execute_root(program, inputs, accounts, iterations, registers, scratch, None)
 }

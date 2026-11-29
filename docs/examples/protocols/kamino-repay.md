@@ -1,38 +1,26 @@
+<script setup>
+import { data as facts } from '../../.vitepress/theme/facts.data';
+</script>
+
 # Repay what a swap produced
 
 <p class="protocol-line">Kamino · Jupiter</p>
 
-**Status:** Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora
-and Kamino programs and accounts copied from mainnet; not yet run on devnet or mainnet.
-
-**Cost:** Ballista's own work took 8,345 of the tested transaction's 141,830
-[compute units](/reference/glossary#compute-units); the protocols took the rest. Ballista charges no
-fee; see [what it costs](/guide/why-ballista#cost).
+**Status:** Pre-release `BVM2` build (unaudited, upgradeable, not on mainnet). Compiles to **{{ facts.protocolSizes.kaminoRepaySwapOutput }} bytes** (uploads in one transaction). Tested locally in [LiteSVM](https://github.com/LiteSVM/litesvm) against Jupiter, Meteora, and Kamino programs and accounts copied from mainnet. Execution carries 0 protocol fee; see [what it costs](/guide/why-ballista#cost).
 
 ## What it does
 
-Sells collateral through Jupiter and repays a Kamino loan with what the sale produced, in one
-transaction.
+Sells collateral through Jupiter and repays a Kamino Lend loan with the exact swap proceeds in one atomic transaction.
 
-Deleveraging means selling collateral and repaying a loan with the proceeds. Two numbers are
-unknown when you sign: how much the swap returns, and how much you owe by the time the transaction
-runs. Interest keeps accruing, so a debt figure fetched by the client is already out of date when
-the transaction lands.
+Deleveraging involves two runtime unknowns: the exact swap fill and accrued loan interest. This template solves the first by reading the actual swap delta on chain, and relies on Kamino capping repayment at the current debt so any surplus remains safely in `borrowedAssetAta`.
 
-The template handles the first number. It:
+The template:
 
-- requires `borrowedAssetAta`, where the swap pays out, to belong to the borrower
-  (`swapPaysTheBorrower`). Kamino repays from any account the borrower may spend, so without this
-  a run could leave the rest of the swap in someone else's account;
-- requires the route's `platformFeeBps` to be at most `MAX_PLATFORM_FEE_BPS`, a constant that is 0
-  (`platformFeeWithinCap`);
-- swaps, measures how much of the borrowed token arrived, and requires at least
-  `minimumRepayment` (`swapWorthRepaying`);
-- repays exactly that amount against the borrower's obligation, Kamino's account of their deposits
-  and debts, with `repay_obligation_liquidity_v2`.
-
-It does not read the debt. Kamino repays at most what is owed, and the rest stays in
-`borrowedAssetAta`.
+1. requires `borrowedAssetAta` (pinned to `[SPL Token, Token-2022]`) to belong to `borrower` (`swapPaysTheBorrower`), preventing a builder from diverting unspent swap surplus to another owner;
+2. validates `routeArgs` (`routeArgsWellFormed`) and reads `platformFeeBps` via `readBytes`, capping it at `MAX_PLATFORM_FEE_BPS` (`0`, `platformFeeWithinCap`);
+3. runs `step.guardSignerGroup` on `routeAccounts` (allowing only `[collateralAta, borrowedAssetAta]`, `guardRouteAccounts`) and on `farmAccounts` (`guardFarmAccounts`), preventing either group from draining another writable account of `borrower`;
+4. snapshots `borrowedAssetAta`, invokes Jupiter `route` with `[JUPITER_ROUTE, routeArgs]`, computes `swapped = after - before`, and requires `swapped >= minimumRepayment` (`swapWorthRepaying`);
+5. calls Kamino's `repay_obligation_liquidity_v2` for exactly `swapped`.
 
 ## Template
 
@@ -48,46 +36,27 @@ It does not read the debt. Kamino repays at most what is owed, and the rest stay
 
 :::
 
-The Rust template takes its program addresses, `token_account()`, `balance_of()` and
-`jupiter_route_data()` from the [shared helpers](/examples/protocols/#rust-helpers).
+The Rust template uses `token_account()`, `balance_of()`, and `check_route_platform_fee()` from the [shared helpers](/examples/protocols/#rust-helpers).
 
 ## Run it
 
-`route` starts its account list with the token program, the signer, and the signer's source and
-destination token accounts: here `collateralAta` and `borrowedAssetAta`. The template passes those
-four itself; the rest of the route's accounts arrive as the `routeAccounts`
-[account group](/guide/accounts-and-cpis#account-groups).
-[Getting a Jupiter route](/examples/protocols/#jupiter-routes) says how to request one.
+Jupiter's `route` starts with `tokenProgram`, `borrower`, `collateralAta`, and `borrowedAssetAta`. The template passes those four itself; pass the remaining accounts from index 4 onward as `routeAccounts`. See [Getting a Jupiter route](/examples/protocols/#jupiter-routes).
 
-Kamino's v2 repayment takes 13 accounts: 9 the template passes, then a second group,
-`farmAccounts`, of four. They are the obligation's user state in the reserve's debt farm, that
-farm, the lending market authority and Kamino's Farms program. A reserve is Kamino's pool for one
-token, and a farm is a Kamino Farms rewards pool attached to it. For a reserve without a debt farm,
-as on the main market's SOL and USDC reserves, both farm slots hold the Kamino program, read-only.
+Kamino's v2 repayment takes 13 accounts: 9 declared by the template plus a 4-account `farmAccounts` group (`obligationFarmUserState`, `reserveFarmState`, `lendingMarketAuthority`, `KAMINO_FARMS`). For a reserve without a debt farm (such as SOL or USDC on the main market), pass the read-only Kamino program ID in both farm slots.
 
-The Run tabs pass the 12 declared accounts in order (`jupiter`, `kamino`, `tokenProgram`,
-`instructionsSysvar`, `borrower`, `collateralAta`, `borrowedAssetAta`, then Kamino's five from
-`obligation` to `reserveLiquiditySupply`), then the inputs `routePlan`, `inAmount`,
-`quotedOutAmount`, `slippageBps`, `platformFeeBps` and `minimumRepayment`, then `routeAccounts` and
-`farmAccounts`.
+The Run tabs pass:
 
-Before the run, **refresh Kamino in the same transaction.** Kamino repays only against a reserve
-and an obligation refreshed in the same slot, and the template doesn't refresh.
-[Refreshing Kamino](/examples/protocols/#kamino-refreshes) has the order and the helpers that build
-it.
+- **12 declared accounts:** `jupiter`, `kamino`, `tokenProgram`, `instructionsSysvar`, `borrower`, `collateralAta`, `borrowedAssetAta`, plus Kamino's 5 accounts (`obligation` through `reserveLiquiditySupply`).
+- **2 inputs:** `routeArgs` (`splitJupiterRoute(routeData).args` / `RouteQuote::split(route_data).args`) and `minimumRepayment` (`u64`).
+- **2 account groups:** `routeAccounts` and `farmAccounts`.
+
+Before the run, **refresh Kamino in the same transaction**; see [Refreshing Kamino](/examples/protocols/#kamino-refreshes).
 
 ## What has been tested
 
-- **In LiteSVM.** `tests/protocols/tests/kamino_repay_swap_output.rs` sells 1 SOL through Jupiter
-  and a Meteora pool, behind Kamino's refreshes, for a borrower owing three times the route's quote.
-  The debt falls by exactly what the swap produced. The whole transaction took 141,830 compute units
-  and 1,006 bytes, using the route's lookup table.
-- **Failures.** A `minimumRepayment` one unit above the output fails at `swapWorthRepaying`, swap
-  included. An attacker's account, approved for the borrower, as `borrowedAssetAta` fails at
-  `swapPaysTheBorrower`, before Jupiter is called. A route that charges a platform fee fails at
-  `platformFeeWithinCap`, before Jupiter is called.
-- **Not tested.** Devnet and mainnet, a reserve with a debt farm, and Token-2022 tokens: the
-  template accepts SPL Token accounts only. Only `borrowedAssetAta` is tied to the borrower; the
-  route's accounts and the inputs are the run builder's choice, apart from the capped platform fee.
+- **Byte size & verification.** Compiles to **{{ facts.protocolSizes.kaminoRepaySwapOutput }} bytes** identically in TypeScript and Rust (`fixtures/protocol-examples.json`), uploads in one transaction, and passes `common/src/verify.rs` and `protocol-semantics.test.ts`.
+- **In LiteSVM.** `tests/protocols/tests/kamino_repay_swap_output.rs` sells 1 SOL through Jupiter and Meteora behind Kamino refreshes, reducing the borrower's debt by the exact swap output.
+- **Failures.** Rejects `minimumRepayment` 1 unit above the fill (`swapWorthRepaying`, rolling back the swap), foreign `borrowedAssetAta` owners (`swapPaysTheBorrower`), nonzero platform fees (`platformFeeWithinCap`), and unauthorized writable signer accounts in `routeAccounts` or `farmAccounts` (`guardRouteAccounts` / `guardFarmAccounts`).
+- **Not tested.** Devnet/mainnet execution, a reserve with an active debt farm, and Token-2022 mints (the template pins `tokenProgram` to SPL Token even though `borrowedAssetAta` accepts both owners).
 
 [All protocol templates](/examples/protocols/) · [What has been tested](/examples/protocols/#what-has-been-tested)

@@ -1,22 +1,14 @@
 # Payment patterns
 
-Templates that pay out SOL: a revenue split, weighted rewards, a refund with a deadline,
-a capped sweep and a payment agent with fixed limits. Each shows the template and the code that
-runs it, in TypeScript and Rust.
+Templates that pay out SOL: a revenue split, weighted rewards, a deadline refund, and a reserve-preserving sweep. Each example shows the template and the code that runs it in TypeScript and Rust.
 
 ::: warning Batching alone is not a reason
-A plain transaction can already send many transfers. Templates earn their place when an amount or a
-decision only exists while the transaction runs; see [amounts read at run time](/guide/runtime-values) and
-[loops that decide per row](/guide/loops).
+A plain transaction can already send multiple transfers. Templates earn their place when an amount, guard, or branch depends on live chain state (see [Expressions & branching](/guide/expressions) and [Loops & batching](/guide/loops)), or when a wallet or multisig pins a reviewed workflow via [`RunChecked`](/guide/trust-model#run-checked).
 :::
 
 ## Basis-point revenue split
 
-Split `total` [lamports](/reference/glossary#lamports) between a partner and a treasury. `partnerBps` is
-the partner's share in basis points, or hundredths of a percent, so 10,000 is 100%. The template
-rejects a share above 10,000, pays the partner `total × partnerBps / 10,000` rounded down, and pays
-the treasury `total` minus that. Because the treasury's amount is a subtraction, rounding can't
-create or lose lamports.
+Split `total` [lamports](/reference/glossary#lamports) between a partner and a treasury. `partnerBps` is the partner's share in basis points (hundredths of a percent, so 10,000 is 100%). The template rejects any share above 10,000, pays the partner `total × partnerBps / 10,000` rounded down, and pays the treasury `total` minus that share. Subtracting guarantees rounding cannot create or drop lamports.
 
 ::: code-group
 
@@ -32,9 +24,7 @@ create or lose lamports.
 
 ## Index-weighted rewards
 
-Pay each recipient a multiple of `base` set by its place in the list: the first gets 1 × `base`,
-the second 2 × `base`, and so on. `expression.loopIndex()` is the current row's position, starting
-at 0.
+Pay each recipient a multiple of `base` determined by its row position: the first gets `1 × base`, the second `2 × base`, and so on. `expression.loopIndex()` returns the current zero-based row index.
 
 ::: code-group
 
@@ -50,9 +40,7 @@ at 0.
 
 ## Deadline refund
 
-Refund `refundAmount` lamports to the customer only if the run executes at or before `deadline`, a
-Unix timestamp. After the deadline, the `when` condition skips the transfer and the run still
-succeeds.
+Refund `refundAmount` lamports to the customer only if the run executes at or before `deadline` (a Unix timestamp). After the deadline, the `when` guard skips the transfer and the run still succeeds.
 
 ::: code-group
 
@@ -67,17 +55,12 @@ succeeds.
 :::
 
 ::: warning Authorization
-Ballista has no authority over the escrow. `escrowAuthority` must sign the transaction itself. If
-the refund comes from a call to an escrow program instead, that program must approve it by its own
-rules.
+Ballista holds no custody or authority over an escrow. `escrowAuthority` must sign the transaction itself. If funds sit inside an escrow program, that program must authorize the release under its own rules.
 :::
 
 ## Reserve-preserving sweep
 
-Move up to `cap` lamports from `payer` to `vault` without letting `payer` fall below `reserve`. The
-template records the balance and fails if it is already below `reserve`. It then sends the smaller
-of `cap` and the amount above the reserve, and checks that the balance is still at least
-`reserve`.
+Move up to `cap` lamports from `payer` to `vault` without letting `payer` fall below `reserve`. The template snapshots the starting balance, fails if it is already below `reserve`, transfers the smaller of `cap` and `balance − reserve`, and verifies that the final balance remains at least `reserve`.
 
 ::: code-group
 
@@ -91,40 +74,6 @@ of `cap` and the amount above the reserve, and checks that the balance is still 
 
 :::
 
-## Payment agent
-
-An automated agent, such as an AI agent paying for API calls or invoices, sends SOL from its own
-wallet. The limits are constants in the template, so once it is uploaded the agent can't raise
-them.
-
-::: code-group
-
-<<< @/../clients/js/examples/docs/payment-agent.ts#template [TypeScript · Template]
-
-<<< @/../clients/js/examples/docs/payment-agent.ts#run [TypeScript · Run]
-
-<<< @/../clients/rust/examples/docs_templates.rs#payment-agent [Rust · Template]
-
-<<< @/../clients/rust/examples/docs_runs.rs#payment-agent [Rust · Run]
-
-:::
-
-- `perPaymentCap` rejects any single payment above 100,000,000 lamports, 0.1 SOL.
-- `rateLimit` keeps a rolling daily cap of 1 SOL in the agent's own entry of `limits`, keyed by its
-  address. At 11,574 lamports a second, the full 1 SOL refills in 86,401 seconds, just over a day.
-  The check is labeled `withinDailyCap`, and
-  [A daily limit per caller](/guide/registries#a-daily-limit-per-caller) explains the math.
-- `keepsReserve` requires the wallet to hold at least 50,000,000 lamports, 0.05 SOL, after the
-  transfer, so the agent can't drain what it needs for fees.
-- The first run creates the agent's entry, and the agent pays its rent: 1,097,280 lamports.
-- A run that breaks a limit fails with `RequirementFailed` (6015) at the labeled step, and nothing
-  moves.
-- To restrict who the agent can pay, keep the recipients in a registry, as in
-  [An allowlist](/guide/registries#an-allowlist).
-
-::: warning The limits bind only this template
-A template has no authority of its own. The agent's key signs the run, and the same key can sign a
-plain transfer that skips every limit. The limits hold only if the agent can't do that: for
-example, its key lives in a signing service whose policy signs only runs of this one template
-address.
+::: tip Allowing specific callers or per-caller caps without rent
+Gate payments or enforce per-caller spend ceilings with zero on-chain rent using stateless SHA-256 Merkle proofs (`OP_SHA256` + `OP_VERIFY_MERKLE`). See [Stateless Merkle allowlists](/guide/guardrails#merkle-allowlists) and [Allowlisted capped swaps](/examples/protocols/daily-cap).
 :::

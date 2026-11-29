@@ -1,16 +1,6 @@
 /**
- * Scenario B's outer run: a Ballista run that calls Ballista to run `splitSellInner`, reads the
- * total it returns, and pays the rows out of it. Test-only; see `split-sell.ts`.
- *
- * The runtime's return-data read takes the data only from the program the invoke just before it
- * called, here Ballista, and fails with `ReturnDataMismatch` otherwise; the template cannot read
- * that program itself. That says a Ballista run returned the data, not which template: any
- * template can return any number. So the inner template is pinned by address. A finalized
- * template cannot be rewritten or closed, so its address fixes its bytes.
- *
- * The outer run forwards the inner run's fixed accounts in the inner's own order, the seller as
- * the one signer, then its `routeAccounts` group as the inner run's group. `innerRun` is the
- * inner run's instruction data after the `run` tag: its group length, then its inputs.
+ * Scenario B: both nested Ballista run (`captureReturnData` + `readBytes`) AND BVM2 compile-time
+ * module inlining (`step.inline(splitSellModule, ...)` with 0 extra SVM CPI frames!).
  */
 import {
   BALLISTA_PROGRAM_ADDRESS,
@@ -22,22 +12,19 @@ import {
   step,
 } from '@jac0xb/ballista';
 import { addressBytes } from '../protocols/shared.js';
-import { payoutBatch, payoutSteps, splitSellAccounts } from './split-sell.js';
+import { payoutBatch, payoutSteps, splitSellAccounts, splitSellModule } from './split-sell.js';
 
-/** The protocol tests' template creator: the key `keypair(b"ballista-protocol-tests-creator1")` makes. */
 export const TEST_CREATOR = '2WGAww33k4mjMVckFknzzv62LcCSY7Q57mA75n1vwDmB';
-/** The id the protocol tests upload `splitSellInner` under. */
 export const INNER_TEMPLATE_ID = 31;
-/** `splitSellInner` as the protocol tests upload it: the template address of `TEST_CREATOR` and `INNER_TEMPLATE_ID`. */
 export const INNER_TEMPLATE_ADDRESS = 'BdqkiRneA8meWntv1JEDTxdFcg8xsxRLr9EEVgycUTQ3';
-/** ASCII `PAID`: the tag of the outer run's event. */
 export const PAYOUT_EVENT_TAG = new TextEncoder().encode('PAID');
 
 const ballista = addressBytes(BALLISTA_PROGRAM_ADDRESS);
 
+/** Nested Ballista run calling `splitSellInner` via CPI + `captureReturnData` + `readBytes`. */
 export const nestedSplitSellPayout = defineTemplate({
   inputs: {
-    /** `splitSellInner`'s run data after the `run` tag. */
+    /** `splitSellInner`'s run data after `[INSTRUCTION_RUN, run_flags=0]`. */
     innerRun: { type: 'bytes', maxLength: 512 },
   },
   accounts: {
@@ -60,11 +47,39 @@ export const nestedSplitSellPayout = defineTemplate({
         })),
       ],
       accountGroup: 'routeAccounts',
-      data: [data.literal(Uint8Array.of(INSTRUCTION_RUN)), data.encode('bytes', expression.input('innerRun'))],
+      data: [data.literal(Uint8Array.of(INSTRUCTION_RUN, 0)), data.encode('bytes', expression.input('innerRun'))],
       label: 'runInnerSplitSell',
     }),
-    // Straight after the call: the verifier refuses a read anywhere else.
-    step.let('innerTotal', expression.returnData('u64'), 'readInnerTotal'),
+    step.captureReturnData('innerReturn', { expectedProgram: account.fixed('ballista'), label: 'captureInnerReturn' }),
+    step.let('innerTotal', expression.readBytes(expression.variable('innerReturn'), 0, 'u64'), 'readInnerTotal'),
+    ...payoutSteps({ source: 'destinationAta', payer: 'seller', bound: 'innerTotal', label: 'payoutsWithinInnerTotal' }),
+    step.emit(
+      [
+        data.literal(PAYOUT_EVENT_TAG),
+        data.encode('u64', expression.variable('innerTotal')),
+        data.encode('u64', expression.variable('paid')),
+      ],
+      'logPayout',
+    ),
+  ],
+});
+
+/**
+ * Compile-time inlined version of `nestedSplitSellPayout` using `step.inline(splitSellModule)`.
+ * Composes `splitSellModule` and `payoutSteps` into a single `BVM2` template with 0 extra SVM CPI frames!
+ */
+export const inlinedSplitSellPayout = defineTemplate({
+  accounts: {},
+  batch: payoutBatch,
+  steps: [
+    step.inline(
+      splitSellModule,
+      {
+        bindExports: { totalReceived: 'innerTotal' },
+        prefixLabels: false,
+      },
+      'inlineSplitSell',
+    ),
     ...payoutSteps({ source: 'destinationAta', payer: 'seller', bound: 'innerTotal', label: 'payoutsWithinInnerTotal' }),
     step.emit(
       [

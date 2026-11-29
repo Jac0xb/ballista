@@ -1,21 +1,47 @@
 {
   "system-transfer": {
-    "hash": "11cf462cb873ffde34f777ed1bd79832dfde0697f4dca1f63974b6c03f3de38d",
+    "hash": "6606646598ba63c927e157ca850384bac361d6124dfa47dbc76942a2be390338",
     "stats": {
-      "payloadBytes": 152,
+      "payloadBytes": 172,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 2,
       "instructions": 2,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2250,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -29,22 +55,48 @@
     ]
   },
   "batch-transfer-30": {
-    "hash": "8c0b24a4bc8c18dd92399b950c67c1fdb4f21c28b019e41c30e057142f5c66d2",
+    "hash": "c34921ad1446a33525f701677cfdd5884e18b5bd1ff7ba14df83a9aa1302748e",
     "stats": {
-      "payloadBytes": 168,
+      "payloadBytes": 176,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 30,
       "batchMinIterations": 0,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 3,
       "instructions": 3,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 30,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 31,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 47870,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -62,22 +114,48 @@
     ]
   },
   "ensure-ata": {
-    "hash": "87bf8a9e9183080cf8896cc29ce06ab4983ed756ab258ad073c589b476a7fc58",
+    "hash": "2e4830d1f128d36137146e300548b4ab4a413720c9477074de0cafb59602c42a",
     "stats": {
-      "payloadBytes": 368,
+      "payloadBytes": 338,
       "fixedAccounts": 7,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 0,
-      "registers": 7,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 6,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 5,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 10,
       "instructions": 9,
       "cpis": 1,
+      "pubkeys": 3,
+      "blobBytes": 0,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 6,
       "maxCpiDataLength": 0,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+      ],
+      "calleeSetHash": "7d3c72e36b9b1723207aeb40e2ab6a792fe90b6dc74db737dc3ea097b12868a0",
+      "capFlags": 131455,
+      "worstCaseVmCu": 7850,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -102,11 +180,6 @@
       },
       {
         "pc": 4,
-        "path": "steps[0]",
-        "label": "ataMatches"
-      },
-      {
-        "pc": 5,
         "path": "steps[0]",
         "label": "ataMatches"
       },
@@ -117,33 +190,62 @@
       },
       {
         "pc": 7,
+        "path": "steps[0]",
+        "label": "ataMatches"
+      },
+      {
+        "pc": 8,
         "path": "steps[1]",
         "label": "createIfMissing"
       },
       {
-        "pc": 8,
+        "pc": 9,
         "path": "steps[1]",
         "label": "createIfMissing"
       }
     ]
   },
   "assert-ata": {
-    "hash": "7e696efab05c63a93a1a2a6dde76bbb93111b14339f4c02a907761b3d64a10b7",
+    "hash": "289222a743449526a23338d825bf98fa3d291edc41667207e2188e02f000a1b0",
     "stats": {
-      "payloadBytes": 264,
+      "payloadBytes": 242,
       "fixedAccounts": 5,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 0,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 6,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 5,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 8,
       "instructions": 7,
       "cpis": 0,
+      "pubkeys": 2,
+      "blobBytes": 0,
       "maxExpandedCpis": 0,
+      "maxCpiAccounts": 0,
       "maxCpiDataLength": 0,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 0,
+      "pinnedCallees": [],
+      "calleeSetHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "capFlags": 1535,
+      "worstCaseVmCu": 6190,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -167,32 +269,56 @@
         "path": "steps[0]"
       },
       {
-        "pc": 5,
+        "pc": 6,
         "path": "steps[0]"
       },
       {
-        "pc": 6,
+        "pc": 7,
         "path": "steps[0]"
       }
     ]
   },
   "assert-ata-with-bump": {
-    "hash": "03f1cfd386ae6beeb3a1c39d6c46ef5c019f4691879c507f0ce30f7e9f1fa047",
+    "hash": "ee8e367b8e15fe2a79300f05e6e2d92f43add9142882a70e3163fd12fea9dccf",
     "stats": {
-      "payloadBytes": 284,
+      "payloadBytes": 250,
       "fixedAccounts": 5,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 7,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 6,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 5,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 9,
       "instructions": 8,
       "cpis": 0,
+      "pubkeys": 2,
+      "blobBytes": 0,
       "maxExpandedCpis": 0,
+      "maxCpiAccounts": 0,
       "maxCpiDataLength": 0,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 0,
+      "pinnedCallees": [],
+      "calleeSetHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "capFlags": 1535,
+      "worstCaseVmCu": 1820,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -220,32 +346,58 @@
         "path": "steps[0]"
       },
       {
-        "pc": 6,
+        "pc": 7,
         "path": "steps[0]"
       },
       {
-        "pc": 7,
+        "pc": 8,
         "path": "steps[0]"
       }
     ]
   },
   "waterfall-payout": {
-    "hash": "4b399fe817dcf6ccaf58cf193ed6c1ed71c3fa1b8a366ccf75f0672bfa1efd39",
+    "hash": "53275684f7883dfdb6d8cddb2870d7945df5c48ad6038efc634fa9a0478aa46d",
     "stats": {
-      "payloadBytes": 300,
+      "payloadBytes": 212,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 4,
       "batchMinIterations": 1,
       "inputs": 1,
-      "registers": 8,
-      "instructions": 11,
-      "cpis": 1,
-      "maxExpandedCpis": 4,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 1,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 11,
+      "instructions": 10,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 4,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 5,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 7890,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -254,7 +406,7 @@
       },
       {
         "pc": 1,
-        "path": "constants[0]"
+        "path": "steps[0]"
       },
       {
         "pc": 2,
@@ -262,11 +414,11 @@
       },
       {
         "pc": 3,
-        "path": "steps[0]"
+        "path": "steps[1]"
       },
       {
         "pc": 4,
-        "path": "steps[1]"
+        "path": "steps[1].steps[0]"
       },
       {
         "pc": 5,
@@ -274,10 +426,6 @@
       },
       {
         "pc": 6,
-        "path": "steps[1].steps[0]"
-      },
-      {
-        "pc": 7,
         "path": "steps[1].steps[1]"
       },
       {
@@ -295,22 +443,48 @@
     ]
   },
   "checked-transfer-snapshot": {
-    "hash": "0ea06030dbc2e94055b115118c9e91f01b8fedd974f34c811b2a0f9cc1e3d593",
+    "hash": "987d09748967cacb1b9d4a353216851d4bafe231e4fd61d137e46fe81c0bf626",
     "stats": {
-      "payloadBytes": 232,
+      "payloadBytes": 192,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 5,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 7,
       "instructions": 7,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2520,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -347,22 +521,46 @@
     ]
   },
   "carry-sum": {
-    "hash": "16c992c6a4f320ce07739abf0355f5035c1668751e5b0fa6d031bae934b260d5",
+    "hash": "c8e835a82e65f273e0e586e21e04829c4321dd4f70bcc14767dfe8e42dd44927",
     "stats": {
-      "payloadBytes": 164,
+      "payloadBytes": 108,
       "fixedAccounts": 0,
       "batchStride": 1,
       "batchMaxIterations": 3,
       "batchMinIterations": 1,
       "inputs": 1,
-      "registers": 5,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 8,
       "instructions": 8,
       "cpis": 0,
+      "pubkeys": 0,
+      "blobBytes": 0,
       "maxExpandedCpis": 0,
+      "maxCpiAccounts": 0,
       "maxCpiDataLength": 0,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 0,
+      "pinnedCallees": [],
+      "calleeSetHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "capFlags": 4195839,
+      "worstCaseVmCu": 1450,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -402,22 +600,48 @@
     ]
   },
   "payroll-row-amounts": {
-    "hash": "16ab13beb16afdb7153a9f675bf2bf7910d0ff4255920a7abf09a5255318ced2",
+    "hash": "19928e1d9df5ad7fc7dfcc0837481350fdc008452ea3342156017f40cb4e8e98",
     "stats": {
-      "payloadBytes": 168,
+      "payloadBytes": 176,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 3,
       "batchMinIterations": 1,
       "inputs": 0,
+      "rowInputs": 1,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 3,
       "instructions": 3,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 3,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 1,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 4,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 5540,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -435,22 +659,48 @@
     ]
   },
   "group-forward-transfer": {
-    "hash": "311c20429d236cf341e782a8440bf7086f467a2640fa582cbe9f0dc99653bd4a",
+    "hash": "9e5719e4c55dfb7aa13717060838fe0f20103a8a56cb471bc088cfa666e27202",
     "stats": {
-      "payloadBytes": 152,
+      "payloadBytes": 172,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 1,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 2,
       "instructions": 2,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 64,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 1
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 8585279,
+      "worstCaseVmCu": 2250,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -463,28 +713,402 @@
       }
     ]
   },
-  "group-filter": {
-    "hash": "18f56953c284849afff33171e78b29f865591b34404d36870af02bf7ca6d2a46",
+  "guard-signer-group": {
+    "hash": "60b7208e751acd5020900fca687bdbc168f2a23636e23a5572fe73e349bd653f",
     "stats": {
-      "payloadBytes": 404,
-      "fixedAccounts": 2,
+      "payloadBytes": 200,
+      "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 11,
-      "instructions": 12,
-      "cpis": 0,
-      "maxExpandedCpis": 0,
-      "maxCpiDataLength": 0,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 1
+      "accountGroups": 1,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 9,
+      "instructions": 6,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 64,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 8519807,
+      "worstCaseVmCu": 7670,
+      "emitEvent": false
     },
     "sourceMap": [
       {
         "pc": 0,
-        "path": "inputs.mint"
+        "path": "inputs.amount"
+      },
+      {
+        "pc": 1,
+        "path": "steps[0]",
+        "label": "guardRoute"
+      },
+      {
+        "pc": 4,
+        "path": "steps[1]",
+        "label": "routeBounded"
+      },
+      {
+        "pc": 5,
+        "path": "steps[1]",
+        "label": "routeBounded"
+      },
+      {
+        "pc": 7,
+        "path": "steps[1]",
+        "label": "routeBounded"
+      },
+      {
+        "pc": 8,
+        "path": "steps[2]"
+      }
+    ]
+  },
+  "if-else-branch": {
+    "hash": "766010d62f7a0c2814ef5b2568c298d7c2bf702835519f12155ce52c749fa006",
+    "stats": {
+      "payloadBytes": 294,
+      "fixedAccounts": 4,
+      "batchStride": 0,
+      "batchMaxIterations": 0,
+      "batchMinIterations": 0,
+      "inputs": 2,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 16,
+      "instructions": 13,
+      "cpis": 2,
+      "pubkeys": 1,
+      "blobBytes": 8,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 3,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 2228607,
+      "worstCaseVmCu": 2798,
+      "emitEvent": false
+    },
+    "sourceMap": [
+      {
+        "pc": 0,
+        "path": "inputs.takeFirst"
+      },
+      {
+        "pc": 1,
+        "path": "inputs.amount"
+      },
+      {
+        "pc": 2,
+        "path": "constants[0]"
+      },
+      {
+        "pc": 3,
+        "path": "steps[1]",
+        "label": "branchPayout"
+      },
+      {
+        "pc": 4,
+        "path": "steps[1].then[0]",
+        "label": "payFirst"
+      },
+      {
+        "pc": 5,
+        "path": "steps[1].then[1]"
+      },
+      {
+        "pc": 6,
+        "path": "steps[1].then[1]"
+      },
+      {
+        "pc": 7,
+        "path": "steps[1].else[0]",
+        "label": "paySecond"
+      },
+      {
+        "pc": 9,
+        "path": "steps[1].else[0]",
+        "label": "paySecond"
+      },
+      {
+        "pc": 10,
+        "path": "steps[1].else[1]"
+      },
+      {
+        "pc": 12,
+        "path": "steps[1].else[1]"
+      },
+      {
+        "pc": 13,
+        "path": "steps[1].else[1]"
+      },
+      {
+        "pc": 14,
+        "path": "steps[2]"
+      }
+    ]
+  },
+  "merkle-allowlist": {
+    "hash": "1f69f618de64a708ecb780ed557702bd92d78abcb6cf34d2938d4084a2ee26d2",
+    "stats": {
+      "payloadBytes": 260,
+      "fixedAccounts": 3,
+      "batchStride": 0,
+      "batchMaxIterations": 0,
+      "batchMinIterations": 0,
+      "inputs": 2,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 6,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 3,
+        "bytes": 1
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 10,
+      "instructions": 8,
+      "cpis": 1,
+      "pubkeys": 2,
+      "blobBytes": 12,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 5050,
+      "emitEvent": false
+    },
+    "sourceMap": [
+      {
+        "pc": 0,
+        "path": "inputs.proof"
+      },
+      {
+        "pc": 1,
+        "path": "inputs.amount"
+      },
+      {
+        "pc": 2,
+        "path": "constants[0]"
+      },
+      {
+        "pc": 3,
+        "path": "steps[0]",
+        "label": "callerAllowed"
+      },
+      {
+        "pc": 4,
+        "path": "steps[0]",
+        "label": "callerAllowed"
+      },
+      {
+        "pc": 6,
+        "path": "steps[0]",
+        "label": "callerAllowed"
+      },
+      {
+        "pc": 8,
+        "path": "steps[0]",
+        "label": "callerAllowed"
+      },
+      {
+        "pc": 9,
+        "path": "steps[1]"
+      }
+    ]
+  },
+  "capture-return-data": {
+    "hash": "7dd03965d724194b61e78ec201f6fe3d64910533f897d287df7592fe4a199d0f",
+    "stats": {
+      "payloadBytes": 177,
+      "fixedAccounts": 2,
+      "batchStride": 0,
+      "batchMaxIterations": 0,
+      "batchMinIterations": 0,
+      "inputs": 0,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 1
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 11,
+      "instructions": 8,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 1,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 1,
+      "maxCpiDataLength": 1,
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 2097663,
+      "worstCaseVmCu": 2660,
+      "emitEvent": false
+    },
+    "sourceMap": [
+      {
+        "pc": 0,
+        "path": "steps[0]",
+        "label": "getAccountDataSize"
+      },
+      {
+        "pc": 1,
+        "path": "steps[1]",
+        "label": "captureSize"
+      },
+      {
+        "pc": 2,
+        "path": "steps[2]",
+        "label": "eightBytes"
+      },
+      {
+        "pc": 3,
+        "path": "steps[2]",
+        "label": "eightBytes"
+      },
+      {
+        "pc": 5,
+        "path": "steps[2]",
+        "label": "eightBytes"
+      },
+      {
+        "pc": 6,
+        "path": "steps[3]",
+        "label": "sizeIs165"
+      },
+      {
+        "pc": 8,
+        "path": "steps[3]",
+        "label": "sizeIs165"
+      },
+      {
+        "pc": 10,
+        "path": "steps[3]",
+        "label": "sizeIs165"
+      }
+    ]
+  },
+  "signed-delta": {
+    "hash": "861dfb50ac6abffa4de6e6fe6f0d10409d0246275fcd19be924be13252eb2062",
+    "stats": {
+      "payloadBytes": 218,
+      "fixedAccounts": 3,
+      "batchStride": 0,
+      "batchMaxIterations": 0,
+      "batchMinIterations": 0,
+      "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 4,
+      "banks": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 10,
+      "instructions": 9,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 2228607,
+      "worstCaseVmCu": 2858,
+      "emitEvent": false
+    },
+    "sourceMap": [
+      {
+        "pc": 0,
+        "path": "inputs.maxDrop"
       },
       {
         "pc": 1,
@@ -496,59 +1120,133 @@
       },
       {
         "pc": 3,
-        "path": "steps[0]"
+        "path": "steps[1]"
       },
       {
         "pc": 4,
-        "path": "steps[0]"
+        "path": "steps[2]"
       },
       {
         "pc": 5,
-        "path": "steps[0]"
+        "path": "steps[2]"
       },
       {
         "pc": 6,
-        "path": "steps[0]"
+        "path": "steps[3]",
+        "label": "withinDrop"
       },
       {
         "pc": 7,
-        "path": "steps[0]"
+        "path": "steps[3]",
+        "label": "withinDrop"
       },
       {
         "pc": 8,
+        "path": "steps[4]"
+      }
+    ]
+  },
+  "revalidate-account": {
+    "hash": "9f68d39042cf5c3a74bcc71690303d0f0b4f17b4c7786f828b85503a9aa5be63",
+    "stats": {
+      "payloadBytes": 240,
+      "fixedAccounts": 3,
+      "batchStride": 0,
+      "batchMaxIterations": 0,
+      "batchMinIterations": 0,
+      "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 3,
+      "instructions": 3,
+      "cpis": 1,
+      "pubkeys": 3,
+      "blobBytes": 4,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 131455,
+      "worstCaseVmCu": 2330,
+      "emitEvent": false
+    },
+    "sourceMap": [
+      {
+        "pc": 0,
+        "path": "inputs.amount"
+      },
+      {
+        "pc": 1,
         "path": "steps[0]"
       },
       {
-        "pc": 9,
-        "path": "steps[0]"
-      },
-      {
-        "pc": 10,
-        "path": "steps[0]"
-      },
-      {
-        "pc": 11,
-        "path": "steps[0]"
+        "pc": 2,
+        "path": "steps[1]",
+        "label": "recheckDestination"
       }
     ]
   },
   "dynamic-read": {
-    "hash": "c8e98ec18749c9702e09f7bc7126d339c4cf51dbfe8d0d897c1bc9507e08e2bd",
+    "hash": "88d20a31841152a3b38558f50e5ccdb2b7bed55f0d6fea0d3fd12c005aa9636f",
     "stats": {
-      "payloadBytes": 152,
+      "payloadBytes": 128,
       "fixedAccounts": 1,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 2,
-      "registers": 4,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 3,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 6,
       "instructions": 5,
       "cpis": 0,
+      "pubkeys": 1,
+      "blobBytes": 0,
       "maxExpandedCpis": 0,
+      "maxCpiAccounts": 0,
       "maxCpiDataLength": 0,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 0,
+      "pinnedCallees": [],
+      "calleeSetHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "capFlags": 1531,
+      "worstCaseVmCu": 860,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -565,34 +1263,58 @@
         "label": "fieldMatches"
       },
       {
-        "pc": 3,
+        "pc": 4,
         "path": "steps[0]",
         "label": "fieldMatches"
       },
       {
-        "pc": 4,
+        "pc": 5,
         "path": "steps[0]",
         "label": "fieldMatches"
       }
     ]
   },
   "math-ops": {
-    "hash": "1262ac9b880ae75a8c6b9dbcb6afda4b5b9cc01f3ab642acc54df166f365793c",
+    "hash": "1505602f4ab02581549f39271d6c48e162c8215d58f7924049fffb0546109dc6",
     "stats": {
-      "payloadBytes": 948,
+      "payloadBytes": 428,
       "fixedAccounts": 1,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 5,
-      "registers": 41,
-      "instructions": 50,
-      "cpis": 0,
-      "maxExpandedCpis": 0,
-      "maxCpiDataLength": 0,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 14,
+      "banks": {
+        "w64": 9,
+        "w128": 5,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 2,
+      "codeWords": 58,
+      "instructions": 40,
+      "cpis": 0,
+      "pubkeys": 1,
+      "blobBytes": 64,
+      "maxExpandedCpis": 0,
+      "maxCpiAccounts": 0,
+      "maxCpiDataLength": 0,
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 0,
+      "pinnedCallees": [],
+      "calleeSetHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "capFlags": 1531,
+      "worstCaseVmCu": 3370,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -620,79 +1342,49 @@
         "path": "constants[0]"
       },
       {
-        "pc": 6,
+        "pc": 7,
         "path": "constants[1]"
       },
       {
-        "pc": 7,
+        "pc": 9,
         "path": "constants[2]"
       },
       {
-        "pc": 8,
+        "pc": 11,
         "path": "constants[3]"
       },
       {
-        "pc": 9,
+        "pc": 12,
         "path": "constants[4]"
       },
       {
-        "pc": 10,
+        "pc": 13,
         "path": "constants[5]"
       },
       {
-        "pc": 11,
-        "path": "constants[6]"
-      },
-      {
-        "pc": 12,
-        "path": "constants[7]"
-      },
-      {
-        "pc": 13,
-        "path": "constants[8]"
-      },
-      {
-        "pc": 14,
-        "path": "constants[9]"
-      },
-      {
         "pc": 15,
-        "path": "constants[10]"
-      },
-      {
-        "pc": 16,
-        "path": "constants[11]"
+        "path": "steps[0]",
+        "label": "floor"
       },
       {
         "pc": 17,
-        "path": "constants[12]"
-      },
-      {
-        "pc": 18,
-        "path": "constants[13]"
+        "path": "steps[0]",
+        "label": "floor"
       },
       {
         "pc": 19,
-        "path": "constants[14]"
+        "path": "steps[0]",
+        "label": "floor"
       },
       {
         "pc": 20,
-        "path": "constants[15]"
-      },
-      {
-        "pc": 21,
-        "path": "steps[0]",
-        "label": "floor"
+        "path": "steps[1]",
+        "label": "ceiling"
       },
       {
         "pc": 22,
-        "path": "steps[0]",
-        "label": "floor"
-      },
-      {
-        "pc": 23,
-        "path": "steps[0]",
-        "label": "floor"
+        "path": "steps[1]",
+        "label": "ceiling"
       },
       {
         "pc": 24,
@@ -701,13 +1393,8 @@
       },
       {
         "pc": 25,
-        "path": "steps[1]",
-        "label": "ceiling"
-      },
-      {
-        "pc": 26,
-        "path": "steps[1]",
-        "label": "ceiling"
+        "path": "steps[2]",
+        "label": "wideFloor"
       },
       {
         "pc": 27,
@@ -721,8 +1408,8 @@
       },
       {
         "pc": 29,
-        "path": "steps[2]",
-        "label": "wideFloor"
+        "path": "steps[3]",
+        "label": "remainder"
       },
       {
         "pc": 30,
@@ -736,11 +1423,6 @@
       },
       {
         "pc": 32,
-        "path": "steps[3]",
-        "label": "remainder"
-      },
-      {
-        "pc": 33,
         "path": "steps[4]",
         "label": "highByte"
       },
@@ -750,24 +1432,14 @@
         "label": "highByte"
       },
       {
-        "pc": 35,
-        "path": "steps[4]",
-        "label": "highByte"
-      },
-      {
         "pc": 36,
         "path": "steps[4]",
         "label": "highByte"
       },
       {
-        "pc": 37,
-        "path": "steps[5]",
-        "label": "topBit"
-      },
-      {
         "pc": 38,
-        "path": "steps[5]",
-        "label": "topBit"
+        "path": "steps[4]",
+        "label": "highByte"
       },
       {
         "pc": 39,
@@ -775,19 +1447,14 @@
         "label": "topBit"
       },
       {
-        "pc": 40,
-        "path": "steps[6]",
-        "label": "xorThenOr"
-      },
-      {
         "pc": 41,
-        "path": "steps[6]",
-        "label": "xorThenOr"
+        "path": "steps[5]",
+        "label": "topBit"
       },
       {
         "pc": 42,
-        "path": "steps[6]",
-        "label": "xorThenOr"
+        "path": "steps[5]",
+        "label": "topBit"
       },
       {
         "pc": 43,
@@ -795,54 +1462,95 @@
         "label": "xorThenOr"
       },
       {
-        "pc": 44,
-        "path": "steps[7]",
-        "label": "powerOfTen"
-      },
-      {
         "pc": 45,
-        "path": "steps[7]",
-        "label": "powerOfTen"
-      },
-      {
-        "pc": 46,
-        "path": "steps[7]",
-        "label": "powerOfTen"
+        "path": "steps[6]",
+        "label": "xorThenOr"
       },
       {
         "pc": 47,
-        "path": "steps[8]",
-        "label": "signedRead"
-      },
-      {
-        "pc": 48,
-        "path": "steps[8]",
-        "label": "signedRead"
+        "path": "steps[6]",
+        "label": "xorThenOr"
       },
       {
         "pc": 49,
+        "path": "steps[6]",
+        "label": "xorThenOr"
+      },
+      {
+        "pc": 50,
+        "path": "steps[7]",
+        "label": "powerOfTen"
+      },
+      {
+        "pc": 51,
+        "path": "steps[7]",
+        "label": "powerOfTen"
+      },
+      {
+        "pc": 52,
+        "path": "steps[7]",
+        "label": "powerOfTen"
+      },
+      {
+        "pc": 53,
+        "path": "steps[8]",
+        "label": "signedRead"
+      },
+      {
+        "pc": 55,
+        "path": "steps[8]",
+        "label": "signedRead"
+      },
+      {
+        "pc": 57,
         "path": "steps[8]",
         "label": "signedRead"
       }
     ]
   },
   "loops": {
-    "hash": "f3807294e77b871effa516c81ab93f0cf53520d47ae53784987be4a0320a9172",
+    "hash": "7a5ed39f81eb1b39396d7e62553ebe8b51e6026a97b068a0ea126b8d5a1b8ccb",
     "stats": {
-      "payloadBytes": 532,
+      "payloadBytes": 300,
       "fixedAccounts": 3,
       "batchStride": 1,
       "batchMaxIterations": 3,
       "batchMinIterations": 1,
       "inputs": 2,
-      "registers": 17,
-      "instructions": 25,
-      "cpis": 1,
-      "maxExpandedCpis": 4,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 7,
+      "banks": {
+        "w64": 7,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 27,
+      "instructions": 24,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 4,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 4325759,
+      "worstCaseVmCu": 9280,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -859,15 +1567,11 @@
       },
       {
         "pc": 3,
-        "path": "constants[1]"
-      },
-      {
-        "pc": 4,
         "path": "steps[1]",
         "label": "payEachRound"
       },
       {
-        "pc": 5,
+        "pc": 4,
         "path": "steps[1]",
         "label": "payEachRound"
       },
@@ -893,11 +1597,6 @@
         "label": "indexesAddUp"
       },
       {
-        "pc": 11,
-        "path": "steps[2]",
-        "label": "indexesAddUp"
-      },
-      {
         "pc": 12,
         "path": "steps[2]",
         "label": "indexesAddUp"
@@ -914,8 +1613,8 @@
       },
       {
         "pc": 15,
-        "path": "steps[4]",
-        "label": "totalRows"
+        "path": "steps[2]",
+        "label": "indexesAddUp"
       },
       {
         "pc": 16,
@@ -924,7 +1623,8 @@
       },
       {
         "pc": 17,
-        "path": "steps[4].steps[0]"
+        "path": "steps[4]",
+        "label": "totalRows"
       },
       {
         "pc": 18,
@@ -936,13 +1636,12 @@
       },
       {
         "pc": 20,
-        "path": "steps[5]",
-        "label": "checkShares"
+        "path": "steps[4].steps[0]"
       },
       {
         "pc": 21,
-        "path": "steps[5].steps[0]",
-        "label": "noRowAboveHalf"
+        "path": "steps[5]",
+        "label": "checkShares"
       },
       {
         "pc": 22,
@@ -955,73 +1654,130 @@
         "label": "noRowAboveHalf"
       },
       {
-        "pc": 24,
+        "pc": 25,
+        "path": "steps[5].steps[0]",
+        "label": "noRowAboveHalf"
+      },
+      {
+        "pc": 26,
         "path": "steps[5].steps[0]",
         "label": "noRowAboveHalf"
       }
     ]
   },
   "return-data": {
-    "hash": "5bfabdb94fbbdd8990689415bfaf3cb223c655d88a96a49195968ca1cbb59808",
+    "hash": "42c9549e10901ea788262a877317fe0351219fa478cc0069b50806dce3df6bf0",
     "stats": {
-      "payloadBytes": 175,
+      "payloadBytes": 161,
       "fixedAccounts": 2,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 0,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 3,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 1
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 7,
       "instructions": 5,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 1,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 1,
       "maxCpiDataLength": 1,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 2097663,
+      "worstCaseVmCu": 2560,
+      "emitEvent": false
     },
     "sourceMap": [
       {
         "pc": 0,
-        "path": "constants[0]"
+        "path": "steps[0]",
+        "label": "getAccountDataSize"
       },
       {
         "pc": 1,
-        "path": "steps[0]",
-        "label": "getAccountDataSize"
+        "path": "steps[1]"
       },
       {
         "pc": 2,
         "path": "steps[1]"
       },
       {
-        "pc": 3,
+        "pc": 4,
         "path": "steps[2]",
         "label": "sizeIs165"
       },
       {
-        "pc": 4,
+        "pc": 6,
         "path": "steps[2]",
         "label": "sizeIs165"
       }
     ]
   },
   "output": {
-    "hash": "4c21afc221a389807198ecce49bb6d5694dc0dadbaaef13b6444c5157d713dd3",
+    "hash": "c0fdf1f851805fd462c73a75059e1d0678ea6efb401b979bec04b5eb89f68ead",
     "stats": {
-      "payloadBytes": 396,
+      "payloadBytes": 290,
       "fixedAccounts": 2,
       "batchStride": 1,
       "batchMaxIterations": 2,
       "batchMinIterations": 1,
       "inputs": 2,
-      "registers": 7,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 5,
+      "banks": {
+        "w64": 3,
+        "w128": 0,
+        "pk": 1,
+        "bytes": 1
+      },
+      "carryLimits": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 1
+      },
+      "constsU64": 1,
+      "codeWords": 16,
       "instructions": 13,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 12,
       "maxExpandedCpis": 2,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 3,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 7471487,
+      "worstCaseVmCu": 5844,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -1060,47 +1816,73 @@
         "label": "logRow"
       },
       {
-        "pc": 8,
-        "path": "steps[1].steps[2]"
-      },
-      {
         "pc": 9,
         "path": "steps[1].steps[2]"
       },
       {
         "pc": 10,
+        "path": "steps[1].steps[2]"
+      },
+      {
+        "pc": 11,
         "path": "steps[2]",
         "label": "logMemo"
       },
       {
-        "pc": 11,
+        "pc": 13,
         "path": "steps[3]",
         "label": "returnTotal"
       },
       {
-        "pc": 12,
+        "pc": 14,
         "path": "steps[3]",
         "label": "returnTotal"
       }
     ]
   },
   "event-flag": {
-    "hash": "df163e083afb3a8a9cc2faae9d70f8d58ee720200e2b8b2a592f3e304e51bf6d",
+    "hash": "e581e4bd965c47d90dd36fc614df4f3b9bd0bee86b1e68e87bcfda7d4793f7c0",
     "stats": {
-      "payloadBytes": 152,
+      "payloadBytes": 172,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
       "registers": 1,
+      "banks": {
+        "w64": 1,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 2,
       "instructions": 2,
       "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
       "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
       "maxCpiDataLength": 12,
-      "emitEvent": true,
-      "rowInputs": 0,
-      "accountGroups": 0
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 1180031,
+      "worstCaseVmCu": 2250,
+      "emitEvent": true
     },
     "sourceMap": [
       {
@@ -1114,22 +1896,46 @@
     ]
   },
   "introspection": {
-    "hash": "06170f630d38980ec27ffda33b03b624ff92c9cf8d68517650cff4c11d8041dd",
+    "hash": "837a1712670d958108b777bd7fdc34f8d717b9ad9f72d131fc30c90f21bd1550",
     "stats": {
-      "payloadBytes": 1010,
+      "payloadBytes": 498,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 3,
-      "registers": 41,
-      "instructions": 53,
-      "cpis": 0,
-      "maxExpandedCpis": 0,
-      "maxCpiDataLength": 0,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 12,
+      "banks": {
+        "w64": 7,
+        "w128": 0,
+        "pk": 2,
+        "bytes": 3
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 2,
+      "codeWords": 68,
+      "instructions": 48,
+      "cpis": 0,
+      "pubkeys": 3,
+      "blobBytes": 6,
+      "maxExpandedCpis": 0,
+      "maxCpiAccounts": 0,
+      "maxCpiDataLength": 0,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 0,
+      "pinnedCallees": [],
+      "calleeSetHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "capFlags": 263675,
+      "worstCaseVmCu": 3651,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -1161,31 +1967,16 @@
         "path": "constants[3]"
       },
       {
-        "pc": 7,
+        "pc": 8,
         "path": "constants[4]"
       },
       {
-        "pc": 8,
-        "path": "constants[5]"
-      },
-      {
-        "pc": 9,
-        "path": "constants[6]"
-      },
-      {
         "pc": 10,
-        "path": "constants[7]"
-      },
-      {
-        "pc": 11,
-        "path": "constants[8]"
+        "path": "steps[0]",
+        "label": "threeInstructions"
       },
       {
         "pc": 12,
-        "path": "constants[9]"
-      },
-      {
-        "pc": 13,
         "path": "steps[0]",
         "label": "threeInstructions"
       },
@@ -1196,11 +1987,6 @@
       },
       {
         "pc": 15,
-        "path": "steps[0]",
-        "label": "threeInstructions"
-      },
-      {
-        "pc": 16,
         "path": "steps[1]",
         "label": "runsSecond"
       },
@@ -1210,14 +1996,9 @@
         "label": "runsSecond"
       },
       {
-        "pc": 18,
+        "pc": 19,
         "path": "steps[1]",
         "label": "runsSecond"
-      },
-      {
-        "pc": 19,
-        "path": "steps[2]",
-        "label": "neighbourIsMemo"
       },
       {
         "pc": 20,
@@ -1225,308 +2006,214 @@
         "label": "neighbourIsMemo"
       },
       {
-        "pc": 21,
+        "pc": 22,
         "path": "steps[2]",
         "label": "neighbourIsMemo"
       },
       {
-        "pc": 22,
-        "path": "steps[3]",
-        "label": "oneAccount"
-      },
-      {
         "pc": 23,
-        "path": "steps[3]",
-        "label": "oneAccount"
+        "path": "steps[2]",
+        "label": "neighbourIsMemo"
       },
       {
         "pc": 24,
         "path": "steps[3]",
         "label": "oneAccount"
-      },
-      {
-        "pc": 25,
-        "path": "steps[4]",
-        "label": "memoNamesItsSigner"
       },
       {
         "pc": 26,
-        "path": "steps[4]",
-        "label": "memoNamesItsSigner"
-      },
-      {
-        "pc": 27,
-        "path": "steps[4]",
-        "label": "memoNamesItsSigner"
+        "path": "steps[3]",
+        "label": "oneAccount"
       },
       {
         "pc": 28,
+        "path": "steps[3]",
+        "label": "oneAccount"
+      },
+      {
+        "pc": 29,
         "path": "steps[4]",
         "label": "memoNamesItsSigner"
       },
       {
-        "pc": 29,
-        "path": "steps[5]",
-        "label": "memoIsSigned"
-      },
-      {
-        "pc": 30,
-        "path": "steps[5]",
-        "label": "memoIsSigned"
-      },
-      {
         "pc": 31,
-        "path": "steps[5]",
-        "label": "memoIsSigned"
+        "path": "steps[4]",
+        "label": "memoNamesItsSigner"
       },
       {
         "pc": 32,
+        "path": "steps[4]",
+        "label": "memoNamesItsSigner"
+      },
+      {
+        "pc": 33,
+        "path": "steps[4]",
+        "label": "memoNamesItsSigner"
+      },
+      {
+        "pc": 34,
         "path": "steps[5]",
         "label": "memoIsSigned"
       },
       {
-        "pc": 33,
-        "path": "steps[6]",
-        "label": "signerIsReadOnly"
-      },
-      {
-        "pc": 34,
-        "path": "steps[6]",
-        "label": "signerIsReadOnly"
-      },
-      {
-        "pc": 35,
-        "path": "steps[6]",
-        "label": "signerIsReadOnly"
-      },
-      {
         "pc": 36,
-        "path": "steps[6]",
-        "label": "signerIsReadOnly"
-      },
-      {
-        "pc": 37,
-        "path": "steps[6]",
-        "label": "signerIsReadOnly"
+        "path": "steps[5]",
+        "label": "memoIsSigned"
       },
       {
         "pc": 38,
-        "path": "steps[7]",
-        "label": "memoIsSixBytes"
+        "path": "steps[5]",
+        "label": "memoIsSigned"
       },
       {
         "pc": 39,
-        "path": "steps[7]",
-        "label": "memoIsSixBytes"
+        "path": "steps[5]",
+        "label": "memoIsSigned"
       },
       {
         "pc": 40,
+        "path": "steps[6]",
+        "label": "signerIsReadOnly"
+      },
+      {
+        "pc": 42,
+        "path": "steps[6]",
+        "label": "signerIsReadOnly"
+      },
+      {
+        "pc": 43,
+        "path": "steps[6]",
+        "label": "signerIsReadOnly"
+      },
+      {
+        "pc": 44,
+        "path": "steps[6]",
+        "label": "signerIsReadOnly"
+      },
+      {
+        "pc": 45,
+        "path": "steps[6]",
+        "label": "signerIsReadOnly"
+      },
+      {
+        "pc": 46,
         "path": "steps[7]",
         "label": "memoIsSixBytes"
       },
       {
-        "pc": 41,
-        "path": "steps[8]",
-        "label": "memoSaysBefore"
-      },
-      {
-        "pc": 42,
-        "path": "steps[8]",
-        "label": "memoSaysBefore"
-      },
-      {
-        "pc": 43,
-        "path": "steps[8]",
-        "label": "memoSaysBefore"
-      },
-      {
-        "pc": 44,
-        "path": "steps[9]"
-      },
-      {
-        "pc": 45,
-        "path": "steps[10]",
-        "label": "lastMemoSaysAfter"
-      },
-      {
-        "pc": 46,
-        "path": "steps[10]",
-        "label": "lastMemoSaysAfter"
-      },
-      {
-        "pc": 47,
-        "path": "steps[11]",
-        "label": "fiveBytes"
-      },
-      {
         "pc": 48,
-        "path": "steps[11]",
-        "label": "fiveBytes"
-      },
-      {
-        "pc": 49,
-        "path": "steps[11]",
-        "label": "fiveBytes"
+        "path": "steps[7]",
+        "label": "memoIsSixBytes"
       },
       {
         "pc": 50,
-        "path": "steps[12]",
-        "label": "mintHasSixDecimals"
+        "path": "steps[7]",
+        "label": "memoIsSixBytes"
       },
       {
         "pc": 51,
-        "path": "steps[12]",
-        "label": "mintHasSixDecimals"
-      },
-      {
-        "pc": 52,
-        "path": "steps[12]",
-        "label": "mintHasSixDecimals"
-      }
-    ]
-  },
-  "rate-limited-transfer": {
-    "hash": "4cc863d3898a95a6f40ccd9db263ef1c02305942cec69e0b94c00d0b5446e50c",
-    "stats": {
-      "payloadBytes": 528,
-      "fixedAccounts": 4,
-      "batchStride": 0,
-      "batchMaxIterations": 0,
-      "batchMinIterations": 0,
-      "inputs": 1,
-      "registers": 20,
-      "instructions": 25,
-      "cpis": 1,
-      "maxExpandedCpis": 4,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
-      "rowInputs": 0,
-      "accountGroups": 0
-    },
-    "sourceMap": [
-      {
-        "pc": 0,
-        "path": "inputs.amount"
-      },
-      {
-        "pc": 1,
-        "path": "constants[0]"
-      },
-      {
-        "pc": 2,
-        "path": "constants[1]"
-      },
-      {
-        "pc": 3,
-        "path": "accounts.limits"
-      },
-      {
-        "pc": 4,
-        "path": "accounts.limits"
-      },
-      {
-        "pc": 5,
-        "path": "steps[0]"
-      },
-      {
-        "pc": 6,
-        "path": "steps[1]"
-      },
-      {
-        "pc": 7,
-        "path": "steps[1]"
-      },
-      {
-        "pc": 8,
-        "path": "steps[2]"
-      },
-      {
-        "pc": 9,
-        "path": "steps[2]"
-      },
-      {
-        "pc": 10,
-        "path": "steps[3]"
-      },
-      {
-        "pc": 11,
-        "path": "steps[3]"
-      },
-      {
-        "pc": 12,
-        "path": "steps[3]"
-      },
-      {
-        "pc": 13,
-        "path": "steps[3]"
-      },
-      {
-        "pc": 14,
-        "path": "steps[4]"
-      },
-      {
-        "pc": 15,
-        "path": "steps[4]"
-      },
-      {
-        "pc": 16,
-        "path": "steps[4]"
-      },
-      {
-        "pc": 17,
-        "path": "steps[4]"
-      },
-      {
-        "pc": 18,
-        "path": "steps[5]",
-        "label": "withinRateLimit"
-      },
-      {
-        "pc": 19,
-        "path": "steps[5]",
-        "label": "withinRateLimit"
-      },
-      {
-        "pc": 20,
-        "path": "steps[5]",
-        "label": "withinRateLimit"
-      },
-      {
-        "pc": 21,
-        "path": "steps[6]"
-      },
-      {
-        "pc": 22,
-        "path": "steps[6]"
-      },
-      {
-        "pc": 23,
-        "path": "steps[7]"
-      },
-      {
-        "pc": 24,
         "path": "steps[8]",
-        "label": "pay"
+        "label": "memoSaysBefore"
+      },
+      {
+        "pc": 53,
+        "path": "steps[8]",
+        "label": "memoSaysBefore"
+      },
+      {
+        "pc": 55,
+        "path": "steps[8]",
+        "label": "memoSaysBefore"
+      },
+      {
+        "pc": 56,
+        "path": "steps[9]"
+      },
+      {
+        "pc": 58,
+        "path": "steps[10]",
+        "label": "lastMemoSaysAfter"
+      },
+      {
+        "pc": 59,
+        "path": "steps[10]",
+        "label": "lastMemoSaysAfter"
+      },
+      {
+        "pc": 60,
+        "path": "steps[11]",
+        "label": "fiveBytes"
+      },
+      {
+        "pc": 61,
+        "path": "steps[11]",
+        "label": "fiveBytes"
+      },
+      {
+        "pc": 63,
+        "path": "steps[11]",
+        "label": "fiveBytes"
+      },
+      {
+        "pc": 64,
+        "path": "steps[12]",
+        "label": "mintHasSixDecimals"
+      },
+      {
+        "pc": 66,
+        "path": "steps[12]",
+        "label": "mintHasSixDecimals"
+      },
+      {
+        "pc": 67,
+        "path": "steps[12]",
+        "label": "mintHasSixDecimals"
       }
     ]
   },
   "signed-quote-settlement": {
-    "hash": "22938ca1c2243f5a215f7c74b02716d8f5d2de64ea1665254656bb57b14c596e",
+    "hash": "007923d50efcdb80e1f2f2b981d5f49cc706574511a1b66f63a58605654a0670",
     "stats": {
-      "payloadBytes": 1362,
+      "payloadBytes": 802,
       "fixedAccounts": 8,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 1,
-      "registers": 55,
-      "instructions": 67,
-      "cpis": 2,
-      "maxExpandedCpis": 2,
-      "maxCpiDataLength": 9,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 14,
+      "banks": {
+        "w64": 8,
+        "w128": 4,
+        "pk": 2,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 5,
+      "codeWords": 90,
+      "instructions": 64,
+      "cpis": 2,
+      "pubkeys": 4,
+      "blobBytes": 34,
+      "maxExpandedCpis": 2,
+      "maxCpiAccounts": 3,
+      "maxCpiDataLength": 9,
+      "maxSignerSlots": 2,
+      "maxWritableSlots": 4,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 917851,
+      "worstCaseVmCu": 8320,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -1546,62 +2233,44 @@
         "path": "constants[2]"
       },
       {
-        "pc": 4,
+        "pc": 5,
         "path": "constants[3]"
       },
       {
-        "pc": 5,
+        "pc": 7,
         "path": "constants[4]"
       },
       {
-        "pc": 6,
+        "pc": 8,
         "path": "constants[5]"
       },
       {
-        "pc": 7,
+        "pc": 9,
         "path": "constants[6]"
       },
       {
-        "pc": 8,
+        "pc": 10,
         "path": "constants[7]"
       },
       {
-        "pc": 9,
-        "path": "constants[8]"
-      },
-      {
-        "pc": 10,
-        "path": "constants[9]"
-      },
-      {
         "pc": 11,
-        "path": "constants[10]"
-      },
-      {
-        "pc": 12,
-        "path": "constants[11]"
+        "path": "steps[0]",
+        "label": "quoteInstructionIndex"
       },
       {
         "pc": 13,
-        "path": "constants[12]"
-      },
-      {
-        "pc": 14,
-        "path": "constants[13]"
+        "path": "steps[0]",
+        "label": "quoteInstructionIndex"
       },
       {
         "pc": 15,
-        "path": "constants[14]"
-      },
-      {
-        "pc": 16,
-        "path": "steps[0]",
-        "label": "quoteInstructionIndex"
+        "path": "steps[1]",
+        "label": "quoteIsEd25519"
       },
       {
         "pc": 17,
-        "path": "steps[0]",
-        "label": "quoteInstructionIndex"
+        "path": "steps[1]",
+        "label": "quoteIsEd25519"
       },
       {
         "pc": 18,
@@ -1610,13 +2279,8 @@
       },
       {
         "pc": 19,
-        "path": "steps[1]",
-        "label": "quoteIsEd25519"
-      },
-      {
-        "pc": 20,
-        "path": "steps[1]",
-        "label": "quoteIsEd25519"
+        "path": "steps[2]",
+        "label": "quoteIsOneSelfContainedSignature"
       },
       {
         "pc": 21,
@@ -1635,21 +2299,11 @@
       },
       {
         "pc": 24,
-        "path": "steps[2]",
-        "label": "quoteIsOneSelfContainedSignature"
-      },
-      {
-        "pc": 25,
         "path": "steps[3]",
         "label": "quoteIsBySigner"
       },
       {
         "pc": 26,
-        "path": "steps[3]",
-        "label": "quoteIsBySigner"
-      },
-      {
-        "pc": 27,
         "path": "steps[3]",
         "label": "quoteIsBySigner"
       },
@@ -1665,18 +2319,13 @@
       },
       {
         "pc": 30,
-        "path": "steps[4]",
-        "label": "quoteMessageOffset"
+        "path": "steps[3]",
+        "label": "quoteIsBySigner"
       },
       {
         "pc": 31,
-        "path": "steps[5]",
-        "label": "quoteIsTagged"
-      },
-      {
-        "pc": 32,
-        "path": "steps[5]",
-        "label": "quoteIsTagged"
+        "path": "steps[4]",
+        "label": "quoteMessageOffset"
       },
       {
         "pc": 33,
@@ -1684,19 +2333,14 @@
         "label": "quoteIsTagged"
       },
       {
-        "pc": 34,
-        "path": "steps[6]",
-        "label": "quoteHasNotExpired"
-      },
-      {
         "pc": 35,
-        "path": "steps[6]",
-        "label": "quoteHasNotExpired"
+        "path": "steps[5]",
+        "label": "quoteIsTagged"
       },
       {
         "pc": 36,
-        "path": "steps[6]",
-        "label": "quoteHasNotExpired"
+        "path": "steps[5]",
+        "label": "quoteIsTagged"
       },
       {
         "pc": 37,
@@ -1709,172 +2353,227 @@
         "label": "quoteHasNotExpired"
       },
       {
-        "pc": 39,
-        "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
-      },
-      {
         "pc": 40,
-        "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
-      },
-      {
-        "pc": 41,
-        "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
+        "path": "steps[6]",
+        "label": "quoteHasNotExpired"
       },
       {
         "pc": 42,
-        "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
+        "path": "steps[6]",
+        "label": "quoteHasNotExpired"
       },
       {
         "pc": 43,
+        "path": "steps[6]",
+        "label": "quoteHasNotExpired"
+      },
+      {
+        "pc": 44,
         "path": "steps[7]",
         "label": "quoteIsForThisTaker"
       },
       {
-        "pc": 44,
-        "path": "steps[8]",
-        "label": "withinTheQuotedSize"
-      },
-      {
-        "pc": 45,
-        "path": "steps[8]",
-        "label": "withinTheQuotedSize"
-      },
-      {
         "pc": 46,
-        "path": "steps[8]",
-        "label": "withinTheQuotedSize"
-      },
-      {
-        "pc": 47,
-        "path": "steps[8]",
-        "label": "withinTheQuotedSize"
+        "path": "steps[7]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 48,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
+        "path": "steps[7]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 49,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
+        "path": "steps[7]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 50,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
+        "path": "steps[7]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 51,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
-      },
-      {
-        "pc": 52,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
+        "path": "steps[8]",
+        "label": "withinTheQuotedSize"
       },
       {
         "pc": 53,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
-      },
-      {
-        "pc": 54,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
+        "path": "steps[8]",
+        "label": "withinTheQuotedSize"
       },
       {
         "pc": 55,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
+        "path": "steps[8]",
+        "label": "withinTheQuotedSize"
       },
       {
         "pc": 56,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
+        "path": "steps[8]",
+        "label": "withinTheQuotedSize"
       },
       {
         "pc": 57,
+        "path": "steps[9]",
+        "label": "paysInTheQuotedMint"
+      },
+      {
+        "pc": 59,
+        "path": "steps[9]",
+        "label": "paysInTheQuotedMint"
+      },
+      {
+        "pc": 61,
+        "path": "steps[9]",
+        "label": "paysInTheQuotedMint"
+      },
+      {
+        "pc": 63,
+        "path": "steps[9]",
+        "label": "paysInTheQuotedMint"
+      },
+      {
+        "pc": 64,
+        "path": "steps[9]",
+        "label": "paysInTheQuotedMint"
+      },
+      {
+        "pc": 65,
         "path": "steps[10]",
         "label": "deliversTheQuotedMint"
       },
       {
-        "pc": 58,
+        "pc": 67,
+        "path": "steps[10]",
+        "label": "deliversTheQuotedMint"
+      },
+      {
+        "pc": 69,
+        "path": "steps[10]",
+        "label": "deliversTheQuotedMint"
+      },
+      {
+        "pc": 71,
+        "path": "steps[10]",
+        "label": "deliversTheQuotedMint"
+      },
+      {
+        "pc": 72,
+        "path": "steps[10]",
+        "label": "deliversTheQuotedMint"
+      },
+      {
+        "pc": 73,
         "path": "steps[11]",
         "label": "paymentReachesTheMaker"
       },
       {
-        "pc": 59,
+        "pc": 75,
         "path": "steps[11]",
         "label": "paymentReachesTheMaker"
       },
       {
-        "pc": 60,
+        "pc": 76,
         "path": "steps[11]",
         "label": "paymentReachesTheMaker"
       },
       {
-        "pc": 61,
+        "pc": 77,
         "path": "steps[11]",
         "label": "paymentReachesTheMaker"
       },
       {
-        "pc": 62,
+        "pc": 78,
         "path": "steps[12]",
-        "label": "priceTheFill"
+        "label": "distinctQuoteAccounts"
       },
       {
-        "pc": 63,
+        "pc": 79,
         "path": "steps[12]",
-        "label": "priceTheFill"
+        "label": "distinctQuoteAccounts"
       },
       {
-        "pc": 64,
+        "pc": 80,
         "path": "steps[12]",
-        "label": "priceTheFill"
+        "label": "distinctQuoteAccounts"
       },
       {
-        "pc": 65,
+        "pc": 81,
+        "path": "steps[12]",
+        "label": "distinctQuoteAccounts"
+      },
+      {
+        "pc": 82,
         "path": "steps[13]",
+        "label": "priceTheFill"
+      },
+      {
+        "pc": 84,
+        "path": "steps[13]",
+        "label": "priceTheFill"
+      },
+      {
+        "pc": 86,
+        "path": "steps[13]",
+        "label": "priceTheFill"
+      },
+      {
+        "pc": 88,
+        "path": "steps[14]",
         "label": "takerPays"
       },
       {
-        "pc": 66,
-        "path": "steps[14]",
+        "pc": 89,
+        "path": "steps[15]",
         "label": "makerDelivers"
       }
     ]
   },
   "pinned-mint-read": {
-    "hash": "4b488823e719c1badf3afe80f299617616d8a1a4dd9684ba4cb56506a6f4cbd5",
+    "hash": "89407b5ba6f1de3fd1f3e5c247cffa9d3f83827386758c318ce5cb83f23e3763",
     "stats": {
-      "payloadBytes": 160,
+      "payloadBytes": 148,
       "fixedAccounts": 1,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 0,
-      "registers": 3,
-      "instructions": 4,
-      "cpis": 0,
-      "maxExpandedCpis": 0,
-      "maxCpiDataLength": 0,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 2,
+      "banks": {
+        "w64": 2,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 5,
+      "instructions": 3,
+      "cpis": 0,
+      "pubkeys": 2,
+      "blobBytes": 0,
+      "maxExpandedCpis": 0,
+      "maxCpiAccounts": 0,
+      "maxCpiDataLength": 0,
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 0,
+      "pinnedCalleeCount": 0,
+      "pinnedCallees": [],
+      "calleeSetHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "capFlags": 1535,
+      "worstCaseVmCu": 800,
+      "emitEvent": false
     },
     "sourceMap": [
       {
         "pc": 0,
-        "path": "constants[0]"
-      },
-      {
-        "pc": 1,
         "path": "steps[0]",
         "label": "sixDecimals"
       },
@@ -1884,29 +2583,55 @@
         "label": "sixDecimals"
       },
       {
-        "pc": 3,
+        "pc": 4,
         "path": "steps[0]",
         "label": "sixDecimals"
       }
     ]
   },
   "register-reuse-signed-quote": {
-    "hash": "b1101c8dea2932598ffffe14f80ed449f3b0ac67028d692ad166e3a0d8a0fa4a",
+    "hash": "9116d59fe1f3c250e427dd6d5dac01a1c13cd6a4199ac4bd1000218a0e10fd20",
     "stats": {
-      "payloadBytes": 1778,
-      "fixedAccounts": 10,
+      "payloadBytes": 890,
+      "fixedAccounts": 8,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
-      "inputs": 1,
-      "registers": 20,
-      "instructions": 90,
-      "cpis": 2,
-      "maxExpandedCpis": 5,
-      "maxCpiDataLength": 9,
-      "emitEvent": false,
+      "inputs": 2,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 17,
+      "banks": {
+        "w64": 8,
+        "w128": 4,
+        "pk": 4,
+        "bytes": 1
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 5,
+      "codeWords": 98,
+      "instructions": 70,
+      "cpis": 2,
+      "pubkeys": 5,
+      "blobBytes": 42,
+      "maxExpandedCpis": 2,
+      "maxCpiAccounts": 3,
+      "maxCpiDataLength": 9,
+      "maxSignerSlots": 2,
+      "maxWritableSlots": 4,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "ddef523bb5b58510b066284503f256afab8b7354b1b45c8e5ba68c1c6ecab38d",
+      "capFlags": 917851,
+      "worstCaseVmCu": 11120,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -1915,433 +2640,384 @@
       },
       {
         "pc": 1,
-        "path": "constants[0]"
+        "path": "inputs.takerProof"
       },
       {
         "pc": 2,
-        "path": "constants[1]"
+        "path": "constants[0]"
       },
       {
         "pc": 3,
-        "path": "constants[2]"
+        "path": "constants[1]"
       },
       {
         "pc": 4,
-        "path": "constants[3]"
+        "path": "constants[2]"
       },
       {
         "pc": 5,
-        "path": "constants[4]"
-      },
-      {
-        "pc": 6,
-        "path": "constants[5]"
+        "path": "constants[3]"
       },
       {
         "pc": 7,
-        "path": "constants[6]"
-      },
-      {
-        "pc": 8,
-        "path": "constants[7]"
+        "path": "constants[4]"
       },
       {
         "pc": 9,
-        "path": "constants[8]"
+        "path": "constants[5]"
       },
       {
         "pc": 10,
-        "path": "constants[9]"
+        "path": "constants[6]"
       },
       {
         "pc": 11,
-        "path": "constants[10]"
+        "path": "constants[7]"
       },
       {
         "pc": 12,
-        "path": "constants[11]"
+        "path": "constants[8]"
       },
       {
         "pc": 13,
-        "path": "constants[12]"
+        "path": "steps[0]",
+        "label": "takerAllowlisted"
       },
       {
         "pc": 14,
-        "path": "constants[13]"
-      },
-      {
-        "pc": 15,
-        "path": "constants[14]"
+        "path": "steps[0]",
+        "label": "takerAllowlisted"
       },
       {
         "pc": 16,
-        "path": "constants[15]"
-      },
-      {
-        "pc": 17,
-        "path": "constants[16]"
+        "path": "steps[0]",
+        "label": "takerAllowlisted"
       },
       {
         "pc": 18,
-        "path": "accounts.takerFills"
+        "path": "steps[0]",
+        "label": "takerAllowlisted"
       },
       {
         "pc": 19,
-        "path": "accounts.takerFills"
-      },
-      {
-        "pc": 20,
-        "path": "steps[0]",
+        "path": "steps[1]",
         "label": "quoteInstructionIndex"
       },
       {
         "pc": 21,
-        "path": "steps[0]",
+        "path": "steps[1]",
         "label": "quoteInstructionIndex"
       },
       {
-        "pc": 22,
-        "path": "steps[1]",
-        "label": "quoteIsEd25519"
-      },
-      {
         "pc": 23,
-        "path": "steps[1]",
-        "label": "quoteIsEd25519"
-      },
-      {
-        "pc": 24,
-        "path": "steps[1]",
+        "path": "steps[2]",
         "label": "quoteIsEd25519"
       },
       {
         "pc": 25,
         "path": "steps[2]",
-        "label": "quoteIsOneSelfContainedSignature"
+        "label": "quoteIsEd25519"
       },
       {
         "pc": 26,
         "path": "steps[2]",
-        "label": "quoteIsOneSelfContainedSignature"
+        "label": "quoteIsEd25519"
       },
       {
         "pc": 27,
-        "path": "steps[2]",
-        "label": "quoteIsOneSelfContainedSignature"
-      },
-      {
-        "pc": 28,
-        "path": "steps[2]",
+        "path": "steps[3]",
         "label": "quoteIsOneSelfContainedSignature"
       },
       {
         "pc": 29,
         "path": "steps[3]",
-        "label": "quoteIsBySigner"
+        "label": "quoteIsOneSelfContainedSignature"
       },
       {
         "pc": 30,
         "path": "steps[3]",
-        "label": "quoteIsBySigner"
+        "label": "quoteIsOneSelfContainedSignature"
       },
       {
         "pc": 31,
         "path": "steps[3]",
-        "label": "quoteIsBySigner"
+        "label": "quoteIsOneSelfContainedSignature"
       },
       {
         "pc": 32,
-        "path": "steps[3]",
-        "label": "quoteIsBySigner"
-      },
-      {
-        "pc": 33,
-        "path": "steps[3]",
+        "path": "steps[4]",
         "label": "quoteIsBySigner"
       },
       {
         "pc": 34,
         "path": "steps[4]",
-        "label": "quoteMessageOffset"
-      },
-      {
-        "pc": 35,
-        "path": "steps[5]",
-        "label": "quoteIsTagged"
+        "label": "quoteIsBySigner"
       },
       {
         "pc": 36,
-        "path": "steps[5]",
-        "label": "quoteIsTagged"
+        "path": "steps[4]",
+        "label": "quoteIsBySigner"
       },
       {
         "pc": 37,
-        "path": "steps[5]",
-        "label": "quoteIsTagged"
+        "path": "steps[4]",
+        "label": "quoteIsBySigner"
       },
       {
         "pc": 38,
-        "path": "steps[6]",
-        "label": "quoteHasNotExpired"
+        "path": "steps[4]",
+        "label": "quoteIsBySigner"
       },
       {
         "pc": 39,
-        "path": "steps[6]",
-        "label": "quoteHasNotExpired"
-      },
-      {
-        "pc": 40,
-        "path": "steps[6]",
-        "label": "quoteHasNotExpired"
+        "path": "steps[5]",
+        "label": "quoteMessageOffset"
       },
       {
         "pc": 41,
         "path": "steps[6]",
-        "label": "quoteHasNotExpired"
-      },
-      {
-        "pc": 42,
-        "path": "steps[6]",
-        "label": "quoteHasNotExpired"
+        "label": "quoteIsTagged"
       },
       {
         "pc": 43,
-        "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
+        "path": "steps[6]",
+        "label": "quoteIsTagged"
       },
       {
         "pc": 44,
-        "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
+        "path": "steps[6]",
+        "label": "quoteIsTagged"
       },
       {
         "pc": 45,
         "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
+        "label": "quoteHasNotExpired"
       },
       {
         "pc": 46,
         "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
-      },
-      {
-        "pc": 47,
-        "path": "steps[7]",
-        "label": "quoteIsForThisTaker"
+        "label": "quoteHasNotExpired"
       },
       {
         "pc": 48,
-        "path": "steps[8]",
-        "label": "withinTheQuotedSize"
-      },
-      {
-        "pc": 49,
-        "path": "steps[8]",
-        "label": "withinTheQuotedSize"
+        "path": "steps[7]",
+        "label": "quoteHasNotExpired"
       },
       {
         "pc": 50,
-        "path": "steps[8]",
-        "label": "withinTheQuotedSize"
+        "path": "steps[7]",
+        "label": "quoteHasNotExpired"
       },
       {
         "pc": 51,
-        "path": "steps[8]",
-        "label": "withinTheQuotedSize"
+        "path": "steps[7]",
+        "label": "quoteHasNotExpired"
       },
       {
         "pc": 52,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
-      },
-      {
-        "pc": 53,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
+        "path": "steps[8]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 54,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
-      },
-      {
-        "pc": 55,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
+        "path": "steps[8]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 56,
-        "path": "steps[9]",
-        "label": "paysInTheQuotedMint"
+        "path": "steps[8]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 57,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
+        "path": "steps[8]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 58,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
+        "path": "steps[8]",
+        "label": "quoteIsForThisTaker"
       },
       {
         "pc": 59,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
-      },
-      {
-        "pc": 60,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
+        "path": "steps[9]",
+        "label": "withinTheQuotedSize"
       },
       {
         "pc": 61,
-        "path": "steps[10]",
-        "label": "deliversTheQuotedMint"
-      },
-      {
-        "pc": 62,
-        "path": "steps[11]",
-        "label": "paymentReachesTheMaker"
+        "path": "steps[9]",
+        "label": "withinTheQuotedSize"
       },
       {
         "pc": 63,
-        "path": "steps[11]",
-        "label": "paymentReachesTheMaker"
+        "path": "steps[9]",
+        "label": "withinTheQuotedSize"
       },
       {
         "pc": 64,
-        "path": "steps[11]",
-        "label": "paymentReachesTheMaker"
+        "path": "steps[9]",
+        "label": "withinTheQuotedSize"
       },
       {
         "pc": 65,
-        "path": "steps[11]",
-        "label": "paymentReachesTheMaker"
-      },
-      {
-        "pc": 66,
-        "path": "steps[12]",
-        "label": "priceTheFill"
+        "path": "steps[10]",
+        "label": "paysInTheQuotedMint"
       },
       {
         "pc": 67,
-        "path": "steps[12]",
-        "label": "priceTheFill"
-      },
-      {
-        "pc": 68,
-        "path": "steps[12]",
-        "label": "priceTheFill"
+        "path": "steps[10]",
+        "label": "paysInTheQuotedMint"
       },
       {
         "pc": 69,
-        "path": "steps[13]",
-        "label": "takerPays"
-      },
-      {
-        "pc": 70,
-        "path": "steps[14]",
-        "label": "makerDelivers"
+        "path": "steps[10]",
+        "label": "paysInTheQuotedMint"
       },
       {
         "pc": 71,
-        "path": "steps[15]"
+        "path": "steps[10]",
+        "label": "paysInTheQuotedMint"
       },
       {
         "pc": 72,
-        "path": "steps[16]"
+        "path": "steps[10]",
+        "label": "paysInTheQuotedMint"
       },
       {
         "pc": 73,
-        "path": "steps[16]"
-      },
-      {
-        "pc": 74,
-        "path": "steps[17]"
+        "path": "steps[11]",
+        "label": "deliversTheQuotedMint"
       },
       {
         "pc": 75,
-        "path": "steps[17]"
-      },
-      {
-        "pc": 76,
-        "path": "steps[18]"
+        "path": "steps[11]",
+        "label": "deliversTheQuotedMint"
       },
       {
         "pc": 77,
-        "path": "steps[18]"
-      },
-      {
-        "pc": 78,
-        "path": "steps[18]"
+        "path": "steps[11]",
+        "label": "deliversTheQuotedMint"
       },
       {
         "pc": 79,
-        "path": "steps[18]"
+        "path": "steps[11]",
+        "label": "deliversTheQuotedMint"
       },
       {
         "pc": 80,
-        "path": "steps[19]"
+        "path": "steps[11]",
+        "label": "deliversTheQuotedMint"
       },
       {
         "pc": 81,
-        "path": "steps[19]"
-      },
-      {
-        "pc": 82,
-        "path": "steps[19]"
+        "path": "steps[12]",
+        "label": "paymentReachesTheMaker"
       },
       {
         "pc": 83,
-        "path": "steps[19]"
+        "path": "steps[12]",
+        "label": "paymentReachesTheMaker"
       },
       {
         "pc": 84,
-        "path": "steps[20]",
-        "label": "withinTakerCap"
+        "path": "steps[12]",
+        "label": "paymentReachesTheMaker"
       },
       {
         "pc": 85,
-        "path": "steps[20]",
-        "label": "withinTakerCap"
+        "path": "steps[12]",
+        "label": "paymentReachesTheMaker"
       },
       {
         "pc": 86,
-        "path": "steps[20]",
-        "label": "withinTakerCap"
+        "path": "steps[13]",
+        "label": "distinctQuoteAccounts"
       },
       {
         "pc": 87,
-        "path": "steps[21]"
+        "path": "steps[13]",
+        "label": "distinctQuoteAccounts"
       },
       {
         "pc": 88,
-        "path": "steps[21]"
+        "path": "steps[13]",
+        "label": "distinctQuoteAccounts"
       },
       {
         "pc": 89,
-        "path": "steps[22]"
+        "path": "steps[13]",
+        "label": "distinctQuoteAccounts"
+      },
+      {
+        "pc": 90,
+        "path": "steps[14]",
+        "label": "priceTheFill"
+      },
+      {
+        "pc": 92,
+        "path": "steps[14]",
+        "label": "priceTheFill"
+      },
+      {
+        "pc": 94,
+        "path": "steps[14]",
+        "label": "priceTheFill"
+      },
+      {
+        "pc": 96,
+        "path": "steps[15]",
+        "label": "takerPays"
+      },
+      {
+        "pc": 97,
+        "path": "steps[16]",
+        "label": "makerDelivers"
       }
     ]
   },
   "register-reuse-loop": {
-    "hash": "e005e3b84375f24bb9d0368419a55b6b9c8be6ed0324b71ae69023b02d27d4bb",
+    "hash": "7fad2fb77289258dc9240a1bee2e7f8f33acc9b3b3167cf38dd8ebd942b3b770",
     "stats": {
-      "payloadBytes": 1756,
+      "payloadBytes": 604,
       "fixedAccounts": 3,
       "batchStride": 0,
       "batchMaxIterations": 0,
       "batchMinIterations": 0,
       "inputs": 2,
-      "registers": 9,
-      "instructions": 101,
-      "cpis": 1,
-      "maxExpandedCpis": 10,
-      "maxCpiDataLength": 12,
-      "emitEvent": false,
       "rowInputs": 0,
-      "accountGroups": 0
+      "accountGroups": 0,
+      "registers": 8,
+      "banks": {
+        "w64": 8,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 4,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 104,
+      "instructions": 99,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 10,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 2228607,
+      "worstCaseVmCu": 28756,
+      "emitEvent": false
     },
     "sourceMap": [
       {
@@ -2358,11 +3034,13 @@
       },
       {
         "pc": 3,
-        "path": "constants[1]"
+        "path": "steps[0]",
+        "label": "before0"
       },
       {
         "pc": 4,
-        "path": "constants[2]"
+        "path": "steps[0]",
+        "label": "before0"
       },
       {
         "pc": 5,
@@ -2376,13 +3054,13 @@
       },
       {
         "pc": 7,
-        "path": "steps[0]",
-        "label": "before0"
+        "path": "steps[1]",
+        "label": "before1"
       },
       {
         "pc": 8,
-        "path": "steps[0]",
-        "label": "before0"
+        "path": "steps[1]",
+        "label": "before1"
       },
       {
         "pc": 9,
@@ -2396,13 +3074,13 @@
       },
       {
         "pc": 11,
-        "path": "steps[1]",
-        "label": "before1"
+        "path": "steps[2]",
+        "label": "before2"
       },
       {
         "pc": 12,
-        "path": "steps[1]",
-        "label": "before1"
+        "path": "steps[2]",
+        "label": "before2"
       },
       {
         "pc": 13,
@@ -2416,13 +3094,13 @@
       },
       {
         "pc": 15,
-        "path": "steps[2]",
-        "label": "before2"
+        "path": "steps[3]",
+        "label": "before3"
       },
       {
         "pc": 16,
-        "path": "steps[2]",
-        "label": "before2"
+        "path": "steps[3]",
+        "label": "before3"
       },
       {
         "pc": 17,
@@ -2436,13 +3114,13 @@
       },
       {
         "pc": 19,
-        "path": "steps[3]",
-        "label": "before3"
+        "path": "steps[4]",
+        "label": "before4"
       },
       {
         "pc": 20,
-        "path": "steps[3]",
-        "label": "before3"
+        "path": "steps[4]",
+        "label": "before4"
       },
       {
         "pc": 21,
@@ -2456,13 +3134,13 @@
       },
       {
         "pc": 23,
-        "path": "steps[4]",
-        "label": "before4"
+        "path": "steps[5]",
+        "label": "before5"
       },
       {
         "pc": 24,
-        "path": "steps[4]",
-        "label": "before4"
+        "path": "steps[5]",
+        "label": "before5"
       },
       {
         "pc": 25,
@@ -2476,13 +3154,13 @@
       },
       {
         "pc": 27,
-        "path": "steps[5]",
-        "label": "before5"
+        "path": "steps[6]",
+        "label": "before6"
       },
       {
         "pc": 28,
-        "path": "steps[5]",
-        "label": "before5"
+        "path": "steps[6]",
+        "label": "before6"
       },
       {
         "pc": 29,
@@ -2496,13 +3174,13 @@
       },
       {
         "pc": 31,
-        "path": "steps[6]",
-        "label": "before6"
+        "path": "steps[7]",
+        "label": "before7"
       },
       {
         "pc": 32,
-        "path": "steps[6]",
-        "label": "before6"
+        "path": "steps[7]",
+        "label": "before7"
       },
       {
         "pc": 33,
@@ -2516,13 +3194,13 @@
       },
       {
         "pc": 35,
-        "path": "steps[7]",
-        "label": "before7"
+        "path": "steps[8]",
+        "label": "before8"
       },
       {
         "pc": 36,
-        "path": "steps[7]",
-        "label": "before7"
+        "path": "steps[8]",
+        "label": "before8"
       },
       {
         "pc": 37,
@@ -2536,13 +3214,13 @@
       },
       {
         "pc": 39,
-        "path": "steps[8]",
-        "label": "before8"
+        "path": "steps[9]",
+        "label": "before9"
       },
       {
         "pc": 40,
-        "path": "steps[8]",
-        "label": "before8"
+        "path": "steps[9]",
+        "label": "before9"
       },
       {
         "pc": 41,
@@ -2556,13 +3234,13 @@
       },
       {
         "pc": 43,
-        "path": "steps[9]",
-        "label": "before9"
+        "path": "steps[10]",
+        "label": "before10"
       },
       {
         "pc": 44,
-        "path": "steps[9]",
-        "label": "before9"
+        "path": "steps[10]",
+        "label": "before10"
       },
       {
         "pc": 45,
@@ -2576,13 +3254,13 @@
       },
       {
         "pc": 47,
-        "path": "steps[10]",
-        "label": "before10"
+        "path": "steps[11]",
+        "label": "before11"
       },
       {
         "pc": 48,
-        "path": "steps[10]",
-        "label": "before10"
+        "path": "steps[11]",
+        "label": "before11"
       },
       {
         "pc": 49,
@@ -2596,13 +3274,13 @@
       },
       {
         "pc": 51,
-        "path": "steps[11]",
-        "label": "before11"
+        "path": "steps[12]",
+        "label": "before12"
       },
       {
         "pc": 52,
-        "path": "steps[11]",
-        "label": "before11"
+        "path": "steps[12]",
+        "label": "before12"
       },
       {
         "pc": 53,
@@ -2616,13 +3294,13 @@
       },
       {
         "pc": 55,
-        "path": "steps[12]",
-        "label": "before12"
+        "path": "steps[13]",
+        "label": "before13"
       },
       {
         "pc": 56,
-        "path": "steps[12]",
-        "label": "before12"
+        "path": "steps[13]",
+        "label": "before13"
       },
       {
         "pc": 57,
@@ -2636,13 +3314,13 @@
       },
       {
         "pc": 59,
-        "path": "steps[13]",
-        "label": "before13"
+        "path": "steps[16]",
+        "label": "payTerms"
       },
       {
         "pc": 60,
-        "path": "steps[13]",
-        "label": "before13"
+        "path": "steps[16]",
+        "label": "payTerms"
       },
       {
         "pc": 61,
@@ -2650,14 +3328,8 @@
         "label": "payTerms"
       },
       {
-        "pc": 62,
-        "path": "steps[16]",
-        "label": "payTerms"
-      },
-      {
         "pc": 63,
-        "path": "steps[16]",
-        "label": "payTerms"
+        "path": "steps[16].steps[0]"
       },
       {
         "pc": 64,
@@ -2665,10 +3337,6 @@
       },
       {
         "pc": 65,
-        "path": "steps[16].steps[0]"
-      },
-      {
-        "pc": 66,
         "path": "steps[16].steps[0]"
       },
       {
@@ -2688,13 +3356,8 @@
         "path": "steps[16].steps[2]"
       },
       {
-        "pc": 71,
-        "path": "steps[16].steps[2]"
-      },
-      {
         "pc": 72,
-        "path": "steps[16].steps[3]",
-        "label": "payEvenTerms"
+        "path": "steps[16].steps[2]"
       },
       {
         "pc": 73,
@@ -2707,19 +3370,14 @@
         "label": "payEvenTerms"
       },
       {
-        "pc": 75,
+        "pc": 76,
         "path": "steps[16].steps[3]",
         "label": "payEvenTerms"
       },
       {
-        "pc": 76,
-        "path": "steps[16].steps[4]",
-        "label": "indexCommutes"
-      },
-      {
         "pc": 77,
-        "path": "steps[16].steps[4]",
-        "label": "indexCommutes"
+        "path": "steps[16].steps[3]",
+        "label": "payEvenTerms"
       },
       {
         "pc": 78,
@@ -2743,13 +3401,13 @@
       },
       {
         "pc": 82,
-        "path": "steps[17]",
-        "label": "after0"
+        "path": "steps[16].steps[4]",
+        "label": "indexCommutes"
       },
       {
         "pc": 83,
-        "path": "steps[17]",
-        "label": "after0"
+        "path": "steps[16].steps[4]",
+        "label": "indexCommutes"
       },
       {
         "pc": 84,
@@ -2763,13 +3421,13 @@
       },
       {
         "pc": 86,
-        "path": "steps[18]",
-        "label": "after1"
+        "path": "steps[17]",
+        "label": "after0"
       },
       {
         "pc": 87,
-        "path": "steps[18]",
-        "label": "after1"
+        "path": "steps[17]",
+        "label": "after0"
       },
       {
         "pc": 88,
@@ -2783,13 +3441,13 @@
       },
       {
         "pc": 90,
-        "path": "steps[19]",
-        "label": "after2"
+        "path": "steps[18]",
+        "label": "after1"
       },
       {
         "pc": 91,
-        "path": "steps[19]",
-        "label": "after2"
+        "path": "steps[18]",
+        "label": "after1"
       },
       {
         "pc": 92,
@@ -2803,13 +3461,13 @@
       },
       {
         "pc": 94,
-        "path": "steps[20]",
-        "label": "after3"
+        "path": "steps[19]",
+        "label": "after2"
       },
       {
         "pc": 95,
-        "path": "steps[20]",
-        "label": "after3"
+        "path": "steps[19]",
+        "label": "after2"
       },
       {
         "pc": 96,
@@ -2823,17 +3481,978 @@
       },
       {
         "pc": 98,
-        "path": "steps[21]",
-        "label": "largestWithinTotal"
+        "path": "steps[20]",
+        "label": "after3"
       },
       {
         "pc": 99,
+        "path": "steps[20]",
+        "label": "after3"
+      },
+      {
+        "pc": 100,
         "path": "steps[21]",
         "label": "largestWithinTotal"
       },
       {
-        "pc": 100,
+        "pc": 101,
+        "path": "steps[21]",
+        "label": "largestWithinTotal"
+      },
+      {
+        "pc": 102,
         "path": "steps[22]"
+      }
+    ]
+  },
+  "ai-agent-payment-vault": {
+    "hash": "5aca91e2d7ad4a1fbf52a3b70fc8bd4e440399d614311ce9b1a30b316a923c45",
+    "stats": {
+      "payloadBytes": 336,
+      "fixedAccounts": 3,
+      "batchStride": 0,
+      "batchMaxIterations": 0,
+      "batchMinIterations": 0,
+      "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 10,
+      "banks": {
+        "w64": 8,
+        "w128": 0,
+        "pk": 2,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 1,
+      "codeWords": 41,
+      "instructions": 31,
+      "cpis": 1,
+      "pubkeys": 1,
+      "blobBytes": 4,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 2,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "11111111111111111111111111111111"
+      ],
+      "calleeSetHash": "265dec2c4471687cd7ca947df4769d943ae8a701abe1fbe0ac30c9d9af201d7c",
+      "capFlags": 51904991,
+      "worstCaseVmCu": 3970,
+      "emitEvent": true
+    },
+    "sourceMap": [
+      {
+        "pc": 0,
+        "path": "inputs.amount"
+      },
+      {
+        "pc": 1,
+        "path": "constants[0]"
+      },
+      {
+        "pc": 2,
+        "path": "steps[0]",
+        "label": "amountIsPositive"
+      },
+      {
+        "pc": 3,
+        "path": "steps[0]",
+        "label": "amountIsPositive"
+      },
+      {
+        "pc": 4,
+        "path": "steps[1]",
+        "label": "withinPerTxCap"
+      },
+      {
+        "pc": 6,
+        "path": "steps[1]",
+        "label": "withinPerTxCap"
+      },
+      {
+        "pc": 7,
+        "path": "steps[1]",
+        "label": "withinPerTxCap"
+      },
+      {
+        "pc": 8,
+        "path": "steps[2]",
+        "label": "recipientMatchesBound"
+      },
+      {
+        "pc": 9,
+        "path": "steps[2]",
+        "label": "recipientMatchesBound"
+      },
+      {
+        "pc": 11,
+        "path": "steps[2]",
+        "label": "recipientMatchesBound"
+      },
+      {
+        "pc": 12,
+        "path": "steps[2]",
+        "label": "recipientMatchesBound"
+      },
+      {
+        "pc": 13,
+        "path": "steps[3]",
+        "label": "dailyReadClock"
+      },
+      {
+        "pc": 14,
+        "path": "steps[4]",
+        "label": "dailyReadWindowStart"
+      },
+      {
+        "pc": 16,
+        "path": "steps[5]",
+        "label": "dailyReadSpent"
+      },
+      {
+        "pc": 18,
+        "path": "steps[6]",
+        "label": "dailyCheckWindowRollover"
+      },
+      {
+        "pc": 19,
+        "path": "steps[6]",
+        "label": "dailyCheckWindowRollover"
+      },
+      {
+        "pc": 21,
+        "path": "steps[6]",
+        "label": "dailyCheckWindowRollover"
+      },
+      {
+        "pc": 22,
+        "path": "steps[7]",
+        "label": "dailyComputeNextSpent"
+      },
+      {
+        "pc": 24,
+        "path": "steps[7]",
+        "label": "dailyComputeNextSpent"
+      },
+      {
+        "pc": 25,
+        "path": "steps[8]",
+        "label": "dailyComputeNextWindow"
+      },
+      {
+        "pc": 27,
+        "path": "steps[9]",
+        "label": "dailyWithinCap"
+      },
+      {
+        "pc": 29,
+        "path": "steps[9]",
+        "label": "dailyWithinCap"
+      },
+      {
+        "pc": 30,
+        "path": "steps[9]",
+        "label": "dailyWithinCap"
+      },
+      {
+        "pc": 31,
+        "path": "steps[10]",
+        "label": "dailyWriteWindowStart"
+      },
+      {
+        "pc": 33,
+        "path": "steps[11]",
+        "label": "dailyWriteSpent"
+      },
+      {
+        "pc": 35,
+        "path": "steps[12]",
+        "label": "snapshotVaultBefore"
+      },
+      {
+        "pc": 36,
+        "path": "steps[13]",
+        "label": "payFromVault"
+      },
+      {
+        "pc": 37,
+        "path": "steps[14]",
+        "label": "exactVaultDebit"
+      },
+      {
+        "pc": 38,
+        "path": "steps[14]",
+        "label": "exactVaultDebit"
+      },
+      {
+        "pc": 39,
+        "path": "steps[14]",
+        "label": "exactVaultDebit"
+      },
+      {
+        "pc": 40,
+        "path": "steps[14]",
+        "label": "exactVaultDebit"
+      }
+    ]
+  },
+  "deferred-squads-swap": {
+    "hash": "7e03247b4906bd7334c54d43321cef7a311315c46e4926b7215117ce24b7526b",
+    "stats": {
+      "payloadBytes": 840,
+      "fixedAccounts": 8,
+      "batchStride": 0,
+      "batchMaxIterations": 0,
+      "batchMinIterations": 0,
+      "inputs": 1,
+      "rowInputs": 0,
+      "accountGroups": 1,
+      "registers": 13,
+      "banks": {
+        "w64": 6,
+        "w128": 4,
+        "pk": 2,
+        "bytes": 1
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 117,
+      "instructions": 85,
+      "cpis": 1,
+      "pubkeys": 4,
+      "blobBytes": 32,
+      "maxExpandedCpis": 1,
+      "maxCpiAccounts": 64,
+      "maxCpiDataLength": 539,
+      "maxSignerSlots": 0,
+      "maxWritableSlots": 2,
+      "pinnedCalleeCount": 1,
+      "pinnedCallees": [
+        "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+      ],
+      "calleeSetHash": "9fe4689fc820c27e2ff366dda606bc3fac8e5b04d5d13d05393e597a043f3910",
+      "capFlags": 59244763,
+      "worstCaseVmCu": 13250,
+      "emitEvent": false
+    },
+    "sourceMap": [
+      {
+        "pc": 0,
+        "path": "inputs.routeArgs"
+      },
+      {
+        "pc": 1,
+        "path": "constants[0]"
+      },
+      {
+        "pc": 3,
+        "path": "steps[0]",
+        "label": "daoDestMatchesBound"
+      },
+      {
+        "pc": 4,
+        "path": "steps[0]",
+        "label": "daoDestMatchesBound"
+      },
+      {
+        "pc": 6,
+        "path": "steps[0]",
+        "label": "daoDestMatchesBound"
+      },
+      {
+        "pc": 7,
+        "path": "steps[0]",
+        "label": "daoDestMatchesBound"
+      },
+      {
+        "pc": 8,
+        "path": "steps[1]",
+        "label": "sourceOwnedByVault"
+      },
+      {
+        "pc": 10,
+        "path": "steps[1]",
+        "label": "sourceOwnedByVault"
+      },
+      {
+        "pc": 11,
+        "path": "steps[1]",
+        "label": "sourceOwnedByVault"
+      },
+      {
+        "pc": 12,
+        "path": "steps[1]",
+        "label": "sourceOwnedByVault"
+      },
+      {
+        "pc": 13,
+        "path": "steps[2]",
+        "label": "sourceMintMatches"
+      },
+      {
+        "pc": 15,
+        "path": "steps[2]",
+        "label": "sourceMintMatches"
+      },
+      {
+        "pc": 16,
+        "path": "steps[2]",
+        "label": "sourceMintMatches"
+      },
+      {
+        "pc": 17,
+        "path": "steps[2]",
+        "label": "sourceMintMatches"
+      },
+      {
+        "pc": 18,
+        "path": "steps[3]",
+        "label": "destinationMintMatches"
+      },
+      {
+        "pc": 20,
+        "path": "steps[3]",
+        "label": "destinationMintMatches"
+      },
+      {
+        "pc": 21,
+        "path": "steps[3]",
+        "label": "destinationMintMatches"
+      },
+      {
+        "pc": 22,
+        "path": "steps[3]",
+        "label": "destinationMintMatches"
+      },
+      {
+        "pc": 23,
+        "path": "steps[4]",
+        "label": "priceIsFullyVerified"
+      },
+      {
+        "pc": 25,
+        "path": "steps[4]",
+        "label": "priceIsFullyVerified"
+      },
+      {
+        "pc": 27,
+        "path": "steps[4]",
+        "label": "priceIsFullyVerified"
+      },
+      {
+        "pc": 28,
+        "path": "steps[5]",
+        "label": "priceIsBoundFeed"
+      },
+      {
+        "pc": 30,
+        "path": "steps[5]",
+        "label": "priceIsBoundFeed"
+      },
+      {
+        "pc": 32,
+        "path": "steps[5]",
+        "label": "priceIsBoundFeed"
+      },
+      {
+        "pc": 33,
+        "path": "steps[5]",
+        "label": "priceIsBoundFeed"
+      },
+      {
+        "pc": 34,
+        "path": "steps[6]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 35,
+        "path": "steps[6]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 37,
+        "path": "steps[6]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 38,
+        "path": "steps[6]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 40,
+        "path": "steps[6]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 41,
+        "path": "steps[6]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 42,
+        "path": "steps[7]",
+        "label": "readOraclePrice"
+      },
+      {
+        "pc": 44,
+        "path": "steps[8]",
+        "label": "oraclePriceIsPositive"
+      },
+      {
+        "pc": 46,
+        "path": "steps[8]",
+        "label": "oraclePriceIsPositive"
+      },
+      {
+        "pc": 47,
+        "path": "steps[9]",
+        "label": "readBoundInAmount"
+      },
+      {
+        "pc": 49,
+        "path": "steps[10]",
+        "label": "measureRouteArgs"
+      },
+      {
+        "pc": 50,
+        "path": "steps[11]",
+        "label": "routeArgsWellFormed"
+      },
+      {
+        "pc": 52,
+        "path": "steps[11]",
+        "label": "routeArgsWellFormed"
+      },
+      {
+        "pc": 53,
+        "path": "steps[12]",
+        "label": "zeroPlatformFee"
+      },
+      {
+        "pc": 55,
+        "path": "steps[12]",
+        "label": "zeroPlatformFee"
+      },
+      {
+        "pc": 57,
+        "path": "steps[12]",
+        "label": "zeroPlatformFee"
+      },
+      {
+        "pc": 59,
+        "path": "steps[12]",
+        "label": "zeroPlatformFee"
+      },
+      {
+        "pc": 60,
+        "path": "steps[13]",
+        "label": "routeInAmountMatchesBound"
+      },
+      {
+        "pc": 62,
+        "path": "steps[13]",
+        "label": "routeInAmountMatchesBound"
+      },
+      {
+        "pc": 64,
+        "path": "steps[13]",
+        "label": "routeInAmountMatchesBound"
+      },
+      {
+        "pc": 65,
+        "path": "steps[13]",
+        "label": "routeInAmountMatchesBound"
+      },
+      {
+        "pc": 66,
+        "path": "steps[14]",
+        "label": "guardRouteAccounts"
+      },
+      {
+        "pc": 69,
+        "path": "steps[15]",
+        "label": "snapshotSourceBefore"
+      },
+      {
+        "pc": 71,
+        "path": "steps[16]",
+        "label": "snapshotDestBefore"
+      },
+      {
+        "pc": 73,
+        "path": "steps[17]",
+        "label": "swapFromVault"
+      },
+      {
+        "pc": 74,
+        "path": "steps[18]",
+        "label": "measureSold"
+      },
+      {
+        "pc": 76,
+        "path": "steps[18]",
+        "label": "measureSold"
+      },
+      {
+        "pc": 77,
+        "path": "steps[19]",
+        "label": "soldExactBoundAmount"
+      },
+      {
+        "pc": 78,
+        "path": "steps[19]",
+        "label": "soldExactBoundAmount"
+      },
+      {
+        "pc": 79,
+        "path": "steps[20]",
+        "label": "computeDecimalScale"
+      },
+      {
+        "pc": 81,
+        "path": "steps[20]",
+        "label": "computeDecimalScale"
+      },
+      {
+        "pc": 82,
+        "path": "steps[20]",
+        "label": "computeDecimalScale"
+      },
+      {
+        "pc": 84,
+        "path": "steps[20]",
+        "label": "computeDecimalScale"
+      },
+      {
+        "pc": 85,
+        "path": "steps[20]",
+        "label": "computeDecimalScale"
+      },
+      {
+        "pc": 87,
+        "path": "steps[20]",
+        "label": "computeDecimalScale"
+      },
+      {
+        "pc": 88,
+        "path": "steps[20]",
+        "label": "computeDecimalScale"
+      },
+      {
+        "pc": 89,
+        "path": "steps[21]",
+        "label": "computeRawValue"
+      },
+      {
+        "pc": 90,
+        "path": "steps[21]",
+        "label": "computeRawValue"
+      },
+      {
+        "pc": 91,
+        "path": "steps[21]",
+        "label": "computeRawValue"
+      },
+      {
+        "pc": 92,
+        "path": "steps[22]",
+        "label": "scaleByDecimals"
+      },
+      {
+        "pc": 94,
+        "path": "steps[22]",
+        "label": "scaleByDecimals"
+      },
+      {
+        "pc": 95,
+        "path": "steps[22].then[0]"
+      },
+      {
+        "pc": 96,
+        "path": "steps[22].then[0]"
+      },
+      {
+        "pc": 97,
+        "path": "steps[22].then[0]"
+      },
+      {
+        "pc": 98,
+        "path": "steps[22].then[0]"
+      },
+      {
+        "pc": 99,
+        "path": "steps[22].then[0]"
+      },
+      {
+        "pc": 100,
+        "path": "steps[22].else[0]"
+      },
+      {
+        "pc": 101,
+        "path": "steps[22].else[0]"
+      },
+      {
+        "pc": 102,
+        "path": "steps[22].else[0]"
+      },
+      {
+        "pc": 103,
+        "path": "steps[22].else[0]"
+      },
+      {
+        "pc": 104,
+        "path": "steps[22].else[0]"
+      },
+      {
+        "pc": 105,
+        "path": "steps[22].else[0]"
+      },
+      {
+        "pc": 106,
+        "path": "steps[23]",
+        "label": "computeOracleFloor"
+      },
+      {
+        "pc": 108,
+        "path": "steps[23]",
+        "label": "computeOracleFloor"
+      },
+      {
+        "pc": 109,
+        "path": "steps[23]",
+        "label": "computeOracleFloor"
+      },
+      {
+        "pc": 111,
+        "path": "steps[23]",
+        "label": "computeOracleFloor"
+      },
+      {
+        "pc": 112,
+        "path": "steps[24]",
+        "label": "fillBeatOracleFloor"
+      },
+      {
+        "pc": 114,
+        "path": "steps[24]",
+        "label": "fillBeatOracleFloor"
+      },
+      {
+        "pc": 115,
+        "path": "steps[24]",
+        "label": "fillBeatOracleFloor"
+      },
+      {
+        "pc": 116,
+        "path": "steps[24]",
+        "label": "fillBeatOracleFloor"
+      }
+    ]
+  },
+  "pyth-stop-loss-intent": {
+    "hash": "4ad8ce70f7a4bd8dc88e3b375873adf5a62a6480657d1507e237c39e9076be6c",
+    "stats": {
+      "payloadBytes": 702,
+      "fixedAccounts": 9,
+      "batchStride": 0,
+      "batchMaxIterations": 0,
+      "batchMinIterations": 0,
+      "inputs": 0,
+      "rowInputs": 0,
+      "accountGroups": 0,
+      "registers": 8,
+      "banks": {
+        "w64": 6,
+        "w128": 0,
+        "pk": 2,
+        "bytes": 0
+      },
+      "carryLimits": {
+        "w64": 0,
+        "w128": 0,
+        "pk": 0,
+        "bytes": 0
+      },
+      "constsU64": 0,
+      "codeWords": 70,
+      "instructions": 49,
+      "cpis": 3,
+      "pubkeys": 4,
+      "blobBytes": 14,
+      "maxExpandedCpis": 3,
+      "maxCpiAccounts": 3,
+      "maxCpiDataLength": 12,
+      "maxSignerSlots": 1,
+      "maxWritableSlots": 6,
+      "pinnedCalleeCount": 2,
+      "pinnedCallees": [
+        "11111111111111111111111111111111",
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      ],
+      "calleeSetHash": "086c8e32956883b023ec797d980bcc5f41a69a30cff9a1b2f3143056574cd0eb",
+      "capFlags": 119144795,
+      "worstCaseVmCu": 8840,
+      "emitEvent": true
+    },
+    "sourceMap": [
+      {
+        "pc": 0,
+        "path": "steps[0]",
+        "label": "solverIsGrantCaller"
+      },
+      {
+        "pc": 1,
+        "path": "steps[0]",
+        "label": "solverIsGrantCaller"
+      },
+      {
+        "pc": 2,
+        "path": "steps[0]",
+        "label": "solverIsGrantCaller"
+      },
+      {
+        "pc": 3,
+        "path": "steps[0]",
+        "label": "solverIsGrantCaller"
+      },
+      {
+        "pc": 4,
+        "path": "steps[1]",
+        "label": "priceIsFullyVerified"
+      },
+      {
+        "pc": 6,
+        "path": "steps[1]",
+        "label": "priceIsFullyVerified"
+      },
+      {
+        "pc": 8,
+        "path": "steps[1]",
+        "label": "priceIsFullyVerified"
+      },
+      {
+        "pc": 9,
+        "path": "steps[2]",
+        "label": "priceIsBoundFeed"
+      },
+      {
+        "pc": 11,
+        "path": "steps[2]",
+        "label": "priceIsBoundFeed"
+      },
+      {
+        "pc": 13,
+        "path": "steps[2]",
+        "label": "priceIsBoundFeed"
+      },
+      {
+        "pc": 14,
+        "path": "steps[2]",
+        "label": "priceIsBoundFeed"
+      },
+      {
+        "pc": 15,
+        "path": "steps[3]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 16,
+        "path": "steps[3]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 18,
+        "path": "steps[3]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 19,
+        "path": "steps[3]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 21,
+        "path": "steps[3]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 22,
+        "path": "steps[3]",
+        "label": "oracleIsFresh"
+      },
+      {
+        "pc": 23,
+        "path": "steps[4]",
+        "label": "readOraclePrice"
+      },
+      {
+        "pc": 25,
+        "path": "steps[5]",
+        "label": "oraclePriceIsPositive"
+      },
+      {
+        "pc": 27,
+        "path": "steps[5]",
+        "label": "oraclePriceIsPositive"
+      },
+      {
+        "pc": 28,
+        "path": "steps[6]",
+        "label": "stopLossTriggered"
+      },
+      {
+        "pc": 30,
+        "path": "steps[6]",
+        "label": "stopLossTriggered"
+      },
+      {
+        "pc": 31,
+        "path": "steps[6]",
+        "label": "stopLossTriggered"
+      },
+      {
+        "pc": 32,
+        "path": "steps[7]"
+      },
+      {
+        "pc": 33,
+        "path": "steps[8]",
+        "label": "sourceAtaOwnedByVault"
+      },
+      {
+        "pc": 35,
+        "path": "steps[8]",
+        "label": "sourceAtaOwnedByVault"
+      },
+      {
+        "pc": 36,
+        "path": "steps[8]",
+        "label": "sourceAtaOwnedByVault"
+      },
+      {
+        "pc": 37,
+        "path": "steps[9]",
+        "label": "destAtaOwnedByVault"
+      },
+      {
+        "pc": 39,
+        "path": "steps[9]",
+        "label": "destAtaOwnedByVault"
+      },
+      {
+        "pc": 40,
+        "path": "steps[9]",
+        "label": "destAtaOwnedByVault"
+      },
+      {
+        "pc": 41,
+        "path": "steps[10]",
+        "label": "readMinOutput"
+      },
+      {
+        "pc": 43,
+        "path": "steps[11]",
+        "label": "readSellAmount"
+      },
+      {
+        "pc": 45,
+        "path": "steps[12]",
+        "label": "snapshotSourceBefore"
+      },
+      {
+        "pc": 47,
+        "path": "steps[13]",
+        "label": "snapshotDestBefore"
+      },
+      {
+        "pc": 49,
+        "path": "steps[14]",
+        "label": "solverDeliversOutput"
+      },
+      {
+        "pc": 50,
+        "path": "steps[15]",
+        "label": "vaultReleasesSoldTokens"
+      },
+      {
+        "pc": 51,
+        "path": "steps[16]",
+        "label": "vaultReceivedMinOutput"
+      },
+      {
+        "pc": 53,
+        "path": "steps[16]",
+        "label": "vaultReceivedMinOutput"
+      },
+      {
+        "pc": 54,
+        "path": "steps[16]",
+        "label": "vaultReceivedMinOutput"
+      },
+      {
+        "pc": 55,
+        "path": "steps[16]",
+        "label": "vaultReceivedMinOutput"
+      },
+      {
+        "pc": 56,
+        "path": "steps[17]",
+        "label": "vaultSoldExactAmount"
+      },
+      {
+        "pc": 58,
+        "path": "steps[17]",
+        "label": "vaultSoldExactAmount"
+      },
+      {
+        "pc": 59,
+        "path": "steps[17]",
+        "label": "vaultSoldExactAmount"
+      },
+      {
+        "pc": 60,
+        "path": "steps[17]",
+        "label": "vaultSoldExactAmount"
+      },
+      {
+        "pc": 61,
+        "path": "steps[18]",
+        "label": "computeDutchBounty"
+      },
+      {
+        "pc": 63,
+        "path": "steps[18]",
+        "label": "computeDutchBounty"
+      },
+      {
+        "pc": 65,
+        "path": "steps[18]",
+        "label": "computeDutchBounty"
+      },
+      {
+        "pc": 67,
+        "path": "steps[18]",
+        "label": "computeDutchBounty"
+      },
+      {
+        "pc": 69,
+        "path": "steps[19]",
+        "label": "paySolverBounty"
       }
     ]
   }

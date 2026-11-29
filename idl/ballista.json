@@ -2,23 +2,24 @@
   "address": "BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR",
   "metadata": {
     "name": "ballista",
-    "version": "1.0.0",
+    "version": "2.0.0",
     "spec": "0.1.0",
-    "description": "Bounded orchestration VM for immutable, reusable SVM transaction templates",
+    "description": "Bounded BVM2 orchestration VM, Lighthouse v2 post-condition runtime, PolicyVault/Grant capabilities, and SOL-only FeeConfig creation fees for SVM transaction templates",
     "repository": "https://github.com/Jac0xb/ballista",
     "deployments": {
       "devnet": "BLSTAmUBA29tcRUvoq5DBYxRhGptrnWPtfQW65RszRWR"
     }
   },
   "docs": [
-    "Ballista uses a compact custom wire format rather than Anchor's Borsh argument codec.",
-    "Use @jac0xb/ballista or the Rust client to encode instruction arguments and Run inputs."
+    "Ballista BVM2 uses a compact custom little-endian wire format rather than Anchor's Borsh argument codec.",
+    "Use @jac0xb/ballista or ballista-sdk to compile BVM2 templates, encode instruction arguments, run inputs, and Lighthouse post-condition trailers."
   ],
   "instructions": [
     {
       "name": "create_template",
       "docs": [
-        "Creates and permanently finalizes a small immutable template in one transaction.",
+        "Creates, verifies, and finalizes a BVM2 template in one transaction, stamping the 128-byte TemplateAccountHeader v3 and CapabilityManifest.",
+        "Set flags bit 0 (TEMPLATE_FLAG_IMMUTABLE) to make the template permanently unclosable.",
         "The payload field is encoded as raw trailing bytes without a Borsh length prefix."
       ],
       "discriminator": [0],
@@ -35,7 +36,7 @@
             "seeds": [
               {
                 "kind": "const",
-                "value": [116, 101, 109, 112, 108, 97, 116, 101, 45, 118, 50]
+                "value": [116, 101, 109, 112, 108, 97, 116, 101]
               },
               {
                 "kind": "account",
@@ -51,12 +52,39 @@
         {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "fee_config",
+          "docs": [
+            "Singleton FeeConfig PDA derived from [b\"fee_config\"]. Always required (read-only); charges 0 fee if uninitialized."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        },
+        {
+          "name": "treasury",
+          "writable": true,
+          "optional": true,
+          "docs": [
+            "FeeConfig.treasury recipient. Required and writable iff template_fee_lamports > 0."
+          ]
         }
       ],
       "args": [
         {
           "name": "template_id",
           "type": "u16"
+        },
+        {
+          "name": "flags",
+          "docs": ["Bit 0 = TEMPLATE_FLAG_IMMUTABLE; bits 1..7 reserved (must be 0)."],
+          "type": "u8"
         },
         {
           "name": "payload_hash",
@@ -66,14 +94,16 @@
         },
         {
           "name": "payload",
-          "docs": ["Raw trailing VM payload; encode with the Ballista SDK."],
+          "docs": ["Raw trailing BVM2 payload (1..=10240 bytes)."],
           "type": "bytes"
         }
       ]
     },
     {
       "name": "begin_template",
-      "docs": ["Allocates an uploading template account for resumable chunk writes."],
+      "docs": [
+        "Allocates an uploading TemplateAccount PDA (128 + payload_len bytes) for resumable chunked uploads."
+      ],
       "discriminator": [1],
       "accounts": [
         {
@@ -88,7 +118,7 @@
             "seeds": [
               {
                 "kind": "const",
-                "value": [116, 101, 109, 112, 108, 97, 116, 101, 45, 118, 50]
+                "value": [116, 101, 109, 112, 108, 97, 116, 101]
               },
               {
                 "kind": "account",
@@ -110,6 +140,11 @@
         {
           "name": "template_id",
           "type": "u16"
+        },
+        {
+          "name": "flags",
+          "docs": ["Bit 0 = TEMPLATE_FLAG_IMMUTABLE; bits 1..7 reserved (must be 0)."],
+          "type": "u8"
         },
         {
           "name": "payload_len",
@@ -126,7 +161,7 @@
     {
       "name": "write_template_chunk",
       "docs": [
-        "Appends a chunk at exactly the account's current written length.",
+        "Appends a chunk at exactly the account's current written_len.",
         "The bytes field is encoded as raw trailing bytes without a Borsh length prefix."
       ],
       "discriminator": [2],
@@ -148,15 +183,62 @@
         },
         {
           "name": "bytes",
-          "docs": ["Raw trailing template chunk; encode with the Ballista SDK."],
+          "docs": ["Raw trailing template chunk bytes."],
           "type": "bytes"
         }
       ]
     },
     {
       "name": "finalize_template",
-      "docs": ["Verifies the complete uploaded VM program and permanently marks it immutable."],
+      "docs": [
+        "Verifies the complete uploaded BVM2 payload hash and bytecode, collects template_fee_lamports (if configured > 0), stamps the 48-byte CapabilityManifest, and transitions state to FINALIZED."
+      ],
       "discriminator": [3],
+      "accounts": [
+        {
+          "name": "creator",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "template",
+          "writable": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "fee_config",
+          "docs": [
+            "Singleton FeeConfig PDA derived from [b\"fee_config\"]. Always required (read-only); charges 0 fee if uninitialized."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        },
+        {
+          "name": "treasury",
+          "writable": true,
+          "optional": true,
+          "docs": [
+            "FeeConfig.treasury recipient. Required and writable iff template_fee_lamports > 0."
+          ]
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "cancel_template",
+      "docs": [
+        "Closes an uploading (non-finalized) template, zeroes its data, and refunds rent to the creator."
+      ],
+      "discriminator": [4],
       "accounts": [
         {
           "name": "creator",
@@ -171,9 +253,12 @@
       "args": []
     },
     {
-      "name": "cancel_template",
-      "docs": ["Closes an uploading template and returns its rent to the creator."],
-      "discriminator": [4],
+      "name": "close_template",
+      "docs": [
+        "Closes a finalized, non-immutable template, zeroes its data, and refunds rent to the creator.",
+        "Rejected with TemplateImmutable (6005) if TEMPLATE_FLAG_IMMUTABLE is set."
+      ],
+      "discriminator": [5],
       "accounts": [
         {
           "name": "creator",
@@ -190,11 +275,10 @@
     {
       "name": "run",
       "docs": [
-        "Runs a finalized template with typed input bytes and the template-declared remaining accounts.",
-        "All accounts after template are dynamic and ordered by the compiled template schema.",
-        "The input_bytes field is encoded as raw trailing bytes without a Borsh length prefix."
+        "Executes a finalized stored BVM2 template against up to 63 remaining runtime accounts.",
+        "When run_flags bit 0 (RUN_FLAG_HAS_TRAILER) is set, a Lighthouse v2 post-condition trailer immediately follows run_inputs."
       ],
-      "discriminator": [5],
+      "discriminator": [6],
       "accounts": [
         {
           "name": "template"
@@ -202,9 +286,439 @@
       ],
       "args": [
         {
-          "name": "input_bytes",
-          "docs": ["Raw typed execution inputs; encode with the Ballista SDK."],
+          "name": "run_flags",
+          "docs": ["Bit 0 = RUN_FLAG_HAS_TRAILER; bits 1..7 reserved (must be 0)."],
+          "type": "u8"
+        },
+        {
+          "name": "run_data",
+          "docs": ["Raw trailing run_inputs followed by optional PostConditionTrailer (0..=1536 bytes)."],
           "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "run_checked",
+      "docs": [
+        "Executes a finalized stored BVM2 template after asserting exact payload_hash equality and required CapabilityManifest safety bits.",
+        "Recommended default execution path for wallets, multisigs, and routers."
+      ],
+      "discriminator": [7],
+      "accounts": [
+        {
+          "name": "template"
+        }
+      ],
+      "args": [
+        {
+          "name": "run_flags",
+          "docs": ["Bit 0 = RUN_FLAG_HAS_TRAILER; bits 1..7 reserved (must be 0)."],
+          "type": "u8"
+        },
+        {
+          "name": "expected_payload_hash",
+          "type": {
+            "array": ["u8", 32]
+          }
+        },
+        {
+          "name": "required_cap_flags",
+          "docs": ["Bitmask of CapabilityFlags required on template.manifest.cap_flags."],
+          "type": "u32"
+        },
+        {
+          "name": "run_data",
+          "docs": ["Raw trailing run_inputs followed by optional PostConditionTrailer (0..=1536 bytes)."],
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "run_inline",
+      "docs": [
+        "Zero-rent ephemeral execution: parses, verifies, and executes inline BVM2 bytecode directly from instruction data.",
+        "Takes 0..=64 runtime accounts directly (no TemplateAccount)."
+      ],
+      "discriminator": [8],
+      "accounts": [],
+      "args": [
+        {
+          "name": "run_flags",
+          "docs": ["Bit 0 = RUN_FLAG_HAS_TRAILER; bits 1..7 reserved (must be 0)."],
+          "type": "u8"
+        },
+        {
+          "name": "program_len",
+          "docs": ["Byte length of program_bytes (1..=4096)."],
+          "type": "u16"
+        },
+        {
+          "name": "program_bytes",
+          "docs": ["Raw BVM2 bytecode of exact length program_len (no Borsh prefix)."],
+          "type": "bytes"
+        },
+        {
+          "name": "run_data",
+          "docs": ["Raw trailing run_inputs followed by optional PostConditionTrailer (0..=1536 bytes)."],
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "create_grant",
+      "docs": [
+        "Creates a PolicyVault capability GrantAccount PDA (200 + state_len bytes) bound to a finalized CAP_VAULT_ELIGIBLE template.",
+        "Allows owner != payer (e.g. Squads Vault PDA as owner with a relayer as payer).",
+        "initial_state is raw trailing bytes: empty (0 bytes) for zero-initialization, or exact state_len bytes."
+      ],
+      "discriminator": [9],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "template"
+        },
+        {
+          "name": "grant_pda",
+          "writable": true,
+          "docs": [
+            "GrantAccount PDA derived from [b\"grant\", vault_pda, grant_id_le], where vault_pda is derived from [b\"vault\", owner, template, salt_le]."
+          ]
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "fee_config",
+          "docs": [
+            "Singleton FeeConfig PDA derived from [b\"fee_config\"]. Always required (read-only); charges 0 fee if uninitialized."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        },
+        {
+          "name": "treasury",
+          "writable": true,
+          "optional": true,
+          "docs": [
+            "FeeConfig.treasury recipient. Required and writable iff grant_fee_lamports > 0."
+          ]
+        }
+      ],
+      "args": [
+        {
+          "name": "salt",
+          "type": "u16"
+        },
+        {
+          "name": "grant_id",
+          "type": "u16"
+        },
+        {
+          "name": "flags",
+          "docs": ["Bit 0 = AUTO_CLOSE_ON_EXHAUST, bit 1 = PUBLIC_DELEGATE; bits 2..7 must be 0."],
+          "type": "u8"
+        },
+        {
+          "name": "state_len",
+          "docs": ["Inline policy state byte length (0..=128)."],
+          "type": "u8"
+        },
+        {
+          "name": "max_runs",
+          "docs": ["Maximum executions allowed (0 = unlimited; must be > 0 if AUTO_CLOSE_ON_EXHAUST)."],
+          "type": "u32"
+        },
+        {
+          "name": "expiry_ts",
+          "docs": ["Unix timestamp expiry (0 = no expiry; negative values forbidden)."],
+          "type": "i64"
+        },
+        {
+          "name": "ready_slot",
+          "docs": ["Earliest slot at which RunAsGrant may execute (0 = immediately ready)."],
+          "type": "u64"
+        },
+        {
+          "name": "delegate",
+          "docs": ["Authorized delegate pubkey, or [0; 32] iff PUBLIC_DELEGATE is set."],
+          "type": "pubkey"
+        },
+        {
+          "name": "bound_params_hash",
+          "docs": ["SHA-256 of bound_params (EMPTY_BOUND_PARAMS_HASH for empty bound params)."],
+          "type": {
+            "array": ["u8", 32]
+          }
+        },
+        {
+          "name": "initial_state",
+          "docs": ["Raw trailing bytes: 0 bytes for zero-init, or exact state_len bytes."],
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "revoke_grant",
+      "docs": [
+        "Idempotently marks a GrantAccount permanently revoked (GRANT_FLAG_REVOKED), blocking future RunAsGrant calls."
+      ],
+      "discriminator": [10],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true
+        },
+        {
+          "name": "grant_pda",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "close_grant",
+      "docs": [
+        "Closes a GrantAccount, zeroing all data and refunding rent.",
+        "Owner may close anytime to any writable non-grant rent_recipient; any signer may permissionlessly sweep expired grants (expiry_ts > 0 && now > expiry_ts) strictly to rent_recipient == grant.owner."
+      ],
+      "discriminator": [11],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "grant_pda",
+          "writable": true
+        },
+        {
+          "name": "rent_recipient",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "run_as_grant",
+      "docs": [
+        "Executes a CAP_VAULT_ELIGIBLE template under a GrantAccount with PolicyVault signing (OP_INVOKE_VAULT_SIGNED), bound_params, inline grant.state, and optional Lighthouse post-condition trailer.",
+        "Remaining accounts after caller (and rent_recipient when AUTO_CLOSE_ON_EXHAUST is set) are passed as runtime accounts."
+      ],
+      "discriminator": [12],
+      "accounts": [
+        {
+          "name": "template"
+        },
+        {
+          "name": "grant_pda",
+          "writable": true
+        },
+        {
+          "name": "vault_pda"
+        },
+        {
+          "name": "caller",
+          "docs": ["Must sign and match grant.delegate unless PUBLIC_DELEGATE is set."]
+        },
+        {
+          "name": "rent_recipient",
+          "writable": true,
+          "optional": true,
+          "docs": ["Required iff AUTO_CLOSE_ON_EXHAUST is set; must equal grant.owner."]
+        }
+      ],
+      "args": [
+        {
+          "name": "run_flags",
+          "docs": ["Bit 0 = RUN_FLAG_HAS_TRAILER; bits 1..7 reserved (must be 0)."],
+          "type": "u8"
+        },
+        {
+          "name": "bound_params_len",
+          "docs": ["Byte length of bound_params (0..=1024)."],
+          "type": "u16"
+        },
+        {
+          "name": "bound_params",
+          "docs": ["Raw bound_params of exact length bound_params_len (no Borsh prefix)."],
+          "type": "bytes"
+        },
+        {
+          "name": "run_data",
+          "docs": ["Raw trailing run_inputs followed by optional PostConditionTrailer (0..=1536 bytes)."],
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "vault_owner_invoke",
+      "docs": [
+        "Unconditional single-owner escape hatch: invokes any non-Ballista target_program with PolicyVault PDA signing.",
+        "Remaining accounts after target_program are forwarded as CPI accounts (up to 61 accounts).",
+        "When flags bit 0 (VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS) is set, a 16-byte (writable_mask: u64, signer_mask: u64) pair immediately precedes raw cpi_data."
+      ],
+      "discriminator": [13],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true
+        },
+        {
+          "name": "vault_pda"
+        },
+        {
+          "name": "target_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "policy_template",
+          "type": "pubkey"
+        },
+        {
+          "name": "salt",
+          "type": "u16"
+        },
+        {
+          "name": "vault_bump",
+          "type": "u8"
+        },
+        {
+          "name": "flags",
+          "docs": ["0 = passthrough mode; bit 0 = VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS."],
+          "type": "u8"
+        },
+        {
+          "name": "cpi_data",
+          "docs": ["Optional 16-byte (writable_mask, signer_mask) iff flags & 1 != 0, followed by raw cpi_data (0..=4096 bytes)."],
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "init_fee_config",
+      "docs": [
+        "Initializes the singleton, non-closable 88-byte FeeConfig PDA ([b\"fee_config\"]).",
+        "Authorized strictly by the program's BPF Loader Upgradeable v3 ProgramData upgrade_authority.",
+        "Enforces hard protocol caps (template_fee_lamports <= 100_000_000, grant_fee_lamports <= 20_000_000) and handles pre-funded PDA lamports."
+      ],
+      "discriminator": [14],
+      "accounts": [
+        {
+          "name": "upgrade_authority",
+          "signer": true
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "program_data",
+          "docs": ["Canonical BPF Loader Upgradeable v3 ProgramData PDA for this program."]
+        },
+        {
+          "name": "fee_config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "flags",
+          "docs": ["Bit 0 = FEE_UPDATE_FLAG_FREEZE_AUTHORITY (required iff authority == [0; 32]); bits 1..7 must be 0."],
+          "type": "u8"
+        },
+        {
+          "name": "authority",
+          "type": "pubkey"
+        },
+        {
+          "name": "treasury",
+          "type": "pubkey"
+        },
+        {
+          "name": "template_fee_lamports",
+          "type": "u64"
+        },
+        {
+          "name": "grant_fee_lamports",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "update_fee_config",
+      "docs": [
+        "Updates FeeConfig authority, treasury, and creation fees within hard protocol caps.",
+        "Rejected permanently with FeeConfigFrozen (6055) once authority is frozen to [0; 32] via FEE_UPDATE_FLAG_FREEZE_AUTHORITY."
+      ],
+      "discriminator": [15],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "fee_config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [102, 101, 101, 95, 99, 111, 110, 102, 105, 103]
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "flags",
+          "docs": ["Bit 0 = FEE_UPDATE_FLAG_FREEZE_AUTHORITY (required iff new_authority == [0; 32]); bits 1..7 must be 0."],
+          "type": "u8"
+        },
+        {
+          "name": "new_authority",
+          "type": "pubkey"
+        },
+        {
+          "name": "new_treasury",
+          "type": "pubkey"
+        },
+        {
+          "name": "template_fee_lamports",
+          "type": "u64"
+        },
+        {
+          "name": "grant_fee_lamports",
+          "type": "u64"
         }
       ]
     }
@@ -212,14 +726,75 @@
   "accounts": [
     {
       "name": "TemplateAccount",
-      "discriminator": [1, 2]
+      "discriminator": [1, 3]
+    },
+    {
+      "name": "GrantAccount",
+      "discriminator": [2, 1]
+    },
+    {
+      "name": "FeeConfig",
+      "discriminator": [3, 1]
     }
   ],
   "types": [
     {
+      "name": "CapabilityManifest",
+      "docs": [
+        "Deterministic 48-byte security and resource manifest stamped at template finalization (bytes 80..128 of TemplateAccountHeader)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "cap_flags",
+            "type": "u32"
+          },
+          {
+            "name": "worst_case_vm_cu",
+            "type": "u32"
+          },
+          {
+            "name": "max_expanded_cpis",
+            "type": "u8"
+          },
+          {
+            "name": "max_cpi_accounts",
+            "type": "u8"
+          },
+          {
+            "name": "max_signer_slots",
+            "type": "u8"
+          },
+          {
+            "name": "max_writable_slots",
+            "type": "u8"
+          },
+          {
+            "name": "pinned_callee_count",
+            "type": "u8"
+          },
+          {
+            "name": "reserved",
+            "type": "u8"
+          },
+          {
+            "name": "max_cpi_data_len",
+            "type": "u16"
+          },
+          {
+            "name": "callee_set_hash",
+            "type": {
+              "array": ["u8", 32]
+            }
+          }
+        ]
+      }
+    },
+    {
       "name": "TemplateAccount",
       "docs": [
-        "The fixed 80-byte template header. Compiled payload bytes follow this header and are decoded by the Ballista SDK."
+        "Fixed 128-byte v3 template account header (2-byte [discriminator=1, version=3] prefix + 126 bytes below). Compiled BVM2 payload bytes follow immediately at offset 128."
       ],
       "type": {
         "kind": "struct",
@@ -233,18 +808,22 @@
             "type": "u8"
           },
           {
-            "name": "creator",
-            "type": "pubkey"
+            "name": "flags",
+            "type": "u8"
+          },
+          {
+            "name": "reserved0",
+            "type": {
+              "array": ["u8", 1]
+            }
           },
           {
             "name": "template_id",
             "type": "u16"
           },
           {
-            "name": "reserved",
-            "type": {
-              "array": ["u8", 2]
-            }
+            "name": "creator",
+            "type": "pubkey"
           },
           {
             "name": "payload_len",
@@ -259,6 +838,136 @@
             "type": {
               "array": ["u8", 32]
             }
+          },
+          {
+            "name": "manifest",
+            "type": {
+              "defined": {
+                "name": "CapabilityManifest"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "GrantAccount",
+      "docs": [
+        "Fixed 200-byte v1 GrantAccountHeader (2-byte [discriminator=2, version=1] prefix + 198 bytes below). Inline mutable policy state ([u8; state_len], 0..=128 bytes) follows immediately at offset 200."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "vault_bump",
+            "type": "u8"
+          },
+          {
+            "name": "flags",
+            "type": "u8"
+          },
+          {
+            "name": "state_len",
+            "type": "u8"
+          },
+          {
+            "name": "salt",
+            "type": "u16"
+          },
+          {
+            "name": "grant_id",
+            "type": "u16"
+          },
+          {
+            "name": "reserved0",
+            "type": {
+              "array": ["u8", 6]
+            }
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "policy_template",
+            "type": "pubkey"
+          },
+          {
+            "name": "template_payload_hash",
+            "type": {
+              "array": ["u8", 32]
+            }
+          },
+          {
+            "name": "delegate",
+            "type": "pubkey"
+          },
+          {
+            "name": "bound_params_hash",
+            "type": {
+              "array": ["u8", 32]
+            }
+          },
+          {
+            "name": "max_runs",
+            "type": "u32"
+          },
+          {
+            "name": "runs_used",
+            "type": "u32"
+          },
+          {
+            "name": "expiry_ts",
+            "type": "i64"
+          },
+          {
+            "name": "ready_slot",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "FeeConfig",
+      "docs": [
+        "Fixed 88-byte v1 singleton FeeConfig PDA (2-byte [discriminator=3, version=1] prefix + 86 bytes below). Permanently non-closable once initialized."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "flags",
+            "type": "u8"
+          },
+          {
+            "name": "reserved0",
+            "type": {
+              "array": ["u8", 4]
+            }
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "treasury",
+            "type": "pubkey"
+          },
+          {
+            "name": "template_fee_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "grant_fee_lamports",
+            "type": "u64"
           }
         ]
       }
@@ -292,68 +1001,463 @@
     },
     {
       "code": 6005,
+      "name": "TemplateImmutable",
+      "msg": "template is immutable and cannot be closed"
+    },
+    {
+      "code": 6006,
       "name": "InvalidCreator",
       "msg": "invalid template creator"
     },
     {
-      "code": 6006,
+      "code": 6007,
       "name": "InvalidChunkOffset",
       "msg": "invalid chunk offset"
     },
     {
-      "code": 6007,
+      "code": 6008,
       "name": "HashMismatch",
       "msg": "template hash mismatch"
     },
     {
-      "code": 6008,
+      "code": 6009,
+      "name": "CapabilityMismatch",
+      "msg": "template capabilities do not satisfy required flags"
+    },
+    {
+      "code": 6010,
       "name": "InvalidRunInputs",
       "msg": "invalid run inputs"
     },
     {
-      "code": 6009,
+      "code": 6011,
       "name": "InvalidRuntimeAccount",
       "msg": "invalid runtime account"
     },
     {
-      "code": 6010,
+      "code": 6012,
       "name": "InvalidAccountRange",
       "msg": "invalid account range"
     },
     {
-      "code": 6011,
+      "code": 6013,
       "name": "InvalidRegister",
       "msg": "invalid register"
     },
     {
-      "code": 6012,
+      "code": 6014,
       "name": "TypeMismatch",
       "msg": "register type mismatch"
     },
     {
-      "code": 6013,
+      "code": 6015,
+      "name": "InvalidBoolData",
+      "msg": "invalid boolean byte in account or instruction data"
+    },
+    {
+      "code": 6016,
       "name": "ArithmeticOverflow",
       "msg": "arithmetic overflow"
     },
     {
-      "code": 6014,
+      "code": 6017,
       "name": "DivisionByZero",
       "msg": "division by zero"
     },
     {
-      "code": 6015,
+      "code": 6018,
       "name": "RequirementFailed",
       "msg": "template requirement failed"
     },
     {
-      "code": 6016,
+      "code": 6019,
       "name": "CpiDataTooLarge",
       "msg": "CPI data exceeds its declared bound"
     },
     {
-      "code": 6017,
+      "code": 6020,
       "name": "InvalidPdaDerivation",
       "msg": "PDA derivation failed"
+    },
+    {
+      "code": 6021,
+      "name": "MissingReturnData",
+      "msg": "return data is missing"
+    },
+    {
+      "code": 6022,
+      "name": "ReturnDataMismatch",
+      "msg": "return data came from a different program"
+    },
+    {
+      "code": 6023,
+      "name": "AccountConstraintFailed",
+      "msg": "runtime account does not satisfy its constraint"
+    },
+    {
+      "code": 6024,
+      "name": "CpiAccountLimitExceeded",
+      "msg": "CPI accounts including the forwarded group exceed the limit"
+    },
+    {
+      "code": 6025,
+      "name": "LoopCountExceeded",
+      "msg": "loop count exceeds its maximum"
+    },
+    {
+      "code": 6026,
+      "name": "InstructionOutOfRange",
+      "msg": "instruction, account position or byte range out of range"
+    },
+    {
+      "code": 6027,
+      "name": "BytesOutOfRange",
+      "msg": "byte range out of bounds"
+    },
+    {
+      "code": 6028,
+      "name": "WritableAccountBytesRead",
+      "msg": "bytes were read from a writable account"
+    },
+    {
+      "code": 6029,
+      "name": "StrictReadonlyViolation",
+      "msg": "writable CPI target aliases template, grant, or strict-readonly account"
+    },
+    {
+      "code": 6030,
+      "name": "SignerGroupViolation",
+      "msg": "signer group guard rejected a writable member or ordering"
+    },
+    {
+      "code": 6031,
+      "name": "InvalidPostCondition",
+      "msg": "invalid post-condition trailer"
+    },
+    {
+      "code": 6032,
+      "name": "PostConditionFailed",
+      "msg": "post-condition assertion failed"
+    },
+    {
+      "code": 6033,
+      "name": "AccountNotWritable",
+      "msg": "required account is not writable"
+    },
+    {
+      "code": 6034,
+      "name": "InvalidGrantAccount",
+      "msg": "invalid grant account"
+    },
+    {
+      "code": 6035,
+      "name": "InvalidGrantOwner",
+      "msg": "invalid grant owner"
+    },
+    {
+      "code": 6036,
+      "name": "InvalidGrantDelegate",
+      "msg": "invalid grant delegate"
+    },
+    {
+      "code": 6037,
+      "name": "GrantRevoked",
+      "msg": "grant has been revoked"
+    },
+    {
+      "code": 6038,
+      "name": "GrantExpired",
+      "msg": "grant has expired"
+    },
+    {
+      "code": 6039,
+      "name": "GrantNotReady",
+      "msg": "grant is not yet ready"
+    },
+    {
+      "code": 6040,
+      "name": "GrantExhausted",
+      "msg": "grant has reached max runs"
+    },
+    {
+      "code": 6041,
+      "name": "GrantNotExpired",
+      "msg": "grant has not expired yet"
+    },
+    {
+      "code": 6042,
+      "name": "InvalidRentRecipient",
+      "msg": "invalid rent recipient"
+    },
+    {
+      "code": 6043,
+      "name": "BoundParamsHashMismatch",
+      "msg": "bound params hash mismatch"
+    },
+    {
+      "code": 6044,
+      "name": "TemplateNotVaultEligible",
+      "msg": "template is not vault eligible"
+    },
+    {
+      "code": 6045,
+      "name": "GrantRequired",
+      "msg": "vault or grant feature requires RunAsGrant"
+    },
+    {
+      "code": 6046,
+      "name": "InvalidVaultAccount",
+      "msg": "invalid policy vault account"
+    },
+    {
+      "code": 6047,
+      "name": "SelfReentryForbidden",
+      "msg": "vault owner invoke cannot target ballista"
+    },
+    {
+      "code": 6048,
+      "name": "BoundParamsOutOfRange",
+      "msg": "bound params read out of range"
+    },
+    {
+      "code": 6049,
+      "name": "GrantStateOutOfBounds",
+      "msg": "grant state access out of bounds"
+    },
+    {
+      "code": 6050,
+      "name": "InvalidDutchBounty",
+      "msg": "invalid dutch bounty bounds"
+    },
+    {
+      "code": 6051,
+      "name": "GrantTemplateMismatch",
+      "msg": "grant policy template mismatch"
+    },
+    {
+      "code": 6052,
+      "name": "InvalidFeeConfig",
+      "msg": "invalid fee config account"
+    },
+    {
+      "code": 6053,
+      "name": "FeeConfigAlreadyInitialized",
+      "msg": "fee config is already initialized"
+    },
+    {
+      "code": 6054,
+      "name": "InvalidFeeAuthority",
+      "msg": "invalid fee authority"
+    },
+    {
+      "code": 6055,
+      "name": "FeeConfigFrozen",
+      "msg": "fee config authority is permanently frozen"
+    },
+    {
+      "code": 6056,
+      "name": "FeeExceedsCap",
+      "msg": "fee exceeds hard-coded protocol cap"
+    },
+    {
+      "code": 6057,
+      "name": "InvalidFeeTreasury",
+      "msg": "invalid fee treasury account"
+    },
+    {
+      "code": 6100,
+      "name": "Truncated",
+      "msg": "verifier: payload is truncated"
+    },
+    {
+      "code": 6101,
+      "name": "PayloadTooLarge",
+      "msg": "verifier: payload exceeds MAX_TEMPLATE_PAYLOAD_LEN"
+    },
+    {
+      "code": 6102,
+      "name": "InvalidMagic",
+      "msg": "verifier: invalid program magic (expected BVM2)"
+    },
+    {
+      "code": 6103,
+      "name": "UnsupportedVersion",
+      "msg": "verifier: unsupported BVM2 program version"
+    },
+    {
+      "code": 6104,
+      "name": "InvalidReservedBytes",
+      "msg": "verifier: non-zero reserved header or flag bytes"
+    },
+    {
+      "code": 6105,
+      "name": "SectionLengthMismatch",
+      "msg": "verifier: section offsets or payload length mismatch"
+    },
+    {
+      "code": 6106,
+      "name": "CountOverflow",
+      "msg": "verifier: section count or offset arithmetic overflow"
+    },
+    {
+      "code": 6107,
+      "name": "TooManyAccounts",
+      "msg": "verifier: declared accounts exceed MAX_RUNTIME_ACCOUNTS"
+    },
+    {
+      "code": 6108,
+      "name": "TooManyInputs",
+      "msg": "verifier: declared inputs exceed MAX_INPUTS or MAX_INPUT_VALUES"
+    },
+    {
+      "code": 6109,
+      "name": "TooManyRegisters",
+      "msg": "verifier: register bank count exceeds limit"
+    },
+    {
+      "code": 6110,
+      "name": "TooManyInstructions",
+      "msg": "verifier: code words or decoded instruction count out of bounds"
+    },
+    {
+      "code": 6111,
+      "name": "InvalidBatch",
+      "msg": "verifier: invalid batch stride, iterations, or FOREACH usage"
+    },
+    {
+      "code": 6112,
+      "name": "InvalidAccountConstraint",
+      "msg": "verifier: invalid AccountConstraint record"
+    },
+    {
+      "code": 6113,
+      "name": "InvalidInput",
+      "msg": "verifier: invalid InputDescriptor record"
+    },
+    {
+      "code": 6114,
+      "name": "InvalidInstruction",
+      "msg": "verifier: non-canonical or invalid instruction encoding"
+    },
+    {
+      "code": 6115,
+      "name": "InvalidCpi",
+      "msg": "verifier: invalid or unreferenced CpiDescriptor"
+    },
+    {
+      "code": 6116,
+      "name": "InvalidCpiAccount",
+      "msg": "verifier: invalid, unreferenced, or over-privileged CpiAccountRecord"
+    },
+    {
+      "code": 6117,
+      "name": "InvalidDataSegment",
+      "msg": "verifier: invalid or unreferenced DataSegment"
+    },
+    {
+      "code": 6118,
+      "name": "InvalidConst",
+      "msg": "verifier: invalid or unreferenced ConstU64 entry"
+    },
+    {
+      "code": 6119,
+      "name": "InvalidPubkey",
+      "msg": "verifier: invalid or unreferenced PubkeyRecord entry"
+    },
+    {
+      "code": 6120,
+      "name": "InvalidRegister",
+      "msg": "verifier: register index exceeds bank limit"
+    },
+    {
+      "code": 6121,
+      "name": "RegisterNotInitialized",
+      "msg": "verifier: register read before definite initialization"
+    },
+    {
+      "code": 6122,
+      "name": "TypeMismatch",
+      "msg": "verifier: static register type mismatch"
+    },
+    {
+      "code": 6123,
+      "name": "InvalidBlobRange",
+      "msg": "verifier: blob offset or length out of range"
+    },
+    {
+      "code": 6124,
+      "name": "ExcessiveCpiExpansion",
+      "msg": "verifier: worst-case expanded CPIs exceed MAX_EXPANDED_CPIS"
+    },
+    {
+      "code": 6125,
+      "name": "ExcessiveComputeUnits",
+      "msg": "verifier: static worst_case_vm_cu exceeds MAX_WORST_CASE_VM_CU"
+    },
+    {
+      "code": 6126,
+      "name": "InvalidFlags",
+      "msg": "verifier: invalid instruction or template flags"
+    },
+    {
+      "code": 6127,
+      "name": "InvalidCarry",
+      "msg": "verifier: loop carried register violates carry_limit_* invariant"
+    },
+    {
+      "code": 6128,
+      "name": "ReadOutOfBounds",
+      "msg": "verifier: static account read exceeds min_data_len"
+    },
+    {
+      "code": 6129,
+      "name": "TooManyCpiAccounts",
+      "msg": "verifier: CPI account count exceeds MAX_CPI_ACCOUNTS"
+    },
+    {
+      "code": 6130,
+      "name": "InvalidReturnData",
+      "msg": "verifier: invalid CAPTURE_RETURN_DATA provenance or ordering"
+    },
+    {
+      "code": 6131,
+      "name": "InvalidMinIterations",
+      "msg": "verifier: batch_min_iterations exceeds batch_max_iterations"
+    },
+    {
+      "code": 6132,
+      "name": "TooManyAccountGroups",
+      "msg": "verifier: account_group_count exceeds MAX_ACCOUNT_GROUPS"
+    },
+    {
+      "code": 6133,
+      "name": "InvalidLoop",
+      "msg": "verifier: invalid FOREACH/REPEAT/BREAK_IF or nested loop"
+    },
+    {
+      "code": 6134,
+      "name": "InvalidBranch",
+      "msg": "verifier: invalid IF/ELSE/ENDIF jump target or nesting depth"
+    },
+    {
+      "code": 6135,
+      "name": "InvalidOutput",
+      "msg": "verifier: invalid EMIT tag/length or SET_RETURN_DATA placement"
+    },
+    {
+      "code": 6136,
+      "name": "InvalidIntrospection",
+      "msg": "verifier: introspection account is not pinned to Instructions sysvar"
+    },
+    {
+      "code": 6137,
+      "name": "InvalidAccountGroup",
+      "msg": "verifier: invalid account group index or GUARD_SIGNER_GROUP mask"
+    },
+    {
+      "code": 6138,
+      "name": "VaultPolicyNotEligible",
+      "msg": "verifier: template uses vault/grant/dutch-bounty features without satisfying CAP_VAULT_ELIGIBLE_REQUIREMENTS"
     }
   ]
 }

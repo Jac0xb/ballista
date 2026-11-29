@@ -1,36 +1,44 @@
-//! Negative mutations: take a program `verify` accepts, break exactly one rule the docs promise,
-//! and require `verify` to reject the result with that rule's error.
-//!
-//! The proptests in `common/tests` only check that generated programs verify and that nothing
-//! panics, so they stay green when a verifier rule is deleted. These breaks sample rejection.
-//! Each one changes a single field, or inserts a single instruction, and names the exact error the
-//! verifier must return, worked out from the order it checks things in: instructions in pc order,
-//! a loop's body when its header is reached, the CPI count and the descriptors' shapes last.
-//!
-//! An accepted break is a finding. A rejection with another error is either a finding about the
-//! verifier's error reporting or a break that changed more than it meant to; triage tells which.
+//! Negative mutations for `BVM2`: take a verified program, break exactly one rule, and require
+//! `ProgramView::verify` to reject the result with that rule's exact [`TemplateError`].
 
-use ballista_common::template::{ProgramView, TemplateError};
+use ballista_common::template::{
+    pack_r3, ProgramView, TemplateError, BALLISTA_PROGRAM_ADDRESS, CAP_IMMUTABLE,
+    CAP_NO_CLOCK_BRANCH, CMP_EQ, CMP_FLAG_IMM_RHS, MAX_WORST_CASE_VM_CU, READ_U64,
+    TEMPLATE_FLAG_IMMUTABLE,
+};
 
 use crate::{
     ceiling::{self, Site},
-    checker::{self, group_entry, op, read_opcode, GroupFilter, Ty, EXECUTABLE, NONE, ROW_BIT, SIGNER, WRITABLE},
-    model::{Instr, Program, Segment},
+    checker::{
+        self, limit, op, read_scalar_kind, Ty, DYNAMIC_WRITABLE, EXECUTABLE, NONE, ROW_BIT,
+        SIGNER, STRICT_READONLY, VAULT_SIGNER, WRITABLE,
+    },
+    model::{pack_b4, unpack_b4, word_len, Cpi, CpiAccount, Program, Segment},
 };
 
-/// One broken rule: the program with it broken, and what `verify` must say.
+/// One broken rule: the mutated program, template flags under which it is checked, and the exact
+/// error `verify` must return.
 #[derive(Clone, Debug)]
 pub struct Break {
     pub rule: &'static str,
     pub program: Program,
+    pub template_flags: u8,
     pub expected: TemplateError,
 }
 
-/// How many breaks of one kind to make from one program; the rest are alike.
 const PER_KIND: usize = 6;
 
-/// Every break that applies to `program`, which `verify` accepts.
+fn base_template_flags(program: &Program) -> u8 {
+    let bytes = program.encode();
+    match ProgramView::parse(&bytes).and_then(|v| v.verify(&BALLISTA_PROGRAM_ADDRESS, 0, None)) {
+        Err(TemplateError::VaultPolicyNotEligible(_)) => TEMPLATE_FLAG_IMMUTABLE,
+        _ => 0,
+    }
+}
+
+/// Every single-rule break that applies to `program` (a verified `BVM2` program).
 pub fn breaks(program: &Program) -> Vec<Break> {
+    let base_flags = base_template_flags(program);
     let mut out = Vec::new();
     privilege(program, &mut out);
     record_flags(program, &mut out);
@@ -38,32 +46,42 @@ pub fn breaks(program: &Program) -> Vec<Break> {
     undeclared_program(program, &mut out);
     undeclared_group(program, &mut out);
     cpi_count(program, &mut out);
+    account_writability_conflict(program, &mut out);
+    carry_limit_above_regs(program, &mut out);
     read_before_write(program, &mut out);
     type_mismatch(program, &mut out);
+    if_empty_skip(program, &mut out);
+    break_outside_loop(program, &mut out);
+    ninth_loop(program, &mut out);
+    read_bounds(program, &mut out);
+    capture_return_data_without_invoke(program, &mut out);
+    sysvar_pin(program, &mut out);
     emit_tag(program, &mut out);
     return_data_placement(program, &mut out);
-    entry_writable(program, &mut out);
-    guarded_return_data(program, &mut out);
-    read_bounds(program, &mut out);
-    sysvar_pin(program, &mut out);
-    ninth_loop(program, &mut out);
-    ninth_open(program, &mut out);
-    open_after_return_data(program, &mut out);
-    open_after_invoke(program, &mut out);
-    unused_field(program, &mut out);
+    guard_signer_group_breaks(program, &mut out);
+    group_len_undeclared(program, &mut out);
+    unused_byte(program, &mut out);
     cpi_segment_fields(program, &mut out);
-    unreferenced_segment(program, &mut out);
-    uninvoked_descriptor(program, &mut out);
-    group_operands(program, &mut out);
-    group_filters(program, &mut out);
-    group_spare_segment(program, &mut out);
+    unreferenced_tables(program, &mut out);
+    excessive_wc_cu(program, &mut out);
+    vault_signer_account_breaks(program, &mut out);
+    vault_cpi_breaks(program, &mut out);
+    vault_grant_state_breaks(program, &mut out);
+    // All single-rule breaks above inherit `base_flags` so Phase 2 vault templates isolate the
+    // exact broken rule instead of tripping `VaultPolicyNotEligible(CAP_IMMUTABLE)`.
+    for b in &mut out {
+        b.template_flags = base_flags;
+    }
+    strict_vault_gate_breaks(program, base_flags, &mut out);
     out
 }
 
-/// Runs one break and panics unless `verify` rejects it with the expected error.
+/// Runs one break and panics unless `verify` rejects it with `broken.expected`.
 pub fn require_rejected(broken: &Break) {
     let bytes = broken.program.encode();
-    match ProgramView::parse(&bytes).and_then(|view| view.verify()) {
+    match ProgramView::parse(&bytes).and_then(|view| {
+        view.verify(&BALLISTA_PROGRAM_ADDRESS, broken.template_flags, None)
+    }) {
         Ok(_) => panic!(
             "verify accepted a program with one rule broken ({}); expected {:?}",
             broken.rule, broken.expected
@@ -76,64 +94,191 @@ pub fn require_rejected(broken: &Break) {
     }
 }
 
-/// The first invoke, in the order `verify` reaches them, whose descriptor lists record `index`.
+/// Walks valid instruction boundaries `(pc, len, opcode, in_loop, if_depth)` through `program.code`.
+#[derive(Clone, Copy)]
+struct Span {
+    pc: usize,
+    len: usize,
+    op: u8,
+    site: Site,
+    if_depth: usize,
+}
+
+fn walk_spans(program: &Program) -> Vec<Span> {
+    let mut out = Vec::new();
+    walk_spans_in(&program.code, 0, program.code.len(), Site::Root, 0, &mut out);
+    out
+}
+
+fn walk_spans_in(
+    code: &[u32],
+    start: usize,
+    end: usize,
+    site: Site,
+    base_if: usize,
+    out: &mut Vec<Span>,
+) {
+    let mut targets: Vec<(usize, bool)> = Vec::new();
+    let mut pc = start;
+    while pc < end {
+        let w0 = code[pc];
+        let Some(len) = word_len(w0) else {
+            break;
+        };
+        let next = pc + len;
+        if next > end {
+            break;
+        }
+        let (opcode, _, f2, f3) = unpack_b4(w0);
+        let depth = base_if + targets.len();
+        if let Some((target, in_else)) = targets.last_mut() {
+            if pc == *target {
+                if opcode == op::ELSE && !*in_else {
+                    let skip = u16::from_le_bytes([f2, f3]) as usize;
+                    *target = pc + skip - 1;
+                    *in_else = true;
+                    out.push(Span {
+                        pc,
+                        len,
+                        op: opcode,
+                        site,
+                        if_depth: depth,
+                    });
+                    pc = next;
+                    continue;
+                } else if opcode == op::ENDIF {
+                    targets.pop();
+                    out.push(Span {
+                        pc,
+                        len,
+                        op: opcode,
+                        site,
+                        if_depth: base_if + targets.len(),
+                    });
+                    pc = next;
+                    continue;
+                }
+            }
+        }
+        out.push(Span {
+            pc,
+            len,
+            op: opcode,
+            site,
+            if_depth: depth,
+        });
+        match opcode {
+            op::IF => {
+                let skip = u16::from_le_bytes([f2, f3]) as usize;
+                targets.push((pc + skip - 1, false));
+                pc = next;
+            }
+            op::FOREACH => {
+                let body = u16::from_le_bytes([f2, f3]) as usize;
+                let body_end = (next + body).min(end);
+                walk_spans_in(code, next, body_end, Site::Foreach, depth, out);
+                pc = body_end;
+            }
+            op::REPEAT => {
+                let (w1_0, w1_1, _, _) = unpack_b4(code[pc + 1]);
+                let body = u16::from_le_bytes([w1_0, w1_1]) as usize;
+                let body_end = (next + body).min(end);
+                walk_spans_in(code, next, body_end, Site::Repeat, depth, out);
+                pc = body_end;
+            }
+            _ => pc = next,
+        }
+    }
+}
+
 fn first_invoke_listing(program: &Program, index: usize) -> Option<(usize, Site, usize)> {
     ceiling::invoke_sites(program).into_iter().find_map(|(pc, site)| {
-        let descriptor = program.instrs[pc].a as usize;
+        let descriptor = unpack_b4(program.code[pc]).1 as usize;
         let cpi = program.cpis.get(descriptor)?;
         let start = cpi.account_start as usize;
-        (start..start + cpi.account_len as usize).contains(&index).then_some((pc, site, descriptor))
+        (start..start + cpi.account_len as usize)
+            .contains(&index)
+            .then_some((pc, site, descriptor))
     })
 }
 
-/// A CPI account record passed with a privilege its slot's declaration lacks: `InvalidCpi` at the
-/// first invoke that lists it.
+/// A CPI account record passed with a privilege its slot's declaration lacks.
 fn privilege(program: &Program, out: &mut Vec<Break>) {
     let mut made = 0;
     for (index, record) in program.cpi_accounts.iter().enumerate() {
-        let Some((_, site, descriptor)) = first_invoke_listing(program, index) else { continue };
-        let Some(declared) = ceiling::declared(program, record.account, site) else { continue };
-        let missing = (SIGNER | WRITABLE) & !declared & !record.flags;
-        for bit in [SIGNER, WRITABLE] {
-            if missing & bit == 0 || made >= PER_KIND {
+        let Some((pc, site, _)) = first_invoke_listing(program, index) else {
+            continue;
+        };
+        let Some(declared) = ceiling::declared(program, record.account, site) else {
+            continue;
+        };
+        let is_vault_invoke = unpack_b4(program.code[pc]).0 == op::INVOKE_VAULT_SIGNED;
+        for (bit, rule) in [
+            (SIGNER, "privilege-signer"),
+            (WRITABLE, "privilege-writable"),
+            (DYNAMIC_WRITABLE, "privilege-dynamic-writable"),
+            (VAULT_SIGNER, "privilege-vault-signer"),
+        ] {
+            if bit == VAULT_SIGNER && !is_vault_invoke {
+                continue;
+            }
+            if (declared & bit) != 0 || (record.flags & bit) != 0 || made >= PER_KIND {
                 continue;
             }
             let mut broken = program.clone();
+            // Keep WRITABLE/DYNAMIC_WRITABLE and SIGNER/VAULT_SIGNER mutually exclusive on the
+            // record so we isolate the privilege-ceiling check rather than the invalid-flags check.
+            if bit == WRITABLE {
+                broken.cpi_accounts[index].flags &= !DYNAMIC_WRITABLE;
+            } else if bit == DYNAMIC_WRITABLE {
+                broken.cpi_accounts[index].flags &= !WRITABLE;
+            } else if bit == SIGNER {
+                broken.cpi_accounts[index].flags &= !VAULT_SIGNER;
+            } else if bit == VAULT_SIGNER {
+                broken.cpi_accounts[index].flags &= !SIGNER;
+            }
             broken.cpi_accounts[index].flags |= bit;
             out.push(Break {
-                rule: if bit == SIGNER { "privilege-signer" } else { "privilege-writable" },
+                rule,
                 program: broken,
-                expected: TemplateError::InvalidCpi(descriptor),
+                template_flags: 0,
+                expected: TemplateError::InvalidCpiAccount(index),
             });
             made += 1;
         }
     }
 }
 
-/// A record carrying the executable bit, which no record may: its flags are signer and writable
-/// only. The slot is one declared executable, so the privilege ceiling alone would let it through:
-/// the record's own slot when it declares that, or else the descriptor's program slot, retargeted.
+/// A CPI account record carrying `EXECUTABLE`, which no record may carry.
 fn record_flags(program: &Program, out: &mut Vec<Break>) {
     let mut made = 0;
     for index in 0..program.cpi_accounts.len() {
         if made >= 2 {
             break;
         }
-        let Some((pc, site, descriptor)) = first_invoke_listing(program, index) else { continue };
+        let Some((pc, site, _)) = first_invoke_listing(program, index) else {
+            continue;
+        };
         let mut broken = program.clone();
-        let record = &mut broken.cpi_accounts[index];
-        let declared = ceiling::declared(program, record.account, site).unwrap_or(0);
+        let rec = &mut broken.cpi_accounts[index];
+        let declared = ceiling::declared(program, rec.account, site).unwrap_or(0);
         if declared & EXECUTABLE == 0 {
-            record.account = program.cpis[program.instrs[pc].a as usize].program;
-            record.flags = 0;
+            let desc = unpack_b4(program.code[pc]).1 as usize;
+            rec.account = program.cpis[desc].program;
+            rec.flags = 0;
         }
-        record.flags |= EXECUTABLE;
-        out.push(Break { rule: "record-flags", program: broken, expected: TemplateError::InvalidCpi(descriptor) });
+        rec.flags |= EXECUTABLE;
+        out.push(Break {
+            rule: "record-flags",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidCpiAccount(index),
+        });
         made += 1;
     }
 }
 
-/// A record naming the slot one past the fixed accounts, which nothing declares.
+/// A CPI account record naming one past the fixed accounts.
 fn undeclared_account(program: &Program, out: &mut Vec<Break>) {
     let fixed = program.header.fixed_accounts;
     if fixed >= ROW_BIT {
@@ -141,13 +286,17 @@ fn undeclared_account(program: &Program, out: &mut Vec<Break>) {
     }
     let mut made = 0;
     for index in 0..program.cpi_accounts.len() {
-        let Some((_, _, descriptor)) = first_invoke_listing(program, index) else { continue };
-        if made >= PER_KIND {
-            break;
+        if first_invoke_listing(program, index).is_none() || made >= PER_KIND {
+            continue;
         }
         let mut broken = program.clone();
         broken.cpi_accounts[index].account = fixed;
-        out.push(Break { rule: "undeclared-account", program: broken, expected: TemplateError::InvalidCpi(descriptor) });
+        out.push(Break {
+            rule: "undeclared-account",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidCpiAccount(index),
+        });
         made += 1;
     }
 }
@@ -160,421 +309,600 @@ fn undeclared_program(program: &Program, out: &mut Vec<Break>) {
     }
     let mut seen = Vec::new();
     for (pc, _) in ceiling::invoke_sites(program) {
-        let descriptor = program.instrs[pc].a as usize;
+        let descriptor = unpack_b4(program.code[pc]).1 as usize;
         if seen.contains(&descriptor) || seen.len() >= PER_KIND {
             continue;
         }
         seen.push(descriptor);
         let mut broken = program.clone();
         broken.cpis[descriptor].program = fixed;
-        out.push(Break { rule: "undeclared-program", program: broken, expected: TemplateError::InvalidCpi(descriptor) });
+        out.push(Break {
+            rule: "undeclared-program",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidCpi(descriptor),
+        });
     }
 }
 
-/// An invoked descriptor forwarding the group one past the declared ones.
+/// An invoked descriptor forwarding one past the declared account groups.
 fn undeclared_group(program: &Program, out: &mut Vec<Break>) {
     let groups = program.header.account_groups;
     if groups >= NONE {
         return;
     }
-    if let Some((pc, _)) = ceiling::invoke_sites(program).first() {
-        let descriptor = program.instrs[*pc].a as usize;
+    if let Some(&(pc, _)) = ceiling::invoke_sites(program).first() {
+        let descriptor = unpack_b4(program.code[pc]).1 as usize;
         let mut broken = program.clone();
         broken.cpis[descriptor].group = groups;
-        out.push(Break { rule: "undeclared-group", program: broken, expected: TemplateError::InvalidCpi(descriptor) });
+        out.push(Break {
+            rule: "undeclared-group",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidCpi(descriptor),
+        });
     }
 }
 
-/// A loop maximum raised until the worst-case CPI count passes 64.
+/// Loop maximum raised until worst-case CPIs exceed 64.
 fn cpi_count(program: &Program, out: &mut Vec<Break>) {
-    let Ok(before) = ceiling::check(program) else { return };
-    let instrs = &program.instrs;
-    let mut foreach_invokes = 0;
-    let mut pc = 0;
-    while pc < instrs.len() {
-        let instr = instrs[pc];
-        if !matches!(instr.op, op::FOREACH | op::REPEAT) {
-            pc += 1;
-            continue;
+    let Ok(before) = ceiling::check(program) else {
+        return;
+    };
+    let spans = walk_spans(program);
+    let mut foreach_invokes = 0usize;
+    for span in &spans {
+        if span.op == op::REPEAT {
+            let (opcode, f1, max_passes, f3) = unpack_b4(program.code[span.pc]);
+            let (w1_0, w1_1, _, _) = unpack_b4(program.code[span.pc + 1]);
+            let body_end = span.pc + 2 + u16::from_le_bytes([w1_0, w1_1]) as usize;
+            let body_cpis = count_block_cpis(&program.code, span.pc + 2, body_end);
+            if body_cpis > 0 && (max_passes as usize) < 255 {
+                let others = before.worst_case_cpis.saturating_sub(body_cpis * max_passes as usize);
+                let needed = (64usize.saturating_sub(others)) / body_cpis + 1;
+                if needed > max_passes as usize && needed <= 255 {
+                    let mut broken = program.clone();
+                    broken.code[span.pc] = pack_b4(opcode, f1, needed as u8, f3);
+                    out.push(Break {
+                        rule: "cpi-count-repeat",
+                        program: broken,
+            template_flags: 0,
+                        expected: TemplateError::ExcessiveCpiExpansion,
+                    });
+                }
+            }
+        } else if span.op == op::FOREACH {
+            let (_, _, f2, f3) = unpack_b4(program.code[span.pc]);
+            let body_end = span.pc + 1 + u16::from_le_bytes([f2, f3]) as usize;
+            foreach_invokes += count_block_cpis(&program.code, span.pc + 1, body_end);
         }
-        let end = (pc + 1 + instr.a as usize).min(instrs.len());
-        let invokes = instrs[pc + 1..end].iter().filter(|body| body.op == op::INVOKE).count();
-        if instr.op == op::REPEAT && invokes > 0 && (instr.c as usize) < 255 {
-            let mut broken = program.clone();
-            broken.instrs[pc].c = 255;
-            out.push(Break { rule: "cpi-count-repeat", program: broken, expected: TemplateError::ExcessiveCpiExpansion });
-        }
-        if instr.op == op::FOREACH {
-            foreach_invokes += invokes;
-        }
-        pc = end;
     }
-    // Every FOREACH makes the header's maximum rows: raise it as little as passes 64, within the
-    // account and input-value limits, so nothing else breaks.
-    let header = &program.header;
-    let max = header.max_rows as usize;
+
+    let h = &program.header;
+    let max = h.max_rows as usize;
     if foreach_invokes == 0 || max == 0 {
         return;
     }
-    let others = before.worst_case_cpis - foreach_invokes * max;
-    let needed = (64 - others) / foreach_invokes + 1;
-    let fits = header.fixed_accounts as usize + header.batch_stride as usize * needed <= checker::limit::RUNTIME_ACCOUNTS
-        && header.fixed_inputs as usize + header.row_inputs as usize * needed <= checker::limit::INPUT_VALUES;
+    let others = before.worst_case_cpis.saturating_sub(foreach_invokes * max);
+    let needed = (64usize.saturating_sub(others)) / foreach_invokes + 1;
+    let fits = h.fixed_accounts as usize + h.batch_stride as usize * needed <= limit::RUNTIME_ACCOUNTS
+        && h.fixed_inputs as usize + h.row_inputs as usize * needed <= limit::INPUT_VALUES;
     if needed > max && needed <= 255 && fits {
         let mut broken = program.clone();
         broken.header.max_rows = needed as u8;
-        out.push(Break { rule: "cpi-count-foreach", program: broken, expected: TemplateError::ExcessiveCpiExpansion });
+        out.push(Break {
+            rule: "cpi-count-foreach",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::ExcessiveCpiExpansion,
+        });
     }
 }
 
-/// A `REQUIRE` of a register at pc 0, before anything writes it.
-fn read_before_write(program: &Program, out: &mut Vec<Break>) {
-    let registers = program.header.registers;
-    if registers == 0 || program.instrs.len() >= checker::limit::INSTRUCTIONS {
+fn count_block_cpis(code: &[u32], start: usize, end: usize) -> usize {
+    let mut stack: Vec<(usize, bool, usize, usize)> = Vec::new();
+    let mut cur = 0usize;
+    let mut pc = start;
+    while pc < end {
+        let w0 = code[pc];
+        let Some(len) = word_len(w0) else {
+            break;
+        };
+        let (opcode, _, f2, f3) = unpack_b4(w0);
+        if let Some(top) = stack.last_mut() {
+            if pc == top.0 {
+                if opcode == op::ELSE && !top.1 {
+                    let skip = u16::from_le_bytes([f2, f3]) as usize;
+                    top.3 = cur;
+                    top.1 = true;
+                    top.0 = pc + skip - 1;
+                    cur = 0;
+                    pc += len;
+                    continue;
+                } else if opcode == op::ENDIF {
+                    let (_, _, outer, then_c) = stack.pop().unwrap();
+                    cur = outer + then_c.max(cur);
+                    pc += len;
+                    continue;
+                }
+            }
+        }
+        match opcode {
+            op::IF => {
+                let skip = u16::from_le_bytes([f2, f3]) as usize;
+                stack.push((pc + skip - 1, false, cur, 0));
+                cur = 0;
+            }
+            op::INVOKE | op::INVOKE_VAULT_SIGNED => cur += 1,
+            _ => {}
+        }
+        pc += len;
+    }
+    cur
+}
+
+/// Mutually exclusive writability flags set simultaneously on account 0.
+fn account_writability_conflict(program: &Program, out: &mut Vec<Break>) {
+    if program.accounts.is_empty() {
         return;
     }
-    // A register some instruction reads, so the break reads a live one.
-    let register = program
-        .instrs
-        .iter()
-        .find(|instr| instr.op == op::REQUIRE || instr.op == op::MOVE)
-        .map_or(0, |instr| instr.a)
-        .min(registers - 1);
     let mut broken = program.clone();
-    broken.instrs.insert(0, Instr::new(op::REQUIRE, NONE, register, NONE, NONE, 0));
+    broken.accounts[0].flags |= WRITABLE | STRICT_READONLY;
+    out.push(Break {
+        rule: "account-writability-conflict",
+        program: broken,
+            template_flags: 0,
+        expected: TemplateError::InvalidAccountConstraint(0),
+    });
+}
+
+/// `carry_limit_w64` raised above `regs_w64`.
+fn carry_limit_above_regs(program: &Program, out: &mut Vec<Break>) {
+    if program.header.regs_w64 as usize >= limit::REGS_W64 {
+        return;
+    }
+    let mut broken = program.clone();
+    let bad = broken.header.regs_w64 + 1;
+    broken.header.carry_limit_w64 = bad;
+    out.push(Break {
+        rule: "carry-limit-above-regs",
+        program: broken,
+            template_flags: 0,
+        expected: TemplateError::InvalidCarry(bad),
+    });
+}
+
+/// `OP_REQUIRE` inserted at pc 0 before anything initializes `w64[0]`.
+fn read_before_write(program: &Program, out: &mut Vec<Break>) {
+    if program.header.regs_w64 == 0
+        || program.code.len() + 1 > limit::CODE_WORDS
+        || program.encode().len() + 4 > limit::PAYLOAD
+    {
+        return;
+    }
+    let mut broken = program.clone();
+    broken.code.insert(0, pack_b4(op::REQUIRE, 0, 0, 0));
     broken.sync_counts();
     out.push(Break {
         rule: "read-before-write",
         program: broken,
-        expected: TemplateError::RegisterNotInitialized(register),
+            template_flags: 0,
+        expected: TemplateError::RegisterNotInitialized(0),
     });
 }
 
-/// A root `REQUIRE` pointed at a register that holds something other than a `bool` there.
+/// A root `OP_REQUIRE` (at `if_depth == 0`) pointed at a `w64` register holding `U64` or `I64`.
 fn type_mismatch(program: &Program, out: &mut Vec<Break>) {
     let mut made = 0;
-    for (pc, instr) in program.instrs.iter().enumerate() {
-        if instr.op != op::REQUIRE || made >= 2 {
+    for span in walk_spans(program) {
+        if span.op != op::REQUIRE || span.site != Site::Root || span.if_depth != 0 || made >= 2 {
             continue;
         }
-        let Some(state) = checker::root_state_before(program, pc) else { continue };
-        let Some(register) = state.iter().position(|ty| matches!(ty, Ty::U64 | Ty::I64 | Ty::U128 | Ty::Pubkey | Ty::Bytes(_)))
+        let Some(env) = checker::root_env_before(program, span.pc) else {
+            continue;
+        };
+        let Some(reg) = env
+            .w64
+            .iter()
+            .position(|slot| slot.is_some_and(|s| matches!(s.ty, Ty::U64 | Ty::I64)))
         else {
             continue;
         };
         let mut broken = program.clone();
-        broken.instrs[pc].a = register as u8;
-        out.push(Break { rule: "type-mismatch", program: broken, expected: TemplateError::TypeMismatch });
+        broken.code[span.pc] = pack_b4(op::REQUIRE, reg as u8, 0, 0);
+        out.push(Break {
+            rule: "type-mismatch",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::TypeMismatch,
+        });
         made += 1;
     }
 }
 
-/// The first `EMIT`'s tag rewritten to start with the run event's `BEV`.
+/// An `OP_IF` with `skip = 2` (empty `then` body).
+fn if_empty_skip(program: &Program, out: &mut Vec<Break>) {
+    let Some(span) = walk_spans(program).into_iter().find(|s| s.op == op::IF) else {
+        return;
+    };
+    let (opcode, cond, _, _) = unpack_b4(program.code[span.pc]);
+    let [s0, s1] = 2u16.to_le_bytes();
+    let mut broken = program.clone();
+    broken.code[span.pc] = pack_b4(opcode, cond, s0, s1);
+    out.push(Break {
+        rule: "if-empty-skip",
+        program: broken,
+            template_flags: 0,
+        expected: TemplateError::InvalidBranch(span.pc),
+    });
+}
+
+/// `OP_BREAK_IF` inserted at pc 0 outside any loop.
+fn break_outside_loop(program: &Program, out: &mut Vec<Break>) {
+    if program.code.len() + 1 > limit::CODE_WORDS || program.encode().len() + 4 > limit::PAYLOAD {
+        return;
+    }
+    let mut broken = program.clone();
+    broken.code.insert(0, pack_b4(op::BREAK_IF, 0, 0, 0));
+    broken.sync_counts();
+    out.push(Break {
+        rule: "break-outside-loop",
+        program: broken,
+            template_flags: 0,
+        expected: TemplateError::InvalidLoop(0),
+    });
+}
+
+/// `REPEAT` loops appended at the end of root until there are nine.
+fn ninth_loop(program: &Program, out: &mut Vec<Break>) {
+    let spans = walk_spans(program);
+    let loops = spans
+        .iter()
+        .filter(|s| matches!(s.op, op::FOREACH | op::REPEAT))
+        .count();
+    let missing = 9usize.saturating_sub(loops);
+    let regs = program.header.regs_w64 as usize;
+    if missing == 0
+        || regs + 2 > limit::REGS_W64
+        || program.code.len() + 4 * missing > limit::CODE_WORDS
+        || spans.len() + 3 * missing > limit::VM_INSTRUCTIONS
+        || program.encode().len() + 16 * missing > limit::PAYLOAD
+    {
+        return;
+    }
+    let mut broken = program.clone();
+    let count = regs as u8;
+    let scratch = (regs + 1) as u8;
+    broken.header.regs_w64 += 2;
+    let mut ninth = 0;
+    for _ in 0..missing {
+        // Initialize `count` before each loop because `count >= carry_limit_w64` is cleared on
+        // every loop exit.
+        broken.code.push(pack_b4(op::CLOCK, 0, count, 0));
+        ninth = broken.code.len();
+        broken.code.push(pack_b4(op::REPEAT, count, 1, 0));
+        broken.code.push(pack_b4(1, 0, 0, 0));
+        broken.code.push(pack_b4(op::CONST, 0, scratch, 1));
+    }
+    broken.sync_counts();
+    out.push(Break {
+        rule: "ninth-loop",
+        program: broken,
+            template_flags: 0,
+        expected: TemplateError::InvalidLoop(ninth),
+    });
+}
+
+/// A static-offset `OP_READ_ACCOUNT` moved one byte past `min_len`.
+fn read_bounds(program: &Program, out: &mut Vec<Break>) {
+    let fixed = program.header.fixed_accounts as usize;
+    let mut made = 0;
+    for span in walk_spans(program) {
+        if span.op != op::READ_ACCOUNT || made >= 2 {
+            continue;
+        }
+        let (_, sub_flags, _, acct_ref) = unpack_b4(program.code[span.pc]);
+        let dyn_off = (sub_flags & 0x80) != 0;
+        let dyn_len = (sub_flags & 0x40) != 0;
+        if dyn_off || dyn_len {
+            continue;
+        }
+        let kind = sub_flags & 0x0F;
+        let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(program.code[span.pc + 1]);
+        let width = if kind == 10 {
+            u16::from_le_bytes([w1_2, w1_3]) as usize
+        } else {
+            let Some((_, w)) = read_scalar_kind(kind) else {
+                continue;
+            };
+            w
+        };
+        let slot = if acct_ref & ROW_BIT == 0 {
+            acct_ref as usize
+        } else {
+            fixed + (acct_ref & !ROW_BIT) as usize
+        };
+        let Some(account) = program.accounts.get(slot) else {
+            continue;
+        };
+        let min_len = account.min_len as usize;
+        if min_len < width {
+            continue;
+        }
+        let bad_off = min_len - width + 1;
+        let Ok(bad_off_u16) = u16::try_from(bad_off) else {
+            continue;
+        };
+        let [o0, o1] = bad_off_u16.to_le_bytes();
+        let _ = (w1_0, w1_1);
+        let mut broken = program.clone();
+        broken.code[span.pc + 1] = pack_b4(o0, o1, w1_2, w1_3);
+        out.push(Break {
+            rule: "read-bounds",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::ReadOutOfBounds(span.pc),
+        });
+        made += 1;
+    }
+}
+
+/// `OP_CAPTURE_RETURN_DATA(0, NO_INDEX)` inserted at pc 0 before any `OP_INVOKE`.
+fn capture_return_data_without_invoke(program: &Program, out: &mut Vec<Break>) {
+    if program.code.len() + 1 > limit::CODE_WORDS || program.encode().len() + 4 > limit::PAYLOAD {
+        return;
+    }
+    let mut broken = program.clone();
+    broken
+        .code
+        .insert(0, pack_b4(op::CAPTURE_RETURN_DATA, 0, NONE, 0));
+    broken.sync_counts();
+    out.push(Break {
+        rule: "capture-return-data-without-invoke",
+        program: broken,
+            template_flags: 0,
+        expected: TemplateError::InvalidReturnData(0),
+    });
+}
+
+/// Flip one bit of the pinned `INSTRUCTIONS_SYSVAR_ID` pubkey.
+fn sysvar_pin(program: &Program, out: &mut Vec<Break>) {
+    let Some(span) = walk_spans(program)
+        .into_iter()
+        .find(|s| matches!(s.op, op::IX_META | op::IX_READ))
+    else {
+        return;
+    };
+    let acct = unpack_b4(program.code[span.pc]).3 as usize;
+    let Some(pin) = program.accounts.get(acct).map(|a| a.address as usize) else {
+        return;
+    };
+    if pin >= program.pubkeys.len() {
+        return;
+    }
+    let mut broken = program.clone();
+    broken.pubkeys[pin][31] ^= 1;
+    out.push(Break {
+        rule: "sysvar-pin",
+        program: broken,
+            template_flags: 0,
+        expected: TemplateError::InvalidIntrospection(span.pc),
+    });
+}
+
+/// First `OP_EMIT`'s literal tag rewritten to begin with `BEV`.
 fn emit_tag(program: &Program, out: &mut Vec<Break>) {
-    let Some(pc) = program.instrs.iter().position(|instr| instr.op == op::EMIT) else { return };
-    let (start, _) = program.instrs[pc].range();
-    let Some(tag) = program.segments.get(start) else { return };
+    let Some(span) = walk_spans(program).into_iter().find(|s| s.op == op::EMIT) else {
+        return;
+    };
+    let (w1_0, w1_1, _, _) = unpack_b4(program.code[span.pc + 1]);
+    let start = u16::from_le_bytes([w1_0, w1_1]) as usize;
+    let Some(tag) = program.segments.get(start) else {
+        return;
+    };
     if tag.kind != 0 || tag.len < 4 {
         return;
     }
     let mut broken = program.clone();
     let at = tag.offset as usize;
     broken.blob[at..at + 3].copy_from_slice(b"BEV");
-    out.push(Break { rule: "emit-tag", program: broken, expected: TemplateError::InvalidOutput(pc) });
+    out.push(Break {
+        rule: "emit-tag",
+        program: broken,
+            template_flags: 0,
+        expected: TemplateError::InvalidOutput(span.pc),
+    });
 }
 
-/// A `SET_RETURN_DATA` of one empty literal, inserted where none may go: before the first root
-/// invoke, since an invoke clears return data, and as the first step of the first loop body. The
-/// literal is a new segment, so nothing else changes. Programs that already set return data are
-/// left alone, so the "once" rule never fires first.
+/// `OP_SET_RETURN_DATA` inserted before the first root `OP_INVOKE` (at `if_depth == 0`) and at
+/// the start of the first root-level loop body.
 fn return_data_placement(program: &Program, out: &mut Vec<Break>) {
-    if program.instrs.len() >= checker::limit::INSTRUCTIONS
-        || program.instrs.iter().any(|instr| instr.op == op::SET_RETURN_DATA)
+    let spans = walk_spans(program);
+    if program.code.len() + 2 > limit::CODE_WORDS
+        || spans.len() + 1 > limit::VM_INSTRUCTIONS
+        || program.encode().len() + 16 > limit::PAYLOAD
+        || spans.iter().any(|s| s.op == op::SET_RETURN_DATA)
     {
         return;
     }
-    let with_output = |at: usize| {
+
+    let make_with_output = |at: usize| -> Program {
         let mut broken = program.clone();
-        let segment = broken.segments.len() as u64;
-        broken.segments.push(crate::model::Segment { kind: 0, register: NONE, offset: 0, len: 0, reserved: [0; 2] });
-        broken.instrs.insert(at, Instr::new(op::SET_RETURN_DATA, NONE, NONE, NONE, NONE, segment | 1 << 32));
+        if broken.blob.is_empty() {
+            broken.blob.push(1);
+        }
+        let seg_idx = broken.segments.len() as u16;
+        broken.segments.push(Segment {
+            kind: 0,
+            register: NONE,
+            offset: 0,
+            len: 1,
+        });
+        let [s0, s1] = seg_idx.to_le_bytes();
+        broken.code.splice(
+            at..at,
+            [
+                pack_b4(op::SET_RETURN_DATA, 0, 1, 0),
+                pack_b4(s0, s1, 0, 0),
+            ],
+        );
         broken
     };
-    if let Some((pc, _)) = ceiling::invoke_sites(program).into_iter().find(|(_, site)| *site == Site::Root) {
-        let mut broken = with_output(pc);
+
+    if let Some(inv) = spans.iter().find(|s| {
+        matches!(s.op, op::INVOKE | op::INVOKE_VAULT_SIGNED)
+            && s.site == Site::Root
+            && s.if_depth == 0
+    }) {
+        let mut broken = make_with_output(inv.pc);
         broken.sync_counts();
-        out.push(Break { rule: "return-data-before-invoke", program: broken, expected: TemplateError::InvalidOutput(pc) });
+        out.push(Break {
+            rule: "return-data-before-invoke",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidOutput(inv.pc + 2),
+        });
     }
-    if let Some(header) = program.instrs.iter().position(|instr| matches!(instr.op, op::FOREACH | op::REPEAT)) {
-        if program.instrs[header].a < u8::MAX {
-            let mut broken = with_output(header + 1);
-            broken.instrs[header].a += 1;
-            broken.sync_counts();
-            out.push(Break { rule: "return-data-in-loop", program: broken, expected: TemplateError::InvalidOutput(header + 1) });
-        }
-    }
-}
 
-/// A CPI account record turned into the first opened entry, passed writable. The entry's slot is
-/// declared writable, so the privilege ceiling allows it; the registry rule does not.
-fn entry_writable(program: &Program, out: &mut Vec<Break>) {
-    let Some(open) = program.instrs.iter().position(|instr| instr.op == op::OPEN_REGISTRY) else { return };
-    let entry = program.instrs[open].a;
-    for index in 0..program.cpi_accounts.len().min(3) {
-        let mut broken = program.clone();
-        broken.cpi_accounts[index].account = entry;
-        broken.cpi_accounts[index].flags = WRITABLE;
-        out.push(Break { rule: "entry-writable", program: broken, expected: TemplateError::InvalidRegistry(open) });
-    }
-}
-
-/// The invoke a root `RETURN_DATA` reads, given a guard: return data is read only after an invoke
-/// that always runs. The guard is a `bool` already set there, or else a new register that a
-/// `CONST_BOOL` inserted just before the invoke sets; either way the guard itself is valid.
-fn guarded_return_data(program: &Program, out: &mut Vec<Break>) {
-    for (pc, instr) in program.instrs.iter().enumerate() {
-        if instr.op != op::RETURN_DATA || pc == 0 || program.instrs[pc - 1].op != op::INVOKE {
-            continue;
-        }
-        let invoke = pc - 1;
-        let Some(state) = checker::root_state_before(program, invoke) else { continue };
-        let mut broken = program.clone();
-        let read = match state.iter().position(|ty| *ty == Ty::Bool) {
-            Some(guard) => {
-                broken.instrs[invoke].b = guard as u8;
-                pc
-            }
-            None => {
-                let guard = program.header.registers;
-                if guard as usize >= checker::limit::REGISTERS || program.instrs.len() >= checker::limit::INSTRUCTIONS {
-                    continue;
-                }
-                broken.header.registers += 1;
-                broken.instrs[invoke].b = guard;
-                broken.instrs.insert(invoke, Instr::new(op::CONST_BOOL, guard, 1, NONE, NONE, 0));
-                broken.sync_counts();
-                pc + 1
-            }
-        };
-        out.push(Break { rule: "guarded-return-data", program: broken, expected: TemplateError::InvalidReturnData(read) });
-        return;
-    }
-}
-
-/// A fixed-offset read moved one byte past its account's declared minimum length.
-fn read_bounds(program: &Program, out: &mut Vec<Break>) {
-    let fixed = program.header.fixed_accounts as usize;
-    let mut made = 0;
-    for (pc, instr) in program.instrs.iter().enumerate() {
-        let Some((width, _)) = read_opcode(instr.op) else { continue };
-        if instr.flags != 0 || made >= 2 {
-            continue;
-        }
-        let slot = if instr.a & ROW_BIT == 0 {
-            instr.a as usize
-        } else {
-            fixed + (instr.a & !ROW_BIT) as usize
-        };
-        let Some(account) = program.accounts.get(slot) else { continue };
-        let min_len = account.min_len as u64;
-        if min_len < width as u64 {
-            continue;
-        }
-        let mut broken = program.clone();
-        broken.instrs[pc].imm = min_len - width as u64 + 1;
-        out.push(Break { rule: "read-bounds", program: broken, expected: TemplateError::ReadOutOfBounds(pc) });
-        made += 1;
-    }
-}
-
-/// The Instructions sysvar's pinned address changed by one bit.
-fn sysvar_pin(program: &Program, out: &mut Vec<Break>) {
-    let Some(pc) = program
-        .instrs
+    if let Some(lp) = spans
         .iter()
-        .position(|instr| (op::INSTRUCTION_COUNT..=op::READ_INSTRUCTION_BYTES).contains(&instr.op))
+        .find(|s| matches!(s.op, op::FOREACH | op::REPEAT) && s.site == Site::Root && s.if_depth == 0)
+    {
+        let body_start = lp.pc + lp.len;
+        let mut broken = make_with_output(body_start);
+        if lp.op == op::FOREACH {
+            let (o, f1, f2, f3) = unpack_b4(broken.code[lp.pc]);
+            let next_body = u16::from_le_bytes([f2, f3]) + 2;
+            let [b0, b1] = next_body.to_le_bytes();
+            broken.code[lp.pc] = pack_b4(o, f1, b0, b1);
+        } else {
+            let (w0, w1, w2, w3) = unpack_b4(broken.code[lp.pc + 1]);
+            let next_body = u16::from_le_bytes([w0, w1]) + 2;
+            let [b0, b1] = next_body.to_le_bytes();
+            broken.code[lp.pc + 1] = pack_b4(b0, b1, w2, w3);
+        }
+        broken.sync_counts();
+        out.push(Break {
+            rule: "return-data-in-loop",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidOutput(body_start),
+        });
+    }
+}
+
+/// `OP_GUARD_SIGNER_GROUP` breaks: undeclared group, invalid flags, disallowed `allowed_mask` bit.
+fn guard_signer_group_breaks(program: &Program, out: &mut Vec<Break>) {
+    let Some(span) = walk_spans(program)
+        .into_iter()
+        .find(|s| s.op == op::GUARD_SIGNER_GROUP)
     else {
         return;
     };
-    let account = program.instrs[pc].a as usize;
-    let Some(pin) = program.accounts.get(account).map(|account| account.address as usize) else { return };
-    if pin >= program.pubkeys.len() {
-        return;
-    }
-    let mut broken = program.clone();
-    broken.pubkeys[pin][31] ^= 1;
-    out.push(Break { rule: "sysvar-pin", program: broken, expected: TemplateError::InvalidIntrospection(pc) });
-}
+    let (opcode, flags, group, signer) = unpack_b4(program.code[span.pc]);
 
-/// Loops appended at the end of the root until there are nine: each a `REPEAT` of one pass over a
-/// one-instruction body, counted by a new `u64` register. A template holds at most eight loops,
-/// so the ninth header is refused with `InvalidLoop`.
-fn ninth_loop(program: &Program, out: &mut Vec<Break>) {
-    let loops = program.instrs.iter().filter(|instr| matches!(instr.op, op::FOREACH | op::REPEAT)).count();
-    let missing = 9usize.saturating_sub(loops);
-    let registers = program.header.registers as usize;
-    if missing == 0 || program.instrs.len() + 1 + 2 * missing > checker::limit::INSTRUCTIONS || registers + 2 > 64 {
-        return;
+    if program.header.account_groups < NONE {
+        let mut broken = program.clone();
+        broken.code[span.pc] = pack_b4(opcode, flags, program.header.account_groups, signer);
+        out.push(Break {
+            rule: "guard-undeclared-group",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidAccountGroup(span.pc),
+        });
     }
-    let mut broken = program.clone();
-    let (count, scratch) = (registers as u8, registers as u8 + 1);
-    broken.header.registers += 2;
-    broken.instrs.push(Instr::new(op::CONST_U64, count, NONE, NONE, NONE, 1));
-    let mut ninth = 0;
-    for _ in 0..missing {
-        ninth = broken.instrs.len();
-        broken.instrs.push(Instr::new(op::REPEAT, NONE, 1, count, 1, 0));
-        broken.instrs.push(Instr::new(op::CONST_BOOL, scratch, 1, NONE, NONE, 0));
-    }
-    broken.sync_counts();
-    out.push(Break { rule: "ninth-loop", program: broken, expected: TemplateError::InvalidLoop(ninth) });
-}
 
-/// Opens added after the first one until there are nine, each on a new entry account of the
-/// same registry and the same payer and System program. A template opens at most eight entries, so
-/// the ninth open is refused with `InvalidRegistry`, before the CPI count is checked.
-fn ninth_open(program: &Program, out: &mut Vec<Break>) {
-    let Some(first) = program.instrs.iter().position(|instr| instr.op == op::OPEN_REGISTRY) else { return };
-    let opens = program.instrs.iter().filter(|instr| instr.op == op::OPEN_REGISTRY).count();
-    let missing = 9usize.saturating_sub(opens);
-    let fixed = program.header.fixed_accounts as usize;
-    if missing == 0 || fixed + missing >= ROW_BIT as usize || program.instrs.len() + missing > checker::limit::INSTRUCTIONS {
-        return;
-    }
-    // A CPI account record nothing invokes can name a slot past the fixed accounts, since such
-    // records go unchecked. Declared as an entry, that slot would turn the record into an entry
-    // passed writable, a second broken rule, so such programs are left alone.
-    if program.cpi_accounts.iter().any(|record| (fixed..fixed + missing).contains(&(record.account as usize))) {
-        return;
-    }
-    let mut broken = program.clone();
-    let template = program.instrs[first];
-    for added in 0..missing {
-        // A new fixed account, declared writable and nothing else, goes after the fixed accounts;
-        // row accounts follow and are named by their offset, so no reference moves.
-        let entry = (fixed + added) as u8;
-        broken.accounts.insert(fixed + added, crate::model::Account { flags: WRITABLE, address: NONE, owner: NONE, reserved: 0, min_len: 0 });
-        broken.header.fixed_accounts += 1;
-        broken.instrs.insert(first + 1 + added, Instr { a: entry, b: NONE, ..template });
-    }
-    broken.sync_counts();
-    // The ninth in pc order: opens the program already had after the first now sit after the
-    // added ones.
-    let Some(ninth) = broken.instrs.iter().enumerate().filter(|(_, instr)| instr.op == op::OPEN_REGISTRY).nth(8) else {
-        return;
-    };
-    let ninth = ninth.0;
-    out.push(Break { rule: "ninth-open", program: broken, expected: TemplateError::InvalidRegistry(ninth) });
-}
-
-/// A `SET_RETURN_DATA` of one empty literal before the first registry open, which may not follow
-/// one, since creating an entry calls the System program. If an invoke comes later, the output's
-/// own placement check refuses it first, with `InvalidOutput`.
-fn open_after_return_data(program: &Program, out: &mut Vec<Break>) {
-    let Some(open) = program.instrs.iter().position(|instr| instr.op == op::OPEN_REGISTRY) else { return };
-    if program.instrs.len() >= checker::limit::INSTRUCTIONS
-        || program.instrs.iter().any(|instr| instr.op == op::SET_RETURN_DATA)
     {
-        return;
+        let mut broken = program.clone();
+        broken.code[span.pc] = pack_b4(opcode, flags | 0x04, group, signer);
+        out.push(Break {
+            rule: "guard-invalid-flags",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidFlags(span.pc),
+        });
     }
-    let mut broken = program.clone();
-    let segment = broken.segments.len() as u64;
-    broken.segments.push(crate::model::Segment { kind: 0, register: NONE, offset: 0, len: 0, reserved: [0; 2] });
-    broken.instrs.insert(open, Instr::new(op::SET_RETURN_DATA, NONE, NONE, NONE, NONE, segment | 1 << 32));
-    broken.sync_counts();
-    let invoke_later = broken.instrs[open + 1..].iter().any(|instr| instr.op == op::INVOKE);
-    let expected = if invoke_later { TemplateError::InvalidOutput(open) } else { TemplateError::InvalidRegistry(open + 1) };
-    out.push(Break { rule: "open-after-return-data", program: broken, expected });
+
+    let total_declared = program.fixed_count() + program.stride();
+    if total_declared < 64 {
+        let mut broken = program.clone();
+        broken.code[span.pc + 2] |= 1u32 << 31; // bit 63
+        out.push(Break {
+            rule: "guard-disallowed-mask",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidAccountGroup(span.pc),
+        });
+    }
 }
 
-/// An `INVOKE` inserted just before the first registry open: a call of a new descriptor that passes
-/// no account and no data to a fixed account declared executable, valid on its own. Until an open
-/// marks its entry, a CPI could reach the entry through another slot, so every open precedes every
-/// invoke: the open, now one later, is refused with `InvalidRegistry`.
-fn open_after_invoke(program: &Program, out: &mut Vec<Break>) {
-    let Some(open) = program.instrs.iter().position(|instr| instr.op == op::OPEN_REGISTRY) else { return };
-    let fixed = program.header.fixed_accounts as usize;
-    let Some(executable) = program.accounts[..fixed].iter().position(|account| account.flags & EXECUTABLE != 0) else {
+/// `OP_ACCOUNT_META(META_GROUP_LEN)` pointed past declared groups.
+fn group_len_undeclared(program: &Program, out: &mut Vec<Break>) {
+    let Some(span) = walk_spans(program)
+        .into_iter()
+        .find(|s| s.op == op::ACCOUNT_META && unpack_b4(program.code[s.pc]).1 == 7)
+    else {
         return;
     };
-    if program.instrs.len() >= checker::limit::INSTRUCTIONS || program.cpis.len() >= u8::MAX as usize {
-        return;
-    }
-    let mut broken = program.clone();
-    let descriptor = broken.cpis.len() as u8;
-    broken.cpis.push(crate::model::Cpi {
-        program: executable as u8,
-        group: NONE,
-        account_start: 0,
-        account_len: 0,
-        segment_len: 0,
-        segment_start: 0,
-        max_data_len: 0,
-        reserved: [0; 2],
-    });
-    broken.instrs.insert(open, Instr::new(op::INVOKE, NONE, descriptor, NONE, NONE, 0));
-    broken.sync_counts();
-    out.push(Break { rule: "open-after-invoke", program: broken, expected: TemplateError::InvalidRegistry(open + 1) });
-}
-
-/// The error `verify` refuses a record with when a field its opcode leaves unused is set
-/// (`docs/reference/wire-format.md`, "Instruction record"): a FOREACH's `InvalidBatch`, a
-/// REPEAT's `InvalidLoop`, the registry opcodes' `InvalidRegistry`, the group opcodes'
-/// `InvalidAccountGroup`, and otherwise `InvalidInstruction` at the record.
-fn unused_field_error(opcode: u8, pc: usize) -> TemplateError {
-    match opcode {
-        op::FOREACH => TemplateError::InvalidBatch,
-        op::REPEAT => TemplateError::InvalidLoop(pc),
-        op::OPEN_REGISTRY | op::READ_REGISTRY | op::WRITE_REGISTRY => TemplateError::InvalidRegistry(pc),
-        op::GROUP_LENGTH | op::GROUP_ANY | op::GROUP_COUNT => TemplateError::InvalidAccountGroup(pc),
-        _ => TemplateError::InvalidInstruction(pc),
+    if program.header.account_groups < NONE {
+        let (opcode, sub, dst, _) = unpack_b4(program.code[span.pc]);
+        let mut broken = program.clone();
+        broken.code[span.pc] = pack_b4(opcode, sub, dst, program.header.account_groups);
+        out.push(Break {
+            rule: "group-len-undeclared",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidAccountGroup(span.pc),
+        });
     }
 }
 
-/// A field its opcode leaves unused, set: the first unused destination or operand to 0, or an
-/// unused immediate to 1. Every other record stays canonical, so the record is refused where
-/// `verify` reaches it, with its opcode's error.
-fn unused_field(program: &Program, out: &mut Vec<Break>) {
-    let (mut operands, mut immediates) = (0, 0);
-    for (pc, instr) in program.instrs.iter().enumerate() {
-        let Some(used) = checker::used_fields(instr.op, instr.flags) else { continue };
-        if operands < 3 {
-            let mut broken = program.clone();
-            let record = &mut broken.instrs[pc];
-            let field = if !used.dst {
-                Some(&mut record.dst)
-            } else if !used.a {
-                Some(&mut record.a)
-            } else if !used.b {
-                Some(&mut record.b)
-            } else if !used.c {
-                Some(&mut record.c)
-            } else {
-                None
-            };
-            if let Some(field) = field {
-                *field = 0;
-                out.push(Break { rule: "unused-operand", program: broken, expected: unused_field_error(instr.op, pc) });
-                operands += 1;
+/// Set an unused zero byte on an instruction word to `1`.
+fn unused_byte(program: &Program, out: &mut Vec<Break>) {
+    let mut made = 0;
+    for span in walk_spans(program) {
+        if made >= 3 {
+            break;
+        }
+        let (o, f1, f2, f3) = unpack_b4(program.code[span.pc]);
+        let mutated = match o {
+            op::LOAD_INPUT
+            | op::BYTES_LEN
+            | op::CAPTURE_RETURN_DATA
+            | op::INVOKE
+            | op::INVOKE_VAULT_SIGNED
+            | op::READ_GRANT_STATE
+            | op::WRITE_GRANT_STATE
+            | op::CLOCK => Some(pack_b4(o, f1, f2, 1)),
+            op::REQUIRE | op::BREAK_IF | op::REVALIDATE_ACCOUNT => Some(pack_b4(o, f1, 1, f3)),
+            op::ENDIF => Some(pack_b4(o, 1, f2, f3)),
+            op::EMIT | op::SET_RETURN_DATA | op::DERIVE_PDA | op::CREATE_PDA => {
+                Some(pack_b4(o, 1, f2, f3))
             }
-        }
-        if !used.imm && immediates < 2 {
+            _ => None,
+        };
+        if let Some(word) = mutated {
             let mut broken = program.clone();
-            broken.instrs[pc].imm = 1;
-            out.push(Break { rule: "unused-immediate", program: broken, expected: unused_field_error(instr.op, pc) });
-            immediates += 1;
+            broken.code[span.pc] = word;
+            out.push(Break {
+                rule: "unused-byte",
+                program: broken,
+            template_flags: 0,
+                expected: TemplateError::InvalidInstruction(span.pc),
+            });
+            made += 1;
         }
     }
 }
 
-/// A data segment of an invoked descriptor, given the field its kind leaves unused: a literal a
-/// source register, a register segment a blob offset. Every use checks a segment alike and names
-/// it by its index in the table, so wherever `verify` first reaches it, the error is
-/// `InvalidDataSegment` with that index.
+/// Non-canonical fields on invoked CPI data segments (literal register or register offset).
 fn cpi_segment_fields(program: &Program, out: &mut Vec<Break>) {
     let (mut literal, mut register) = (false, false);
     for (pc, _) in ceiling::invoke_sites(program) {
-        let Some(cpi) = program.cpis.get(program.instrs[pc].a as usize) else { continue };
+        let desc = unpack_b4(program.code[pc]).1 as usize;
+        let Some(cpi) = program.cpis.get(desc) else {
+            continue;
+        };
         let start = cpi.segment_start as usize;
         for index in start..start + cpi.segment_len as usize {
             let mut broken = program.clone();
@@ -583,6 +911,7 @@ fn cpi_segment_fields(program: &Program, out: &mut Vec<Break>) {
                 out.push(Break {
                     rule: "cpi-segment-literal-register",
                     program: broken,
+            template_flags: 0,
                     expected: TemplateError::InvalidDataSegment(index),
                 });
                 literal = true;
@@ -591,6 +920,7 @@ fn cpi_segment_fields(program: &Program, out: &mut Vec<Break>) {
                 out.push(Break {
                     rule: "cpi-segment-register-fields",
                     program: broken,
+            template_flags: 0,
                     expected: TemplateError::InvalidDataSegment(index),
                 });
                 register = true;
@@ -599,255 +929,462 @@ fn cpi_segment_fields(program: &Program, out: &mut Vec<Break>) {
     }
 }
 
-/// A well-formed, empty literal segment appended to the table, which nothing names. It is refused
-/// once the walk is over, after the descriptors, with `InvalidDataSegment` and its index.
-fn unreferenced_segment(program: &Program, out: &mut Vec<Break>) {
-    if program.segments.len() >= u16::MAX as usize || program.encode().len() + 8 > checker::limit::PAYLOAD {
-        return;
+/// Complete 5-table unreferenced-record breaks (`cpis`, `cpi_accounts` valid & `0xFF`,
+/// `data_segments`, `consts_u64`, `pubkeys`).
+fn unreferenced_tables(program: &Program, out: &mut Vec<Break>) {
+    let cur_len = program.encode().len();
+    let fixed = program.fixed_count();
+
+    // 1. Unreferenced CpiDescriptor.
+    if let Some(executable) = program.accounts[..fixed]
+        .iter()
+        .position(|a| a.flags & EXECUTABLE != 0)
+    {
+        if program.cpis.len() < limit::CPI_DESCRIPTORS && cur_len + 12 <= limit::PAYLOAD {
+            let mut broken = program.clone();
+            let idx = broken.cpis.len();
+            broken.cpis.push(Cpi {
+                program: executable as u8,
+                group: NONE,
+                account_start: 0,
+                account_len: 0,
+                segment_len: 0,
+                segment_start: 0,
+                max_data_len: 0,
+                reserved: [0; 2],
+            });
+            broken.sync_counts();
+            out.push(Break {
+                rule: "unreferenced-cpi",
+                program: broken,
+            template_flags: 0,
+                expected: TemplateError::InvalidCpi(idx),
+            });
+        }
     }
-    let mut broken = program.clone();
-    let index = broken.segments.len();
-    broken.segments.push(crate::model::Segment { kind: 0, register: NONE, offset: 0, len: 0, reserved: [0; 2] });
-    broken.sync_counts();
-    out.push(Break { rule: "unreferenced-segment", program: broken, expected: TemplateError::InvalidDataSegment(index) });
+
+    // 2a. Unreferenced valid CpiAccountRecord.
+    if fixed > 0 && cur_len + 2 <= limit::PAYLOAD {
+        let mut broken = program.clone();
+        let idx = broken.cpi_accounts.len();
+        broken.cpi_accounts.push(CpiAccount {
+            account: 0,
+            flags: 0,
+        });
+        broken.sync_counts();
+        out.push(Break {
+            rule: "unreferenced-cpi-account",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidCpiAccount(idx),
+        });
+    }
+
+    // 2b. Dead unreferenced CpiAccountRecord with `0xFF` (pins the BVM1 checker blind spot!).
+    if cur_len + 2 <= limit::PAYLOAD {
+        let mut broken = program.clone();
+        let idx = broken.cpi_accounts.len();
+        broken.cpi_accounts.push(CpiAccount {
+            account: 0xFF,
+            flags: 0,
+        });
+        broken.sync_counts();
+        out.push(Break {
+            rule: "unreferenced-cpi-account-ff",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidCpiAccount(idx),
+        });
+    }
+
+    // 3. Unreferenced DataSegment.
+    if cur_len + 7 <= limit::PAYLOAD {
+        let mut broken = program.clone();
+        if broken.blob.is_empty() {
+            broken.blob.push(0xAA);
+        }
+        let idx = broken.segments.len();
+        broken.segments.push(Segment {
+            kind: 0,
+            register: NONE,
+            offset: 0,
+            len: 1,
+        });
+        broken.sync_counts();
+        out.push(Break {
+            rule: "unreferenced-segment",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidDataSegment(idx),
+        });
+    }
+
+    // 4. Unreferenced ConstU64.
+    if program.consts_u64.len() < limit::CONSTS_U64 && cur_len + 8 <= limit::PAYLOAD {
+        let mut broken = program.clone();
+        let idx = broken.consts_u64.len();
+        broken.consts_u64.push(0xDEAD_BEEF_CAFE_BABE);
+        broken.sync_counts();
+        out.push(Break {
+            rule: "unreferenced-const",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidConst(idx),
+        });
+    }
+
+    // 5. Unreferenced PubkeyRecord.
+    if program.pubkeys.len() < limit::PUBKEYS && cur_len + 32 <= limit::PAYLOAD {
+        let mut broken = program.clone();
+        let idx = broken.pubkeys.len();
+        broken.pubkeys.push([0x42; 32]);
+        broken.sync_counts();
+        out.push(Break {
+            rule: "unreferenced-pubkey",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidPubkey(idx),
+        });
+    }
 }
 
-/// A well-formed descriptor appended to the table, which nothing invokes: a call of a fixed
-/// account declared executable, with no account and no data. It is refused once the walk is over,
-/// with `InvalidCpi` and its index.
-fn uninvoked_descriptor(program: &Program, out: &mut Vec<Break>) {
-    let fixed = program.header.fixed_accounts as usize;
-    let Some(executable) = program.accounts[..fixed].iter().position(|account| account.flags & EXECUTABLE != 0) else {
+/// Push static WC-CU past `400_000` with a 100-pass `REPEAT` containing `OP_DERIVE_PDA` (5,000 CU).
+fn excessive_wc_cu(program: &Program, out: &mut Vec<Break>) {
+    let spans = walk_spans(program);
+    let loops = spans
+        .iter()
+        .filter(|s| matches!(s.op, op::FOREACH | op::REPEAT))
+        .count();
+    let fixed = program.fixed_count();
+    let Some(exec_acct) = program.accounts[..fixed]
+        .iter()
+        .position(|a| a.flags & EXECUTABLE != 0)
+    else {
         return;
     };
-    if program.cpis.len() >= u8::MAX as usize || program.encode().len() + 12 > checker::limit::PAYLOAD {
-        return;
-    }
-    let mut broken = program.clone();
-    let descriptor = broken.cpis.len();
-    broken.cpis.push(crate::model::Cpi {
-        program: executable as u8,
-        group: NONE,
-        account_start: 0,
-        account_len: 0,
-        segment_len: 0,
-        segment_start: 0,
-        max_data_len: 0,
-        reserved: [0; 2],
-    });
-    broken.sync_counts();
-    out.push(Break { rule: "uninvoked-descriptor", program: broken, expected: TemplateError::InvalidCpi(descriptor) });
-}
-
-/// The pcs of the group opcodes in `program` that `pick` takes, at most two.
-fn group_sites(program: &Program, pick: impl Fn(u8) -> bool) -> Vec<usize> {
-    program.instrs.iter().enumerate().filter(|(_, instr)| pick(instr.op)).map(|(pc, _)| pc).take(2).collect()
-}
-
-fn is_filter(opcode: u8) -> bool {
-    matches!(opcode, op::GROUP_ANY | op::GROUP_COUNT)
-}
-
-/// The operands of a group opcode, each broken in one field, all refused at the record with
-/// `InvalidAccountGroup` ("Account groups" in `docs/reference/wire-format.md`):
-///
-/// - `group-undeclared`: `a` one past the declared groups, on any group opcode;
-/// - `group-length-stray-b`, `-c`, `-immediate`: `GROUP_LENGTH` takes `b` and `c` as `0xff` and
-///   a zero immediate, so `b` or `c` 0, or the immediate 1;
-/// - `group-program-past-table`: a filter's `b` one past the pubkey table;
-/// - `group-second-program-past-table`: its `c` there instead, when that is not `0xff`, which
-///   would name no second program.
-fn group_operands(program: &Program, out: &mut Vec<Break>) {
-    let groups = program.header.account_groups;
-    for pc in group_sites(program, |opcode| opcode == op::GROUP_LENGTH || is_filter(opcode)) {
-        let mut broken = program.clone();
-        broken.instrs[pc].a = groups;
-        out.push(Break { rule: "group-undeclared", program: broken, expected: TemplateError::InvalidAccountGroup(pc) });
-    }
-    if let Some(&pc) = group_sites(program, |opcode| opcode == op::GROUP_LENGTH).first() {
-        let stray: [(&'static str, fn(&mut Instr)); 3] = [
-            ("group-length-stray-b", |instr| instr.b = 0),
-            ("group-length-stray-c", |instr| instr.c = 0),
-            ("group-length-stray-immediate", |instr| instr.imm = 1),
-        ];
-        for (rule, set) in stray {
-            let mut broken = program.clone();
-            set(&mut broken.instrs[pc]);
-            out.push(Break { rule, program: broken, expected: TemplateError::InvalidAccountGroup(pc) });
-        }
-    }
-    let pubkeys = program.pubkeys.len();
-    for pc in group_sites(program, is_filter) {
-        let mut broken = program.clone();
-        broken.instrs[pc].b = pubkeys.min(u8::MAX as usize) as u8;
-        out.push(Break {
-            rule: "group-program-past-table",
-            program: broken,
-            expected: TemplateError::InvalidAccountGroup(pc),
-        });
-        if pubkeys < NONE as usize {
-            let mut broken = program.clone();
-            broken.instrs[pc].c = pubkeys as u8;
-            out.push(Break {
-                rule: "group-second-program-past-table",
-                program: broken,
-                expected: TemplateError::InvalidAccountGroup(pc),
-            });
-        }
-    }
-}
-
-/// The filter at `pc` reading a copy of its segments appended to the table, after `change` edits
-/// its matches, its excepts and its minimum data length; the counts follow the copy. The original
-/// segments stay as they were for any other use, and nothing names them from this filter, so a
-/// verifier that let the change through would refuse them as unused at the end, never with the
-/// expected error. `None` if the copy would outgrow the table or the payload.
-fn refiltered(
-    program: &Program,
-    pc: usize,
-    change: impl FnOnce(&mut Vec<Segment>, &mut Vec<Segment>, &mut u32),
-) -> Option<Program> {
-    let filter = GroupFilter::decode(program.instrs[pc].imm);
-    let run = filter.segments();
-    let mut matches = program.segments.get(run.start..run.start + filter.matches as usize)?.to_vec();
-    let mut excepts = program.segments.get(run.start + filter.matches as usize..run.end)?.to_vec();
-    let mut min_data_len = filter.min_data_len;
-    change(&mut matches, &mut excepts, &mut min_data_len);
-    let added = matches.len() + excepts.len();
-    let start = program.segments.len();
-    if start + added > u16::MAX as usize || program.encode().len() + 8 * added > checker::limit::PAYLOAD {
-        return None;
-    }
-    let mut broken = program.clone();
-    broken.instrs[pc].imm = GroupFilter {
-        segment_start: start as u16,
-        matches: matches.len() as u8,
-        excepts: excepts.len() as u8,
-        min_data_len,
-    }
-    .encode();
-    broken.segments.extend(matches);
-    broken.segments.extend(excepts);
-    broken.sync_counts();
-    Some(broken)
-}
-
-/// A `GROUP_ANY` or `GROUP_COUNT` filter broken in one rule. Its segments are checked in order,
-/// matches then excepts, each for its fields, its kind and its register, then the minimum length
-/// against every match, so the error names the first broken entry. The shape rules are
-/// `InvalidAccountGroup` at the record:
-///
-/// - `group-no-match`, `group-five-matches`, `group-five-excepts`: the counts out of 1 to 4 and 0
-///   to 4, the extra entries copies of valid ones, so only the count is wrong;
-/// - `group-segments-past-table`: the run starting at the table's end;
-/// - `group-floor-short`: the minimum data length one byte short of the furthest match's end;
-/// - `group-segment-length`: a match with a length field;
-/// - `group-narrow-match`: a match of kind `u32`, which only invocation data encodes;
-/// - `group-except-offset`, `group-except-kind`: an except at offset 1, or of kind `u64`.
-///
-/// A match's register as for every opcode:
-///
-/// - `group-match-type`: of another fixed-width kind than its register's type, `TypeMismatch`;
-/// - `group-unset-register`: a new register nothing sets, `RegisterNotInitialized`;
-/// - `group-register-out-of-range`: one past the declared registers, `InvalidRegister`.
-fn group_filters(program: &Program, out: &mut Vec<Break>) {
-    let registers = program.header.registers;
-    for pc in group_sites(program, is_filter) {
-        let invalid = TemplateError::InvalidAccountGroup(pc);
-        let filter = GroupFilter::decode(program.instrs[pc].imm);
-        if filter.matches == 0 || filter.segments().end > program.segments.len() {
-            continue;
-        }
-        let mut push = |rule: &'static str, broken: Option<Program>, expected: TemplateError| {
-            if let Some(program) = broken {
-                out.push(Break { rule, program, expected });
-            }
-        };
-        push("group-no-match", refiltered(program, pc, |matches, _, _| matches.clear()), invalid.clone());
-        push(
-            "group-five-matches",
-            refiltered(program, pc, |matches, _, _| {
-                let first = matches[0];
-                matches.resize(checker::limit::GROUP_MATCHES + 1, first);
-            }),
-            invalid.clone(),
-        );
-        // A fifth except needs a `pubkey` register: an except's, or a `pubkey` match's.
-        let run = filter.segments();
-        let key = program.segments[run.clone()]
-            .iter()
-            .find(|segment| segment.kind == 7)
-            .map(|segment| segment.register);
-        if let Some(key) = key {
-            push(
-                "group-five-excepts",
-                refiltered(program, pc, |_, excepts, _| {
-                    let except = Segment { kind: 7, register: key, offset: 0, len: 0, reserved: [0; 2] };
-                    excepts.resize(checker::limit::GROUP_EXCEPTS + 1, except);
-                }),
-                invalid.clone(),
-            );
-        }
-        if program.segments.len() <= u16::MAX as usize {
-            let mut broken = program.clone();
-            broken.instrs[pc].imm = GroupFilter { segment_start: program.segments.len() as u16, ..filter }.encode();
-            push("group-segments-past-table", Some(broken), invalid.clone());
-        }
-        // The floor needs no copy: no segment changes.
-        let floor = program.segments[run.start..run.start + filter.matches as usize]
-            .iter()
-            .filter_map(|segment| group_entry(segment.kind).map(|(_, width)| segment.offset as u32 + width as u32))
-            .max()
-            .unwrap_or(0);
-        if floor > 0 {
-            let mut broken = program.clone();
-            broken.instrs[pc].imm = GroupFilter { min_data_len: floor - 1, ..filter }.encode();
-            push("group-floor-short", Some(broken), invalid.clone());
-        }
-        push("group-segment-length", refiltered(program, pc, |matches, _, _| matches[0].len = 1), invalid.clone());
-        push("group-narrow-match", refiltered(program, pc, |matches, _, _| matches[0].kind = 3), invalid.clone());
-        if filter.excepts > 0 {
-            push("group-except-offset", refiltered(program, pc, |_, excepts, _| excepts[0].offset = 1), invalid.clone());
-            push("group-except-kind", refiltered(program, pc, |_, excepts, _| excepts[0].kind = 4), invalid.clone());
-        }
-        // A `pubkey` match becomes a `bool` one, anything else a `pubkey` one: either way another
-        // type than the register's, found before the minimum length is compared.
-        push(
-            "group-match-type",
-            refiltered(program, pc, |matches, _, _| matches[0].kind = if matches[0].kind == 7 { 8 } else { 7 }),
-            TemplateError::TypeMismatch,
-        );
-        if (registers as usize) < checker::limit::REGISTERS {
-            let unset = refiltered(program, pc, |matches, _, _| matches[0].register = registers).map(|mut broken| {
-                broken.header.registers += 1;
-                broken
-            });
-            push("group-unset-register", unset, TemplateError::RegisterNotInitialized(registers));
-        }
-        push(
-            "group-register-out-of-range",
-            refiltered(program, pc, |matches, _, _| matches[0].register = registers),
-            TemplateError::InvalidRegister(registers),
-        );
-    }
-}
-
-/// A copy of a filter's last segment appended to the table, beside the run when the run ends the
-/// table: a filter's segments count as used, and a segment nothing names does not, wherever it
-/// sits. Refused after the walk with `InvalidDataSegment` and its index.
-fn group_spare_segment(program: &Program, out: &mut Vec<Break>) {
-    let Some(&pc) = group_sites(program, is_filter).first() else { return };
-    let run = GroupFilter::decode(program.instrs[pc].imm).segments();
-    if run.is_empty()
-        || run.end > program.segments.len()
-        || program.segments.len() >= u16::MAX as usize
-        || program.encode().len() + 8 > checker::limit::PAYLOAD
+    if loops >= limit::LOOPS
+        || program.header.regs_w64 as usize >= limit::REGS_W64
+        || program.header.regs_pk as usize >= limit::REGS_PK
+        || program.code.len() + 5 > limit::CODE_WORDS
+        || spans.len() + 3 > limit::VM_INSTRUCTIONS
+        || program.encode().len() + 32 > limit::PAYLOAD
     {
         return;
     }
     let mut broken = program.clone();
-    let index = broken.segments.len();
-    broken.segments.push(program.segments[run.end - 1]);
+    if broken.blob.is_empty() {
+        broken.blob.push(b'x');
+    }
+    let seg_idx = broken.segments.len() as u16;
+    broken.segments.push(Segment {
+        kind: 0,
+        register: NONE,
+        offset: 0,
+        len: 1,
+    });
+    let cnt = broken.header.regs_w64;
+    let dst_pk = broken.header.regs_pk;
+    broken.header.regs_w64 += 1;
+    broken.header.regs_pk += 1;
+    let [s0, s1] = seg_idx.to_le_bytes();
+    broken.code.push(pack_b4(op::CLOCK, 0, cnt, 0));
+    broken.code.push(pack_b4(op::REPEAT, cnt, 100, 0));
+    broken.code.push(pack_b4(2, 0, 0, 0));
+    broken
+        .code
+        .push(pack_b4(op::DERIVE_PDA, 0, dst_pk, exec_acct as u8));
+    broken.code.push(pack_b4(s0, s1, 1, 0));
     broken.sync_counts();
-    out.push(Break { rule: "group-spare-segment", program: broken, expected: TemplateError::InvalidDataSegment(index) });
+    out.push(Break {
+        rule: "excessive-wc-cu",
+        program: broken,
+        template_flags: 0,
+        expected: TemplateError::ExcessiveComputeUnits,
+    });
+}
+
+/// Phase 2 `ACCOUNT_VAULT_SIGNER` constraint breaks: row-scoped, combined with `SIGNER`, or
+/// combined with `EXECUTABLE`.
+fn vault_signer_account_breaks(program: &Program, out: &mut Vec<Break>) {
+    let fixed = program.fixed_count();
+    if program.header.batch_stride > 0 && fixed < program.accounts.len() {
+        let mut broken = program.clone();
+        broken.accounts[fixed].flags = VAULT_SIGNER;
+        out.push(Break {
+            rule: "vault-signer-on-row",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidAccountConstraint(fixed),
+        });
+    }
+    if fixed > 0 {
+        let mut broken = program.clone();
+        broken.accounts[0].flags = VAULT_SIGNER | SIGNER;
+        out.push(Break {
+            rule: "vault-signer-with-signer",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidAccountConstraint(0),
+        });
+
+        let mut broken = program.clone();
+        broken.accounts[0].flags = VAULT_SIGNER | EXECUTABLE;
+        out.push(Break {
+            rule: "vault-signer-with-executable",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidAccountConstraint(0),
+        });
+    }
+}
+
+/// Phase 2 vault CPI breaks: `VAULT_SIGNER` on plain `OP_INVOKE`, `OP_INVOKE_VAULT_SIGNED`
+/// without any `VAULT_SIGNER` record, and `SIGNER | VAULT_SIGNER` conflict on a CPI account record.
+fn vault_cpi_breaks(program: &Program, out: &mut Vec<Break>) {
+    let sites = ceiling::invoke_sites(program);
+
+    // 1. `ACCOUNT_VAULT_SIGNER` on a plain `OP_INVOKE`.
+    for &(pc, _) in &sites {
+        let (opcode, desc_idx, _, _) = unpack_b4(program.code[pc]);
+        if opcode != op::INVOKE {
+            continue;
+        }
+        let Some(cpi) = program.cpis.get(desc_idx as usize) else {
+            continue;
+        };
+        let start = cpi.account_start as usize;
+        let end = start + cpi.account_len as usize;
+        if let Some(rec_idx) = (start..end).find(|&idx| {
+            first_invoke_listing(program, idx).is_some_and(|(first_pc, _, _)| first_pc == pc)
+        }) {
+            let mut broken = program.clone();
+            broken.cpi_accounts[rec_idx].flags =
+                (broken.cpi_accounts[rec_idx].flags & !SIGNER) | VAULT_SIGNER;
+            out.push(Break {
+                rule: "vault-signer-on-plain-invoke",
+                program: broken,
+                template_flags: 0,
+                expected: TemplateError::InvalidCpiAccount(rec_idx),
+            });
+            break;
+        }
+    }
+
+    // 2. `OP_INVOKE_VAULT_SIGNED` stripped of all `ACCOUNT_VAULT_SIGNER` records, and
+    // 3. `ACCOUNT_SIGNER | ACCOUNT_VAULT_SIGNER` conflict on one of its records.
+    for &(pc, _) in &sites {
+        let (opcode, desc_idx, _, _) = unpack_b4(program.code[pc]);
+        if opcode != op::INVOKE_VAULT_SIGNED {
+            continue;
+        }
+        let desc = desc_idx as usize;
+        let Some(cpi) = program.cpis.get(desc) else {
+            continue;
+        };
+        let start = cpi.account_start as usize;
+        let end = start + cpi.account_len as usize;
+
+        let mut stripped = program.clone();
+        for rec in &mut stripped.cpi_accounts[start..end] {
+            rec.flags &= !VAULT_SIGNER;
+        }
+        out.push(Break {
+            rule: "vault-invoke-missing-vault-signer",
+            program: stripped,
+            template_flags: 0,
+            expected: TemplateError::InvalidCpi(desc),
+        });
+
+        if let Some(rec_idx) =
+            (start..end).find(|&idx| (program.cpi_accounts[idx].flags & VAULT_SIGNER) != 0)
+        {
+            let mut conflict = program.clone();
+            conflict.cpi_accounts[rec_idx].flags |= SIGNER;
+            out.push(Break {
+                rule: "vault-cpi-signer-conflict",
+                program: conflict,
+                template_flags: 0,
+                expected: TemplateError::InvalidCpiAccount(rec_idx),
+            });
+        }
+        break;
+    }
+}
+
+/// Phase 2 grant-state, bound-params, grant-meta, and Dutch-bounty structural breaks.
+fn vault_grant_state_breaks(program: &Program, out: &mut Vec<Break>) {
+    let spans = walk_spans(program);
+
+    if let Some(span) = spans
+        .iter()
+        .find(|s| matches!(s.op, op::READ_GRANT_STATE | op::WRITE_GRANT_STATE))
+    {
+        let (_, _, w1_2, w1_3) = unpack_b4(program.code[span.pc + 1]);
+        let [o0, o1] = (limit::GRANT_STATE as u16).to_le_bytes();
+        let mut broken = program.clone();
+        broken.code[span.pc + 1] = pack_b4(o0, o1, w1_2, w1_3);
+        out.push(Break {
+            rule: "grant-state-bounds",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::ReadOutOfBounds(span.pc),
+        });
+    }
+
+    if let Some(span) = spans.iter().find(|s| {
+        if s.op != op::READ_BOUND_PARAM {
+            return false;
+        }
+        let (_, sub_flags, _, _) = unpack_b4(program.code[s.pc]);
+        (sub_flags & 0xC0) == 0
+    }) {
+        let (_, _, w1_2, w1_3) = unpack_b4(program.code[span.pc + 1]);
+        let [o0, o1] = (limit::BOUND_PARAMS as u16).to_le_bytes();
+        let mut broken = program.clone();
+        broken.code[span.pc + 1] = pack_b4(o0, o1, w1_2, w1_3);
+        out.push(Break {
+            rule: "bound-param-bounds",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::ReadOutOfBounds(span.pc),
+        });
+    }
+
+    if let Some(span) = spans.iter().find(|s| {
+        s.op == op::ACCOUNT_META && (8..=14).contains(&unpack_b4(program.code[s.pc]).1)
+    }) {
+        let (opcode, sub, dst, _) = unpack_b4(program.code[span.pc]);
+        let mut broken = program.clone();
+        broken.code[span.pc] = pack_b4(opcode, sub, dst, 1);
+        out.push(Break {
+            rule: "grant-meta-nonzero-arg",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidInstruction(span.pc),
+        });
+    }
+
+    if let Some(span) = spans.iter().find(|s| s.op == op::DUTCH_BOUNTY) {
+        let (opcode, flags, dst, min_r) = unpack_b4(program.code[span.pc]);
+        let mut broken = program.clone();
+        broken.code[span.pc] = pack_b4(opcode, flags | 0x02, dst, min_r);
+        out.push(Break {
+            rule: "dutch-bounty-invalid-flags",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidFlags(span.pc),
+        });
+    }
+
+    if let Some(span) = spans.iter().find(|s| {
+        s.op == op::DUTCH_BOUNTY && (unpack_b4(program.code[s.pc]).1 & 0x01) == 0
+    }) {
+        let (w1_0, w1_1, _, w1_3) = unpack_b4(program.code[span.pc + 1]);
+        let mut broken = program.clone();
+        broken.code[span.pc + 1] = pack_b4(w1_0, w1_1, 1, w1_3);
+        out.push(Break {
+            rule: "dutch-bounty-implicit-ready-nonzero",
+            program: broken,
+            template_flags: 0,
+            expected: TemplateError::InvalidInstruction(span.pc),
+        });
+    }
+}
+
+/// Phase 2 Strict Vault Gate breaks: stripping `TEMPLATE_FLAG_IMMUTABLE`, branching on `OP_CLOCK`,
+/// and laundering clock taint through `grant.state` into `OP_IF`.
+fn strict_vault_gate_breaks(program: &Program, base_flags: u8, out: &mut Vec<Break>) {
+    if base_flags != TEMPLATE_FLAG_IMMUTABLE {
+        return;
+    }
+
+    // 1. Mutable template using Phase 2 features -> missing CAP_IMMUTABLE.
+    out.push(Break {
+        rule: "vault-policy-mutable",
+        program: program.clone(),
+        template_flags: 0,
+        expected: TemplateError::VaultPolicyNotEligible(CAP_IMMUTABLE as u16),
+    });
+
+    let encoded_len = program.encode().len();
+    let Ok(report) = checker::check(
+        program,
+        encoded_len,
+        &BALLISTA_PROGRAM_ADDRESS,
+        TEMPLATE_FLAG_IMMUTABLE,
+    ) else {
+        return;
+    };
+    if report.worst_case_vm_cu + 1_000 > MAX_WORST_CASE_VM_CU {
+        return;
+    }
+    let spans = walk_spans(program);
+    let regs = program.header.regs_w64 as usize;
+
+    // 2. Direct clock branch -> missing CAP_NO_CLOCK_BRANCH.
+    if regs + 2 <= limit::REGS_W64
+        && program.code.len() + 6 <= limit::CODE_WORDS
+        && spans.len() + 5 <= limit::VM_INSTRUCTIONS
+        && encoded_len + 24 <= limit::PAYLOAD
+    {
+        let mut broken = program.clone();
+        let r_clk = broken.header.regs_w64;
+        let r_bool = r_clk + 1;
+        broken.header.regs_w64 += 2;
+        broken.code.push(pack_b4(op::CLOCK, 0, r_clk, 0));
+        broken
+            .code
+            .push(pack_r3(op::CMP_64, r_bool, r_clk, 0, CMP_EQ | CMP_FLAG_IMM_RHS));
+        broken.code.push(0);
+        broken.code.push(pack_b4(op::IF, r_bool, 3, 0));
+        broken.code.push(pack_b4(op::REQUIRE, r_bool, 0, 0));
+        broken.code.push(pack_b4(op::ENDIF, 0, 0, 0));
+        broken.sync_counts();
+        out.push(Break {
+            rule: "vault-policy-clock-branch",
+            program: broken,
+            template_flags: TEMPLATE_FLAG_IMMUTABLE,
+            expected: TemplateError::VaultPolicyNotEligible(CAP_NO_CLOCK_BRANCH as u16),
+        });
+    }
+
+    // 3. Grant-state clock-taint laundering -> missing CAP_NO_CLOCK_BRANCH.
+    if regs + 3 <= limit::REGS_W64
+        && program.code.len() + 10 <= limit::CODE_WORDS
+        && spans.len() + 7 <= limit::VM_INSTRUCTIONS
+        && encoded_len + 40 <= limit::PAYLOAD
+    {
+        let mut broken = program.clone();
+        let r_clk = broken.header.regs_w64;
+        let r_laundered = r_clk + 1;
+        let r_bool = r_clk + 2;
+        broken.header.regs_w64 += 3;
+        broken.code.push(pack_b4(op::CLOCK, 0, r_clk, 0));
+        broken
+            .code
+            .push(pack_b4(op::WRITE_GRANT_STATE, READ_U64, r_clk, 0));
+        broken.code.push(pack_b4(0, 0, 0, 0));
+        broken
+            .code
+            .push(pack_b4(op::READ_GRANT_STATE, READ_U64, r_laundered, 0));
+        broken.code.push(pack_b4(0, 0, 0, 0));
+        broken.code.push(pack_r3(
+            op::CMP_64,
+            r_bool,
+            r_laundered,
+            0,
+            CMP_EQ | CMP_FLAG_IMM_RHS,
+        ));
+        broken.code.push(0);
+        broken.code.push(pack_b4(op::IF, r_bool, 3, 0));
+        broken.code.push(pack_b4(op::REQUIRE, r_bool, 0, 0));
+        broken.code.push(pack_b4(op::ENDIF, 0, 0, 0));
+        broken.sync_counts();
+        out.push(Break {
+            rule: "vault-policy-grant-state-taint-launder",
+            program: broken,
+            template_flags: TEMPLATE_FLAG_IMMUTABLE,
+            expected: TemplateError::VaultPolicyNotEligible(CAP_NO_CLOCK_BRANCH as u16),
+        });
+    }
 }

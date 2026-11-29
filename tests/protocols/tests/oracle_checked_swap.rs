@@ -11,19 +11,25 @@
 
 use {
     ballista_protocol_tests::{
-        oracle::{copy_pyth_feed, pyth_price, set_pyth_price, PythPrice, USDC_USD_FEED_ID},
+        oracle::{
+            copy_pyth_feed, pyth_price, set_pyth_discriminator, set_pyth_price,
+            to_partial_pyth_update, PythPrice, USDC_USD_FEED_ID,
+        },
         snapshot::{
             fee_at, jupiter_ran, Leg, Routing, Snapshot, PLATFORM_FEE_ACCOUNT, ROUTE_HEAD,
             SNAPSHOT_DIR,
         },
         template::{examples, scenarios, upload, Example, Run},
-        tx::{self, assert_requirement_failed, Failure, Outcome},
+        tx::{self, assert_ballista_failure, assert_requirement_failed, Failure, Outcome},
         wallet::{
             self, associated_token_address, fund, holding, keypair, token_account, token_balance,
             SOL, TOKEN_ACCOUNT_LEN, WSOL_MINT,
         },
     },
-    ballista_sdk::{SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID},
+    ballista_sdk::{
+        PostConditionBuilder, CAP_ALL_PROGRAMS_PINNED, CAP_NO_SELF_REENTRY, SYSTEM_PROGRAM_ID,
+        TOKEN_PROGRAM_ID,
+    },
     litesvm::LiteSVM,
     solana_address::Address,
     solana_instruction::{AccountMeta, Instruction},
@@ -98,16 +104,17 @@ impl Swap {
         }
     }
 
-    /// The run, valued at the price in `price_update`, with `routing`'s accounts and
+    /// The run builder, valued at the price in `price_update`, with `routing`'s accounts and
     /// `slippage_bps` and `platform_fee_bps` in place of the quote's own.
-    fn run_priced(
+    fn run_builder<'a>(
         &self,
-        example: &Example,
+        example: &'a Example,
         price_update: Address,
-        (slippage_bps, platform_fee_bps): (u64, u64),
+        (slippage_bps, platform_fee_bps): (u16, u8),
         routing: Routing,
-    ) -> Instruction {
+    ) -> Run<'a> {
         let leg = &self.leg;
+        let route_args = leg.route.with_fees(slippage_bps, platform_fee_bps);
         Run::new(self.template, example)
             .account("jupiter", self.jupiter, false, false)
             .account("tokenProgram", TOKEN_PROGRAM_ID, false, false)
@@ -117,22 +124,26 @@ impl Swap {
             .account("destinationAta", routing.destination, true, false)
             .account("sourceMint", leg.input_mint, false, false)
             .account("destinationMint", leg.output_mint, false, false)
-            .input_bytes("routePlan", &leg.route.route_plan)
-            .input_u64("inAmount", leg.route.in_amount)
-            .input_u64("quotedOutAmount", leg.route.quoted_out_amount)
-            .input_u64("slippageBps", slippage_bps)
-            .input_u64("platformFeeBps", platform_fee_bps)
+            .input_bytes("routeArgs", &route_args)
             .group("routeAccounts", routing.steps)
-            .build()
+    }
+
+    /// The run, valued at the price in `price_update`, with `routing`'s accounts and
+    /// `slippage_bps` and `platform_fee_bps` in place of the quote's own.
+    fn run_priced(
+        &self,
+        example: &Example,
+        price_update: Address,
+        fees: (u16, u8),
+        routing: Routing,
+    ) -> Instruction {
+        self.run_builder(example, price_update, fees, routing).build()
     }
 
     /// The quote's own `slippageBps` and `platformFeeBps`.
-    fn quoted_fees(&self) -> (u64, u64) {
+    fn quoted_fees(&self) -> (u16, u8) {
         let route = &self.leg.route;
-        (
-            u64::from(route.slippage_bps),
-            u64::from(route.platform_fee_bps),
-        )
+        (route.slippage_bps, route.platform_fee_bps)
     }
 
     /// The run, valued at the price in `price_update`.
@@ -160,8 +171,8 @@ impl Swap {
     fn sol_usd_run_priced(
         &self,
         example: &Example,
-        slippage_bps: u64,
-        platform_fee_bps: u64,
+        slippage_bps: u16,
+        platform_fee_bps: u8,
         routing: Routing,
     ) -> Instruction {
         self.run_priced(
@@ -473,18 +484,13 @@ fn an_oracle_above_the_market_fails_the_fill_check() {
     assert_eq!(swap.svm.get_balance(&trader), Some(before - failure.fee));
 }
 
-/// Decoys where the template measures: the trader's own second wrapped SOL and USDC accounts,
-/// made through the System and Token programs, at `sourceAta` and `destinationAta`, while the
-/// route's steps still name the trader's associated accounts. Jupiter asks of those two positions
-/// only that the source hold at least `in_amount` and the destination hold the destination mint,
-/// and it moves the accounts its steps name. So the decoys see nothing sold and nothing bought, and
-/// the fill check alone, whose floor is proportional to what was sold, passes at any price: here
-/// the oracle is 5% above the market (write rule 2). The decoys are the trader's, so the owner
-/// checks pass them; another wallet's fail there first
-/// (`another_wallets_source_fails_at_sells_the_traders_own_tokens`). The run fails at
-/// `soldTheRouteInput`, after the route ran.
+/// Decoys where the template measures: the trader's own second wrapped SOL and USDC accounts at
+/// `sourceAta` and `destinationAta`, while `routeAccounts` still names the trader's associated
+/// accounts as writable. In `BVM2`, `guardRouteAccounts` (`OP_GUARD_SIGNER_GROUP`) inspects every
+/// writable account in `routeAccounts` and refuses any token account owned by `trader` outside
+/// `[sourceAta, destinationAta]` with `SignerGroupViolation` before Jupiter even runs.
 #[test]
-fn decoys_where_the_template_measures_fail_at_sold_the_route_input() {
+fn decoys_where_the_template_measures_fail_at_guard_route_accounts() {
     let snapshot = Snapshot::load(SNAPSHOT_DIR);
     let examples = examples();
     let example = &examples[TEMPLATE];
@@ -524,8 +530,6 @@ fn decoys_where_the_template_measures_fail_at_sold_the_route_input() {
     );
     let failure = match swap.send(run) {
         Err(failure) => failure,
-        // What the requirement stops: the route sells the trader's SOL at the market, and the fill
-        // check passes on two balances that never moved.
         Ok(outcome) => panic!(
             "the run landed. The decoys still hold {} and {}; the trader's wrapped SOL account \
              was {}, and its USDC account holds {}. {} CU, {} bytes",
@@ -537,10 +541,8 @@ fn decoys_where_the_template_measures_fail_at_sold_the_route_input() {
             outcome.size,
         ),
     };
-    assert_requirement_failed(&failure, example, "soldTheRouteInput");
-    // Jupiter took the decoys and ran the route: the requirement refused a completed swap.
-    let jupiter_returned = format!("Program {} success", swap.jupiter);
-    assert!(failure.logs.contains(&jupiter_returned), "{failure:?}");
+    assert_ballista_failure(&failure, example, "SignerGroupViolation", "guardRouteAccounts");
+    assert!(!jupiter_ran(&swap.jupiter, &failure), "{failure:?}");
 }
 
 /// `soldTheRouteInput` requires exactly `in_amount` to leave the source, and every route in the
@@ -639,7 +641,7 @@ fn jupiter_takes_exactly_in_amount_through_a_split_or_a_platform_fee() {
 fn hostile_fee_run(
     snapshot: &Snapshot,
     example: &Example,
-    platform_fee_bps: u64,
+    platform_fee_bps: u8,
 ) -> (Swap, Address, Result<Outcome, Failure>) {
     let mut swap = Swap::new(snapshot, example);
     let leg = swap.leg.clone();
@@ -647,7 +649,7 @@ fn hostile_fee_run(
     let attacker_usdc = token_account(&mut swap.svm, &attacker, &leg.output_mint, 0);
     let run = swap.sol_usd_run_priced(
         example,
-        u64::from(HOSTILE_SLIPPAGE_BPS),
+        HOSTILE_SLIPPAGE_BPS,
         platform_fee_bps,
         Routing::platform_fee_to(&leg, attacker_usdc),
     );
@@ -667,7 +669,7 @@ fn a_hostile_platform_fee_fails_at_platform_fee_within_cap() {
     let example = &examples[TEMPLATE];
 
     for fee_bps in [1, PLATFORM_FEE_BPS, EXCESSIVE_FEE_BPS, u8::MAX] {
-        let (swap, attacker_usdc, result) = hostile_fee_run(&snapshot, example, u64::from(fee_bps));
+        let (swap, attacker_usdc, result) = hostile_fee_run(&snapshot, example, fee_bps);
         let failure = result.expect_err("a platform fee above the cap should fail");
         assert_requirement_failed(&failure, example, "platformFeeWithinCap");
         assert!(!jupiter_ran(&swap.jupiter, &failure), "{fee_bps} bps");
@@ -871,4 +873,87 @@ fn another_mint_fails_the_pinned_pair() {
         "{failure:?}"
     );
     assert!(!jupiter_ran(&swap.jupiter, &failure), "{failure:?}");
+}
+
+/// P94: A Pyth `PriceUpdateV2` with `VerificationLevel::Partial { num_signatures }` shifts every
+/// subsequent Borsh field by +1 byte. `priceIsFullyVerified` checks byte 40 == `Full` (`1`) first
+/// and refuses the swap before reading shifted fields or calling Jupiter.
+#[test]
+fn a_partial_pyth_update_fails_at_price_is_fully_verified() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let examples = examples();
+    let example = &examples[TEMPLATE];
+    let mut swap = Swap::new(&snapshot, example);
+    to_partial_pyth_update(&mut swap.svm, &swap.sol_usd, 5);
+
+    let failure = swap.send(swap.sol_usd_run(example)).unwrap_err();
+    assert_requirement_failed(&failure, example, "priceIsFullyVerified");
+    assert!(!jupiter_ran(&swap.jupiter, &failure), "{failure:?}");
+}
+
+/// P94: `priceUpdate` pins the 8-byte Anchor `PriceUpdateV2` discriminator. Corrupting it fails
+/// `AccountConstraintFailed` at `priceUpdate`'s fixed account slot before step 0 runs.
+#[test]
+fn a_wrong_price_update_discriminator_fails_account_constraint() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let examples = examples();
+    let example = &examples[TEMPLATE];
+    let mut swap = Swap::new(&snapshot, example);
+    set_pyth_discriminator(&mut swap.svm, &swap.sol_usd, [0x55; 8]);
+    let price_slot = example
+        .fixed_accounts
+        .iter()
+        .position(|name| name == "priceUpdate")
+        .unwrap();
+
+    let failure = swap.send(swap.sol_usd_run(example)).unwrap_err();
+    assert_eq!(
+        tx::ballista_error(&failure),
+        Some(("AccountConstraintFailed", u16::try_from(price_slot).unwrap())),
+        "{failure:?}"
+    );
+    assert!(!jupiter_ran(&swap.jupiter, &failure), "{failure:?}");
+}
+
+/// `RunChecked` + Lighthouse v2 caller-attached post-condition trailer on a real Jupiter swap:
+/// pins payload hash + capabilities and verifies post-swap token deltas & authority preservation,
+/// rolling back cleanly with `PostConditionFailed` when a caller post-condition is violated.
+#[test]
+fn run_checked_and_post_condition_trailer_protect_the_swap() {
+    let snapshot = Snapshot::load(SNAPSHOT_DIR);
+    let examples = examples();
+    let example = &examples[TEMPLATE];
+    let mut swap = Swap::new(&snapshot, example);
+    let leg = swap.leg.clone();
+
+    // Violated post-condition rolls back the entire swap.
+    let too_high = swap
+        .run_builder(example, swap.sol_usd, swap.quoted_fees(), Routing::of(&leg))
+        .post_conditions(
+            PostConditionBuilder::new()
+                .token_max_debit("sourceAta", leg.in_amount)
+                .token_min_delta("destinationAta", i64::MAX),
+        )
+        .build_checked(CAP_ALL_PROGRAMS_PINNED | CAP_NO_SELF_REENTRY);
+    let failure = swap.send(too_high).unwrap_err();
+    assert_eq!(
+        tx::ballista_error(&failure),
+        Some(("PostConditionFailed", 1)),
+        "{failure:?}"
+    );
+    assert_eq!(swap.svm.get_account(&leg.destination_token_account), None);
+
+    // Satisfied post-conditions + RunChecked land cleanly.
+    let ok = swap
+        .run_builder(example, swap.sol_usd, swap.quoted_fees(), Routing::of(&leg))
+        .post_conditions(
+            PostConditionBuilder::new()
+                .token_max_debit("sourceAta", leg.in_amount)
+                .token_min_delta("destinationAta", leg.other_amount_threshold as i64)
+                .token_authority_unchanged("sourceAta")
+                .token_authority_unchanged("destinationAta"),
+        )
+        .build_checked(CAP_ALL_PROGRAMS_PINNED | CAP_NO_SELF_REENTRY);
+    swap.send(ok).unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(swap.usdc() >= leg.other_amount_threshold);
 }

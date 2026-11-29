@@ -315,3 +315,25 @@ fn an_attackers_collateral_account_is_refused_at_seized_collateral_goes_to_the_l
         "seizedCollateralGoesToTheLiquidator",
     );
 }
+
+/// `guardFarmAccounts` blocks any unexpected writable token account owned by `liquidator`
+/// smuggled into `farmAccounts` before Kamino runs.
+#[test]
+fn an_extra_writable_liquidator_account_in_farm_accounts_fails_at_guard_farm_accounts() {
+    let (mut svm, scene) = scene();
+    let examples = template::examples();
+    let example = &examples[NAME];
+    let extra = wallet::keypair(b"ballista-protocol-tests-liq-extr");
+    let liquidator = scene.liquidator.pubkey();
+    let create = wallet::create_token_account(&svm, &liquidator, &extra.pubkey(), &WSOL_MINT, &liquidator);
+    tx::send(&mut svm, &scene.liquidator, &[&extra], &create, &[]).unwrap();
+
+    let mut run = run(&svm, &scene, scene.unhealthy.liquidatable, 0);
+    // Append the extra writable account owned by `liquidator` to `farmAccounts` (group 0) and
+    // increment the group length byte at `data[2]` (after `[IX_RUN, run_flags]`).
+    run.accounts.push(solana_instruction::AccountMeta::new(extra.pubkey(), false));
+    run.data[2] += 1;
+
+    let failure = send_run(&mut svm, &scene, run).unwrap_err();
+    tx::assert_ballista_failure(&failure, example, "SignerGroupViolation", "guardFarmAccounts");
+}

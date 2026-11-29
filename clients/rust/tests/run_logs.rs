@@ -1,15 +1,14 @@
-//! The log decoders on real logs: `tests/fixtures/run-logs.json`, recorded from the program in
-//! Mollusk by `run_logs_for_the_sdk_decoders` in `tests/ballista`, which `UPDATE_FIXTURES=1`
-//! rewrites.
+//! The `BVM2` log decoders on `BEV2` + 2-slice template-attributed `OP_EMIT` logs in
+//! `tests/fixtures/run-logs.json`.
 
-use ballista_sdk::{program_data, BallistaOutput, ProgramDataLine, RunEvent, ID};
+use ballista_sdk::{
+    program_data, BallistaOutput, EmitEvent, ProgramDataLine, RunEvent, RunOrigin, ID,
+};
 use solana_program::pubkey::Pubkey;
 use std::str::FromStr;
 
 const FIXTURE: &str = include_str!("fixtures/run-logs.json");
 
-/// The array of strings under `key`. The fixture is machine-written: the array closes on its own
-/// line, and no log line holds a quote.
 fn lines(key: &str) -> Vec<&'static str> {
     let marker = format!("\"{key}\": [");
     let start = FIXTURE.find(&marker).unwrap_or_else(|| panic!("no {key}")) + marker.len();
@@ -21,7 +20,6 @@ fn lines(key: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// The address under `key`.
 fn address(key: &str) -> Pubkey {
     let marker = format!("\"{key}\": \"");
     let start = FIXTURE.find(&marker).unwrap_or_else(|| panic!("no {key}")) + marker.len();
@@ -29,7 +27,6 @@ fn address(key: &str) -> Pubkey {
     Pubkey::from_str(&FIXTURE[start..end]).unwrap()
 }
 
-/// An `EMIT` of `tag` and little-endian `u64` values.
 fn emit(tag: &[u8; 4], values: &[u64]) -> Vec<u8> {
     let mut bytes = tag.to_vec();
     for value in values {
@@ -38,9 +35,8 @@ fn emit(tag: &[u8; 4], values: &[u64]) -> Vec<u8> {
     bytes
 }
 
-/// An outer run logs `OUTR`, runs an inner template that logs `INNR` and its event, calls the
-/// Token program, then logs `DONE` and its own event. Each line is attributed to its run by stack
-/// height and invocation number, and the events say which template ran and which invokes ran.
+/// An outer run logs 2-slice `OUTR`, runs an inner template that logs 2-slice `INNR` and its
+/// `BEV2` event, calls the Token program, then logs 2-slice `DONE` and its own `BEV2` event.
 #[test]
 fn a_nested_run_s_lines_are_told_from_the_outer_run_s() {
     let logs = lines("nested");
@@ -60,31 +56,34 @@ fn a_nested_run_s_lines_are_told_from_the_outer_run_s() {
         emit(b"INNR", &[7]),
         emit(b"DONE", &[7, 165]),
     );
-    let event = |expanded, executed, template_address| RunEvent {
-        version: 1,
+    let outer = address("outer");
+    let inner = address("inner");
+    fn stored_emit<'a>(template: Pubkey, data: &'a [u8]) -> BallistaOutput<'a> {
+        BallistaOutput::Emit(EmitEvent {
+            origin: RunOrigin::Stored,
+            template_address: Some(template),
+            grant_address: None,
+            data,
+        })
+    }
+    let event = |expanded, executed, template: Pubkey| RunEvent {
+        version: 2,
+        origin: RunOrigin::Stored,
         iterations: 0,
         expanded,
         executed,
-        template_address,
+        origin_id: template.to_bytes(),
+        template_address: Some(template),
+        grant_address: None,
     };
-    // The outer run is invocation 0, the inner run 1, and the Token call 2.
     assert_eq!(
         outputs,
         [
-            (1, 0, BallistaOutput::Emit(&outr)),
-            (2, 1, BallistaOutput::Emit(&innr)),
-            (
-                2,
-                1,
-                BallistaOutput::RunEvent(event(0, 0, address("inner")))
-            ),
-            (1, 0, BallistaOutput::Emit(&done)),
-            // Two invokes reached, the nested run and the Token call, and both ran.
-            (
-                1,
-                0,
-                BallistaOutput::RunEvent(event(2, 0b11, address("outer")))
-            ),
+            (1, 0, stored_emit(outer, &outr)),
+            (2, 1, stored_emit(inner, &innr)),
+            (2, 1, BallistaOutput::RunEvent(event(0, 0, inner))),
+            (1, 0, stored_emit(outer, &done)),
+            (1, 0, BallistaOutput::RunEvent(event(2, 0b11, outer))),
         ]
     );
 }
@@ -102,9 +101,9 @@ fn a_run_s_return_line_can_hold_another_program_s_bytes() {
     assert_eq!(
         returns,
         [
-            format!("{ID} BwAAAAAAAAA="),    // the inner run's 7
-            format!("{token} pQAAAAAAAAA="), // the Token program's 165
-            format!("{ID} pQAAAAAAAAA="),    // the same 165, under Ballista's name
+            format!("{ID} BwAAAAAAAAA="),
+            format!("{token} pQAAAAAAAAA="),
+            format!("{ID} pQAAAAAAAAA="),
         ]
     );
 }
@@ -113,9 +112,19 @@ fn a_run_s_return_line_can_hold_another_program_s_bytes() {
 #[test]
 fn a_failed_run_still_logs_what_came_before_the_failure() {
     let logs = lines("failed");
+    let failing = address("failing");
     let found = program_data(&logs).unwrap();
     let outputs: Vec<_> = found.iter().map(|line| line.ballista_output(&ID)).collect();
-    assert_eq!(outputs, [Some(BallistaOutput::Emit(&emit(b"TRY1", &[0])))]);
+    let expected = emit(b"TRY1", &[0]);
+    assert_eq!(
+        outputs,
+        [Some(BallistaOutput::Emit(EmitEvent {
+            origin: RunOrigin::Stored,
+            template_address: Some(failing),
+            grant_address: None,
+            data: &expected,
+        }))]
+    );
 }
 
 /// Logs cut at Solana's limit parse up to the cut, so a reader that needs every event checks for

@@ -42,8 +42,8 @@ if (process.argv[1]?.endsWith('run-transfer.ts')) {
   console.log(`program: ${instruction.programAddress}`);
   console.log(`accounts: ${instruction.accounts?.length ?? 0}`);
   console.log(`data: ${Buffer.from(instruction.data ?? new Uint8Array()).toString('hex')}`);
-  // A failed require at instruction 1 would surface as RequirementFailed with the program counter
-  // in the high 16 bits; the source map turns that into the labelled step.
-  console.log(describeFailure((1 << 16) | 6015));
+  // A failed require at word pc 1 would surface as RequirementFailed (6018) with the program
+  // counter in the high 16 bits; the source map turns that into the labelled step.
+  console.log(describeFailure((1 << 16) | 6018));
   console.log(describeFailure(1));
 }

@@ -30,42 +30,33 @@ fn anchor_discriminator(handler: &str) -> Vec<u8> {
     solana_sha256_hasher::hash(format!("global:{handler}").as_bytes()).to_bytes()[..8].to_vec()
 }
 
-/// Appends Jupiter `route` data, as the Swap API returns it, in the parts every Jupiter template
-/// takes: the plan (the bytes between the discriminator and `in_amount`), then `in_amount`,
-/// `quoted_out_amount`, `slippage_bps` and `platform_fee_bps`, each as a u64. The templates take
-/// the route in parts so that they can cap its platform fee.
-fn route_inputs(inputs: RunInputs, route_data: &[u8]) -> RunInputs {
+/// Extracts Jupiter `route` args (everything after the 8-byte discriminator) as a single `bytes`
+/// input. BVM2 templates parse `platform_fee_bps` and `in_amount` directly on-chain via
+/// `OP_READ_BYTES` / `OP_SLICE_BYTES`.
+fn route_args(route_data: &[u8]) -> &[u8] {
     const TAIL: usize = 8 + 8 + 2 + 1;
     assert!(
         route_data.len() >= 8 + 4 + TAIL && route_data[..8] == anchor_discriminator("route")[..],
         "not Jupiter `route` data; ask the Swap API for useSharedAccounts: false"
     );
-    let (plan, tail) = route_data[8..].split_at(route_data.len() - 8 - TAIL);
-    inputs
-        .bytes(plan)
-        .u64(u64::from_le_bytes(tail[0..8].try_into().unwrap()))
-        .u64(u64::from_le_bytes(tail[8..16].try_into().unwrap()))
-        .u64(u16::from_le_bytes([tail[16], tail[17]]).into())
-        .u64(tail[18].into())
+    &route_data[8..]
 }
 
 // #region plain
 /// Shape one: fixed accounts and fixed inputs, in the order the template declares them.
 ///
-/// This is `pyth-fresh-price-gate`. Its inputs are `feedId`, `exponent`, `maximumAge`,
-/// `maximumConfidence`, `floorPrice`, `ceilingPrice`, then the route's parts (see
-/// [`route_inputs`]); its accounts are the price
-/// update, the action program, the token program, and the actor. `feed_id` is the Pyth feed the
-/// price update must carry, as 32 bytes, and `exponent` the exponent it must have: the confidence
-/// limit and the band are raw integers at it (SOL/USD's is −8). The action is a Jupiter `route`,
-/// whose list starts with the token program and the actor, so `action_accounts` is its list from
-/// the third account on.
+/// This is `pyth-fresh-price-gate`. Its inputs are `feedId`, `exponent` (`i32`), `maximumAge`,
+/// `maximumConfidence`, `floorPrice`, `ceilingPrice`, and `routeArgs` (whole bytes after the
+/// 8-byte Jupiter `route` discriminator); its accounts are the price update, the action program,
+/// the token program, the actor, `sourceAta`, and `destinationAta`.
 pub struct PriceGate {
     pub price_update: Pubkey,
     pub feed_id: [u8; 32],
     pub exponent: i32,
     pub action_program: Pubkey,
     pub actor: Pubkey,
+    pub source_ata: Pubkey,
+    pub destination_ata: Pubkey,
 }
 
 pub fn run_price_gate(
@@ -81,19 +72,21 @@ pub fn run_price_gate(
     let inputs = RunInputs::new()
         .groups(&[action_accounts.len() as u8])
         .pubkey(&Pubkey::new_from_array(gate.feed_id))
-        // Pyth stores the exponent as an i32; the template takes it as an i64.
-        .i64(gate.exponent.into())
+        .i32(gate.exponent)
         .i64(maximum_age)
         .u64(maximum_confidence)
         .i64(band.0)
-        .i64(band.1);
-    let inputs = route_inputs(inputs, route_data).finish();
+        .i64(band.1)
+        .bytes(route_args(route_data))
+        .finish();
 
     let mut accounts = vec![
         AccountMeta::new_readonly(gate.price_update, false),
         AccountMeta::new_readonly(gate.action_program, false),
         AccountMeta::new_readonly(TOKEN_PROGRAM, false),
         AccountMeta::new(gate.actor, true),
+        AccountMeta::new(gate.source_ata, false),
+        AccountMeta::new(gate.destination_ata, false),
     ];
     // Group members follow the declared accounts. They never sign, whatever flags they carry.
     accounts.extend(action_accounts);
@@ -146,8 +139,11 @@ pub fn run_jupiter_deposit(
     };
     farm_accounts.push(AccountMeta::new_readonly(KAMINO_FARMS, false));
     // Group lengths come first, before any value, one byte per declared group.
-    let inputs = RunInputs::new().groups(&[route_accounts.len() as u8, farm_accounts.len() as u8]);
-    let inputs = route_inputs(inputs, route_data).u64(minimum_out).finish();
+    let inputs = RunInputs::new()
+        .groups(&[route_accounts.len() as u8, farm_accounts.len() as u8])
+        .bytes(route_args(route_data))
+        .u64(minimum_out)
+        .finish();
 
     let mut accounts = vec![
         AccountMeta::new_readonly(JUPITER_V6, false),
@@ -312,6 +308,8 @@ fn main() {
             exponent: -8,
             action_program: SYSTEM_PROGRAM_ID,
             actor: key(),
+            source_ata: key(),
+            destination_ata: key(),
         },
         60,
         1_000_000,
@@ -367,7 +365,7 @@ fn main() {
     // A guard that rejects is a `RequirementFailed` whose high half is the program counter, so a
     // runner can name the step that refused without knowing the bytecode.
     let _ = PYTH_RECEIVER;
-    if let Some(decoded) = decode_ballista_error((4u32 << 16) | 6015) {
+    if let Some(decoded) = decode_ballista_error((4u32 << 16) | 6018) {
         println!(
             "rejected run      {} at instruction {}",
             decoded.name, decoded.context

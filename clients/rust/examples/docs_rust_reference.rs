@@ -1,10 +1,10 @@
 //! The examples on the Rust SDK reference page, `docs/reference/rust.md`, which includes each by its
 //! `#region` name. `tests/docs_rust_reference.rs` runs them: the templates compile and verify, the
-//! instructions carry what the page says, and the upload sizes fit a transaction.
+//! instructions carry what the page says, and every upload transaction fits.
 
 #![allow(dead_code)]
 
-use ballista_sdk::ballista_common::template::VerificationStats;
+use ballista_sdk::ballista_common::template::CapabilityManifest;
 use ballista_sdk::template::Template;
 use solana_program::{instruction::Instruction, pubkey::Pubkey};
 
@@ -75,26 +75,41 @@ pub fn after_an_ed25519_instruction() -> Template {
 }
 // #endregion introspection
 
-// #region registry
-/// Adds `amount` to the caller's running total, which must stay within 1 SOL. The total lives in
-/// an entry of `totals` keyed by the caller, who pays for the entry the first time.
-pub fn capped_total() -> Template {
+// #region allowlist
+/// Zero-rent Merkle-allowlisted transfer: proves `(caller, callerCap)` against a pinned root
+/// and caps the transfer amount.
+pub fn allowlisted_transfer() -> Template {
     use ballista_sdk::template::prelude::*;
 
-    let total = registry("callerTotal", "sent") + input("amount");
+    const ALLOWLIST_ROOT: [u8; 32] = [0x42; 32];
     Template::new()
         .input("amount", Type::U64)
-        .registry("totals", [("sent", Type::U64)])
+        .input("callerCap", Type::U64)
+        .input("proof", Type::Bytes(256))
+        .account("systemProgram", account::program(SYSTEM_PROGRAM_ID))
         .account("caller", account::signer().writable())
-        .account(
-            "callerTotal",
-            account::registry("totals", "caller").key(account_key("caller")),
+        .account("recipient", account::writable())
+        .step(
+            merkle_allowlist_parts(
+                [
+                    data::literal(b"CAP1"),
+                    data::pubkey(account_key("caller")),
+                    data::u64(input("callerCap")),
+                ],
+                ALLOWLIST_ROOT,
+                input("proof"),
+            )
+            .label("allowlisted"),
         )
-        .account("systemProgram", account::system_program())
-        .step(step::require(total.lte(u64(1_000_000_000))).label("withinCap"))
-        .step(step::set_registry("callerTotal", "sent", total))
+        .step(step::require(input("amount").lte(input("callerCap"))).label("withinCap"))
+        .step(system_transfer(
+            "systemProgram",
+            "caller",
+            "recipient",
+            input("amount"),
+        ))
 }
-// #endregion registry
+// #endregion allowlist
 
 // #region own-program
 /// Calls `deposit(amount: u64)` on your own Anchor program, with the vault writable.
@@ -117,24 +132,17 @@ pub fn deposit_into(my_program: Pubkey) -> Template {
 // #endregion own-program
 
 // #region addresses
-/// The template `creator` publishes as `template_id`, the same ID under another deployment, and
-/// `caller`'s entry of the template's registry `totals`.
+/// The template `creator` publishes as `template_id`, and the same ID under another deployment.
 pub fn addresses(
     creator: &Pubkey,
     template_id: u16,
     other_program_id: &Pubkey,
-    caller: &Pubkey,
-) -> Result<[Pubkey; 3], Box<dyn std::error::Error>> {
-    use ballista_sdk::{
-        find_registry_entry_address, find_template_pda, find_template_pda_for_program,
-    };
+) -> [Pubkey; 2] {
+    use ballista_sdk::{find_template_pda, find_template_pda_for_program};
 
     let (template, _bump) = find_template_pda(creator, template_id);
     let (elsewhere, _) = find_template_pda_for_program(creator, template_id, other_program_id);
-    // A registry's index is its position among the template's registries.
-    let totals = capped_total().compile()?.registry_index("totals").unwrap();
-    let (entry, _) = find_registry_entry_address(&template, totals, &caller.to_bytes());
-    Ok([template, elsewhere, entry])
+    [template, elsewhere]
 }
 // #endregion addresses
 
@@ -148,16 +156,18 @@ pub fn upload(creator: Pubkey, id: u16, payload: &[u8]) -> Vec<Instruction> {
     };
 
     // The most a legacy transaction holds when the creator signs it, pays the fee, and it carries
-    // only this instruction. A v0 transaction holds 2 bytes less of each.
-    const ONE_SHOT_LEN: usize = 960;
+    // only this instruction (without a trailing protocol fee `treasury` account; with `treasury`
+    // attached via `*_with_fee`, the one-shot ceiling is 893 bytes). A v0 transaction holds 2
+    // bytes less of each.
+    const ONE_SHOT_LEN: usize = 926;
     const CHUNK_LEN: usize = 1_023;
 
     if payload.len() <= ONE_SHOT_LEN {
-        return vec![create_template_instruction(creator, id, payload)];
+        return vec![create_template_instruction(creator, id, false, payload)];
     }
     let (template, _) = find_template_pda(&creator, id);
     let (length, hash) = (payload.len() as u32, template_hash(payload));
-    let mut instructions = vec![begin_template_instruction(creator, id, length, hash)];
+    let mut instructions = vec![begin_template_instruction(creator, id, false, length, hash)];
     for (index, chunk) in payload.chunks(CHUNK_LEN).enumerate() {
         let offset = (index * CHUNK_LEN) as u32;
         let write = write_template_chunk_instruction(creator, template, offset, chunk);
@@ -167,6 +177,42 @@ pub fn upload(creator: Pubkey, id: u16, payload: &[u8]) -> Vec<Instruction> {
     instructions
 }
 // #endregion upload
+
+/// Upload helper that attaches an optional protocol fee `treasury` account to `CreateTemplate` /
+/// `FinalizeTemplate` (one-shot legacy ceiling: 926 B without treasury, 893 B with treasury).
+pub fn upload_with_fee(
+    creator: Pubkey,
+    id: u16,
+    payload: &[u8],
+    treasury: Option<Pubkey>,
+) -> Vec<Instruction> {
+    use ballista_sdk::{
+        begin_template_instruction, create_template_instruction_with_fee,
+        finalize_template_instruction_with_fee, find_template_pda, template_hash,
+        write_template_chunk_instruction,
+    };
+
+    let one_shot_len = if treasury.is_some() { 893 } else { 926 };
+    const CHUNK_LEN: usize = 1_023;
+
+    if payload.len() <= one_shot_len {
+        return vec![create_template_instruction_with_fee(
+            creator, id, false, payload, treasury,
+        )];
+    }
+    let (template, _) = find_template_pda(&creator, id);
+    let (length, hash) = (payload.len() as u32, template_hash(payload));
+    let mut instructions = vec![begin_template_instruction(creator, id, false, length, hash)];
+    for (index, chunk) in payload.chunks(CHUNK_LEN).enumerate() {
+        let offset = (index * CHUNK_LEN) as u32;
+        let write = write_template_chunk_instruction(creator, template, offset, chunk);
+        instructions.push(write);
+    }
+    instructions.push(finalize_template_instruction_with_fee(
+        creator, template, treasury,
+    ));
+    instructions
+}
 
 // #region run
 /// A run of the payroll template above: `amount` to each recipient, within `budget`.
@@ -197,23 +243,26 @@ pub fn run_payroll(
 // #endregion run
 
 // #region run-output
-/// What the runs in a transaction logged: run events, and the `PAID` totals the template above
-/// emits. `logs` are the transaction's log lines.
+/// What the runs in a transaction logged: `BEV2` run events, and the template-attributed `PAID`
+/// totals the template above emits. `logs` are the transaction's log lines.
 pub fn print_run_output(logs: &[String]) -> Result<(), ballista_sdk::LogError> {
     use ballista_sdk::{program_data, BallistaOutput};
 
     for line in program_data(logs)? {
         match line.ballista_output(&ballista_sdk::ID) {
             Some(BallistaOutput::RunEvent(event)) => println!(
-                "{} ran {} of the {} invokes it reached (mask {:#b})",
+                "{:?} ran {} of the {} invokes it reached (mask {:#b})",
                 event.template_address,
                 event.executed.count_ones(),
                 event.expanded,
                 event.executed,
             ),
-            Some(BallistaOutput::Emit(bytes)) if bytes.starts_with(b"PAID") => {
-                let total = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
-                println!("paid {total} lamports, at stack height {}", line.height);
+            Some(BallistaOutput::Emit(emit)) if emit.data.starts_with(b"PAID") => {
+                let total = u64::from_le_bytes(emit.data[4..12].try_into().unwrap());
+                println!(
+                    "paid {total} lamports from {:?}, at stack height {}",
+                    emit.template_address, line.height
+                );
             }
             _ => {}
         }
@@ -244,6 +293,7 @@ pub fn describe(code: u32) -> Option<String> {
         (_, "InvalidRunInputs") => "input index",
         (_, "InvalidAccountRange") => "accounts or rows supplied",
         (_, "CpiAccountLimitExceeded") => "accounts in the call",
+        (_, "InvalidPostCondition" | "PostConditionFailed") => "post-condition index",
         _ => "program counter",
     };
     Some(format!("{} ({context} {})", error.name, error.context))
@@ -251,12 +301,18 @@ pub fn describe(code: u32) -> Option<String> {
 // #endregion decode-failure
 
 // #region template-account
-/// Checks the bytecode of a finalized template, read from its account's data.
-pub fn inspect(account_data: &[u8]) -> Result<VerificationStats, Box<dyn std::error::Error>> {
+/// Checks the bytecode of a finalized template, read from its account's data, returning its
+/// verified `CapabilityManifest`.
+pub fn inspect(account_data: &[u8]) -> Result<CapabilityManifest, Box<dyn std::error::Error>> {
     use ballista_sdk::ballista_common::template::TemplateAccount;
 
     let account = TemplateAccount::parse(account_data)?;
     let program = account.finalized_program()?;
-    Ok(program.verify()?)
+    let manifest = program.verify(
+        &ballista_sdk::ID.to_bytes(),
+        account.header().flags(),
+        Some(&|data| solana_sha256_hasher::hashv(data).to_bytes()),
+    )?;
+    Ok(manifest)
 }
 // #endregion template-account

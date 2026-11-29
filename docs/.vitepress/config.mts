@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitepress';
-import { reviewComments } from './review-comments';
 
 const base = process.env.BALLISTA_DOCS_BASE ?? '/ballista/';
 const origin = process.env.BALLISTA_DOCS_ORIGIN ?? 'https://jac0xb.github.io';
@@ -16,7 +15,7 @@ const title = 'Ballista — execution, composed';
 
 // Numbers in prose and tables render as inline code chips (`.num` in style.css): a standalone
 // number such as 1,014, 4,096 or 0.5, and inline code that is only a number. A currency symbol or
-// unit next to the number goes in the same chip: $5, 1 SOL, 5,080 lamports, 80-byte, 64 KiB.
+// unit next to the number goes in the same chip: $5, 1 SOL, 5,080 lamports, 128-byte, 64 KiB.
 // Headings, code blocks and numbers inside words (v1, ed25519) are left alone.
 const UNIT = String.raw`(?:%|-?bytes?\b|\s(?:SOL|USDC|USDT|lamports?|bytes?|KiB|MiB|seconds?|minutes?|hours?|days?|ms|CU|bps)\b)`;
 const NUMBER = new RegExp(String.raw`(?<![\w.#/-])\$?\d[\d,]*(?:\.\d+)?${UNIT}?(?![\w])`, 'g');
@@ -69,16 +68,25 @@ function numberChips(state: { tokens: MdToken[]; Token: new (type: string, tag: 
     token.children = out;
   }
 }
-const summary =
-  'Ballista stores a sequence of Solana program calls, and the checks between them, as a template on chain. Anyone can run it later with new inputs.';
 
-// Examples live in the guide's sidebar: patterns first, then each protocol's templates in a group
-// of their own.
+const summary =
+  'Write multi-step Solana workflows and spending rules without deploying a custom program. Run verified templates directly, delegate bounded budgets with PolicyVaults and grants, and check outcomes on chain.';
+
 const examplesSidebar = [
   {
     text: 'Examples',
     items: [
       { text: 'All examples', link: '/examples/' },
+      {
+        text: 'Policy vaults',
+        link: '/examples/policy-vaults',
+        collapsed: false,
+        items: [
+          { text: 'AI agent payment vault', link: '/examples/policy-vaults#ai-agent-payment-vault' },
+          { text: 'Deferred Squads swap', link: '/examples/policy-vaults#deferred-squads-swap' },
+          { text: 'Pyth stop-loss intent', link: '/examples/policy-vaults#pyth-stop-loss-intent' },
+        ],
+      },
       {
         text: 'Payment patterns',
         link: '/examples/payments',
@@ -88,7 +96,6 @@ const examplesSidebar = [
           { text: 'Weighted rewards', link: '/examples/payments#index-weighted-rewards' },
           { text: 'Deadline refund', link: '/examples/payments#deadline-refund' },
           { text: 'Reserve-preserving sweep', link: '/examples/payments#reserve-preserving-sweep' },
-          { text: 'Payment agent', link: '/examples/payments#payment-agent' },
         ],
       },
       {
@@ -113,6 +120,7 @@ const examplesSidebar = [
           { text: 'Fallback route', link: '/examples/composition#primary-or-fallback-route' },
           { text: 'Time-gated governance', link: '/examples/composition#time-gated-governance-execution' },
           { text: 'Keeper crank', link: '/examples/composition#bounded-keeper-crank' },
+          { text: 'Compile-time inlining vs nested runs', link: '/examples/composition#compile-time-module-inlining' },
         ],
       },
     ],
@@ -128,7 +136,7 @@ const examplesSidebar = [
           { text: 'Deposit what a swap produced', link: '/examples/protocols/jupiter-deposit' },
           { text: 'Swap checked against an oracle', link: '/examples/protocols/jupiter-oracle-swap' },
           { text: 'Sell a whole balance', link: '/examples/protocols/token-sweep' },
-          { text: "Cap a caller's daily swaps", link: '/examples/protocols/daily-cap' },
+          { text: 'Allowlisted capped swaps', link: '/examples/protocols/daily-cap' },
         ],
       },
       {
@@ -168,41 +176,30 @@ const guideSidebar = [
       { text: 'Why Ballista?', link: '/guide/why-ballista' },
       { text: 'Getting started', link: '/guide/getting-started' },
       { text: 'How it works', link: '/guide/mental-model' },
+      { text: 'Ballista Studio', link: '/guide/studio' },
     ],
   },
   {
-    text: 'What templates can do',
+    text: 'Build & run templates',
     items: [
-      { text: 'Amounts read at run time', link: '/guide/runtime-values' },
-      { text: 'Conditional calls', link: '/guide/conditional' },
-      { text: 'Loops over rows and counts', link: '/guide/loops' },
-      { text: 'Remember state between runs', link: '/guide/registries' },
-      { text: 'Safety guardrails', link: '/guide/guardrails' },
-    ],
-  },
-  {
-    text: 'Build templates',
-    items: [
-      { text: 'Template lifecycle', link: '/guide/template-lifecycle' },
-      { text: 'Inputs and expressions', link: '/guide/expressions' },
-      { text: 'Accounts and CPIs', link: '/guide/accounts-and-cpis' },
-      { text: 'Batch execution', link: '/guide/batching' },
-      { text: 'Assertions and snapshots', link: '/guide/assertions' },
-      { text: 'PDA and ATA assertions', link: '/guide/pda-assertions' },
-      { text: 'Errors and events', link: '/guide/errors-and-events' },
+      { text: 'Expressions & branching', link: '/guide/expressions' },
+      { text: 'Loops & batching', link: '/guide/loops' },
+      { text: 'Accounts, CPIs & composition', link: '/guide/accounts-and-cpis' },
+      { text: 'Guards & assertions', link: '/guide/guardrails' },
+      { text: 'Lifecycle, RunInline & trailers', link: '/guide/template-lifecycle' },
+      { text: 'Policy vaults & grants', link: '/guide/policy-vaults' },
+      { text: 'Errors & events', link: '/guide/errors-and-events' },
     ],
   },
   ...examplesSidebar,
   {
     text: 'Security',
     items: [
-      { text: 'Trust model', link: '/guide/trust-model' },
-      { text: 'Security posture', link: '/guide/security' },
-      { text: 'Failure modes and recovery', link: '/guide/failure-modes' },
+      { text: 'Trust & capabilities', link: '/guide/trust-model' },
+      { text: 'Security & failure modes', link: '/guide/security' },
     ],
   },
 ];
-
 
 const referenceSidebar = [
   {
@@ -236,11 +233,7 @@ export default defineConfig({
   description: summary,
   base,
   cleanUrls: true,
-  // Working notes for contributors, not pages for readers.
-  srcExclude: ['README.md', 'implementation-plan.md', 'superpowers/**'],
-  // Highlight-and-comment review on the dev server; see review-comments.ts.
   vite: {
-    plugins: [reviewComments()],
     resolve: {
       // The default search box is replaced by SearchPalette, which reads the same index.
       alias: [{ find: /^.*\/VPLocalSearchBox\.vue$/, replacement: fileURLToPath(new URL('./theme/SearchPalette.vue', import.meta.url)) }],

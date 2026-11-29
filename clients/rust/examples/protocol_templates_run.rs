@@ -19,9 +19,8 @@ use std::error::Error;
 
 use ballista_sdk::template::Row;
 use ballista_sdk::{
-    anchor_discriminator, find_registry_entry_address, ASSOCIATED_TOKEN_PROGRAM_ID,
-    ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
-    TOKEN_PROGRAM_ID,
+    anchor_discriminator, ASSOCIATED_TOKEN_PROGRAM_ID, ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID,
+    SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 };
 use solana_program::{
     instruction::{AccountMeta, Instruction},
@@ -44,10 +43,13 @@ const USDC_MINT: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 const ROUTE_TAIL_LEN: usize = 8 + 8 + 2 + 1;
 
 // #region jupiter-route
-/// Jupiter `route` data as the Swap API returns it with `useSharedAccounts: false`, split into
-/// the plan and the four numbers after it. Every Jupiter template takes them as inputs, so that it
-/// can cap `platform_fee_bps`.
+/// Jupiter `route` data as the Swap API returns it with `useSharedAccounts: false`.
+/// In BVM2, every Jupiter template takes `args` (everything after the 8-byte discriminator) as a
+/// single `routeArgs` input and inspects `platform_fee_bps` / `in_amount` on-chain.
+#[allow(dead_code)]
 pub struct RouteQuote<'a> {
+    /// Complete Borsh arguments after the 8-byte `route` discriminator.
+    pub args: &'a [u8],
     /// `route_plan`, Borsh length prefix included: the bytes between the discriminator and
     /// `in_amount`.
     pub route_plan: &'a [u8],
@@ -64,8 +66,10 @@ impl<'a> RouteQuote<'a> {
                 && route_data[..8] == anchor_discriminator("route"),
             "not Jupiter `route` data; ask the Swap API for useSharedAccounts: false"
         );
-        let (route_plan, tail) = route_data[8..].split_at(route_data.len() - 8 - ROUTE_TAIL_LEN);
+        let args = &route_data[8..];
+        let (route_plan, tail) = args.split_at(args.len() - ROUTE_TAIL_LEN);
         RouteQuote {
+            args,
             route_plan,
             in_amount: u64::from_le_bytes(tail[0..8].try_into().unwrap()),
             quoted_out_amount: u64::from_le_bytes(tail[8..16].try_into().unwrap()),
@@ -190,11 +194,7 @@ pub fn run_jupiter_deposit(
     let instruction = templates::jupiter_deposit_exact_output()
         .compile()?
         .run(template)
-        .input("routePlan", route.route_plan)
-        .input("inAmount", route.in_amount)
-        .input("quotedOutAmount", route.quoted_out_amount)
-        .input("slippageBps", route.slippage_bps)
-        .input("platformFeeBps", route.platform_fee_bps)
+        .input("routeArgs", route.args)
         .input("minimumOut", minimum_out)
         .account("jupiter", JUPITER_V6)
         .account("kamino", KAMINO_LEND)
@@ -243,11 +243,7 @@ pub fn run_jupiter_oracle_swap(
     let instruction = templates::jupiter_oracle_checked_swap()
         .compile()?
         .run(template)
-        .input("routePlan", route.route_plan)
-        .input("inAmount", route.in_amount)
-        .input("quotedOutAmount", route.quoted_out_amount)
-        .input("slippageBps", route.slippage_bps)
-        .input("platformFeeBps", route.platform_fee_bps)
+        .input("routeArgs", route.args)
         .account("jupiter", JUPITER_V6)
         .account("tokenProgram", TOKEN_PROGRAM_ID)
         .account("priceUpdate", a.price_update)
@@ -283,11 +279,7 @@ pub fn run_token_sweep(
     let instruction = templates::token_sweep_into_swap()
         .compile()?
         .run(template)
-        .input("routePlan", quote.route_plan)
-        .input("quotedInAmount", quote.in_amount)
-        .input("quotedOutAmount", quote.quoted_out_amount)
-        .input("slippageBps", quote.slippage_bps)
-        .input("platformFeeBps", quote.platform_fee_bps)
+        .input("routeArgs", quote.args)
         .input("dustFloor", dust_floor)
         .account("jupiter", JUPITER_V6)
         .account("tokenProgram", TOKEN_PROGRAM_ID)
@@ -310,11 +302,13 @@ pub struct PriceGate {
     /// The exponent the bounds are in units of: SOL/USD's is −8.
     pub exponent: i32,
     pub actor: Pubkey,
+    pub source_ata: Pubkey,
+    pub destination_ata: Pubkey,
 }
 
 /// `route` is the Swap API's `route` data split by [`RouteQuote::split`], and `action_accounts`
-/// its account list from the third account on: the template passes the token program and the
-/// actor itself.
+/// its account list from the fifth account on: the template passes the token program, the actor,
+/// `sourceAta`, and `destinationAta` itself.
 pub fn run_pyth_gate(
     template: Pubkey,
     gate: &PriceGate,
@@ -328,21 +322,18 @@ pub fn run_pyth_gate(
         .compile()?
         .run(template)
         .input("feedId", gate.feed_id)
-        // Pyth stores the exponent as an i32; the template takes it as an i64.
         .input("exponent", gate.exponent)
         .input("maximumAge", maximum_age)
         .input("maximumConfidence", maximum_confidence)
         .input("floorPrice", floor_price)
         .input("ceilingPrice", ceiling_price)
-        .input("routePlan", route.route_plan)
-        .input("inAmount", route.in_amount)
-        .input("quotedOutAmount", route.quoted_out_amount)
-        .input("slippageBps", route.slippage_bps)
-        .input("platformFeeBps", route.platform_fee_bps)
+        .input("routeArgs", route.args)
         .account("priceUpdate", gate.price_update)
         .account("actionProgram", JUPITER_V6)
         .account("tokenProgram", TOKEN_PROGRAM_ID)
         .account("actor", gate.actor)
+        .account("sourceAta", gate.source_ata)
+        .account("destinationAta", gate.destination_ata)
         .group("actionAccounts", action_accounts)
         .instruction()?;
     Ok(instruction)
@@ -351,40 +342,34 @@ pub fn run_pyth_gate(
 
 // #region jupiter-daily-cap
 pub struct DailyCapAccounts {
-    /// Signs, keys the entry, and pays its rent on the first run.
+    /// Signs and proves allowlist membership via Merkle proof.
     pub actor: Pubkey,
     /// The actor's wrapped-SOL token account, which the route sells from.
     pub source_ata: Pubkey,
+    /// Where swap proceeds land.
+    pub destination_ata: Pubkey,
 }
 
-/// `route` is the Swap API's `route` data split by [`RouteQuote::split`], and `action_accounts`
-/// its account list from the fourth account on: the template passes the token program, the actor
-/// and the source itself. The actor's entry is its `dailySpend` entry for its own address: the
-/// actor's first run creates it, and pays its rent.
+/// Zero-rent Merkle-allowlisted capped Jupiter swap run.
 pub fn run_jupiter_daily_cap(
     template: Pubkey,
     a: &DailyCapAccounts,
     route: &RouteQuote,
+    caller_cap: u64,
+    allowlist_proof: &[u8],
     action_accounts: Vec<AccountMeta>,
 ) -> Result<Instruction, Box<dyn Error>> {
-    let compiled = templates::jupiter_daily_cap_swap().compile()?;
-    let daily_spend = compiled
-        .registry_index("dailySpend")
-        .ok_or("no dailySpend registry")?;
-    let (spend, _) = find_registry_entry_address(&template, daily_spend, &a.actor.to_bytes());
-    let instruction = compiled
+    let instruction = templates::jupiter_daily_cap_swap()
+        .compile()?
         .run(template)
-        .input("routePlan", route.route_plan)
-        .input("inAmount", route.in_amount)
-        .input("quotedOutAmount", route.quoted_out_amount)
-        .input("slippageBps", route.slippage_bps)
-        .input("platformFeeBps", route.platform_fee_bps)
+        .input("routeArgs", route.args)
+        .input("callerCap", caller_cap)
+        .input("allowlistProof", allowlist_proof)
         .account("actionProgram", JUPITER_V6)
         .account("tokenProgram", TOKEN_PROGRAM_ID)
         .account("actor", a.actor)
         .account("sourceAta", a.source_ata)
-        .account("spend", spend)
-        .account("systemProgram", SYSTEM_PROGRAM_ID)
+        .account("destinationAta", a.destination_ata)
         .group("actionAccounts", action_accounts)
         .instruction()?;
     Ok(instruction)
@@ -536,11 +521,7 @@ pub fn run_kamino_repay(
     let instruction = templates::kamino_repay_swap_output()
         .compile()?
         .run(template)
-        .input("routePlan", route.route_plan)
-        .input("inAmount", route.in_amount)
-        .input("quotedOutAmount", route.quoted_out_amount)
-        .input("slippageBps", route.slippage_bps)
-        .input("platformFeeBps", route.platform_fee_bps)
+        .input("routeArgs", route.args)
         .input("minimumRepayment", minimum_repayment)
         .account("jupiter", JUPITER_V6)
         .account("kamino", KAMINO_LEND)
@@ -978,8 +959,9 @@ pub const RUNS: [SampleRun; 12] = [
         let a = DailyCapAccounts {
             actor: key(1),
             source_ata: key(2),
+            destination_ata: key(3),
         };
-        vec![run_jupiter_daily_cap(TEMPLATE, &a, &route, group(20)).unwrap()]
+        vec![run_jupiter_daily_cap(TEMPLATE, &a, &route, 1_000_000_000, &[0x11; 64], group(20)).unwrap()]
     }),
     ("jupiterDepositExactOutput", || {
         let a = JupiterDepositAccounts {
@@ -1134,6 +1116,8 @@ pub const RUNS: [SampleRun; 12] = [
             feed_id: SOL_USD_FEED_ID,
             exponent: -8,
             actor: key(2),
+            source_ata: key(3),
+            destination_ata: key(4),
         };
         // A minute old at most, confident to $0.10, between $100 and $150.
         let band = (100_00000000, 150_00000000);

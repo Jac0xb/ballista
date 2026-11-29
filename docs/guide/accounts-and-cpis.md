@@ -1,14 +1,18 @@
-# Accounts and CPIs
+# Accounts, CPIs & composition
 
-A template declares each account it uses, with what it must be: a signer, writable, a program, or
-pinned by `address`, `owner` and `minDataLength`. A run rejects any account that doesn't match, a
-CPI can't pass an account with more privilege than its declaration gives, and Ballista never signs
-a template's calls; see [Privileges](/guide/trust-model#privileges).
+Every account a `BVM2` template uses is declared with an `AccountConstraint` (16 bytes):
+
+- **Privileges:** `signer`, `vaultSigner` (fixed slots only; active `PolicyVault` PDA under `RunAsGrant`, mutually exclusive with `signer` and `executable`), `executable`, and at most one mutability mode:
+  - `writable: true` requires the account to be writable at run start; CPIs may pass it writable or read-only.
+  - `dynamicWritable: true` accepts read-only or writable at run start; CPIs marked `dynamicWritable: true` forward the account's live writable flag.
+  - `strictReadonly: true` never fails at run start if a sibling instruction marked the account writable, but blocks any CPI from passing it writable (even through aliasing or account groups), failing with `StrictReadonlyViolation` (`6029`).
+- **Pins:** exact `address`, one `owner` or two `owners: [ownerA, ownerB]` (such as `[TOKEN_PROGRAM, TOKEN_2022_PROGRAM]`), `minDataLength`, and an optional 1–8 byte `discriminator` pin at any `u16` offset.
+
+Plain `step.invoke` (`OP_INVOKE`) never signs CPIs (`invoke_bounded(..., &[])`). Only `step.invokeVaultSigned` (`OP_INVOKE_VAULT_SIGNED`) inside `RunAsGrant` signs with the active `PolicyVault` PDA's seeds. See [Policy vaults & grants](/guide/policy-vaults) and [Signing](/guide/trust-model#signing).
 
 ## Protocol helper
 
-This template moves tokens between two token accounts. Its `accounts` section shows each kind of
-requirement: a pinned program, a signer, and two writable token accounts pinned by owner and size.
+`tokenTransfer` compiles to an ordinary SPL Token Transfer CPI (Rust's `token_transfer` emits identical bytes):
 
 ::: code-group
 
@@ -22,15 +26,9 @@ requirement: a pinned program, a signer, and two writable token accounts pinned 
 
 :::
 
-`tokenTransfer` is a shortcut, not a special instruction in the Ballista program. It compiles to an
-ordinary CPI: the Token Program's accounts, the byte that selects its Transfer instruction, and the
-amount encoded as a `u64`. Rust's `token_transfer` compiles to the same bytes.
+## Generic CPI {#generic-cpi}
 
-## Generic CPI
-
-`step.invoke` builds any CPI from parts: the program to call, the accounts with the privileges to
-pass, and the instruction data as a list of pieces, either literal bytes or encoded values. The
-optional `when` condition is covered [below](#conditional-invocation).
+`step.invoke` builds any CPI from a pinned executable `program`, an ordered `accounts` list (each `{ account, signer?, writable?, dynamicWritable? }`), instruction `data` parts (`<= 4,096` bytes worst case), an optional `when` guard, and an optional `accountGroup`.
 
 ::: code-group
 
@@ -44,51 +42,18 @@ optional `when` condition is covered [below](#conditional-invocation).
 
 :::
 
-`MY_PROGRAM` and `MY_DISCRIMINATOR` are placeholders for your program's address and instruction.
-A CPI's data can be at most 4,096 bytes. Finalization works out the largest size each CPI's data
-can reach, here 8 + 8 + 128 bytes, and rejects a template that could exceed the limit.
+## Account groups {#account-groups}
 
-## Account groups
+When a callee requires variable remaining accounts (such as swap pools along a Jupiter route), declare up to **8 named account groups** (`accountGroups: ['routeAccounts']`). The caller supplies each group's members after fixed accounts and batch rows, prefixed by 1 length byte per group in `run_inputs`.
 
-A CPI's account list is normally fixed when the template is written, one declared account in each
-position, which lets finalization check every account the template touches. Some programs need
-accounts the author can't know in advance, such as the pools along a swap route. An account group
-removes that limit: the template declares the group by name, the caller supplies its members at run
-time, and a CPI passes them after its own declared accounts, the way Solana programs pass "remaining
-accounts".
+- An `invoke` with `accountGroup` passes its declared accounts first, then every group member in caller order.
+- Each member keeps the transaction's `is_writable` flag and is never passed as a signer.
+- Declared accounts plus group members in one CPI cannot exceed **64**, else `CpiAccountLimitExceeded` (`6024`, context = total count).
+- A template cannot read arbitrary fields from group members; it can read `expression.accountGroupLength(group)` and enforce `step.guardSignerGroup`.
 
-### What a group is
+### Protecting a signer against group drain (`guardSignerGroup`)
 
-- A template declares up to eight groups by name: `accountGroups: ['routeA', 'routeB']`.
-- At run time the caller passes each group's members after the fixed accounts and batch rows, and
-  the run data starts with one byte per group giving its size. A group may be empty.
-- An `invoke` names the group it forwards with `accountGroup`. The CPI receives the invoke's
-  declared accounts first, then every member of the group, in the order the caller supplied them.
-- One CPI can pass at most 64 accounts, counting its declared accounts and the group's members. A
-  run that goes over fails with `CpiAccountLimitExceeded` (error 6021), and the error reports the
-  total.
-
-### What a group is not
-
-Members have no requirements, and a template can't read a member's data freely. It can count the
-members and test each one against a filter it pins: the owner program, a data length, and bytes at
-fixed offsets (see [Checking what a group holds](#checking-what-a-group-holds)). Anything else the
-template must check about the result, such as a change in balance, has to be read from declared
-accounts. That is why a swap's user token accounts belong among the declared accounts, not in the
-group.
-
-Each member is passed as writable if the transaction marked it writable, but never as a signer. So
-a template can pass on a signature only through an account its author declared. The extra accounts
-a swap route needs are pools and vaults, which never sign anyway.
-
-A group belongs to a CPI, not to a batch row: an `invoke` inside `forEach` forwards the same group
-on every row.
-
-### Checking what a group holds
-
-A swap call carries the user's signature, and the group carries whatever accounts the route names.
-A route that slips in another of the user's token accounts could spend from it. The template below
-refuses such a route before it swaps.
+When a swap CPI forwards a signer alongside a caller-supplied account group, a malicious route builder could append another writable token account owned by that signer. `step.guardSignerGroup` blocks that completely:
 
 ::: code-group
 
@@ -102,26 +67,13 @@ refuses such a route before it swaps.
 
 :::
 
-- `groupAny(group, filter)` is true when any member matches. `groupCount` returns how many match,
-  and `groupLength` how many members the caller passed.
-- A member matches when its owner is one of `programs`, its data holds each `match` value at its
-  offset, and its address is none of `exceptKeys`.
-- Here the filter finds a Token or Token-2022 account whose owner, at byte 32, is the user.
-  `source` and `destination` are excepted, so the swap can still use them.
-- A route that breaks the check fails with `RequirementFailed` (6015) at `noOtherUserTokenAccount`,
-  and nothing moves.
-- To require that something is there instead, require `groupAny`: for example, a token account
-  of the user's that the route pays into.
-
-The programs are pinned in the template, so a reader sees which accounts it checks.
-[Account groups](/reference/language#account-groups) has the rules.
+- Any writable member of `amm` outside `allowed` (`source`, `destination`) is rejected with `SignerGroupViolation` (`6030`) if its address equals `user`, if it is an SPL/Token-2022 account whose `owner`, `delegate`, or `close_authority` equals `user`, or if it is a Mint whose `mint_authority` or `freeze_authority` equals `user`.
+- Optional `requireSortedUnique: true` enforces strict ascending uniqueness across group members.
+- Dominating every signer-delegating group CPI with `guardSignerGroup` sets `CAP_NO_UNSCANNED_GROUPS` in the template's [`CapabilityManifest`](/guide/trust-model#capability-manifest).
 
 ### Choosing between swaps at run time
 
-The template below records three token balances, decides which of three swaps are needed, and runs
-only those. Each swap has its own route data and its own group, so one finalized template works for
-any route over any tokens. When a balance already meets its target, the template skips that swap,
-and the caller passes an empty group and empty route data for it.
+Each leg below has its own route data and account group. When a balance already meets its target, the swap skips cleanly.
 
 ::: code-group
 
@@ -135,43 +87,53 @@ and the caller passes an empty group and empty route data for it.
 
 :::
 
-For each swap, the template:
+### Account budget
 
-1. records the destination account's token balance;
-2. decides whether the swap is needed, which is when that balance is below its target;
-3. requires that the destination account belongs to the user;
-4. runs the swap only if it is needed and, if it ran, requires that the balance rose by at least
-   the minimum.
+Solana locks at most **64 accounts per transaction** (lookup tables included). On a stored `Run`/`RunChecked`, Ballista and the template account take 2 slots, leaving at most **62** runtime accounts (or **63** on `RunInline` if the fee payer is also a runtime account). See [Transaction limits](/reference/limits#accounts-per-transaction).
 
-The TypeScript writes these steps once, in `swapLeg`, and repeats them for A, B and C; the Rust
-loops over the three legs.
+## Conditional invocation & return data
 
-To skip a swap, the caller passes an empty group and empty route data for it. In the run data, the
-three group lengths come first, one byte each, then the inputs in declaration order. In the
-accounts, each group's members follow the declared accounts, group A's first.
+- **`when`:** Evaluates a `bool` before the CPI; if `false`, skips the call and clears that call's bit in `BEV2.executed`.
+- **Reading CPI return data (`step.captureReturnData`):** Captures the exact bytes returned by the last invoked program (or an explicit pinned `expectedProgram`) into a `bytes` variable (`<= 1,024` bytes). Use `expression.readBytes` and `expression.sliceBytes` to extract multiple fields from one capture without losing earlier captures. (`expression.returnData(type, offset)` stays available as a shorthand immediately after an unguarded `invoke`.)
 
-The routes come from off-chain quotes; a template cannot find a route on chain. What it can do is
-fail the transaction unless the result passes the checks its author wrote.
+## Compile-time module composition {#compile-time-composition}
 
-### Budget
+Solana caps call depth at **5 CPI frames**. Nesting one Ballista template inside another via CPI burns an extra frame, leaving deep protocols like Jupiter → Meteora → Token right at frame 5 with no room left.
 
-A transaction uses at most 64 accounts, lookup tables included. The Ballista program and the
-template account take two, and `user` can pay the fee, so the run has 62. Nine are fixed, which
-leaves the three groups 53 between them, about 17 each: enough for short routes, so cap each
-quote's accounts (Jupiter's `maxAccounts`). A version 1 transaction lists
-all 64 addresses in its 4,096 bytes; a version 0 transaction needs an address lookup table to fit
-them in 1,232. The run data has its own limit of 1,024 bytes, which is why this template caps each
-route at 256 bytes. See [accounts per transaction](/reference/limits#accounts-per-transaction).
+Compile-time module inlining (`defineModule` / `inlineModule` / `step.inline` in TypeScript; `TemplateModule` / `inline_module` / `step::inline` in Rust) merges reusable modules into one flat `BVM2` template before bytecode emission, spending **0 extra SVM CPI frames** and **0 nested `Run` overhead**.
 
-## Conditional invocation
+A `TemplateModule` declares its own accounts, inputs, account groups, steps, and exported variables. When you inline it into a host template, you can:
 
-`when` makes a single CPI optional. Its condition is evaluated when the run reaches that step. If
-the condition is false, the call is skipped and the run continues with the next step. A template
-that emits a [run event](/guide/errors-and-events#run-events) records which calls actually ran.
+- bind module accounts, inputs, or groups to existing host slots (`bindAccounts`, `bindInputs`, `bindGroups`);
+- prefix unbound declarations and internal variable names (`prefix`) so two instances never collide;
+- consume exported variables from the module in later host steps (`bindExports` or `fragment.var('name')`).
 
-Compare `step.require`, which fails the whole transaction when its condition is false. Use `when`
-for work that is sometimes unnecessary, such as creating an account that may already exist. Use
-`step.require` for a condition whose failure means something is wrong.
+::: code-group
 
-`expression.returnData` reads the data a called program returns, but not from a call with a `when`
-condition, because a skipped call returns nothing.
+<<< @/../clients/js/examples/docs/guides.ts#inline-module [TypeScript]
+
+<<< @/../clients/rust/examples/docs_guides.rs#inline-module [Rust]
+
+:::
+
+### Built-in protocol adapters
+
+Both `@jac0xb/ballista` and `ballista-sdk` ship three adapters enforcing strict pins out of the box:
+
+| Adapter | Enforces | Exports |
+| --- | --- | --- |
+| `pythPriceAdapter` / `pyth_price_adapter` | Pyth Receiver owner + 8-byte `PriceUpdateV2` discriminator, `Full` verification level, feed ID, freshness, and optional `price > 0` | `price` (`i64`), `confidence` (`u64`), `exponent` (`i64`) |
+| `orcaPositionAdapter` / `orca_position_adapter` | Whirlpool owner + 8-byte `Position` discriminator + 2-owner `[TOKEN, TOKEN_2022]` pins, holder ownership of both fee ATAs | `positionHolder` (`pubkey`), `hasLiquidity` (`bool`) |
+| `jupiterRouteAdapter` / `jupiter_route_adapter` | Whole `routeArgs` input inspected via `readBytes`, platform fee cap, and `guardSignerGroup` anti-drain check | `inAmount` (`u64`), `platformFeeBps` (`u64`) |
+
+### Compile-time inlining vs nested CPI runs
+
+| Dimension | Compile-time inlining (`step.inline`) | Nested CPI run (`step.invoke` → Ballista `Run`) |
+| --- | --- | --- |
+| **Extra SVM CPI frame** | **0 frames** (stays in Frame 1) | +1 frame (callee starts at Frame 3 of 5) |
+| **Extra VM setup CU** | **0 CU** | Full second `Run` setup + CPI overhead |
+| **`CAP_NO_SELF_REENTRY`** | Stays **set** (Squads-ready) | Cleared (calls Ballista itself) |
+| **Instruction & CPI budget** | Shares host's 512 instructions, 4 banks, 64 CPIs | Gets fresh banks, 512 instructions, 64 CPIs |
+| **When to use** | Default for almost all workflows | Only when exceeding one template's budget or calling an independent published template |
+
+See [Protocol composition examples](/examples/composition) for both patterns side by side.

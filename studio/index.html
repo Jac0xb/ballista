@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Ballista Studio</title>
+    <meta name="description" content="Ballista Studio: build, read and decode BVM2 templates as flowcharts." />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Cpath d='M5 27 27 5M5 5h22v22' stroke='%23be3b23' stroke-width='3'/%3E%3Cpath d='M5 16h11v11M5 5v22h22' stroke='%2322231f' stroke-width='1.5'/%3E%3C/svg%3E" />
+    <script>
+      try {
+        var q = (new URLSearchParams(location.search).get('theme') || '').toLowerCase();
+        var t = q === 'light' || q === 'dark' ? q : localStorage.getItem('ballista-studio-theme') === 'dark' ? 'dark' : 'light';
+        document.documentElement.setAttribute('data-theme', t);
+      } catch (e) {}
+    </script>
+    <link rel="stylesheet" href="./assets/studio.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div class="boot-splash">Ballista Studio</div>
+    </div>
+    <noscript>Ballista Studio needs JavaScript.</noscript>
+    <script src="./assets/studio.js"></script>
+  </body>
+</html>

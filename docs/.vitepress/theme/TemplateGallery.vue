@@ -132,7 +132,7 @@ const examples: Example[] = [
   {
     name: 'Send whatever a token account holds',
     title: 'The amount is read when the transaction runs',
-    href: '/guide/runtime-values#forward-the-whole-token-balance',
+    href: '/guide/expressions#forward-the-whole-token-balance',
     code: source(`
       import {
         TOKEN_PROGRAM_ADDRESS_BYTES,
@@ -203,7 +203,7 @@ const examples: Example[] = [
   {
     name: 'Liquidate only if the position is unhealthy',
     title: 'If someone got there first, nothing happens',
-    href: '/guide/conditional#liquidate-only-when-unhealthy',
+    href: '/guide/expressions#liquidate-only-when-unhealthy',
     code: source(`
       import {
         account,
@@ -477,6 +477,99 @@ const examples: Example[] = [
             end: 'fail',
             mark: [368, 287],
           };
+    },
+  },
+  {
+    name: 'Let an AI agent spend within a daily cap',
+    title: 'A PolicyVault grant bounds what an agent can spend',
+    href: '/examples/policy-vaults#ai-agent-payment-vault',
+    code: source(`
+      import {
+        SYSTEM_PROGRAM_ADDRESS_BYTES,
+        TEMPLATE_FLAG_IMMUTABLE,
+        account,
+        compileTemplate,
+        defineTemplate,
+        expression,
+        grantDailyLimit,
+        step,
+        vaultSystemTransfer,
+      } from '@jac0xb/ballista';
+
+      const amount = expression.input('amount');
+      const vault = account.fixed('vault');
+      const recipient = account.fixed('recipient');
+
+      const aiAgentVault = defineTemplate({
+        emitEvent: true,
+        inputs: { amount: { type: 'u64' } },
+        accounts: {
+          systemProgram: {
+            executable: true,
+            address: SYSTEM_PROGRAM_ADDRESS_BYTES,
+          },
+          // PolicyVault PDA funded by the owner (0 rent, isolated).
+          vault: { vaultSigner: true, writable: true },
+          recipient: { writable: true },
+        },
+        steps: [
+          // Enforce per-tx cap and pinned recipient from the grant.
+          step.require(
+            expression.lessThanOrEqual(
+              amount,
+              expression.readBoundParam(0, 'u64'),
+            ),
+          ),
+          step.require(
+            expression.equal(
+              expression.accountKey('recipient'),
+              expression.readBoundParam(24, 'pubkey'),
+            ),
+          ),
+          // Branchless rolling 24h cap stored in 16 B of grant.state.
+          ...grantDailyLimit({
+            spendAmount: amount,
+            dailyLimit: expression.readBoundParam(8, 'u64'),
+            windowSeconds: expression.readBoundParam(16, 'i64'),
+            stateOffset: 0,
+            name: 'daily',
+          }),
+          // Pay from the PolicyVault via RunAsGrant (0 protocol fee).
+          vaultSystemTransfer({
+            systemProgram: account.fixed('systemProgram'),
+            from: vault,
+            to: recipient,
+            lamports: amount,
+          }),
+        ],
+      });
+
+      const compiled = compileTemplate(aiAgentVault, {
+        templateFlags: TEMPLATE_FLAG_IMMUTABLE,
+      });
+    `),
+    cases: [
+      {
+        label: 'Within daily cap',
+        branch: 'left',
+        outcome: 'The grant authorizes the agent, updates the 24 h counter in grant.state, and pays from the PolicyVault.',
+        result: '1 vault CPI',
+      },
+      {
+        label: 'Over daily cap',
+        branch: 'right',
+        outcome: 'Rolling 24 h spend would exceed the grant limit. The check fails and nothing leaves the vault.',
+        result: 'Fails',
+      },
+    ],
+    route: (branch) => {
+      const left = branch === 'left';
+      const x = left ? 112 : 368;
+      const head: Point[] = [[240, 36], [240, 56], [240, 86], [240, 104], [left ? 166 : 314, 142], [x, 142], [x, 213], [x, 253]];
+      const nodes: Shape[] = [{ box: [128, 56, 224, 30] }, { diamond: [240, 104, 74, 38] }, { box: [left ? 32 : 288, 213, 160, 40] }];
+      return left
+        ? { points: [...head, [112, 280], [240, 280], [240, 304]], nodes, end: 'done' }
+        : { points: [...head, [368, 277]], nodes, end: 'fail', mark: [368, 289] };
     },
   },
 ];
@@ -833,7 +926,7 @@ async function move(step: number) {
             </g>
 
             <!-- 5: note the balance, make the call, then check what it spent. -->
-            <g v-else>
+            <g v-else-if="selected === 4">
               <circle cx="240" cy="26" r="3" fill="#22231f" />
               <text x="254" y="29" class="small-label">START</text>
               <path d="M240 29v11" stroke="#22231f" />
@@ -863,6 +956,41 @@ async function move(step: number) {
               <path d="M240 276v20" stroke="#22231f" />
               <circle cx="240" cy="298" r="3" fill="#22231f" />
               <text x="254" y="301" class="small-label">DONE</text>
+            </g>
+
+            <!-- 6: PolicyVault grant checks rolling 24h cap in grant.state and pays from vault. -->
+            <g v-else>
+              <circle cx="240" cy="36" r="3" fill="#22231f" />
+              <text x="254" y="39" class="small-label">RUN AS GRANT</text>
+              <path d="M240 39v17" stroke="#22231f" />
+              <rect x="128" y="56" width="224" height="30" fill="#f7f6f2" stroke="#22231f" />
+              <text x="240" y="75" text-anchor="middle">check grant + 24h state</text>
+              <path d="M240 86v18" stroke="#22231f" />
+              <path d="M240 104l74 38-74 38-74-38z" stroke="#22231f" fill="#f7f6f2" />
+              <text x="240" y="146" text-anchor="middle">within daily cap?</text>
+              <g class="branch" :class="{ 'is-active': branch === 'left' }">
+                <path d="M166 142h-54v70" stroke="currentColor" fill="none" :stroke-dasharray="dash('left')" />
+                <path d="m108 207 4 5 4-5" stroke="currentColor" fill="none" />
+                <text x="132" y="133" class="small-label">YES</text>
+                <rect x="32" y="213" width="160" height="40" />
+                <text x="112" y="230" text-anchor="middle">pay from vault</text>
+                <text x="112" y="245" text-anchor="middle" class="small-label">UPDATE GRANT.STATE</text>
+                <path d="M112 253v27h128" stroke="currentColor" fill="none" :stroke-dasharray="dash('left')" />
+              </g>
+              <g class="branch" :class="{ 'is-active': branch === 'right' }">
+                <path d="M314 142h54v70" stroke="currentColor" fill="none" :stroke-dasharray="dash('right')" />
+                <path d="m364 207 4 5 4-5" stroke="currentColor" fill="none" />
+                <text x="334" y="133" class="small-label">NO</text>
+                <rect x="288" y="213" width="160" height="40" />
+                <text x="368" y="230" text-anchor="middle">check fails</text>
+                <text x="368" y="245" text-anchor="middle" class="small-label">VAULT UNTOUCHED</text>
+                <path d="M368 253v24" stroke="currentColor" fill="none" :stroke-dasharray="dash('right')" />
+                <path d="M362 283l12 12m0-12l-12 12" stroke="currentColor" fill="none" />
+                <text x="382" y="293" class="small-label">FAILS</text>
+              </g>
+              <path d="M240 280v22" stroke="#22231f" />
+              <circle cx="240" cy="304" r="3" fill="#22231f" />
+              <text x="254" y="307" class="small-label">DONE</text>
             </g>
 
             <!-- Over the drawing: boxes fill as the path reaches them, the line draws in and its

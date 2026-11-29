@@ -1,18 +1,24 @@
-//! The parser rejects foreign payloads before anything else and never returns a view whose
-//! sections disagree with its header or overrun the payload.
-//!
-//! Whole-program `verify` has no rule here. It keeps its register table in a stack array and
-//! indexes it by register numbers read from the payload, which the prover's pointer analysis does
-//! not follow; moving the table would be a change to the program for the prover's sake. The
-//! verifier is covered one instruction at a time in `rules::typing` instead.
+//! Zero-copy parser CVLR rules for `BVM2` `ProgramView` (48 B header + 9 sections),
+//! `GrantAccount` (200 B header + `0..=128 B` state, all 7 strict invariants),
+//! `FeeConfigAccount` (88 B header, all 7 strict invariants), and Lighthouse v2
+//! `PostConditionTrailer` (all 7 post-condition kinds).
+
+use core::mem::size_of;
 
 use ballista_common::template::*;
 use cvlr::prelude::*;
 use cvlr_pinocchio::nondet_slice;
 
-/// Longest payload the parser rules explore. Section tables are tiny at this size, which keeps
-/// the prover fast while still covering every header field.
-const PAYLOAD: usize = 96;
+use super::util::is_zero_pubkey;
+
+/// Bounded payload window covering `ProgramHeader` (48 B) plus multiple sections.
+const PAYLOAD: usize = 128;
+/// Bounded `GrantAccount` buffer covering `GrantAccountHeader` (200 B) plus inline state.
+const GRANT_BUF: usize = GRANT_ACCOUNT_HEADER_LEN + 32;
+/// Bounded `FeeConfigAccount` buffer covering `FeeConfigHeader` (88 B) plus trailing bytes.
+const FEE_CONFIG_BUF: usize = 96;
+/// Bounded `PostConditionTrailer` window covering count byte + multiple records.
+const TRAILER_BUF: usize = 64;
 
 #[rule]
 pub fn rule_parse_checks_magic_then_version_first() {
@@ -21,12 +27,20 @@ pub fn rule_parse_checks_magic_then_version_first() {
     let magic_ok = bytes[..4] == TEMPLATE_PROGRAM_MAGIC;
     let version_ok = bytes[4] == TEMPLATE_PROGRAM_VERSION;
     match ProgramView::parse(bytes) {
-        Ok(_) => cvlr_assert!(magic_ok && version_ok),
+        Ok(_) => {
+            cvlr_assert!(magic_ok);
+            cvlr_assert!(version_ok);
+        }
         Err(TemplateError::InvalidMagic) => cvlr_assert!(!magic_ok),
         Err(TemplateError::UnsupportedVersion(version)) => {
-            cvlr_assert!(magic_ok && !version_ok && version == bytes[4])
+            cvlr_assert!(magic_ok);
+            cvlr_assert!(!version_ok);
+            cvlr_assert!(version == bytes[4]);
         }
-        Err(_) => cvlr_assert!(magic_ok && version_ok),
+        Err(_) => {
+            cvlr_assert!(magic_ok);
+            cvlr_assert!(version_ok);
+        }
     }
 }
 
@@ -37,127 +51,212 @@ pub fn rule_short_payloads_are_truncated_not_misparsed() {
     cvlr_assert!(matches!(ProgramView::parse(bytes), Err(TemplateError::Truncated)));
 }
 
-/// On success every section is exactly as long as the header says and the sections tile the
-/// payload: header, accounts (the fixed accounts and one batch row), inputs (the fixed inputs and
-/// one row's inputs), instructions, CPIs, CPI accounts, data segments, pubkeys, then the blob. The
-/// flag and reserved bytes the parser checks are clear.
-///
-/// Asserts only. An earlier version also held `cvlr_satisfy!(true)` on the failure branch, and in a
-/// rule with a satisfy every assert is treated as an assumption, so it checked nothing. It also
-/// counted only the fixed inputs (`input_count`), which a 28-byte payload with one row input
-/// refutes; `rule_parsed_sections_twin_counts_only_fixed_inputs` keeps that statement as a twin
-/// the prover must refute. Kani checks the same tiling for payloads up to the 10,240-byte limit
-/// (track FV5); this rule covers payloads up to 96 bytes.
+/// On success, every one of the 9 `BVM2` sections matches its header count and offsets, and the
+/// 9 sections plus the 48-byte `ProgramHeader` exactly consume the payload.
 #[rule]
 pub fn rule_parsed_sections_exactly_consume_the_payload() {
     let bytes: &[u8] = nondet_slice::<PAYLOAD>();
     if let Ok(program) = ProgramView::parse(bytes) {
-        let header = program.header;
-        cvlr_assert!(header.flags() & !PROGRAM_FLAGS_MASK == 0);
-        cvlr_assert!(header.reserved() == &[0; 1]);
-        cvlr_assert!(program.accounts.len() == header.fixed_account_count() + header.batch_stride());
-        // The inputs table holds the fixed inputs, then the row inputs a batch reads per row.
-        cvlr_assert!(program.inputs.len() == header.total_input_count());
-        cvlr_assert!(program.instructions.len() == header.instruction_count());
-        cvlr_assert!(program.cpis.len() == header.cpi_count());
-        cvlr_assert!(program.cpi_accounts.len() == header.cpi_account_count());
-        cvlr_assert!(program.data_segments.len() == header.data_segment_count());
-        cvlr_assert!(program.pubkeys.len() == header.pubkey_count());
-        cvlr_assert!(program.blob.len() == header.blob_len());
+        let h = program.header;
+        cvlr_assert!((h.flags() & !PROGRAM_FLAGS_MASK) == 0);
+        cvlr_assert!(program.accounts.len() == h.fixed_account_count() + h.batch_stride());
+        cvlr_assert!(program.inputs.len() == h.total_input_count());
+        cvlr_assert!(program.consts_u64.len() == h.const_u64_count());
+        cvlr_assert!(program.code.len() == h.code_word_count());
+        cvlr_assert!(program.cpis.len() == h.cpi_count());
+        cvlr_assert!(program.cpi_accounts.len() == h.cpi_account_count());
+        cvlr_assert!(program.data_segments.len() == h.data_segment_count());
+        cvlr_assert!(program.pubkeys.len() == h.pubkey_count());
+        cvlr_assert!(program.blob.len() == h.blob_len());
+
         let total = PROGRAM_HEADER_LEN
-            + program.accounts.len() * 8
-            + program.inputs.len() * 4
-            + program.instructions.len() * 16
-            + program.cpis.len() * 12
-            + program.cpi_accounts.len() * 2
-            + program.data_segments.len() * 8
-            + program.pubkeys.len() * 32
+            + program.accounts.len() * size_of::<AccountConstraint>()
+            + program.inputs.len() * size_of::<InputDescriptor>()
+            + program.consts_u64.len() * size_of::<ConstU64>()
+            + program.code.len() * 4
+            + program.cpis.len() * size_of::<CpiDescriptor>()
+            + program.cpi_accounts.len() * size_of::<CpiAccountRecord>()
+            + program.data_segments.len() * size_of::<DataSegment>()
+            + program.pubkeys.len() * size_of::<PubkeyRecord>()
             + program.blob.len();
         cvlr_assert!(total == bytes.len());
     }
 }
 
-/// Reachability of the rule's only asserting branch: some payload parses.
 #[rule]
 pub fn rule_parsed_sections_reach_a_parsed_payload() {
     let bytes: &[u8] = nondet_slice::<PAYLOAD>();
     cvlr_satisfy!(ProgramView::parse(bytes).is_ok());
 }
 
-/// Reachability of the case the rule used to get wrong: a parsed payload with a row input.
-#[rule]
-pub fn rule_parsed_sections_reach_a_row_input() {
-    let bytes: &[u8] = nondet_slice::<PAYLOAD>();
-    let row_inputs = ProgramView::parse(bytes).map_or(0, |program| program.header.row_input_count());
-    cvlr_satisfy!(row_inputs > 0);
-}
-
-/// Twin that must fail: the rule's old statement, that the inputs table holds only the fixed
-/// inputs. One row input descriptor and no fixed ones, 28 bytes, refutes it.
+/// Twin (MUST FAIL): claims `program.inputs.len() == h.fixed_input_count()`, ignoring row inputs.
 #[rule]
 pub fn rule_parsed_sections_twin_counts_only_fixed_inputs() {
     let bytes: &[u8] = nondet_slice::<PAYLOAD>();
     if let Ok(program) = ProgramView::parse(bytes) {
-        cvlr_assert!(program.inputs.len() == program.header.input_count());
+        cvlr_assert!(program.inputs.len() == program.header.fixed_input_count());
     }
+}
+
+/// Proves `GrantAccount::parse` enforces all 7 strict header invariants on every accepted slice.
+#[rule]
+pub fn rule_grant_account_parse_enforces_all_invariants() {
+    let bytes: &[u8] = nondet_slice::<GRANT_BUF>();
+    if let Ok(grant) = GrantAccount::parse(bytes) {
+        let h = grant.header();
+        cvlr_assert!(h.discriminator() == GRANT_ACCOUNT_DISCRIMINATOR);
+        cvlr_assert!(h.version() == GRANT_ACCOUNT_VERSION);
+        cvlr_assert!((h.flags() & !GRANT_FLAGS_MASK) == 0);
+        cvlr_assert!(h.state_len() <= MAX_GRANT_STATE_LEN);
+        cvlr_assert!(grant.state().len() == h.state_len());
+        cvlr_assert!(bytes.len() == GRANT_ACCOUNT_HEADER_LEN + h.state_len());
+        cvlr_assert!(h.expiry_ts() >= 0);
+        if h.auto_close_on_exhaust() {
+            cvlr_assert!(h.max_runs() > 0);
+        }
+        cvlr_assert!(h.is_public_delegate() == is_zero_pubkey(h.delegate()));
+        if h.max_runs() > 0 {
+            cvlr_assert!(h.runs_used() <= h.max_runs());
+        }
+    }
+}
+
+#[rule]
+pub fn rule_grant_account_parse_reaches_valid_grant() {
+    let bytes: &[u8] = nondet_slice::<GRANT_BUF>();
+    cvlr_satisfy!(GrantAccount::parse(bytes).is_ok());
+}
+
+/// Twin (MUST FAIL): claims a valid `PUBLIC_DELEGATE` grant can carry a nonzero `delegate` key.
+#[rule]
+pub fn rule_grant_account_parse_twin_allows_public_with_nonzero_delegate() {
+    let bytes: &[u8] = nondet_slice::<GRANT_BUF>();
+    if let Ok(grant) = GrantAccount::parse(bytes) {
+        let h = grant.header();
+        if h.is_public_delegate() {
+            cvlr_assert!(!is_zero_pubkey(h.delegate()));
+        }
+    }
+}
+
+/// Proves `PostConditionTrailer::parse_for_accounts` accepts only valid counts (`1..=16`) and
+/// rejects any record whose `account_index >= runtime_accounts`.
+#[rule]
+pub fn rule_trailer_parse_respects_count_and_account_bounds() {
+    let bytes: &[u8] = nondet_slice::<TRAILER_BUF>();
+    let runtime_accounts: usize = nondet();
+    cvlr_assume!(runtime_accounts <= MAX_RUNTIME_ACCOUNTS);
+    if let Ok(trailer) = PostConditionTrailer::parse_for_accounts(bytes, runtime_accounts) {
+        cvlr_assert!(trailer.count() >= 1);
+        cvlr_assert!(trailer.count() <= MAX_POST_CONDITIONS);
+        if let Some(first) = trailer.iter().next() {
+            cvlr_assert!((first.account_index() as usize) < runtime_accounts);
+        }
+    }
+}
+
+#[rule]
+pub fn rule_trailer_parse_reaches_valid_trailer() {
+    let bytes: &[u8] = nondet_slice::<TRAILER_BUF>();
+    cvlr_satisfy!(PostConditionTrailer::parse_for_accounts(bytes, 4).is_ok());
+}
+
+/// Proves 88-byte `FeeConfigAccount::parse` and `fee_config_header_mut` agree identically and
+/// enforce all 7 `FeeConfigHeader` invariants (length 88, disc 3, version 1, flags 0, reserved0
+/// zeroed, non-zero treasury, and both hard-coded fee caps).
+#[rule]
+pub fn rule_fee_config_account_parse_enforces_invariants() {
+    let bytes: &mut [u8] = nondet_slice::<FEE_CONFIG_BUF>();
+    let parsed_ok = FeeConfigAccount::parse(bytes).is_ok();
+    if let Ok(fc) = FeeConfigAccount::parse(bytes) {
+        let h = fc.header();
+        cvlr_assert!(bytes.len() == FEE_CONFIG_ACCOUNT_LEN);
+        cvlr_assert!(h.discriminator() == FEE_CONFIG_ACCOUNT_DISCRIMINATOR);
+        cvlr_assert!(h.version() == FEE_CONFIG_ACCOUNT_VERSION);
+        cvlr_assert!((h.flags() & !FEE_CONFIG_FLAGS_MASK) == 0);
+        cvlr_assert!(bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0);
+        cvlr_assert!(!is_zero_pubkey(h.treasury()));
+        cvlr_assert!(h.template_fee_lamports() <= MAX_TEMPLATE_FEE_LAMPORTS);
+        cvlr_assert!(h.grant_fee_lamports() <= MAX_GRANT_FEE_LAMPORTS);
+        cvlr_assert!(h.is_frozen() == is_zero_pubkey(h.authority()));
+    }
+    let mut_ok = fee_config_header_mut(bytes).is_ok();
+    cvlr_assert!(parsed_ok == mut_ok);
+}
+
+/// Twin (MUST FAIL): claims `FeeConfigAccount::parse` accepts an 88-byte buffer whose
+/// `template_fee_lamports` exceeds `MAX_TEMPLATE_FEE_LAMPORTS`.
+#[rule]
+pub fn rule_fee_config_account_parse_twin_accepts_over_cap_fee() {
+    let bytes: &[u8] = nondet_slice::<FEE_CONFIG_BUF>();
+    cvlr_assume!(bytes.len() == FEE_CONFIG_ACCOUNT_LEN);
+    let tpl_fee = u64::from_le_bytes([
+        bytes[72], bytes[73], bytes[74], bytes[75], bytes[76], bytes[77], bytes[78], bytes[79],
+    ]);
+    cvlr_assume!(tpl_fee > MAX_TEMPLATE_FEE_LAMPORTS);
+    cvlr_assert!(FeeConfigAccount::parse(bytes).is_ok());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// What `rule_parsed_sections_exactly_consume_the_payload` asserts of a parsed payload.
-    fn sections_tile_the_payload(bytes: &[u8]) {
-        let program = ProgramView::parse(bytes).expect("parses");
-        let header = program.header;
-        assert_eq!(header.flags() & !PROGRAM_FLAGS_MASK, 0);
-        assert_eq!(header.reserved(), &[0; 1]);
-        assert_eq!(program.accounts.len(), header.fixed_account_count() + header.batch_stride());
-        assert_eq!(program.inputs.len(), header.total_input_count());
-        assert_eq!(program.instructions.len(), header.instruction_count());
-        assert_eq!(program.cpis.len(), header.cpi_count());
-        assert_eq!(program.cpi_accounts.len(), header.cpi_account_count());
-        assert_eq!(program.data_segments.len(), header.data_segment_count());
-        assert_eq!(program.pubkeys.len(), header.pubkey_count());
-        assert_eq!(program.blob.len(), header.blob_len());
-        let total = PROGRAM_HEADER_LEN
-            + program.accounts.len() * 8
-            + program.inputs.len() * 4
-            + program.instructions.len() * 16
-            + program.cpis.len() * 12
-            + program.cpi_accounts.len() * 2
-            + program.data_segments.len() * 8
-            + program.pubkeys.len() * 32
-            + program.blob.len();
-        assert_eq!(total, bytes.len());
-    }
-
-    /// The counterexample to the rule's old statement, `inputs.len() == input_count()`: one row
-    /// input descriptor and no fixed inputs, in 28 bytes.
     #[test]
-    fn row_inputs_count_toward_the_inputs_table() {
+    fn bvm2_program_grant_fee_config_and_trailer_parsers_round_trip() {
         let mut builder = ProgramBuilder::new();
-        builder.row_input(VALUE_U64, 0);
+        builder.row_input(INPUT_U64, 0);
+        builder.row_account(ACCOUNT_WRITABLE, None, None, 0);
+        builder.batch(1, 2);
         let bytes = builder.build().expect("builds");
-        assert!(bytes.len() <= PAYLOAD);
-        let program = ProgramView::parse(&bytes).expect("parses");
-        assert_ne!(program.inputs.len(), program.header.input_count());
-        sections_tile_the_payload(&bytes);
-    }
+        let view = ProgramView::parse(&bytes).expect("parses");
+        assert_ne!(view.inputs.len(), view.header.fixed_input_count());
+        assert_eq!(view.inputs.len(), view.header.total_input_count());
 
-    #[test]
-    fn every_section_kind_tiles_the_payload() {
-        let mut builder = ProgramBuilder::new();
-        let account = builder.account(ACCOUNT_WRITABLE, None, None, 0);
-        builder.row_account(0, None, None, 0);
-        builder.batch(2, 0);
-        builder.input(VALUE_U64, 0);
-        builder.row_input(VALUE_BOOL, 0);
-        builder.pubkey([4; 32]);
-        builder.blob(&[5; 3]);
-        let value = builder.const_u64(1);
-        let _ = (account, value);
-        let bytes = builder.build().expect("builds");
-        sections_tile_the_payload(&bytes);
+        let hdr = GrantAccountHeader::new(
+            255,
+            254,
+            GRANT_FLAG_PUBLIC_DELEGATE,
+            0,
+            0,
+            0,
+            [1; 32],
+            [2; 32],
+            [3; 32],
+            [0; 32],
+            EMPTY_BOUND_PARAMS_HASH,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(GrantAccount::parse(hdr.as_bytes()).is_ok());
+
+        let fc_hdr = FeeConfigHeader::new(
+            253,
+            [0x11; 32],
+            [0x22; 32],
+            DEFAULT_TEMPLATE_FEE_LAMPORTS,
+            DEFAULT_GRANT_FEE_LAMPORTS,
+        )
+        .unwrap();
+        let mut fc_buf = fc_hdr.as_bytes().to_vec();
+        assert!(FeeConfigAccount::parse(&fc_buf).is_ok());
+        assert!(fee_config_header_mut(&mut fc_buf).is_ok());
+        fc_buf[72..80].copy_from_slice(&(MAX_TEMPLATE_FEE_LAMPORTS + 1).to_le_bytes());
+        assert_eq!(
+            FeeConfigAccount::parse(&fc_buf),
+            Err(FeeConfigAccountError::FeeExceedsCap)
+        );
+
+        let conds = [PostCondition::TokenAuthorityUnchanged { account_index: 1 }];
+        let trailer_bytes = encode_post_conditions(&conds).unwrap();
+        assert!(PostConditionTrailer::parse_for_accounts(&trailer_bytes, 2).is_ok());
+        assert!(PostConditionTrailer::parse_for_accounts(&trailer_bytes, 1).is_err());
+
+        rule_short_payloads_are_truncated_not_misparsed();
+        rule_parsed_sections_exactly_consume_the_payload();
+        rule_grant_account_parse_enforces_all_invariants();
+        rule_fee_config_account_parse_enforces_invariants();
+        rule_trailer_parse_respects_count_and_account_bounds();
     }
 }

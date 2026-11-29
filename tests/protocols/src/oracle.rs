@@ -30,14 +30,36 @@ pub const PRICE_UPDATE_LEN: usize = 134;
 pub(crate) const DISCRIMINATOR: [u8; 8] = [0x22, 0xf1, 0x23, 0x63, 0x9d, 0x7e, 0xf4, 0xcd];
 /// `write_authority`: for a push-oracle feed, the feed's own address.
 const WRITE_AUTHORITY: usize = 8;
-/// `verification_level`, a Borsh enum tag: `Partial` is 0, `Full` is 1.
-const VERIFICATION_LEVEL: usize = 40;
-const FULL: u8 = 1;
+/// `verification_level`, a Borsh enum tag: `Partial { num_signatures: u8 }` is 0, `Full` is 1.
+pub const VERIFICATION_LEVEL_OFFSET: usize = 40;
+pub const PARTIAL: u8 = 0;
+pub const FULL: u8 = 1;
 const FEED_ID: usize = 41;
 const PRICE: usize = 73;
 const CONF: usize = 81;
 const EXPONENT: usize = 89;
 const PUBLISH_TIME: usize = 93;
+
+/// Pyth `PriceUpdateV2`'s Borsh `VerificationLevel` enum (`P94`).
+///
+/// `Full` encodes as `[1]` (1 byte), so `price_message` starts at offset 41.
+/// `Partial { num_signatures }` encodes as `[0, num_signatures]` (2 bytes), shifting
+/// `price_message` and `posted_slot` right by 1 byte to offset 42..134 inside the 134-byte account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerificationLevel {
+    Partial { num_signatures: u8 },
+    Full,
+}
+
+impl VerificationLevel {
+    /// Byte shift applied to `Full` field offsets (`0` for `Full`, `1` for `Partial`).
+    pub const fn offset_shift(self) -> usize {
+        match self {
+            Self::Full => 0,
+            Self::Partial { .. } => 1,
+        }
+    }
+}
 
 /// The fields of a price a test may move.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +68,60 @@ pub struct PythPrice {
     pub conf: u64,
     pub exponent: i32,
     pub publish_time: i64,
+}
+
+/// Reads a `PriceUpdateV2`'s [`VerificationLevel`] (`Full` or `Partial { num_signatures }`).
+///
+/// # Panics
+///
+/// If `feed` is not a `PriceUpdateV2` owned by [`PYTH_RECEIVER`] with Anchor's discriminator and
+/// valid enum tag (`0` or `1`).
+pub fn pyth_verification_level(svm: &LiteSVM, feed: &Address) -> VerificationLevel {
+    let account = price_update_any(svm, feed);
+    decode_verification_level(&account.data, feed)
+}
+
+/// Reads a `PriceUpdateV2`'s verification level, feed id, and price fields, handling both `Full`
+/// (offset 41) and `Partial` (offset 42) Borsh layouts (`P94`).
+pub fn pyth_price_any(svm: &LiteSVM, feed: &Address) -> (VerificationLevel, Address, PythPrice) {
+    let account = price_update_any(svm, feed);
+    let level = decode_verification_level(&account.data, feed);
+    let shift = level.offset_shift();
+    let feed_id = Address::new_from_array(field(&account.data, FEED_ID + shift));
+    let price = PythPrice {
+        price: i64::from_le_bytes(field(&account.data, PRICE + shift)),
+        conf: u64::from_le_bytes(field(&account.data, CONF + shift)),
+        exponent: i32::from_le_bytes(field(&account.data, EXPONENT + shift)),
+        publish_time: i64::from_le_bytes(field(&account.data, PUBLISH_TIME + shift)),
+    };
+    (level, feed_id, price)
+}
+
+/// Converts a `Full` `PriceUpdateV2` at `feed` into a `VerificationLevel::Partial { num_signatures }`
+/// account in Pyth's exact Borsh layout (`P94`): tag `0` at byte 40, `num_signatures` at byte 41,
+/// and `price_message` + `posted_slot` (`data[41..133]`) shifted right by 1 byte to `data[42..134]`.
+/// Keeps the owner, 134-byte length, 8-byte Anchor discriminator, write authority, and all price
+/// values intact.
+pub fn to_partial_pyth_update(svm: &mut LiteSVM, feed: &Address, num_signatures: u8) {
+    let mut account = price_update(svm, feed);
+    let mut shifted = [0u8; PRICE_UPDATE_LEN - FEED_ID - 1];
+    shifted.copy_from_slice(&account.data[FEED_ID..PRICE_UPDATE_LEN - 1]);
+    account.data[VERIFICATION_LEVEL_OFFSET] = PARTIAL;
+    account.data[VERIFICATION_LEVEL_OFFSET + 1] = num_signatures;
+    account.data[FEED_ID + 1..PRICE_UPDATE_LEN].copy_from_slice(&shifted);
+    svm.set_account(*feed, account)
+        .unwrap_or_else(|error| panic!("writing partial price update {feed} failed: {error:?}"));
+}
+
+/// Overwrites the 8-byte Anchor discriminator at `data[0..8]` of a Pyth `PriceUpdateV2` account
+/// (keeping `owner == PYTH_RECEIVER`, 134-byte length, and all payload bytes unchanged) to test
+/// `BVM2` `AccountConstraint` discriminator pins.
+pub fn set_pyth_discriminator(svm: &mut LiteSVM, feed: &Address, discriminator: [u8; 8]) {
+    let mut account = price_update_any(svm, feed);
+    account.data[..8].copy_from_slice(&discriminator);
+    svm.set_account(*feed, account).unwrap_or_else(|error| {
+        panic!("writing discriminator on price update {feed} failed: {error:?}")
+    });
 }
 
 /// Reads a `PriceUpdateV2`'s price, confidence, exponent and publish time.
@@ -151,8 +227,8 @@ const fn hex_digit(digit: u8) -> u8 {
     }
 }
 
-/// The account at `feed`, checked to be a `PriceUpdateV2` whose offsets are the `Full` ones.
-fn price_update(svm: &LiteSVM, feed: &Address) -> Account {
+/// The account at `feed`, checked to be a `PriceUpdateV2` (either `Full` or `Partial`).
+fn price_update_any(svm: &LiteSVM, feed: &Address) -> Account {
     let account = svm
         .get_account(feed)
         .unwrap_or_else(|| panic!("price update {feed} is not in the SVM"));
@@ -162,8 +238,24 @@ fn price_update(svm: &LiteSVM, feed: &Address) -> Account {
             && account.data[..8] == DISCRIMINATOR,
         "{feed} is not a Pyth PriceUpdateV2"
     );
+    account
+}
+
+fn decode_verification_level(data: &[u8], feed: &Address) -> VerificationLevel {
+    match data[VERIFICATION_LEVEL_OFFSET] {
+        PARTIAL => VerificationLevel::Partial {
+            num_signatures: data[VERIFICATION_LEVEL_OFFSET + 1],
+        },
+        FULL => VerificationLevel::Full,
+        other => panic!("{feed} has unknown Pyth VerificationLevel tag {other}"),
+    }
+}
+
+/// The account at `feed`, checked to be a `PriceUpdateV2` whose offsets are the `Full` ones.
+fn price_update(svm: &LiteSVM, feed: &Address) -> Account {
+    let account = price_update_any(svm, feed);
     assert_eq!(
-        account.data[VERIFICATION_LEVEL], FULL,
+        account.data[VERIFICATION_LEVEL_OFFSET], FULL,
         "{feed} is not fully verified, so its fields are not at the offsets this writes"
     );
     account
@@ -423,7 +515,7 @@ mod tests {
     #[should_panic(expected = "is not fully verified")]
     fn a_partially_verified_update_is_refused() {
         let (mut svm, mut account, _) = sol_usd();
-        account.data[VERIFICATION_LEVEL] = 0;
+        account.data[VERIFICATION_LEVEL_OFFSET] = 0;
         svm.set_account(SOL_USD, account).unwrap();
         let price = PythPrice {
             price: 1,
@@ -432,6 +524,42 @@ mod tests {
             publish_time: 1,
         };
         set_pyth_price(&mut svm, &SOL_USD, price);
+    }
+
+    /// `P94`: converting a `Full` update into `Partial { num_signatures }` shifts every field in
+    /// `price_message` and `posted_slot` right by 1 byte inside the 134-byte account while keeping
+    /// the 8-byte Anchor discriminator, owner, and price values intact.
+    #[test]
+    fn a_partial_update_shifts_fields_by_one_byte_and_reads_back() {
+        let (mut svm, before, _) = sol_usd();
+        let full_price = pyth_price(&svm, &SOL_USD);
+        let full_feed_id = pyth_feed_id(&svm, &SOL_USD);
+        assert_eq!(pyth_verification_level(&svm, &SOL_USD), VerificationLevel::Full);
+        assert_eq!(
+            pyth_price_any(&svm, &SOL_USD),
+            (VerificationLevel::Full, full_feed_id, full_price)
+        );
+
+        to_partial_pyth_update(&mut svm, &SOL_USD, 13);
+        assert_eq!(
+            pyth_verification_level(&svm, &SOL_USD),
+            VerificationLevel::Partial { num_signatures: 13 }
+        );
+        assert_eq!(
+            pyth_price_any(&svm, &SOL_USD),
+            (
+                VerificationLevel::Partial { num_signatures: 13 },
+                full_feed_id,
+                full_price,
+            )
+        );
+        let after = svm.get_account(&SOL_USD).unwrap();
+        assert_eq!(after.owner, before.owner);
+        assert_eq!(after.data.len(), PRICE_UPDATE_LEN);
+        assert_eq!(after.data[..8], DISCRIMINATOR);
+        assert_eq!(after.data[40], PARTIAL);
+        assert_eq!(after.data[41], 13);
+        assert_eq!(after.data[42..134], before.data[41..133]);
     }
 
     /// The copy is mainnet's USDC/USD feed in all but its price: the address the push oracle keeps
@@ -443,7 +571,7 @@ mod tests {
         assert_eq!(pyth_feed_id(&svm, &SOL_USD), SOL_USD_FEED_ID);
         assert_eq!(pyth_feed_address(&SOL_USD_FEED_ID, 0), SOL_USD);
         assert_eq!(
-            source.data[WRITE_AUTHORITY..VERIFICATION_LEVEL],
+            source.data[WRITE_AUTHORITY..VERIFICATION_LEVEL_OFFSET],
             *SOL_USD.as_ref()
         );
 
@@ -470,7 +598,7 @@ mod tests {
             )
         );
         assert_eq!(
-            copied.data[WRITE_AUTHORITY..VERIFICATION_LEVEL],
+            copied.data[WRITE_AUTHORITY..VERIFICATION_LEVEL_OFFSET],
             *copy.as_ref()
         );
         let changed: Vec<usize> = (0..PRICE_UPDATE_LEN)
@@ -479,7 +607,7 @@ mod tests {
         assert!(
             changed
                 .iter()
-                .all(|&at| (WRITE_AUTHORITY..VERIFICATION_LEVEL).contains(&at)
+                .all(|&at| (WRITE_AUTHORITY..VERIFICATION_LEVEL_OFFSET).contains(&at)
                     || (FEED_ID..PRICE).contains(&at)),
             "bytes outside the write authority and the feed id changed: {changed:?}"
         );

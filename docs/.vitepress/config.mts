@@ -284,6 +284,7 @@ export default defineConfig({
     nav: [
       { text: 'Guide', link: '/guide/why-ballista', activeMatch: '^/(guide|examples)/' },
       { text: 'Reference', link: '/reference/typescript', activeMatch: '^/(reference/|scope)' },
+      { text: 'Studio', link: '/studio/', target: '_self' },
     ],
     sidebar: {
       // Scope lives outside /reference/ but belongs with it.

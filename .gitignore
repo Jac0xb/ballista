@@ -17,6 +17,7 @@ pkg
 .next
 docs/.vitepress/cache
 docs/.vitepress/dist
+docs/public/studio
 .tmp
 .certora_internal
 certora_out

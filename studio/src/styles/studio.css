@@ -211,6 +211,7 @@ code { font-size: 0.88em; padding: 1px 4px; background: var(--surface-2); color:
   padding: 0 9px;
   border: 1px solid transparent;
   color: var(--ink);
+  text-decoration: none;
   font-family: var(--font-mono);
   font-size: 11px;
   letter-spacing: -0.02em;
@@ -580,6 +581,7 @@ code { font-size: 0.88em; padding: 1px 4px; background: var(--surface-2); color:
   border-bottom: 1px solid var(--ink);
   background: var(--paper);
   color: var(--ink);
+  text-decoration: none;
   font-family: var(--font-mono);
   font-size: 10px;
   letter-spacing: 0.06em;

@@ -5,7 +5,7 @@
     "check": "pnpm run check:rust && pnpm run check:sdk && pnpm run check:docs",
     "check:rust": "cargo check",
     "check:sdk": "pnpm --dir clients/js check",
-    "check:docs": "vitepress build docs",
+    "check:docs": "pnpm run docs:build",
     "test": "pnpm run test:core && pnpm run test:sdk",
     "test:core": "cargo test -p ballista-common -p ballista -p ballista-sdk --features ballista-common/proptest",
     "test:sdk": "pnpm --dir clients/js test",
@@ -20,8 +20,9 @@
     "build": "pnpm run build:program && pnpm run build:sdk",
     "build:program": "cargo build-sbf --manifest-path programs/ballista/Cargo.toml",
     "build:sdk": "pnpm --dir clients/js build",
-    "docs:dev": "vitepress dev docs",
-    "docs:build": "vitepress build docs",
+    "build:studio": "node studio/build.mjs",
+    "docs:dev": "node studio/build.mjs --out-dir docs/public/studio --single-file && vitepress dev docs",
+    "docs:build": "node studio/build.mjs --out-dir docs/public/studio --single-file && vitepress build docs",
     "docs:preview": "vitepress preview docs"
   },
   "devDependencies": {

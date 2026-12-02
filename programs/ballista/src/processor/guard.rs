@@ -6,9 +6,12 @@
 //! `freeze_authority`), unless the member's address matches an account permitted by
 //! `allowed_mask`. Optionally enforces strict lexicographical ordering (`members[k] < members[k+1]`).
 
-use ballista_common::template::{
-    GUARD_FLAGS_MASK, GUARD_FLAG_ALLOW_SIGNER_WRITABLE, GUARD_FLAG_REQUIRE_SORTED_UNIQUE,
-    TOKEN_2022_PROGRAM_ADDRESS, TOKEN_PROGRAM_ADDRESS,
+use ballista_common::{
+    guard::{check_token_member_data, is_pair_strictly_ascending},
+    template::{
+        GUARD_FLAGS_MASK, GUARD_FLAG_ALLOW_SIGNER_WRITABLE, GUARD_FLAG_REQUIRE_SORTED_UNIQUE,
+        TOKEN_2022_PROGRAM_ADDRESS, TOKEN_PROGRAM_ADDRESS,
+    },
 };
 use pinocchio::AccountView;
 
@@ -45,7 +48,8 @@ pub fn guard_signer_group(ctx: &GuardContext<'_>) -> RunResult<()> {
 
     if (ctx.flags & GUARD_FLAG_REQUIRE_SORTED_UNIQUE) != 0 {
         for pair in members.windows(2) {
-            if pair[0].address().as_ref() >= pair[1].address().as_ref() {
+            if !is_pair_strictly_ascending(pair[0].address().as_array(), pair[1].address().as_array())
+            {
                 return Err(BallistaError::SignerGroupViolation.into());
             }
         }
@@ -79,21 +83,8 @@ pub fn guard_signer_group(ctx: &GuardContext<'_>) -> RunResult<()> {
         let is_token_2022 = !is_token && pubkey_eq(owner, &TOKEN_2022_PROGRAM_ADDRESS);
         if is_token || is_token_2022 {
             let data = member.try_borrow()?;
-            if data.len() == 82 || (is_token_2022 && data.len() > 165 && data[165] == 1) {
-                // SPL Mint (82B) or Token-2022 Mint with extensions (`AccountType::Mint == 1`).
-                if has_coption_key(&data, 0, signer_key) || has_coption_key(&data, 46, signer_key) {
-                    return Err(BallistaError::SignerGroupViolation.into());
-                }
-            } else if data.len() >= 165 {
-                // SPL Token / Token-2022 Account (`owner` at 32..64, `delegate` at 72..108,
-                // `close_authority` at 129..165).
-                if slice_eq_32(&data[32..64], signer_key)
-                    || has_coption_key(&data, 72, signer_key)
-                    || has_coption_key(&data, 129, signer_key)
-                {
-                    return Err(BallistaError::SignerGroupViolation.into());
-                }
-            }
+            check_token_member_data(is_token_2022, &data, signer_key)
+                .map_err(|_| BallistaError::SignerGroupViolation)?;
         }
     }
 
@@ -131,26 +122,6 @@ fn is_allowed_in_mask(
         }
     }
     false
-}
-
-/// Checks an SPL `COption<Pubkey>` at `offset..offset+36`: tag (`u32` LE) != 0 and key == `target`.
-#[inline(always)]
-fn has_coption_key(data: &[u8], offset: usize, target: &[u8; 32]) -> bool {
-    let tag = u32::from_le_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ]);
-    tag != 0 && slice_eq_32(&data[offset + 4..offset + 36], target)
-}
-
-#[inline(always)]
-fn slice_eq_32(slice: &[u8], expected: &[u8; 32]) -> bool {
-    let Ok(arr): Result<&[u8; 32], _> = slice.try_into() else {
-        return false;
-    };
-    pubkey_eq(arr, expected)
 }
 
 #[cfg(test)]

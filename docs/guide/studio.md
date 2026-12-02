@@ -1,6 +1,10 @@
+<script setup>
+import { withBase } from 'vitepress';
+</script>
+
 # Ballista Studio
 
-**Ballista Studio** (`studio/`) is an offline visual workbench for `BVM2` templates, Lighthouse post-conditions, `PolicyVault` grants, and `FeeConfig` accounts. It ships as a zero-dependency static HTML/JS bundle that runs directly in any browser with no backend server.
+**Ballista Studio** (`studio/`) is an offline visual workbench for `BVM2` templates, Lighthouse post-conditions, `PolicyVault` grants, and `FeeConfig` accounts. It ships as a zero-dependency static HTML/JS bundle that runs directly in any browser with no backend server, and is deployed live alongside these docs at <a :href="withBase('/studio/')" target="_self"><strong>Launch Ballista Studio ↗</strong></a>.
 
 ## What Studio gives you
 

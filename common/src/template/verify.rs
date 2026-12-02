@@ -4,8 +4,8 @@ use core::mem::size_of;
 
 use crate::kernel::{
     authorize_cpi_account_flags_static_ex, check_account_constraint_flags, check_strict_vault_gate,
-    compute_callee_set_hash, derive_capability_manifest, instruction_word_len, static_base_cu,
-    static_instruction_cu, verify_instruction_canonical, ManifestFacts,
+    derive_capability_manifest, instruction_word_len_bytes, static_base_cu,
+    static_instruction_cu_bytes, verify_instruction_canonical_bytes, ManifestFacts,
 };
 
 use super::*;
@@ -194,16 +194,16 @@ impl Env {
     }
 
     fn clear_scratch(&mut self, header: &ProgramHeader) {
-        for r in header.carry_limit_w64()..MAX_REGS_W64 {
+        for r in header.carry_limit_w64()..header.regs_w64() {
             self.w64[r] = W64_NONE;
         }
-        for r in header.carry_limit_w128()..MAX_REGS_W128 {
+        for r in header.carry_limit_w128()..header.regs_w128() {
             self.w128[r] = W128_NONE;
         }
-        for r in header.carry_limit_pk()..MAX_REGS_PK {
+        for r in header.carry_limit_pk()..header.regs_pk() {
             self.pk[r] = PK_NONE;
         }
-        for r in header.carry_limit_bytes()..MAX_REGS_BYTES {
+        for r in header.carry_limit_bytes()..header.regs_bytes() {
             self.bytes[r] = BYTES_NONE;
         }
     }
@@ -281,8 +281,8 @@ impl Env {
     }
 
     /// Joins `self` (one branch exit) with `other` (sibling branch exit) at `OP_ENDIF`.
-    fn join(&mut self, other: &Self) {
-        for r in 0..MAX_REGS_W64 {
+    fn join(&mut self, header: &ProgramHeader, other: &Self) {
+        for r in 0..header.regs_w64() {
             let a = self.w64[r];
             let b = other.w64[r];
             let ta = a & TYPE_MASK_U8;
@@ -293,7 +293,7 @@ impl Env {
                 self.w64[r] = W64_NONE;
             }
         }
-        for r in 0..MAX_REGS_W128 {
+        for r in 0..header.regs_w128() {
             let a = self.w128[r];
             let b = other.w128[r];
             let ta = a & TYPE_MASK_U8;
@@ -304,7 +304,7 @@ impl Env {
                 self.w128[r] = W128_NONE;
             }
         }
-        for r in 0..MAX_REGS_PK {
+        for r in 0..header.regs_pk() {
             let a = self.pk[r];
             let b = other.pk[r];
             if (a & TYPE_MASK_U8) == PK_INIT && (b & TYPE_MASK_U8) == PK_INIT {
@@ -313,7 +313,7 @@ impl Env {
                 self.pk[r] = PK_NONE;
             }
         }
-        for r in 0..MAX_REGS_BYTES {
+        for r in 0..header.regs_bytes() {
             let a = self.bytes[r];
             let b = other.bytes[r];
             if a != BYTES_NONE && b != BYTES_NONE {
@@ -324,7 +324,7 @@ impl Env {
                 self.bytes[r] = BYTES_NONE;
             }
         }
-        for g in 0..MAX_ACCOUNT_GROUPS {
+        for g in 0..header.account_group_count() {
             self.guarded_fixed[g] &= other.guarded_fixed[g];
             self.guarded_row[g] &= other.guarded_row[g];
         }
@@ -422,6 +422,27 @@ impl ProgramView<'_> {
         template_flags: u8,
         callee_hasher: Option<&dyn Fn(&[&[u8]]) -> [u8; 32]>,
     ) -> Result<CapabilityManifest, TemplateError> {
+        self.verify_with_hasher(self_program_id, template_flags, callee_hasher)
+    }
+
+    /// Monomorphized `verify` without a `callee_hasher` callback (zero `&dyn Fn` vtables,
+    /// identical verification checks and `CapabilityManifest` with zeroed `callee_set_hash`).
+    pub fn verify_no_callee_hash(
+        &self,
+        self_program_id: &[u8; 32],
+        template_flags: u8,
+    ) -> Result<CapabilityManifest, TemplateError> {
+        let unused = |_: &[&[u8]]| [0u8; 32];
+        let none_hasher = if false { Some(unused) } else { None };
+        self.verify_with_hasher(self_program_id, template_flags, none_hasher)
+    }
+
+    fn verify_with_hasher<F: Fn(&[&[u8]]) -> [u8; 32]>(
+        &self,
+        self_program_id: &[u8; 32],
+        template_flags: u8,
+        callee_hasher: Option<F>,
+    ) -> Result<CapabilityManifest, TemplateError> {
         if template_flags & !TEMPLATE_FLAGS_MASK != 0 {
             return Err(TemplateError::InvalidFlags(0));
         }
@@ -509,7 +530,7 @@ impl ProgramView<'_> {
         let max_writable_slots =
             (fixed_writables + max_iter * row_writables).min(MAX_RUNTIME_ACCOUNTS);
 
-        let (pinned_callee_count, callee_set_hash) = compute_callee_set_hash(
+        let (pinned_callee_count, callee_set_hash) = crate::kernel::compute_callee_set_hash_with(
             self.cpis,
             fixed_count,
             header.batch_stride(),
@@ -745,8 +766,11 @@ impl ProgramView<'_> {
                 end_pc
             };
 
-            let w0 = self.word(pc).ok_or(TemplateError::InvalidInstruction(pc))?;
-            let Some(word_len) = instruction_word_len(w0) else {
+            let [op, f1, f2, f3] = *self
+                .code
+                .get(pc)
+                .ok_or(TemplateError::InvalidInstruction(pc))?;
+            let Some(word_len) = instruction_word_len_bytes(op, f1, f3) else {
                 return Err(TemplateError::InvalidInstruction(pc));
             };
             let next_pc = pc
@@ -767,9 +791,7 @@ impl ProgramView<'_> {
                 0
             };
 
-            verify_instruction_canonical(w0, w1, w2, pc)?;
-
-            let (op, f1, f2, f3) = unpack_b4(w0);
+            verify_instruction_canonical_bytes(op, f1, f2, f3, w1, w2, pc)?;
 
             // Handle branch delimiters arriving exactly at `cur_limit` (`top.target_pc`).
             if if_depth > 0 && pc == cur_limit {
@@ -798,11 +820,17 @@ impl ProgramView<'_> {
                         if endif_pc >= parent_limit {
                             return Err(TemplateError::InvalidBranch(pc));
                         }
-                        let end_w0 = self.word(endif_pc).ok_or(TemplateError::InvalidBranch(pc))?;
-                        if (end_w0 & 0xFF) as u8 != OP_ENDIF {
+                        let end_op = self
+                            .code
+                            .get(endif_pc)
+                            .map(|w| w[0])
+                            .ok_or(TemplateError::InvalidBranch(pc))?;
+                        if end_op != OP_ENDIF {
                             return Err(TemplateError::InvalidBranch(pc));
                         }
-                        core::mem::swap(env, &mut top.saved_env);
+                        let tmp = *env;
+                        *env = top.saved_env;
+                        top.saved_env = tmp;
                         top.then_cpis = cur_cpis;
                         top.then_cu = cur_cu;
                         top.in_else = true;
@@ -821,7 +849,7 @@ impl ProgramView<'_> {
                         }
                         if_depth -= 1;
                         let frame = if_stack[if_depth];
-                        env.join(&frame.saved_env);
+                        env.join(self.header, &frame.saved_env);
                         let branch_cpis = frame.then_cpis.max(cur_cpis);
                         let branch_cu = 30u32
                             .checked_add(frame.then_cu.max(cur_cu))
@@ -870,10 +898,11 @@ impl ProgramView<'_> {
                     if target_pc >= cur_limit {
                         return Err(TemplateError::InvalidBranch(pc));
                     }
-                    let target_w0 = self
-                        .word(target_pc)
+                    let target_op = self
+                        .code
+                        .get(target_pc)
+                        .map(|w| w[0])
                         .ok_or(TemplateError::InvalidBranch(pc))?;
-                    let target_op = (target_w0 & 0xFF) as u8;
                     if target_op != OP_ELSE && target_op != OP_ENDIF {
                         return Err(TemplateError::InvalidBranch(pc));
                     }
@@ -954,7 +983,10 @@ impl ProgramView<'_> {
                 }
                 _ => {
                     let (inst_cpis, inst_cu) = self.verify_instruction(
-                        w0,
+                        op,
+                        f1,
+                        f2,
+                        f3,
                         w1,
                         w2,
                         pc,
@@ -1126,7 +1158,10 @@ impl ProgramView<'_> {
     #[allow(clippy::too_many_arguments)]
     fn verify_instruction(
         &self,
-        w0: u32,
+        op: u8,
+        f1: u8,
+        f2: u8,
+        f3: u8,
         w1: u32,
         w2: u32,
         pc: usize,
@@ -1136,8 +1171,10 @@ impl ProgramView<'_> {
         tracker: &mut VerifyTracker,
         self_program_id: &[u8; 32],
     ) -> Result<(usize, u32), TemplateError> {
-        let (op, f1, f2, f3) = unpack_b4(w0);
-        let (_, dst_r3, a_r3, b_r3, sub_r3) = unpack_r3(w0);
+        let dst_r3 = f1 & 0x3F;
+        let a_r3 = ((f1 >> 6) & 0x03) | ((f2 & 0x0F) << 2);
+        let b_r3 = ((f2 >> 4) & 0x0F) | ((f3 & 0x03) << 4);
+        let sub_r3 = f3 >> 2;
         let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
 
         let mut cpis = 0usize;
@@ -2232,7 +2269,7 @@ impl ProgramView<'_> {
             _ => return Err(TemplateError::InvalidInstruction(pc)),
         }
 
-        let cu = static_instruction_cu(w0, extra_len);
+        let cu = static_instruction_cu_bytes(op, f1, f3, extra_len);
         Ok((cpis, cu))
     }
 
@@ -2534,14 +2571,13 @@ impl ProgramView<'_> {
         // Walk code words linearly (every instruction already canonical).
         let mut pc = 0usize;
         while pc < self.code.len() {
-            let w0 = u32::from_le_bytes(self.code[pc]);
-            let word_len = instruction_word_len(w0).unwrap_or(1);
+            let [op, f1, f2, f3] = self.code[pc];
+            let word_len = crate::kernel::instruction_word_len_bytes(op, f1, f3).unwrap_or(1);
             let w1 = if word_len >= 2 && pc + 1 < self.code.len() {
                 u32::from_le_bytes(self.code[pc + 1])
             } else {
                 0
             };
-            let (op, f1, f2, f3) = unpack_b4(w0);
             let (w1_0, w1_1, w1_2, _) = unpack_b4(w1);
 
             match op {

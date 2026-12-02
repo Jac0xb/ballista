@@ -14,13 +14,13 @@ log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 
 # Drop fingerprints of this workspace's own crates so frames are always re-checked; deps stay cached.
-rm -rf ../target/sbpf-solana-solana/release/.fingerprint/{ballista-common,ballista-specs,cvlr-pinocchio}-*
+rm -rf ../target/sbpf-solana-solana/release/.fingerprint/{ballista,ballista-common,ballista-specs,cvlr-pinocchio}-*
 
 cargo certora-sbf --tools-version v1.53 "$@" 2>&1 | tee "$log"
 
-if grep -q "overflows the maximum allowed frame space" "$log"; then
+if grep -Eq "overflows the maximum allowed frame space|Stack offset of .* exceeded max offset of 4096" "$log"; then
   echo >&2
   echo "error: an SBF stack frame exceeds 4 KiB:" >&2
-  grep "overflows the maximum allowed frame space" "$log" >&2
+  grep -E "overflows the maximum allowed frame space|Stack offset of .* exceeded max offset of 4096" "$log" >&2
   exit 1
 fi

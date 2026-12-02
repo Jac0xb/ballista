@@ -626,7 +626,9 @@ pub struct ProgramHeader {
 }
 
 pub const PROGRAM_HEADER_LEN: usize = size_of::<ProgramHeader>();
-const _: () = assert!(PROGRAM_HEADER_LEN == 48);
+const _: () = {
+    assert!(PROGRAM_HEADER_LEN == 48);
+};
 
 impl ProgramHeader {
     #[allow(clippy::too_many_arguments)]
@@ -871,7 +873,9 @@ pub struct AccountConstraint {
     pub reserved: [u8; 3],
 }
 
-const _: () = assert!(size_of::<AccountConstraint>() == 16);
+const _: () = {
+    assert!(size_of::<AccountConstraint>() == 16);
+};
 
 impl AccountConstraint {
     pub const fn min_data_len(&self) -> usize {
@@ -899,7 +903,9 @@ pub struct InputDescriptor {
     pub max_len_le: [u8; 2],
 }
 
-const _: () = assert!(size_of::<InputDescriptor>() == 4);
+const _: () = {
+    assert!(size_of::<InputDescriptor>() == 4);
+};
 
 impl InputDescriptor {
     pub const fn max_len(&self) -> usize {
@@ -916,7 +922,9 @@ pub struct ConstU64 {
     pub bytes_le: [u8; 8],
 }
 
-const _: () = assert!(size_of::<ConstU64>() == 8);
+const _: () = {
+    assert!(size_of::<ConstU64>() == 8);
+};
 
 impl ConstU64 {
     pub const fn new(value: u64) -> Self {
@@ -945,7 +953,9 @@ pub struct CpiDescriptor {
     pub reserved: [u8; 2],
 }
 
-const _: () = assert!(size_of::<CpiDescriptor>() == 12);
+const _: () = {
+    assert!(size_of::<CpiDescriptor>() == 12);
+};
 
 impl CpiDescriptor {
     pub const fn account_group(&self) -> Option<usize> {
@@ -976,7 +986,9 @@ pub struct CpiAccountRecord {
     pub flags: u8,
 }
 
-const _: () = assert!(size_of::<CpiAccountRecord>() == 2);
+const _: () = {
+    assert!(size_of::<CpiAccountRecord>() == 2);
+};
 
 /// 6-byte `DataSegment`.
 #[repr(C)]
@@ -990,7 +1002,9 @@ pub struct DataSegment {
     pub len_le: [u8; 2],
 }
 
-const _: () = assert!(size_of::<DataSegment>() == 6);
+const _: () = {
+    assert!(size_of::<DataSegment>() == 6);
+};
 
 impl DataSegment {
     pub const fn offset(&self) -> usize {
@@ -1013,7 +1027,9 @@ pub struct PubkeyRecord {
     pub bytes: [u8; 32],
 }
 
-const _: () = assert!(size_of::<PubkeyRecord>() == 32);
+const _: () = {
+    assert!(size_of::<PubkeyRecord>() == 32);
+};
 
 /// Zero-copy view over a `BVM2` bytecode payload.
 #[derive(Clone, Copy, Debug)]
@@ -1230,7 +1246,10 @@ impl<'data> ProgramView<'data> {
     /// Reads the `u32` instruction word at word cursor `pc`.
     #[inline(always)]
     pub fn word(&self, pc: usize) -> Option<u32> {
-        self.code.get(pc).copied().map(u32::from_le_bytes)
+        match self.code.get(pc) {
+            Some(&bytes) => Some(u32::from_le_bytes(bytes)),
+            None => None,
+        }
     }
 
     /// Resolves an account reference (fixed or row when `in_row_loop == true`) to its constraint.

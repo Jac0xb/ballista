@@ -32,8 +32,8 @@ const steps = [
         </p>
         <div class="cover-links">
           <a class="start-link" :href="withBase('/guide/getting-started')">Get started <span aria-hidden="true">↗</span></a>
+          <a class="plain-link" :href="withBase('/studio/')" target="_self">Launch Studio <span aria-hidden="true">↗</span></a>
           <a class="plain-link" :href="withBase('/guide/policy-vaults')">Policy vaults</a>
-          <a class="plain-link" :href="withBase('/guide/studio')">Ballista Studio</a>
           <a class="plain-link" :href="withBase('/guide/mental-model')">How it works</a>
         </div>
         <p class="cover-status">

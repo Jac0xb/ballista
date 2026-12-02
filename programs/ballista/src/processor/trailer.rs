@@ -5,8 +5,11 @@
 //! without a trailer.
 
 use ballista_common::template::{
+    trailer::{
+        evaluate_post_condition, is_spl_token_owner, read_spl_token_amount, token_authority_slices,
+        AccountSnapshotInput, TrailerSnapshot,
+    },
     PostCondition, PostConditionTrailer, MAX_POST_CONDITIONS, SYSTEM_PROGRAM_ADDRESS,
-    TOKEN_2022_PROGRAM_ADDRESS, TOKEN_PROGRAM_ADDRESS,
 };
 use pinocchio::AccountView;
 
@@ -48,6 +51,57 @@ pub fn parse_and_snapshot<'data>(
     trailer_bytes: &'data [u8],
     runtime_accounts: &[AccountView],
 ) -> RunResult<(PostConditionTrailer<'data>, Snapshots)> {
+    parse_and_snapshot_inner(trailer_bytes, runtime_accounts, sha256_slices3)
+}
+
+/// Verifies every post-condition against post-execution account state (before emitting `BEV2`).
+#[inline(never)]
+pub fn verify_post_conditions(
+    trailer: &PostConditionTrailer<'_>,
+    snapshots: &Snapshots,
+    runtime_accounts: &[AccountView],
+) -> RunResult<()> {
+    verify_post_conditions_inner(trailer, snapshots, runtime_accounts, sha256_slices3)
+}
+
+/// Exposes [`parse_and_snapshot_inner`] with an injectable 3-slice hasher for formal verification.
+#[cfg(feature = "spec-api")]
+#[inline(always)]
+pub fn parse_and_snapshot_with_hasher<'data, F>(
+    trailer_bytes: &'data [u8],
+    runtime_accounts: &[AccountView],
+    hash3: F,
+) -> RunResult<(PostConditionTrailer<'data>, Snapshots)>
+where
+    F: FnMut(&[u8], &[u8], &[u8]) -> [u8; 32],
+{
+    parse_and_snapshot_inner(trailer_bytes, runtime_accounts, hash3)
+}
+
+/// Exposes [`verify_post_conditions_inner`] with an injectable 3-slice hasher for formal verification.
+#[cfg(feature = "spec-api")]
+#[inline(always)]
+pub fn verify_post_conditions_with_hasher<F>(
+    trailer: &PostConditionTrailer<'_>,
+    snapshots: &Snapshots,
+    runtime_accounts: &[AccountView],
+    hash3: F,
+) -> RunResult<()>
+where
+    F: FnMut(&[u8], &[u8], &[u8]) -> [u8; 32],
+{
+    verify_post_conditions_inner(trailer, snapshots, runtime_accounts, hash3)
+}
+
+#[inline(always)]
+fn parse_and_snapshot_inner<'data, F>(
+    trailer_bytes: &'data [u8],
+    runtime_accounts: &[AccountView],
+    mut hash3: F,
+) -> RunResult<(PostConditionTrailer<'data>, Snapshots)>
+where
+    F: FnMut(&[u8], &[u8], &[u8]) -> [u8; 32],
+{
     let trailer = PostConditionTrailer::parse_for_accounts(trailer_bytes, runtime_accounts.len())
         .map_err(|err| RunError::VmAt(BallistaError::InvalidPostCondition, err.context()))?;
 
@@ -77,7 +131,7 @@ pub fn parse_and_snapshot<'data>(
                 snapshots.set_u64(idx, amount);
             }
             PostCondition::TokenAuthorityUnchanged { .. } => {
-                let hash = hash_token_authority(acct)
+                let hash = hash_token_authority_with(acct, &mut hash3)
                     .ok_or(RunError::VmAt(BallistaError::PostConditionFailed, idx as u16))?;
                 snapshots.entries[idx] = hash;
             }
@@ -88,68 +142,95 @@ pub fn parse_and_snapshot<'data>(
     Ok((trailer, snapshots))
 }
 
-/// Verifies every post-condition against post-execution account state (before emitting `BEV2`).
-#[inline(never)]
-pub fn verify_post_conditions(
+#[inline(always)]
+fn verify_post_conditions_inner<F>(
     trailer: &PostConditionTrailer<'_>,
     snapshots: &Snapshots,
     runtime_accounts: &[AccountView],
-) -> RunResult<()> {
+    mut hash3: F,
+) -> RunResult<()>
+where
+    F: FnMut(&[u8], &[u8], &[u8]) -> [u8; 32],
+{
     for (idx, cond) in trailer.iter().enumerate() {
         let fail = || RunError::VmAt(BallistaError::PostConditionFailed, idx as u16);
         let acct = runtime_accounts
             .get(cond.account_index() as usize)
             .ok_or_else(fail)?;
         match cond {
-            PostCondition::SolMinDelta { min_delta, .. } => {
-                let pre = snapshots.get_u64(idx) as i128;
-                let post = acct.lamports() as i128;
-                if post - pre < min_delta as i128 {
+            PostCondition::SolMinDelta { .. } | PostCondition::SolMaxDebit { .. } => {
+                let post = AccountSnapshotInput {
+                    lamports: acct.lamports(),
+                    owner: acct.owner().as_array(),
+                    data: &[],
+                };
+                if !evaluate_post_condition(
+                    cond,
+                    TrailerSnapshot::U64(snapshots.get_u64(idx)),
+                    post,
+                    &mut hash3,
+                ) {
                     return Err(fail());
                 }
             }
-            PostCondition::SolMaxDebit { max_debit, .. } => {
-                let pre = snapshots.get_u64(idx);
-                let post = acct.lamports();
-                if pre.saturating_sub(post) > max_debit {
+            PostCondition::TokenMinDelta { .. } | PostCondition::TokenMaxDebit { .. } => {
+                let owner = acct.owner().as_array();
+                if !is_spl_token_owner(owner) {
                     return Err(fail());
                 }
-            }
-            PostCondition::TokenMinDelta { min_delta, .. } => {
-                let pre = snapshots.get_u64(idx) as i128;
-                let post = read_token_amount(acct).ok_or_else(fail)? as i128;
-                if post - pre < min_delta as i128 {
-                    return Err(fail());
-                }
-            }
-            PostCondition::TokenMaxDebit { max_debit, .. } => {
-                let pre = snapshots.get_u64(idx);
-                let post = read_token_amount(acct).ok_or_else(fail)?;
-                if pre.saturating_sub(post) > max_debit {
+                let data = acct.try_borrow().map_err(|_| fail())?;
+                let post = AccountSnapshotInput {
+                    lamports: 0,
+                    owner,
+                    data: &data,
+                };
+                if !evaluate_post_condition(
+                    cond,
+                    TrailerSnapshot::U64(snapshots.get_u64(idx)),
+                    post,
+                    &mut hash3,
+                ) {
                     return Err(fail());
                 }
             }
             PostCondition::TokenAuthorityUnchanged { .. } => {
-                let post_hash = hash_token_authority(acct).ok_or_else(fail)?;
-                if !pubkey_eq(&post_hash, &snapshots.entries[idx]) {
+                let owner = acct.owner().as_array();
+                if !is_spl_token_owner(owner) {
+                    return Err(fail());
+                }
+                let data = acct.try_borrow().map_err(|_| fail())?;
+                let post = AccountSnapshotInput {
+                    lamports: 0,
+                    owner,
+                    data: &data,
+                };
+                if !evaluate_post_condition(
+                    cond,
+                    TrailerSnapshot::Hash(snapshots.entries[idx]),
+                    post,
+                    &mut hash3,
+                ) {
                     return Err(fail());
                 }
             }
-            PostCondition::AccountOwnerIs { expected_owner, .. } => {
-                if !pubkey_eq(acct.owner().as_array(), expected_owner) {
+            PostCondition::AccountOwnerIs { .. } => {
+                let post = AccountSnapshotInput {
+                    lamports: 0,
+                    owner: acct.owner().as_array(),
+                    data: &[],
+                };
+                if !evaluate_post_condition(cond, TrailerSnapshot::None, post, &mut hash3) {
                     return Err(fail());
                 }
             }
-            PostCondition::AccountDataEq {
-                offset, expected, ..
-            } => {
+            PostCondition::AccountDataEq { .. } => {
                 let data = acct.try_borrow()?;
-                let start = offset as usize;
-                let matches = start
-                    .checked_add(expected.len())
-                    .and_then(|end| data.get(start..end))
-                    .is_some_and(|slice| slice == expected);
-                if !matches {
+                let post = AccountSnapshotInput {
+                    lamports: 0,
+                    owner: acct.owner().as_array(),
+                    data: &data,
+                };
+                if !evaluate_post_condition(cond, TrailerSnapshot::None, post, &mut hash3) {
                     return Err(fail());
                 }
             }
@@ -159,45 +240,37 @@ pub fn verify_post_conditions(
 }
 
 #[inline(always)]
-fn is_token_owner(acct: &AccountView) -> bool {
-    let owner = acct.owner().as_array();
-    pubkey_eq(owner, &TOKEN_PROGRAM_ADDRESS) || pubkey_eq(owner, &TOKEN_2022_PROGRAM_ADDRESS)
-}
-
-#[inline(always)]
 fn read_token_amount(acct: &AccountView) -> Option<u64> {
-    if !is_token_owner(acct) {
+    let owner = acct.owner().as_array();
+    if !is_spl_token_owner(owner) {
         return None;
     }
     let data = acct.try_borrow().ok()?;
-    let slice: &[u8; 8] = data.get(64..72)?.try_into().ok()?;
-    if data.len() < 165 {
-        return None;
-    }
-    Some(u64::from_le_bytes(*slice))
+    read_spl_token_amount(owner, &data)
 }
 
 /// Hashes `owner(32..64) || delegate+state(72..109) || delegated_amount+close_authority(121..165)`.
 #[inline(always)]
-fn hash_token_authority(acct: &AccountView) -> Option<[u8; 32]> {
-    if !is_token_owner(acct) {
+fn hash_token_authority_with<F>(acct: &AccountView, hash3: &mut F) -> Option<[u8; 32]>
+where
+    F: FnMut(&[u8], &[u8], &[u8]) -> [u8; 32],
+{
+    let owner = acct.owner().as_array();
+    if !is_spl_token_owner(owner) {
         return None;
     }
     let data = acct.try_borrow().ok()?;
-    if data.len() < 165 {
-        return None;
-    }
-    Some(sha256_slices3(
-        &data[32..64],
-        &data[72..109],
-        &data[121..165],
-    ))
+    let (a, b, c) = token_authority_slices(owner, &data)?;
+    Some(hash3(a, b, c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ballista_common::template::{encode_post_conditions, POST_CONDITION_FRAMING_CONTEXT};
+    use ballista_common::template::{
+        encode_post_conditions, POST_CONDITION_FRAMING_CONTEXT, TOKEN_2022_PROGRAM_ADDRESS,
+        TOKEN_PROGRAM_ADDRESS,
+    };
     use crate::processor::execute::tests_support::TestAccount;
 
     fn token_bytes(owner: [u8; 32], amount: u64, delegate_tag: u32, close_tag: u32) -> [u8; 165] {

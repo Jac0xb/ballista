@@ -1,0 +1,88 @@
+name: Kani bounded model checking
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'common/**'
+      - 'programs/ballista/**'
+      - 'kani/**'
+      - '.github/workflows/kani.yml'
+  pull_request:
+    paths:
+      - 'common/**'
+      - 'programs/ballista/**'
+      - 'kani/**'
+      - '.github/workflows/kani.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: kani-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KANI_VERSION: 0.68.0
+
+jobs:
+  offline-mirrors:
+    name: Offline Kani mirrors
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kani -> kani/target
+      - name: Fetch locked Kani workspace dependencies
+        run: cargo fetch --locked --manifest-path kani/Cargo.toml
+      - name: Check Kani proofs crate (zero warnings)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --offline --manifest-path kani/Cargo.toml
+      - name: Run offline Kani property and mutant-killer mirrors
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --offline --manifest-path kani/Cargo.toml
+
+  cbmc-proofs:
+    name: CBMC proofs (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: kernel-and-unsafe
+            filters: '--harness kernel:: --harness unsafe_contracts::'
+          - shard: parsers-and-guards
+            filters: '--harness wire:: --harness account:: --harness proof_post_condition_trailer_ --harness guard_trailer::'
+          - shard: ref-interp
+            filters: '--harness ref_interp::'
+          - shard: verify-soundness
+            filters: '--harness verify_soundness::'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kani -> kani/target
+          key: kani-${{ matrix.shard }}
+      - name: Cache Kani toolchain and CBMC bundle
+        id: kani-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}
+      - name: Install pinned Kani verifier
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Verify Kani version
+        run: cargo kani --version
+      - name: Run shard ${{ matrix.shard }} Kani CBMC harnesses
+        run: cargo kani --manifest-path kani/Cargo.toml -p ballista-kani ${{ matrix.filters }} -j --output-format=terse

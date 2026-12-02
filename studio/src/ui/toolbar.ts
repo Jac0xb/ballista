@@ -158,6 +158,13 @@ export function createToolbar(ctx: AppContext, canvas: FlowCanvas, hooks: Toolba
   });
 
   const nameEl = h('span', { class: 'tb-name', title: 'Template name. Edit in settings.' });
+  const docsHref =
+    typeof location !== 'undefined' && /^https?:$/.test(location.protocol) && /\/studio\/?$/.test(location.pathname)
+      ? location.pathname.replace(/\/studio\/?$/, '/')
+      : null;
+  const docsLink = docsHref
+    ? h('a', { class: 'tb-btn', href: docsHref, title: 'Back to Ballista documentation', 'aria-label': 'Back to Ballista documentation' }, h('span', { class: 'tb-label' }, 'Docs'))
+    : null;
 
   const el = h(
     'header',
@@ -175,6 +182,7 @@ export function createToolbar(ctx: AppContext, canvas: FlowCanvas, hooks: Toolba
     zoomGroup,
     h('div', { class: 'tb-spacer' }),
     status,
+    docsLink,
     settingsBtn,
     keysBtn,
     themeBtn,

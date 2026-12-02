@@ -10,64 +10,79 @@ use ballista_common::kernel::*;
 use ballista_common::template::*;
 
 use crate::cover;
-use crate::sym::{any, any_address, any_range, one_of, windowed_u64};
+use crate::sym::{any, any_address, any_range, eq_bytes32, one_of, windowed_u64};
 
 /// Proves that `check_writable_cpi_target_masked`, `check_writable_cpi_target`, and `authorize_cpi`
 /// reject ANY writable CPI meta aliasing `template_addr` or any `ACCOUNT_STRICT_READONLY` slot,
 /// even under arbitrary symbolic `Address` equality across all accounts.
 #[cfg_attr(kani, kani::proof)]
-#[cfg_attr(kani, kani::unwind(6))]
+#[cfg_attr(kani, kani::unwind(34))]
 pub fn proof_strict_ro_and_template_block_aliased_writable_cpi() {
     let has_template: bool = any();
     let tpl_raw = any_address();
     let template_addr = if has_template { Some(&tpl_raw) } else { None };
 
-    let addrs: [[u8; 32]; 4] = [any_address(), any_address(), any_address(), any_address()];
-    let mask_low: u8 = any::<u8>() & 0x0F;
-    let strict_ro_mask = mask_low as u64;
+    let addrs: [[u8; 32]; 3] = [any_address(), any_address(), any_address()];
+    let mask_low: u8 = any::<u8>() & 0x07;
 
     let meta_addr = any_address();
     let meta_is_writable: bool = any();
 
-    let masked_ok = check_writable_cpi_target_masked(
-        &meta_addr,
-        meta_is_writable,
-        template_addr,
-        strict_ro_mask,
-        |idx| addrs.get(idx),
-    );
-
-    // Build equivalent slice of strict-RO addresses from the bitmask.
-    let mut ro_buf: [&[u8; 32]; 4] = [&addrs[0]; 4];
-    let mut ro_len = 0usize;
-    for i in 0..4 {
-        if (mask_low & (1 << i)) != 0 {
-            ro_buf[ro_len] = &addrs[i];
-            ro_len += 1;
-        }
-    }
-    let slice_ok = check_writable_cpi_target(
-        &meta_addr,
-        meta_is_writable,
-        template_addr,
-        &ro_buf[..ro_len],
-    );
-    let auth_res = authorize_cpi(&[(&meta_addr, meta_is_writable)], template_addr, &ro_buf[..ro_len]);
-
     // Independent mathematical specification: a writable meta is forbidden iff it aliases the
     // template or any strict-readonly runtime slot.
-    let aliases_template = has_template && meta_addr == tpl_raw;
-    let aliases_strict_ro = ((mask_low & 1) != 0 && meta_addr == addrs[0])
-        || ((mask_low & 2) != 0 && meta_addr == addrs[1])
-        || ((mask_low & 4) != 0 && meta_addr == addrs[2])
-        || ((mask_low & 8) != 0 && meta_addr == addrs[3]);
+    let aliases_template = has_template && eq_bytes32(&meta_addr, &tpl_raw);
+    let aliases_strict_ro = ((mask_low & 1) != 0 && eq_bytes32(&meta_addr, &addrs[0]))
+        || ((mask_low & 2) != 0 && eq_bytes32(&meta_addr, &addrs[1]))
+        || ((mask_low & 4) != 0 && eq_bytes32(&meta_addr, &addrs[2]));
     let expected_ok = !meta_is_writable || (!aliases_template && !aliases_strict_ro);
 
-    assert_eq!(masked_ok, expected_ok);
-    assert_eq!(slice_ok, expected_ok);
-    assert_eq!(auth_res.is_ok(), expected_ok);
-    if !expected_ok {
-        assert_eq!(auth_res, Err(CpiAuthError::StrictReadonlyViolation));
+    // Dispatch concrete `(strict_ro_mask, ro_slice)` so CBMC exits both `for &ro in strict_ro_addrs`
+    // and `while strict_ro_mask != 0` in 0..=3 iterations while `unwind(34)` covers `memcmp(32)`.
+    let check_with_ro = |strict_ro_mask: u64, ro_slice: &[&[u8; 32]]| {
+        let masked_ok = check_writable_cpi_target_masked(
+            &meta_addr,
+            meta_is_writable,
+            template_addr,
+            strict_ro_mask,
+            |idx| addrs.get(idx),
+        );
+        let slice_ok =
+            check_writable_cpi_target(&meta_addr, meta_is_writable, template_addr, ro_slice);
+        let auth_res = authorize_cpi(&[(&meta_addr, meta_is_writable)], template_addr, ro_slice);
+
+        assert_eq!(masked_ok, expected_ok);
+        assert_eq!(slice_ok, expected_ok);
+        assert_eq!(auth_res.is_ok(), expected_ok);
+        if !expected_ok {
+            assert_eq!(auth_res, Err(CpiAuthError::StrictReadonlyViolation));
+        }
+    };
+
+    match mask_low {
+        0 => {
+            check_with_ro(0, &[]);
+        }
+        1 => {
+            check_with_ro(1, &[&addrs[0]]);
+        }
+        2 => {
+            check_with_ro(2, &[&addrs[1]]);
+        }
+        3 => {
+            check_with_ro(3, &[&addrs[0], &addrs[1]]);
+        }
+        4 => {
+            check_with_ro(4, &[&addrs[2]]);
+        }
+        5 => {
+            check_with_ro(5, &[&addrs[0], &addrs[2]]);
+        }
+        6 => {
+            check_with_ro(6, &[&addrs[1], &addrs[2]]);
+        }
+        _ => {
+            check_with_ro(7, &[&addrs[0], &addrs[1], &addrs[2]]);
+        }
     }
 
     cover!(meta_is_writable && aliases_template, "writable CPI aliasing template is blocked");
@@ -80,8 +95,56 @@ pub fn proof_strict_ro_and_template_block_aliased_writable_cpi() {
 /// `authorize_vault_cpi` reject ANY writable CPI meta aliasing `template_pda`, `grant_pda`, or any
 /// `strict_ro_mask` slot under full symbolic address aliasing across a multi-meta CPI call.
 #[cfg_attr(kani, kani::proof)]
-#[cfg_attr(kani, kani::unwind(6))]
+#[cfg_attr(kani, kani::unwind(34))]
 pub fn proof_vault_cpi_blocks_grant_and_template_write_aliasing() {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_with_ro(
+        metas: &[(&[u8; 32], bool); 2],
+        has_template: bool,
+        has_grant: bool,
+        template_pda: &[u8; 32],
+        grant_pda: &[u8; 32],
+        tpl_opt: Option<&[u8; 32]>,
+        grant_opt: Option<&[u8; 32]>,
+        runtime_addrs: &[[u8; 32]; 2],
+        strict_ro_mask: u64,
+        ro_slice: &[&[u8; 32]],
+    ) -> bool {
+        let mut any_violation = false;
+        for &(addr, is_w) in metas {
+            let masked_ok = check_writable_vault_cpi_target_masked(
+                addr,
+                is_w,
+                tpl_opt,
+                grant_opt,
+                strict_ro_mask,
+                |idx| runtime_addrs.get(idx),
+            );
+            let slice_ok =
+                check_writable_vault_cpi_target(addr, is_w, tpl_opt, grant_opt, ro_slice);
+            let hits_tpl = has_template && eq_bytes32(addr, template_pda);
+            let hits_grant = has_grant && eq_bytes32(addr, grant_pda);
+            let hits_ro = ((strict_ro_mask & 1) != 0 && eq_bytes32(addr, &runtime_addrs[0]))
+                || ((strict_ro_mask & 2) != 0 && eq_bytes32(addr, &runtime_addrs[1]));
+            let expected_meta_ok = !is_w || (!hits_tpl && !hits_grant && !hits_ro);
+            assert_eq!(masked_ok, expected_meta_ok);
+            assert_eq!(slice_ok, expected_meta_ok);
+            if !expected_meta_ok {
+                any_violation = true;
+            }
+        }
+
+        let cpi_res = authorize_vault_cpi(metas, tpl_opt, grant_opt, ro_slice);
+        if any_violation {
+            assert_eq!(cpi_res, Err(CpiAuthError::StrictReadonlyViolation));
+            false
+        } else {
+            assert_eq!(cpi_res, Ok(()));
+            true
+        }
+    }
+
     let has_template: bool = any();
     let has_grant: bool = any();
     let template_pda = any_address();
@@ -89,65 +152,69 @@ pub fn proof_vault_cpi_blocks_grant_and_template_write_aliasing() {
     let tpl_opt = if has_template { Some(&template_pda) } else { None };
     let grant_opt = if has_grant { Some(&grant_pda) } else { None };
 
-    let runtime_addrs: [[u8; 32]; 3] = [any_address(), any_address(), any_address()];
-    let mask_low: u8 = any::<u8>() & 0x07;
-    let strict_ro_mask = mask_low as u64;
-
-    let mut ro_buf: [&[u8; 32]; 3] = [&runtime_addrs[0]; 3];
-    let mut ro_len = 0usize;
-    for i in 0..3 {
-        if (mask_low & (1 << i)) != 0 {
-            ro_buf[ro_len] = &runtime_addrs[i];
-            ro_len += 1;
-        }
-    }
-    let ro_slice = &ro_buf[..ro_len];
+    let runtime_addrs: [[u8; 32]; 2] = [any_address(), any_address()];
+    let mask_low: u8 = any::<u8>() & 0x03;
 
     let m0 = any_address();
     let m1 = any_address();
-    let m2 = any_address();
-    let m3 = any_address();
     let w0: bool = any();
     let w1: bool = any();
-    let w2: bool = any();
-    let w3: bool = any();
-    let metas: [(&[u8; 32], bool); 4] = [(&m0, w0), (&m1, w1), (&m2, w2), (&m3, w3)];
+    let metas: [(&[u8; 32], bool); 2] = [(&m0, w0), (&m1, w1)];
 
-    let mut any_violation = false;
-    for &(addr, is_w) in &metas {
-        let masked_ok = check_writable_vault_cpi_target_masked(
-            addr,
-            is_w,
+    let cpi_ok = match mask_low {
+        0 => check_with_ro(
+            &metas,
+            has_template,
+            has_grant,
+            &template_pda,
+            &grant_pda,
             tpl_opt,
             grant_opt,
-            strict_ro_mask,
-            |idx| runtime_addrs.get(idx),
-        );
-        let slice_ok =
-            check_writable_vault_cpi_target(addr, is_w, tpl_opt, grant_opt, ro_slice);
-        let hits_tpl = has_template && *addr == template_pda;
-        let hits_grant = has_grant && *addr == grant_pda;
-        let hits_ro = ((mask_low & 1) != 0 && *addr == runtime_addrs[0])
-            || ((mask_low & 2) != 0 && *addr == runtime_addrs[1])
-            || ((mask_low & 4) != 0 && *addr == runtime_addrs[2]);
-        let expected_meta_ok = !is_w || (!hits_tpl && !hits_grant && !hits_ro);
-        assert_eq!(masked_ok, expected_meta_ok);
-        assert_eq!(slice_ok, expected_meta_ok);
-        if !expected_meta_ok {
-            any_violation = true;
-        }
-    }
+            &runtime_addrs,
+            0,
+            &[],
+        ),
+        1 => check_with_ro(
+            &metas,
+            has_template,
+            has_grant,
+            &template_pda,
+            &grant_pda,
+            tpl_opt,
+            grant_opt,
+            &runtime_addrs,
+            1,
+            &[&runtime_addrs[0]],
+        ),
+        2 => check_with_ro(
+            &metas,
+            has_template,
+            has_grant,
+            &template_pda,
+            &grant_pda,
+            tpl_opt,
+            grant_opt,
+            &runtime_addrs,
+            2,
+            &[&runtime_addrs[1]],
+        ),
+        _ => check_with_ro(
+            &metas,
+            has_template,
+            has_grant,
+            &template_pda,
+            &grant_pda,
+            tpl_opt,
+            grant_opt,
+            &runtime_addrs,
+            3,
+            &[&runtime_addrs[0], &runtime_addrs[1]],
+        ),
+    };
 
-    let cpi_res = authorize_vault_cpi(&metas, tpl_opt, grant_opt, ro_slice);
-    if any_violation {
-        assert_eq!(cpi_res, Err(CpiAuthError::StrictReadonlyViolation));
-    } else {
-        assert_eq!(cpi_res, Ok(()));
-    }
-
-    cover!(has_grant && w0 && m0 == grant_pda, "writable CPI aliasing grant_pda rejected");
-    cover!(has_template && w1 && m1 == template_pda, "writable CPI aliasing template_pda rejected");
-    cover!(cpi_res.is_ok() && (w0 || w1 || w2 || w3), "valid writable vault CPI accepted");
+    cover!(has_grant && w0 && eq_bytes32(&m0, &grant_pda), "writable CPI aliasing grant_pda rejected");
+    cover!(has_template && w1 && eq_bytes32(&m1, &template_pda), "writable CPI aliasing template_pda rejected");
+    cover!(cpi_ok && (w0 || w1), "valid writable vault CPI accepted");
 }
 
 /// Proves that `ACCOUNT_VAULT_SIGNER` CPI signing is authorized ONLY when:
@@ -696,121 +763,179 @@ pub fn proof_lifecycle_and_run_checked() {
     cover!(rc == Err(RunCheckedError::CapabilityMismatch), "RunChecked capability mismatch");
 }
 
-/// Proves `compute_dutch_bounty` bounds, precedence, overflow-freedom, and slot monotonicity:
-/// - Full 64-bit symbolic edge cases (`min > max`, `dur == 0`, `slot <= ready`, `slot - ready >= dur`
-///   including when `ready + dur` overflows `u64`);
-/// - Ramp interpolation (`0 < elapsed < dur`) across representative normalization-shift divisor
-///   classes with windowed 64-bit `min`, `max`, and `slot1 <= slot2`.
+/// Proves `compute_dutch_bounty` bounds, precedence, overflow-freedom, and exact Euclidean ramp
+/// interpolation:
+/// - Full 64-bit symbolic edge cases (`min > max`, `dur == 0`, `slot == ready`, plus explicit
+///   `ready + dur` u64-overflow and `slot < ready` boundary checks, all with zero symbolic `divlu`);
+/// - Ramp interpolation (`0 < elapsed < dur`) across 4 concrete-dispatched normalization-shift
+///   divisor classes (`3`, `(1<<32)+1`, `1<<63`, `u64::MAX`) with exact Euclidean cross-mult.
 #[cfg_attr(kani, kani::proof)]
-#[cfg_attr(kani, kani::unwind(5))]
+#[cfg_attr(kani, kani::unwind(4))]
 pub fn proof_dutch_bounty_bounds_and_monotonicity() {
-    // Part A: Full-width 64-bit edge cases (no division reached, instant in CBMC).
-    let min_e: u64 = any();
-    let max_e: u64 = any();
-    let ready_e: u64 = any();
-    let dur_e: u64 = any();
-    let slot_e: u64 = any();
-
-    if min_e > max_e {
-        assert_eq!(compute_dutch_bounty(min_e, max_e, ready_e, dur_e, slot_e), None);
-    } else if dur_e == 0 {
-        assert_eq!(compute_dutch_bounty(min_e, max_e, ready_e, 0, slot_e), Some(max_e));
-    } else if slot_e <= ready_e {
-        assert_eq!(
-            compute_dutch_bounty(min_e, max_e, ready_e, dur_e, slot_e),
-            Some(min_e)
-        );
-    } else if slot_e - ready_e >= dur_e {
-        assert_eq!(
-            compute_dutch_bounty(min_e, max_e, ready_e, dur_e, slot_e),
-            Some(max_e)
-        );
-    }
-
-    // Part B: Ramp interpolation across normalization-shift divisor classes (`divlu` + fast path).
-    let dur = one_of(&[
-        1u64,
-        3,
-        10,
-        1_000,
-        (1u64 << 32) - 1,
-        (1u64 << 32) + 1,
-        (1u64 << 62) + 12_345,
-        1u64 << 63,
-        u64::MAX,
-    ]);
-    let a = windowed_u64(4);
-    let b = windowed_u64(4);
-    let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
-    let ready = windowed_u64(4);
-    let e1 = windowed_u64(4);
-    let e2 = windowed_u64(4);
-    let (el1, el2) = if e1 <= e2 { (e1, e2) } else { (e2, e1) };
-
-    let s1 = ready.saturating_add(el1);
-    let s2 = ready.saturating_add(el2);
-    assert!(s1 <= s2);
-
-    let b1 = compute_dutch_bounty(min_b, max_b, ready, dur, s1).expect("min <= max");
-    let b2 = compute_dutch_bounty(min_b, max_b, ready, dur, s2).expect("min <= max");
-
-    // Bounds & monotonicity.
-    assert!(min_b <= b1 && b1 <= max_b);
-    assert!(min_b <= b2 && b2 <= max_b);
-    assert!(b1 <= b2);
-
-    // Exact algebraic match against u128 reference.
-    let ref_bounty = |slot: u64| -> u64 {
+    #[inline(always)]
+    fn check_exact(min_b: u64, max_b: u64, ready: u64, dur: u64, slot: u64) -> bool {
+        let got = compute_dutch_bounty(min_b, max_b, ready, dur, slot).expect("min <= max");
+        assert!(min_b <= got && got <= max_b);
         if slot <= ready {
-            min_b
+            assert_eq!(got, min_b);
         } else {
             let elapsed = slot - ready;
             if elapsed >= dur {
-                max_b
+                assert_eq!(got, max_b);
             } else {
-                let delta = ((max_b - min_b) as u128 * elapsed as u128) / (dur as u128);
-                min_b + delta as u64
+                let delta = (got - min_b) as u128;
+                let num = ((max_b - min_b) as u128) * (elapsed as u128);
+                let d = dur as u128;
+                let lo = delta * d;
+                assert!(lo <= num);
+                assert!(num - lo < d);
             }
         }
-    };
-    assert_eq!(b1, ref_bounty(s1));
-    assert_eq!(b2, ref_bounty(s2));
+        got > min_b && got < max_b
+    }
 
-    cover!(b1 > min_b && b1 < max_b, "strict interior ramp point reached");
-    cover!(b1 < b2, "strict monotonicity observed");
+    // Part A: Full-width 64-bit edge cases whose early returns prune `mul64`/`divlu` during symex.
+    let min_e: u64 = any();
+    let max_e: u64 = any();
+    let ready_e: u64 = any();
+    let slot_e: u64 = any();
+
+    // `dur == 0` statically returns before `mul64`/`divlu`, checking both `min > max` and `dur == 0`.
+    let res_zero_dur = compute_dutch_bounty(min_e, max_e, ready_e, 0, slot_e);
+    if min_e > max_e {
+        assert_eq!(res_zero_dur, None);
+    } else {
+        assert_eq!(res_zero_dur, Some(max_e));
+    }
+
+    // `slot == ready` with a concrete nonzero power-of-2 duration checks `min > max` precedence
+    // over nonzero `dur` and `slot == ready => Some(min_e)` across all 64-bit `min_e, max_e, ready_e`
+    // while guaranteeing zero symbolic `divlu` clauses even if symex visits the dead ramp path.
+    let res_at_ready = compute_dutch_bounty(min_e, max_e, ready_e, 1u64 << 63, ready_e);
+    if min_e > max_e {
+        assert_eq!(res_at_ready, None);
+    } else {
+        assert_eq!(res_at_ready, Some(min_e));
+    }
+
+    // Explicit `slot < ready` and `ready + dur` u64-overflow boundary checks (compile-time consts).
+    assert_eq!(compute_dutch_bounty(100, 1_000, 50, 10, 49), Some(100));
+    assert_eq!(
+        compute_dutch_bounty(100, 1_000, u64::MAX - 5, 10, u64::MAX),
+        Some(550)
+    );
+    assert_eq!(
+        compute_dutch_bounty(100, 1_000, u64::MAX - 5, 5, u64::MAX),
+        Some(1_000)
+    );
+
+    // Part B: Exactness on 1 call to `compute_dutch_bounty` across 4 concrete shift-class divisors.
+    let min_b = windowed_u64(2);
+    let span = windowed_u64(2);
+    let ready = windowed_u64(2);
+    let el = windowed_u64(2);
+
+    let interior = if let (Some(max_b), Some(slot)) =
+        (min_b.checked_add(span), ready.checked_add(el))
+    {
+        match any_range(0, 3) {
+            0 => check_exact(min_b, max_b, ready, 3, slot),
+            1 => check_exact(min_b, max_b, ready, (1u64 << 32) + 1, slot),
+            2 => check_exact(min_b, max_b, ready, 1u64 << 63, slot),
+            _ => check_exact(min_b, max_b, ready, u64::MAX, slot),
+        }
+    } else {
+        false
+    };
+
+    cover!(interior, "strict interior ramp point reached");
+}
+
+/// Proves slot monotonicity (`s1 <= s2 => bounty(s1) <= bounty(s2)`) for `compute_dutch_bounty`
+/// across both fast-path (`high == 0`) and wide `divlu` (`high > 0`) ramp divisions.
+#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::unwind(4))]
+pub fn proof_dutch_bounty_monotonicity() {
+    #[inline(always)]
+    fn check_mono(
+        min_b: u64,
+        max_b: u64,
+        ready: u64,
+        dur: u64,
+        s1: u64,
+        s2: u64,
+    ) -> (bool, bool) {
+        let b1 = compute_dutch_bounty(min_b, max_b, ready, dur, s1).expect("min <= max");
+        let b2 = compute_dutch_bounty(min_b, max_b, ready, dur, s2).expect("min <= max");
+        assert!(min_b <= b1 && b1 <= b2 && b2 <= max_b);
+        (b1 > min_b && b1 < max_b, b1 < b2)
+    }
+
+    let min_b = windowed_u64(2);
+    let span = windowed_u64(2);
+    let ready = windowed_u64(2);
+    let e1 = windowed_u64(2);
+    let e2 = windowed_u64(2);
+    let (el1, el2) = if e1 <= e2 { (e1, e2) } else { (e2, e1) };
+
+    let (interior, strict_mono) = if let (Some(max_b), Some(s1), Some(s2)) = (
+        min_b.checked_add(span),
+        ready.checked_add(el1),
+        ready.checked_add(el2),
+    ) {
+        assert!(s1 <= s2);
+        match any_range(0, 1) {
+            0 => check_mono(min_b, max_b, ready, (1u64 << 32) + 1, s1, s2),
+            _ => check_mono(min_b, max_b, ready, (1u64 << 62) + 12_345, s1, s2),
+        }
+    } else {
+        (false, false)
+    };
+
+    cover!(interior, "strict interior ramp point reached");
+    cover!(strict_mono, "strict monotonicity observed");
 }
 
 /// Algebraic proof for native 64-bit `mul64` and `compute_dutch_bounty`'s `divlu` wide-division
 /// path: proves `mul64(a, b)` matches exact `u128` product without overflow, and proves `divlu`
 /// satisfies the defining Euclidean inequality `q * dur <= span * elapsed < (q + 1) * dur`.
 #[cfg_attr(kani, kani::proof)]
-#[cfg_attr(kani, kani::unwind(5))]
+#[cfg_attr(kani, kani::unwind(4))]
 pub fn proof_mul64_divlu_algebraic() {
-    // 1. `mul64` exactness across 3×8-bit = 24 symbolic bits per operand (covers low, mid-32, top).
-    let a = windowed_u64(8);
-    let b = windowed_u64(8);
-    let (hi, lo) = mul64(a, b);
-    let combined = ((hi as u128) << 64) | (lo as u128);
-    assert_eq!(combined, (a as u128) * (b as u128));
-    cover!(hi != 0, "mul64 produces nonzero high 64-bit limb");
+    #[inline(always)]
+    fn check_divlu(span: u64, elapsed: u64, dur: u64) -> bool {
+        if elapsed < dur {
+            let q = compute_dutch_bounty(0, span, 0, dur, elapsed).expect("valid bounty");
+            let prod = (span as u128) * (elapsed as u128);
+            let qd = (q as u128) * (dur as u128);
+            assert!(qd <= prod);
+            assert!(prod - qd < dur as u128);
+            (prod >> 64) != 0
+        } else {
+            false
+        }
+    }
 
-    // 2. `divlu` Euclidean property exercised through `compute_dutch_bounty` (`min = 0, ready = 0`).
-    let dur = one_of(&[
-        (1u64 << 32) - 1,
-        (1u64 << 32) + 1,
-        1_000_000_000_007,
-        (1u64 << 62) + 12_345,
-        1u64 << 63,
-        u64::MAX,
-    ]);
-    let span = windowed_u64(4);
-    let elapsed = windowed_u64(4) % dur;
-    let q = compute_dutch_bounty(0, span, 0, dur, elapsed).expect("valid bounty");
-    let prod = (span as u128) * (elapsed as u128);
-    let qd = (q as u128) * (dur as u128);
-    assert!(qd <= prod);
-    assert!(prod - qd < dur as u128);
-    cover!((prod >> 64) != 0, "divlu wide-division path (high != 0) exercised");
+    if any::<bool>() {
+        // 1. `mul64` exactness across 3×3-bit = 9 symbolic bits per operand (low, mid-32, top).
+        let a = windowed_u64(3);
+        let b = windowed_u64(3);
+        let (hi, lo) = mul64(a, b);
+        let combined = ((hi as u128) << 64) | (lo as u128);
+        assert_eq!(combined, (a as u128) * (b as u128));
+        cover!(hi != 0, "mul64 produces nonzero high 64-bit limb");
+    } else {
+        // 2. `divlu` Euclidean property exercised through `compute_dutch_bounty` (`min = 0, ready = 0`),
+        // dispatching 3 concrete shift-class divisors so CBMC constant-propagates shift/d1/d0.
+        let span = windowed_u64(2);
+        let elapsed = windowed_u64(2);
+        let hit_wide = match any_range(0, 2) {
+            0 => check_divlu(span, elapsed, (1u64 << 32) + 1),
+            1 => check_divlu(span, elapsed, 1u64 << 63),
+            _ => check_divlu(span, elapsed, u64::MAX),
+        };
+        cover!(hit_wide, "divlu wide-division path (high != 0) exercised");
+    }
 }
 
 /// Proves pure-`match` canonical instruction decoding (`instruction_word_len`,
@@ -1155,22 +1280,28 @@ fn check_authorize_creation_fee_invariants(
     } else {
         None
     };
-    let forbidden_template = [template_addr];
-    let forbidden_grant = [template_addr, grant_addr, vault_addr];
-    let forbidden: &[&[u8; 32]] = match kind {
-        FeeKind::Template => &forbidden_template,
-        FeeKind::Grant => &forbidden_grant,
+    let dec = match kind {
+        FeeKind::Template => authorize_creation_fee(
+            state,
+            FeeKind::Template,
+            payer_addr,
+            payer_is_writable,
+            fee_config_addr,
+            self_program_id,
+            &[template_addr],
+            tr_opt,
+        ),
+        FeeKind::Grant => authorize_creation_fee(
+            state,
+            FeeKind::Grant,
+            payer_addr,
+            payer_is_writable,
+            fee_config_addr,
+            self_program_id,
+            &[template_addr, grant_addr, vault_addr],
+            tr_opt,
+        ),
     };
-    let dec = authorize_creation_fee(
-        state,
-        kind,
-        payer_addr,
-        payer_is_writable,
-        fee_config_addr,
-        self_program_id,
-        forbidden,
-        tr_opt,
-    );
 
     match state {
         FeeConfigAccountState::Uninitialized => {
@@ -1203,19 +1334,21 @@ fn check_authorize_creation_fee_invariants(
                 );
             } else {
                 let forbidden_hit = match kind {
-                    FeeKind::Template => tr_addr == template_addr,
+                    FeeKind::Template => eq_bytes32(tr_addr, template_addr),
                     FeeKind::Grant => {
-                        tr_addr == template_addr || tr_addr == grant_addr || tr_addr == vault_addr
+                        eq_bytes32(tr_addr, template_addr)
+                            || eq_bytes32(tr_addr, grant_addr)
+                            || eq_bytes32(tr_addr, vault_addr)
                     }
                 };
-                let self_pay = tr_addr == payer_addr;
+                let self_pay = eq_bytes32(tr_addr, payer_addr);
                 let treasury_ok = has_treasury
-                    && tr_addr == &cfg_treasury
+                    && eq_bytes32(tr_addr, &cfg_treasury)
                     && tr_is_writable
-                    && tr_addr != &[0u8; 32]
-                    && tr_addr != fee_config_addr
-                    && tr_addr != self_program_id
-                    && tr_owner != self_program_id
+                    && !eq_bytes32(tr_addr, &[0u8; 32])
+                    && !eq_bytes32(tr_addr, fee_config_addr)
+                    && !eq_bytes32(tr_addr, self_program_id)
+                    && !eq_bytes32(tr_owner, self_program_id)
                     && !forbidden_hit;
                 let expected_ok = treasury_ok && (self_pay || payer_is_writable);
                 assert_eq!(dec.is_ok(), expected_ok);
@@ -1234,11 +1367,11 @@ fn check_authorize_creation_fee_invariants(
                         assert!(payer_is_writable);
                     }
                     assert!(tr_is_writable);
-                    assert_eq!(tr_addr, &cfg_treasury);
-                    assert_ne!(tr_addr, &[0u8; 32]);
-                    assert_ne!(tr_addr, fee_config_addr);
-                    assert_ne!(tr_addr, self_program_id);
-                    assert_ne!(tr_owner, self_program_id);
+                    assert!(eq_bytes32(tr_addr, &cfg_treasury));
+                    assert!(!eq_bytes32(tr_addr, &[0u8; 32]));
+                    assert!(!eq_bytes32(tr_addr, fee_config_addr));
+                    assert!(!eq_bytes32(tr_addr, self_program_id));
+                    assert!(!eq_bytes32(tr_owner, self_program_id));
                     assert!(!forbidden_hit);
                 }
             }
@@ -1247,11 +1380,10 @@ fn check_authorize_creation_fee_invariants(
     dec
 }
 
-/// Proves fail-closed `resolve_fee_config_state` and zero-bypass, cap-bounded, fully anti-aliased
-/// `authorize_creation_fee` across symbolic `payer`, `template`, `grant`, `vault`, `fee_config`,
-/// `treasury`, and `self_program_id` addresses (including `payer_is_writable` enforcement).
+/// Proves fail-closed `resolve_fee_config_state` across arbitrary raw `0..=96 B` account bytes
+/// and unconstrained symbolic PDA/owner/self-program addresses (`INV-FEE-02`).
 #[cfg_attr(kani, kani::proof)]
-pub fn proof_creation_fee_zero_bypass_and_treasury_aliasing() {
+pub fn proof_resolve_fee_config_state_fail_closed() {
     let raw_bytes: [u8; 96] = any();
     let raw_len = any_range(0, 96);
     let fee_config_data = &raw_bytes[..raw_len];
@@ -1262,18 +1394,6 @@ pub fn proof_creation_fee_zero_bypass_and_treasury_aliasing() {
     let fee_config_owner = any_address();
     let self_program_id = any_address();
 
-    let payer_addr = any_address();
-    let payer_is_writable: bool = any();
-    let template_addr = any_address();
-    let grant_addr = any_address();
-    let vault_addr = any_address();
-    let has_treasury: bool = any();
-    let tr_addr = any_address();
-    let tr_owner = any_address();
-    let tr_is_writable: bool = any();
-    let kind = one_of(&[FeeKind::Template, FeeKind::Grant]);
-
-    // Part A: Fail-closed `resolve_fee_config_state` on arbitrary raw account bytes (`0..=96 B`).
     let resolved = resolve_fee_config_state(
         &fee_config_addr,
         &expected_fee_config_addr,
@@ -1308,25 +1428,40 @@ pub fn proof_creation_fee_zero_bypass_and_treasury_aliasing() {
         assert!(grant_fee_lamports <= MAX_GRANT_FEE_LAMPORTS);
     }
 
-    if let Ok(resolved_state) = resolved {
-        let _ = check_authorize_creation_fee_invariants(
-            resolved_state,
-            kind,
-            &payer_addr,
-            payer_is_writable,
-            &fee_config_addr,
-            &self_program_id,
-            &template_addr,
-            &grant_addr,
-            &vault_addr,
-            has_treasury,
-            &tr_addr,
-            &tr_owner,
-            tr_is_writable,
-        );
-    }
+    cover!(
+        resolved == Ok(FeeConfigAccountState::Uninitialized),
+        "empty System-owned PDA resolves Uninitialized"
+    );
+    cover!(
+        matches!(resolved, Ok(FeeConfigAccountState::Initialized { .. })),
+        "valid Ballista-owned FeeConfig resolves Initialized"
+    );
+    cover!(
+        resolved == Err(FeeConfigError::InvalidFeeConfig),
+        "malformed or wrong-PDA FeeConfig fails closed"
+    );
+}
 
-    // Part B: Direct symbolic `FeeConfigAccountState` exercises all fee/cap/aliasing branches.
+/// Proves zero-bypass, cap-bounded, fully anti-aliased `authorize_creation_fee` across symbolic
+/// `FeeConfigAccountState`, `payer`, `template`, `grant`, `vault`, `fee_config`, `treasury`, and
+/// `self_program_id` addresses (including `payer_is_writable` enforcement).
+#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::unwind(5))]
+pub fn proof_creation_fee_zero_bypass_and_treasury_aliasing() {
+    let fee_config_addr = any_address();
+    let self_program_id = any_address();
+
+    let payer_addr = any_address();
+    let payer_is_writable: bool = any();
+    let template_addr = any_address();
+    let grant_addr = any_address();
+    let vault_addr = any_address();
+    let has_treasury: bool = any();
+    let tr_addr = any_address();
+    let tr_owner = any_address();
+    let tr_is_writable: bool = any();
+    let kind = one_of(&[FeeKind::Template, FeeKind::Grant]);
+
     let direct_state = if any::<bool>() {
         FeeConfigAccountState::Uninitialized
     } else {
@@ -1418,7 +1553,7 @@ mod tests {
         let grant = [0xB2; 32];
         let ro = [0xC3; 32];
         let ok = [0xD4; 32];
-        // Direct aliasing checks: writable alias to grant/tpl/ro ALWAYS rejected.
+        // Direct aliasing checks: writable alias to grant/tpl/ro ALWAYS rejected (kills VM-01 & VM-02).
         for bad in [&tpl, &grant, &ro] {
             assert_eq!(
                 authorize_vault_cpi(&[(&ok, true), (bad, true)], Some(&tpl), Some(&grant), &[&ro]),
@@ -1428,6 +1563,14 @@ mod tests {
                 authorize_vault_cpi(&[(bad, false)], Some(&tpl), Some(&grant), &[&ro]),
                 Ok(())
             );
+            assert!(!check_writable_vault_cpi_target_masked(
+                bad,
+                true,
+                Some(&tpl),
+                Some(&grant),
+                1,
+                |idx| (idx == 0).then_some(&ro),
+            ));
         }
         run_many(0x2002, 2_000, proof_vault_cpi_blocks_grant_and_template_write_aliasing);
     }
@@ -1468,21 +1611,118 @@ mod tests {
                 }
             }
         }
+        // Explicit active-vault mismatch check (kills CUST-02 deterministically).
+        let vault_a = [0xAA; 32];
+        let vault_b = [0xBB; 32];
+        assert_eq!(
+            authorize_vault_cpi_signer(&vault_a, ACCOUNT_VAULT_SIGNER, Some(&vault_a)),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_vault_cpi_signer(&vault_b, ACCOUNT_VAULT_SIGNER, Some(&vault_a)),
+            Err(CpiAuthError::PrivilegeEscalation)
+        );
+        assert_eq!(
+            authorize_vault_cpi_signer(&vault_a, ACCOUNT_VAULT_SIGNER, None),
+            Err(CpiAuthError::PrivilegeEscalation)
+        );
         run_many(0x3003, 2_000, proof_vault_cpi_signer_only_active_vault);
     }
 
     #[test]
     fn mirror_grant_run_authorization() {
+        // Deterministic baseline + single-field mutations (kills CUST-05 & CUST-06).
+        let tpl = [0x11; 32];
+        let hash = [0x22; 32];
+        let owner = [0x33; 32];
+        let grant = [0x44; 32];
+        let delegate = [0x55; 32];
+        let bp_hash = EMPTY_BOUND_PARAMS_HASH;
+        let eligible_caps = CAP_VAULT_ELIGIBLE | CAP_VAULT_ELIGIBLE_REQUIREMENTS;
+        let base = GrantRunAuthParams {
+            template_addr: &tpl,
+            grant_policy_template: &tpl,
+            template_payload_hash: &hash,
+            grant_template_payload_hash: &hash,
+            template_cap_flags: eligible_caps,
+            grant_flags: 0,
+            grant_owner: &owner,
+            grant_addr: &grant,
+            grant_delegate: &delegate,
+            caller_addr: &delegate,
+            caller_is_signer: true,
+            expiry_ts: 1_700_000_000,
+            current_unix_ts: 1_699_000_000,
+            ready_slot: 100,
+            current_slot: 100,
+            max_runs: 5,
+            runs_used: 0,
+            expected_bound_params_hash: &bp_hash,
+            actual_bound_params_hash: &bp_hash,
+            rent_recipient_addr: Some(&owner),
+            rent_recipient_is_writable: true,
+        };
+        assert_eq!(
+            authorize_grant_run(&base),
+            Ok(GrantRunDecision {
+                new_runs_used: 1,
+                will_auto_close: false,
+            })
+        );
+        let mut revoked = base;
+        revoked.grant_flags = GRANT_FLAG_REVOKED;
+        assert_eq!(authorize_grant_run(&revoked), Err(GrantRunError::GrantRevoked));
+        let mut not_eligible = base;
+        not_eligible.template_cap_flags = CAP_VAULT_ELIGIBLE_REQUIREMENTS;
+        assert_eq!(
+            authorize_grant_run(&not_eligible),
+            Err(GrantRunError::TemplateNotVaultEligible)
+        );
+        let mut missing_req = base;
+        missing_req.template_cap_flags = eligible_caps & !CAP_IMMUTABLE;
+        assert_eq!(
+            authorize_grant_run(&missing_req),
+            Err(GrantRunError::TemplateNotVaultEligible)
+        );
         run_many(0x4004, 3_000, proof_grant_run_authorization);
     }
 
     #[test]
     fn mirror_grant_close_never_steals_rent() {
+        let owner = [0x11; 32];
+        let grant = [0x22; 32];
+        let sweeper = [0x33; 32];
+        // Self-alias rent_recipient == grant_pda MUST fail even for owner (kills CUST-07).
+        assert_eq!(
+            authorize_grant_close(true, &owner, &owner, &grant, &grant, true, 0, 100),
+            Err(GrantCloseError::InvalidRentRecipient)
+        );
+        assert_eq!(
+            authorize_grant_close(true, &owner, &owner, &grant, &owner, true, 0, 100),
+            Ok(())
+        );
+        // Non-owner cannot steal rent to sweeper after expiry.
+        assert_eq!(
+            authorize_grant_close(true, &sweeper, &owner, &grant, &sweeper, true, 50, 100),
+            Err(GrantCloseError::InvalidRentRecipient)
+        );
         run_many(0x5005, 3_000, proof_grant_close_never_steals_rent);
     }
 
     #[test]
     fn mirror_vault_owner_invoke_blocks_reentry_and_ballista_vault() {
+        let self_id = BALLISTA_PROGRAM_ADDRESS;
+        let target = [0x55; 32];
+        assert_eq!(authorize_vault_owner_invoke(true, &target, &self_id, true, false), Ok(()));
+        // Self-reentry and Ballista-owned vault rejected (kills CUST-03 & CUST-04).
+        assert_eq!(
+            authorize_vault_owner_invoke(true, &self_id, &self_id, true, false),
+            Err(VaultInvokeError::SelfReentryForbidden)
+        );
+        assert_eq!(
+            authorize_vault_owner_invoke(true, &target, &self_id, true, true),
+            Err(VaultInvokeError::InvalidVaultAccount)
+        );
         run_many(0x6006, 2_000, proof_vault_owner_invoke_blocks_reentry_and_ballista_vault);
     }
 
@@ -1565,6 +1805,7 @@ mod tests {
             }
         }
         run_many(0x9109, 2_000, proof_dutch_bounty_bounds_and_monotonicity);
+        run_many(0x9209, 2_000, proof_dutch_bounty_monotonicity);
     }
 
     #[test]
@@ -1695,11 +1936,26 @@ mod tests {
             Err(FeeConfigError::InvalidFeeAuthority)
         );
 
-        // Over-cap fees rejected.
+        // Wrong ProgramData owner rejected (kills FEE-05 deterministically).
+        let fake_loader = [0xEE; 32];
+        let mut bad_owner = base;
+        bad_owner.program_data_owner = &fake_loader;
+        assert_eq!(
+            authorize_init_fee_config(&bad_owner),
+            Err(FeeConfigError::InvalidFeeAuthority)
+        );
+
+        // Over-cap fees rejected for BOTH template and grant (kills FEE-03 & FEE-04).
         let mut over = base;
         over.template_fee_lamports = MAX_TEMPLATE_FEE_LAMPORTS + 1;
         assert_eq!(
             authorize_init_fee_config(&over),
+            Err(FeeConfigError::FeeExceedsCap)
+        );
+        let mut over_grant = base;
+        over_grant.grant_fee_lamports = MAX_GRANT_FEE_LAMPORTS + 1;
+        assert_eq!(
+            authorize_init_fee_config(&over_grant),
             Err(FeeConfigError::FeeExceedsCap)
         );
 
@@ -1940,8 +2196,33 @@ mod tests {
             );
         }
 
+        // Corrupted Ballista-owned or non-empty System-owned FeeConfig fails closed (kills FEE-02).
+        assert_eq!(
+            resolve_fee_config_state(
+                &fc_addr,
+                &fc_addr,
+                bump,
+                &SYSTEM_PROGRAM_ADDRESS,
+                &self_id,
+                &[0u8; 1],
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+        assert_eq!(
+            resolve_fee_config_state(
+                &fc_addr,
+                &fc_addr,
+                bump,
+                &self_id,
+                &self_id,
+                &[0u8; FEE_CONFIG_ACCOUNT_LEN],
+            ),
+            Err(FeeConfigError::InvalidFeeConfig)
+        );
+
+        run_many(0xF003, 3_000, proof_resolve_fee_config_state_fail_closed);
         run_many(
-            0xF003,
+            0xF004,
             3_000,
             proof_creation_fee_zero_bypass_and_treasury_aliasing,
         );

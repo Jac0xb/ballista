@@ -238,9 +238,12 @@ pub fn create_grant_account(
     Ok(())
 }
 
-/// `10: RevokeGrant` — `[owner(s), grant_pda(w)]`.
-#[inline(never)]
-pub fn revoke_grant(accounts: &mut [AccountView]) -> ProgramResult {
+/// Executes the full body of `10: RevokeGrant` with an injectable PDA verifier.
+#[inline(always)]
+pub fn revoke_grant_checked<F>(accounts: &mut [AccountView], verify_pda: F) -> ProgramResult
+where
+    F: FnOnce(&Address, &GrantAccountHeader) -> ProgramResult,
+{
     let [owner, grant_pda] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -260,14 +263,28 @@ pub fn revoke_grant(accounts: &mut [AccountView]) -> ProgramResult {
         split_grant_account_mut(&mut data).map_err(|_| BallistaError::InvalidGrantAccount)?;
     authorize_grant_revoke(true, owner.address().as_array(), header.owner())
         .map_err(grant_auth_error)?;
-    verify_grant_pda(&grant_addr, header)?;
+    verify_pda(&grant_addr, header)?;
     header.revoke();
     Ok(())
 }
 
-/// `11: CloseGrant` — `[authority(s), grant_pda(w), rent_recipient(w)]`.
+/// `10: RevokeGrant` — `[owner(s), grant_pda(w)]`.
 #[inline(never)]
-pub fn close_grant(accounts: &mut [AccountView]) -> ProgramResult {
+pub fn revoke_grant(accounts: &mut [AccountView]) -> ProgramResult {
+    revoke_grant_checked(accounts, verify_grant_pda)
+}
+
+/// Executes the full body of `11: CloseGrant` with injectable PDA verifier and clock reader.
+#[inline(always)]
+pub fn close_grant_checked<F, C>(
+    accounts: &mut [AccountView],
+    verify_pda: F,
+    read_now_ts: C,
+) -> ProgramResult
+where
+    F: FnOnce(&Address, &GrantAccountHeader) -> ProgramResult,
+    C: FnOnce() -> Result<i64, ProgramError>,
+{
     let [authority, grant_pda, rent_recipient] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -285,11 +302,11 @@ pub fn close_grant(accounts: &mut [AccountView]) -> ProgramResult {
         let data = grant_pda.try_borrow()?;
         let parsed = GrantAccount::parse(&data).map_err(|_| BallistaError::InvalidGrantAccount)?;
         let header = parsed.header();
-        verify_grant_pda(grant_pda.address(), header)?;
+        verify_pda(grant_pda.address(), header)?;
 
         let is_owner = pubkey_eq(authority.address().as_array(), header.owner());
         let now_ts = if !is_owner && header.expiry_ts() > 0 {
-            read_clock()?.unix_timestamp
+            read_now_ts()?
         } else {
             0
         };
@@ -307,6 +324,12 @@ pub fn close_grant(accounts: &mut [AccountView]) -> ProgramResult {
     }
 
     zero_and_close_grant(rent_recipient, grant_pda)
+}
+
+/// `11: CloseGrant` — `[authority(s), grant_pda(w), rent_recipient(w)]`.
+#[inline(never)]
+pub fn close_grant(accounts: &mut [AccountView]) -> ProgramResult {
+    close_grant_checked(accounts, verify_grant_pda, || Ok(read_clock()?.unix_timestamp))
 }
 
 /// `12: RunAsGrant` — `[template(ro), grant_pda(w), vault_pda(ro/w), caller(s if !PUBLIC),
@@ -479,17 +502,20 @@ pub fn run_as_grant<'data>(
     Ok(())
 }
 
-/// `13: VaultOwnerInvoke` — `[owner(s), vault_pda(ro/w), target_program(exec), ...cpi_accounts]`.
-#[inline(never)]
-pub fn vault_owner_invoke(
-    accounts: &mut [AccountView],
-    policy_template: &[u8; 32],
-    salt: u16,
-    vault_bump: u8,
+/// Validates all `13: VaultOwnerInvoke` accounts, target program, pre-derived `expected_vault`,
+/// explicit masks, and forwarded CPI account privileges without allocating, invoking
+/// `on_cpi_account(i, acct, is_writable, is_signer)` for each authorized CPI account.
+#[inline(always)]
+pub fn validate_vault_owner_invoke_checked<'a, F>(
+    accounts: &'a [AccountView],
+    expected_vault: &Address,
     explicit_masks: Option<(u64, u64)>,
     cpi_data: &[u8],
-) -> ProgramResult {
-    let accounts: &[AccountView] = accounts;
+    mut on_cpi_account: F,
+) -> ProgramResult
+where
+    F: FnMut(usize, &'a AccountView, bool, bool),
+{
     if accounts.len() > MAX_RUNTIME_ACCOUNTS {
         return Err(BallistaError::InvalidAccountRange.into());
     }
@@ -509,9 +535,6 @@ pub fn vault_owner_invoke(
     )
     .map_err(vault_invoke_error)?;
 
-    let expected_vault =
-        pda::create_vault_address(owner.address().as_array(), policy_template, salt, vault_bump)
-            .ok_or(BallistaError::InvalidVaultAccount)?;
     if !pubkey_eq(vault_pda.address().as_array(), expected_vault.as_array()) {
         return Err(BallistaError::InvalidVaultAccount.into());
     }
@@ -528,8 +551,6 @@ pub fn vault_owner_invoke(
         }
     }
 
-    let mut metas = Vec::with_capacity(cpi_len);
-    let mut views = Vec::with_capacity(cpi_len);
     let vault_addr = vault_pda.address().as_array();
     for (i, acct) in cpi_accounts.iter().enumerate() {
         let req_masks = explicit_masks.map(|(w_mask, s_mask)| {
@@ -547,13 +568,49 @@ pub fn vault_owner_invoke(
             CpiAuthError::MissingRequiredSignature => ProgramError::MissingRequiredSignature,
             _ => BallistaError::InvalidInstructionData.into(),
         })?;
-        metas.push(InstructionAccount::new(
-            acct.address(),
-            auth.is_writable,
-            auth.is_signer,
-        ));
-        views.push(acct);
+        on_cpi_account(i, acct, auth.is_writable, auth.is_signer);
     }
+    Ok(())
+}
+
+/// `13: VaultOwnerInvoke` — `[owner(s), vault_pda(ro/w), target_program(exec), ...cpi_accounts]`.
+#[inline(never)]
+pub fn vault_owner_invoke(
+    accounts: &mut [AccountView],
+    policy_template: &[u8; 32],
+    salt: u16,
+    vault_bump: u8,
+    explicit_masks: Option<(u64, u64)>,
+    cpi_data: &[u8],
+) -> ProgramResult {
+    let accounts: &[AccountView] = accounts;
+    if accounts.len() > MAX_RUNTIME_ACCOUNTS {
+        return Err(BallistaError::InvalidAccountRange.into());
+    }
+    let [owner, _vault_pda, target_program, cpi_accounts @ ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let expected_vault =
+        pda::create_vault_address(owner.address().as_array(), policy_template, salt, vault_bump)
+            .ok_or(BallistaError::InvalidVaultAccount)?;
+
+    let mut metas = Vec::with_capacity(cpi_accounts.len());
+    let mut views = Vec::with_capacity(cpi_accounts.len());
+    validate_vault_owner_invoke_checked(
+        accounts,
+        &expected_vault,
+        explicit_masks,
+        cpi_data,
+        |_i, acct, is_writable, is_signer| {
+            metas.push(InstructionAccount::new(
+                acct.address(),
+                is_writable,
+                is_signer,
+            ));
+            views.push(acct);
+        },
+    )?;
 
     let salt_le = salt.to_le_bytes();
     let bump_bytes = [vault_bump];
@@ -573,6 +630,7 @@ pub fn vault_owner_invoke(
     dispatch_invoke_signed(&instruction, views.as_slice(), &[signer])
 }
 
+#[inline(always)]
 fn verify_grant_pda(grant_addr: &Address, header: &GrantAccountHeader) -> ProgramResult {
     let expected_vault = pda::create_vault_address(
         header.owner(),

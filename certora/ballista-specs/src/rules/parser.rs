@@ -252,6 +252,20 @@ mod tests {
         let trailer_bytes = encode_post_conditions(&conds).unwrap();
         assert!(PostConditionTrailer::parse_for_accounts(&trailer_bytes, 2).is_ok());
         assert!(PostConditionTrailer::parse_for_accounts(&trailer_bytes, 1).is_err());
+        let mut trailing = trailer_bytes.clone();
+        trailing.push(0xFF);
+        assert_eq!(
+            PostConditionTrailer::parse(&trailing),
+            Err(PostConditionError::TrailingBytes)
+        );
+
+        let mut bad_grant = vec![0u8; GRANT_ACCOUNT_HEADER_LEN + MAX_GRANT_STATE_LEN + 1];
+        bad_grant[..GRANT_ACCOUNT_HEADER_LEN].copy_from_slice(hdr.as_bytes());
+        bad_grant[5] = (MAX_GRANT_STATE_LEN + 1) as u8;
+        assert_eq!(
+            GrantAccount::parse(&bad_grant).unwrap_err(),
+            GrantAccountError::InvalidStateLength(MAX_GRANT_STATE_LEN + 1)
+        );
 
         rule_short_payloads_are_truncated_not_misparsed();
         rule_parsed_sections_exactly_consume_the_payload();

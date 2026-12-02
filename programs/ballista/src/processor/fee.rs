@@ -22,23 +22,27 @@ use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
     sysvars::{rent::Rent, Sysvar},
-    AccountView, ProgramResult,
+    AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::{Allocate, Assign, Transfer};
 
 use crate::{error::BallistaError, utils::pda};
 
-/// `14: InitFeeConfig` — `[upgrade_authority(s), payer(s,w), program_data(ro), fee_config(w),
-/// system_program(ro,exec)]`.
-#[inline(never)]
-pub fn init_fee_config(
-    accounts: &mut [AccountView],
+/// Validates all accounts, BPF `ProgramData` upgrade authority, parameters, and constructs the
+/// canonical [`FeeConfigHeader`] for `14: InitFeeConfig` against pre-resolved PDAs.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn validate_init_fee_config_checked(
+    accounts: &[AccountView],
+    expected_program_data: &Address,
+    expected_fee_config: &Address,
+    fee_bump: u8,
     flags: u8,
     authority: &[u8; 32],
     treasury: &[u8; 32],
     template_fee_lamports: u64,
     grant_fee_lamports: u64,
-) -> ProgramResult {
+) -> Result<FeeConfigHeader, ProgramError> {
     if accounts.len() < 5 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
@@ -51,11 +55,6 @@ pub fn init_fee_config(
     if system_program.address() != &pinocchio_system::ID || !system_program.executable() {
         return Err(ProgramError::IncorrectProgramId);
     }
-
-    let (expected_program_data, _) =
-        pda::get_program_data_address().ok_or(BallistaError::InvalidFeeAuthority)?;
-    let (expected_fee_config, fee_bump) =
-        pda::get_fee_config_address().ok_or(BallistaError::InvalidFeeConfig)?;
 
     // Scoped shared borrow of `program_data` dropped strictly before any System Program CPI.
     {
@@ -85,14 +84,47 @@ pub fn init_fee_config(
         .map_err(fee_config_error)?;
     }
 
-    let header = FeeConfigHeader::new(
+    FeeConfigHeader::new(
         fee_bump,
         *authority,
         *treasury,
         template_fee_lamports,
         grant_fee_lamports,
     )
-    .map_err(|_| BallistaError::InvalidFeeConfig)?;
+    .map_err(|_| BallistaError::InvalidFeeConfig.into())
+}
+
+/// `14: InitFeeConfig` — `[upgrade_authority(s), payer(s,w), program_data(ro), fee_config(w),
+/// system_program(ro,exec)]`.
+#[inline(never)]
+pub fn init_fee_config(
+    accounts: &mut [AccountView],
+    flags: u8,
+    authority: &[u8; 32],
+    treasury: &[u8; 32],
+    template_fee_lamports: u64,
+    grant_fee_lamports: u64,
+) -> ProgramResult {
+    let (expected_program_data, _) =
+        pda::get_program_data_address().ok_or(BallistaError::InvalidFeeAuthority)?;
+    let (expected_fee_config, fee_bump) =
+        pda::get_fee_config_address().ok_or(BallistaError::InvalidFeeConfig)?;
+
+    let header = validate_init_fee_config_checked(
+        accounts,
+        &expected_program_data,
+        &expected_fee_config,
+        fee_bump,
+        flags,
+        authority,
+        treasury,
+        template_fee_lamports,
+        grant_fee_lamports,
+    )?;
+
+    let [_, payer, _, fee_config, _] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
 
     // Pre-funded-tolerant PDA initialization (never calls `CreateAccount`).
     let bump_bytes = [fee_bump];
@@ -127,10 +159,14 @@ pub fn init_fee_config(
     Ok(())
 }
 
-/// `15: UpdateFeeConfig` — `[authority(s), fee_config(w)]`.
-#[inline(never)]
-pub fn update_fee_config(
+/// Executes the full authorization and in-place mutation of `15: UpdateFeeConfig` against a
+/// pre-resolved canonical `(expected_fee_config, expected_bump)` PDA.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn update_fee_config_checked(
     accounts: &mut [AccountView],
+    expected_fee_config: &Address,
+    expected_bump: u8,
     flags: u8,
     new_authority: &[u8; 32],
     new_treasury: &[u8; 32],
@@ -153,9 +189,7 @@ pub fn update_fee_config(
         return Err(BallistaError::AccountNotWritable.into());
     }
 
-    let (expected_fee_config, expected_bump) =
-        pda::get_fee_config_address().ok_or(BallistaError::InvalidFeeConfig)?;
-    if fee_config.address() != &expected_fee_config
+    if fee_config.address() != expected_fee_config
         || !fee_config.owned_by(&crate::ID)
         || fee_config.is_data_empty()
     {
@@ -194,18 +228,43 @@ pub fn update_fee_config(
     Ok(())
 }
 
-/// Resolves the singleton `FeeConfig` PDA (dropping its borrow immediately) and authorizes
-/// creation fee collection via [`authorize_creation_fee`].
+/// `15: UpdateFeeConfig` — `[authority(s), fee_config(w)]`.
 #[inline(never)]
-pub fn prepare_creation_fee(
+pub fn update_fee_config(
+    accounts: &mut [AccountView],
+    flags: u8,
+    new_authority: &[u8; 32],
+    new_treasury: &[u8; 32],
+    template_fee_lamports: u64,
+    grant_fee_lamports: u64,
+) -> ProgramResult {
+    let (expected_fee_config, expected_bump) =
+        pda::get_fee_config_address().ok_or(BallistaError::InvalidFeeConfig)?;
+    update_fee_config_checked(
+        accounts,
+        &expected_fee_config,
+        expected_bump,
+        flags,
+        new_authority,
+        new_treasury,
+        template_fee_lamports,
+        grant_fee_lamports,
+    )
+}
+
+/// Resolves `fee_config` against a pre-derived `(expected_fee_config, expected_bump)` PDA and
+/// authorizes creation fee collection via [`authorize_creation_fee`].
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn prepare_creation_fee_checked(
     fee_config: &AccountView,
     treasury: Option<&AccountView>,
+    expected_fee_config: &Address,
+    expected_bump: u8,
     kind: FeeKind,
     payer: &AccountView,
     forbidden_aliases: &[&[u8; 32]],
 ) -> Result<FeePaymentDecision, ProgramError> {
-    let (expected_fee_config, expected_bump) =
-        pda::get_fee_config_address().ok_or(BallistaError::InvalidFeeConfig)?;
     let state = {
         let fee_config_data = fee_config.try_borrow()?;
         resolve_fee_config_state(
@@ -234,6 +293,29 @@ pub fn prepare_creation_fee(
         treasury_info,
     )
     .map_err(fee_config_error)
+}
+
+/// Resolves the singleton `FeeConfig` PDA (dropping its borrow immediately) and authorizes
+/// creation fee collection via [`authorize_creation_fee`].
+#[inline(never)]
+pub fn prepare_creation_fee(
+    fee_config: &AccountView,
+    treasury: Option<&AccountView>,
+    kind: FeeKind,
+    payer: &AccountView,
+    forbidden_aliases: &[&[u8; 32]],
+) -> Result<FeePaymentDecision, ProgramError> {
+    let (expected_fee_config, expected_bump) =
+        pda::get_fee_config_address().ok_or(BallistaError::InvalidFeeConfig)?;
+    prepare_creation_fee_checked(
+        fee_config,
+        treasury,
+        &expected_fee_config,
+        expected_bump,
+        kind,
+        payer,
+        forbidden_aliases,
+    )
 }
 
 /// Transfers `decision.lamports` from `payer` to `treasury` via `SystemProgram::Transfer` iff

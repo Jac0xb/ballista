@@ -9,7 +9,7 @@
 
 use crate::instruction::{FEE_UPDATE_FLAGS_MASK, FEE_UPDATE_FLAG_FREEZE_AUTHORITY};
 use crate::template::{
-    unpack_b4, unpack_r3, AccountConstraint, CapabilityManifest, CpiDescriptor, FeeConfigAccount,
+    unpack_b4, AccountConstraint, CapabilityManifest, CpiDescriptor, FeeConfigAccount,
     PubkeyRecord, TemplateError, ACCOUNT_DYNAMIC_WRITABLE, ACCOUNT_EXECUTABLE, ACCOUNT_FLAGS_MASK,
     ACCOUNT_SIGNER, ACCOUNT_VAULT_SIGNER, ACCOUNT_WRITABILITY_MASK, ACCOUNT_WRITABLE,
     ALU128_ABS_I128, ALU128_CAST_U64_TO_U128, ALU64_ABS_I64, ALU64_BOOL_AND, ALU64_BOOL_NOT,
@@ -43,28 +43,22 @@ use crate::template::{
     TEMPLATE_STATE_FINALIZED, TEMPLATE_STATE_UPLOADING, UPGRADEABLE_LOADER_STATE_PROGRAM_DATA,
 };
 
-#[inline]
+#[inline(always)]
 const fn pubkey_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut i = 0;
-    while i < 32 {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    let w0 = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        ^ u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let w1 = u64::from_ne_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+        ^ u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let w2 = u64::from_ne_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]])
+        ^ u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    let w3 = u64::from_ne_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]])
+        ^ u64::from_ne_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+    (w0 | w1 | w2 | w3) == 0
 }
 
-#[inline]
+#[inline(always)]
 const fn is_zero_pubkey(k: &[u8; 32]) -> bool {
-    let mut i = 0;
-    while i < 32 {
-        if k[i] != 0 {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    pubkey_eq(k, &[0u8; 32])
 }
 
 /// Template lifecycle operations gated by [`authorize_lifecycle_transition`].
@@ -1196,72 +1190,8 @@ pub fn authorize_creation_fee(
     })
 }
 
-/// Exact `a × b` as `(high, low)` using only native 32×32→64 wrapping multiplies.
-/// Never lowers to compiler-rt's `__multi3`.
-#[inline(always)]
-pub const fn mul64(a: u64, b: u64) -> (u64, u64) {
-    const MASK: u64 = u32::MAX as u64;
-    let (a1, a0) = (a >> 32, a & MASK);
-    let (b1, b0) = (b >> 32, b & MASK);
-    let p00 = a0.wrapping_mul(b0);
-    let p01 = a0.wrapping_mul(b1);
-    let p10 = a1.wrapping_mul(b0);
-    let p11 = a1.wrapping_mul(b1);
-    let middle = (p00 >> 32)
-        .wrapping_add(p01 & MASK)
-        .wrapping_add(p10 & MASK);
-    let low = (p00 & MASK) | (middle << 32);
-    let high = p11
-        .wrapping_add(p01 >> 32)
-        .wrapping_add(p10 >> 32)
-        .wrapping_add(middle >> 32);
-    (high, low)
-}
-
-/// `(high × 2^64 + low) ÷ divisor` and remainder, given `high < divisor` (Hacker's Delight `divlu`).
-/// Native 64-bit operations only — never lowers to compiler-rt's `__udivti3`.
-#[inline(always)]
-const fn divlu(high: u64, low: u64, divisor: u64) -> (u64, u64) {
-    const HALF: u64 = 1 << 32;
-    const MASK: u64 = HALF - 1;
-    let shift = divisor.leading_zeros();
-    let divisor = divisor << shift;
-    let (d1, d0) = (divisor >> 32, divisor & MASK);
-    let n32 = if shift == 0 {
-        high
-    } else {
-        (high << shift) | (low >> (64 - shift))
-    };
-    let n10 = low << shift;
-    let (n1, n0) = (n10 >> 32, n10 & MASK);
-
-    let mut q1 = n32 / d1;
-    let mut rhat = n32.wrapping_sub(q1.wrapping_mul(d1));
-    while q1 >= HALF || q1.wrapping_mul(d0) > (rhat << 32) | n1 {
-        q1 -= 1;
-        rhat += d1;
-        if rhat >= HALF {
-            break;
-        }
-    }
-    let n21 = (n32 << 32)
-        .wrapping_add(n1)
-        .wrapping_sub(q1.wrapping_mul(divisor));
-    let mut q0 = n21 / d1;
-    rhat = n21.wrapping_sub(q0.wrapping_mul(d1));
-    while q0 >= HALF || q0.wrapping_mul(d0) > (rhat << 32) | n0 {
-        q0 -= 1;
-        rhat += d1;
-        if rhat >= HALF {
-            break;
-        }
-    }
-    let remainder = (n21 << 32)
-        .wrapping_add(n0)
-        .wrapping_sub(q0.wrapping_mul(divisor))
-        >> shift;
-    ((q1 << 32) | q0, remainder)
-}
+pub use crate::math::mul64;
+use crate::math::divlu;
 
 /// Deterministic overflow-free linear Dutch-auction bounty (`OP_DUTCH_BOUNTY`):
 /// - `min_bounty > max_bounty` → `None` (`InvalidDutchBounty`)
@@ -1307,9 +1237,9 @@ pub const fn compute_dutch_bounty(
 ///
 /// Uses ZERO global byte lookup tables so formal verification tools (Certora/Kani) analyze
 /// instruction framing directly without array-lookup indirection.
+/// Byte-granular variant of [`instruction_word_len`] operating directly on `[op, f1, _, f3]`.
 #[inline]
-pub const fn instruction_word_len(w0: u32) -> Option<usize> {
-    let op = (w0 & 0xFF) as u8;
+pub const fn instruction_word_len_bytes(op: u8, f1: u8, f3: u8) -> Option<usize> {
     match op {
         OP_LOAD_INPUT
         | OP_MOVE
@@ -1330,17 +1260,14 @@ pub const fn instruction_word_len(w0: u32) -> Option<usize> {
         | OP_INVOKE
         | OP_INVOKE_VAULT_SIGNED => Some(1),
 
-        OP_CONST => {
-            let kind = ((w0 >> 8) & 0xFF) as u8;
-            match kind {
-                CONST_BOOL | CONST_U64 | CONST_I64 | CONST_PUBKEY => Some(1),
-                CONST_U128 | CONST_I128 | CONST_BYTES => Some(2),
-                _ => None,
-            }
-        }
+        OP_CONST => match f1 {
+            CONST_BOOL | CONST_U64 | CONST_I64 | CONST_PUBKEY => Some(1),
+            CONST_U128 | CONST_I128 | CONST_BYTES => Some(2),
+            _ => None,
+        },
 
         OP_ALU_64 | OP_ALU_128 | OP_CMP_64 | OP_CMP_128 => {
-            let sub = ((w0 >> 26) & 0x3F) as u8;
+            let sub = f3 >> 2;
             if (sub & ALU_FLAG_IMM_RHS) != 0 {
                 Some(2)
             } else {
@@ -1373,23 +1300,31 @@ pub const fn instruction_word_len(w0: u32) -> Option<usize> {
     }
 }
 
-/// Pure `match` canonical instruction encoding checker.
-///
-/// Validates opcode range, word count, sub-op validity, flag masks, and that every unused byte or
-/// bit in `w0`, `w1` (if `word_len >= 2`), and `w2` (if `word_len == 3`) is strictly canonical
-/// (`0`, or `NO_INDEX` where explicitly specified). Returns the instruction's word length (`1..=3`).
 #[inline]
-pub const fn verify_instruction_canonical(
-    w0: u32,
+pub const fn instruction_word_len(w0: u32) -> Option<usize> {
+    instruction_word_len_bytes((w0 & 0xFF) as u8, ((w0 >> 8) & 0xFF) as u8, ((w0 >> 24) & 0xFF) as u8)
+}
+
+/// Byte-granular pure `match` canonical instruction encoding checker.
+///
+/// Identical to [`verify_instruction_canonical`] except it takes the four little-endian header
+/// bytes `(op, f1, f2, f3)` directly so static verifiers and bounded model checkers can constant-
+/// fold `match op` without masking a packed `u32`.
+#[inline]
+pub const fn verify_instruction_canonical_bytes(
+    op: u8,
+    f1: u8,
+    f2: u8,
+    f3: u8,
     w1: u32,
     _w2: u32,
     pc: usize,
 ) -> Result<usize, TemplateError> {
-    let Some(word_len) = instruction_word_len(w0) else {
+    let Some(word_len) = instruction_word_len_bytes(op, f1, f3) else {
         return Err(TemplateError::InvalidInstruction(pc));
     };
-    let (op, f1, f2, f3) = unpack_b4(w0);
-    let (_, _dst, _a, b_r3, sub_r3) = unpack_r3(w0);
+    let b_r3 = ((f2 >> 4) & 0x0F) | ((f3 & 0x03) << 4);
+    let sub_r3 = f3 >> 2;
     let (w1_0, w1_1, w1_2, w1_3) = unpack_b4(w1);
 
     match op {
@@ -1747,6 +1682,22 @@ pub const fn verify_instruction_canonical(
     Ok(word_len)
 }
 
+/// Pure `match` canonical instruction encoding checker.
+///
+/// Validates opcode range, word count, sub-op validity, flag masks, and that every unused byte or
+/// bit in `w0`, `w1` (if `word_len >= 2`), and `w2` (if `word_len == 3`) is strictly canonical
+/// (`0`, or `NO_INDEX` where explicitly specified). Returns the instruction's word length (`1..=3`).
+#[inline]
+pub const fn verify_instruction_canonical(
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    pc: usize,
+) -> Result<usize, TemplateError> {
+    let (op, f1, f2, f3) = unpack_b4(w0);
+    verify_instruction_canonical_bytes(op, f1, f2, f3, w1, w2, pc)
+}
+
 /// Static base VM compute units (`600 + 40 * (fixed + stride * max_iter)`).
 #[inline]
 pub const fn static_base_cu(fixed_accounts: usize, batch_stride: usize, batch_max_iterations: usize) -> u32 {
@@ -1754,16 +1705,10 @@ pub const fn static_base_cu(fixed_accounts: usize, batch_stride: usize, batch_ma
     600u32.saturating_add(40u32.saturating_mul(worst_accounts as u32))
 }
 
-/// Static per-instruction WC-CU weight from §6.6 of `BVM2` and Phase 2 §4.4.
-///
-/// `extra_len` supplies:
-/// - for `OP_EQ_FIXED(bytes)`: `max(a.bytes_max_len, b.bytes_max_len)`
-/// - for `OP_SHA256`, `OP_EMIT`, `OP_SET_RETURN_DATA`: `max_encoded_bytes`
-/// - for `OP_VERIFY_MERKLE`: `proof.bytes_max_len`
+/// Byte-granular static per-instruction WC-CU weight from §6.6 of `BVM2` and Phase 2 §4.4.
 #[inline]
-pub const fn static_instruction_cu(w0: u32, extra_len: usize) -> u32 {
-    let (op, f1, _, _) = unpack_b4(w0);
-    let (_, _, _, _, sub_r3) = unpack_r3(w0);
+pub const fn static_instruction_cu_bytes(op: u8, f1: u8, f3: u8, extra_len: usize) -> u32 {
+    let sub_r3 = f3 >> 2;
     match op {
         OP_LOAD_INPUT | OP_CONST | OP_MOVE | OP_ENDIF | OP_BYTES_LEN | OP_REQUIRE | OP_IF
         | OP_ELSE | OP_BREAK_IF | OP_SELECT => 30,
@@ -1832,14 +1777,27 @@ pub const fn static_instruction_cu(w0: u32, extra_len: usize) -> u32 {
     }
 }
 
+/// Static per-instruction WC-CU weight from §6.6 of `BVM2` and Phase 2 §4.4.
+///
+/// `extra_len` supplies:
+/// - for `OP_EQ_FIXED(bytes)`: `max(a.bytes_max_len, b.bytes_max_len)`
+/// - for `OP_SHA256`, `OP_EMIT`, `OP_SET_RETURN_DATA`: `max_encoded_bytes`
+/// - for `OP_VERIFY_MERKLE`: `proof.bytes_max_len`
+#[inline]
+pub const fn static_instruction_cu(w0: u32, extra_len: usize) -> u32 {
+    let (op, f1, _, f3) = unpack_b4(w0);
+    static_instruction_cu_bytes(op, f1, f3, extra_len)
+}
+
 /// Computes `(pinned_callee_count, callee_set_hash)` per §3.4 without heap allocation.
-pub fn compute_callee_set_hash(
+/// Generic monomorphized variant of [`compute_callee_set_hash`] (zero `&dyn Fn` vtables).
+pub fn compute_callee_set_hash_with<F: Fn(&[&[u8]]) -> [u8; 32]>(
     cpis: &[CpiDescriptor],
     fixed_account_count: usize,
     batch_stride: usize,
     accounts: &[AccountConstraint],
     pubkeys: &[PubkeyRecord],
-    callee_hasher: Option<&dyn Fn(&[&[u8]]) -> [u8; 32]>,
+    callee_hasher: Option<F>,
 ) -> (u8, [u8; 32]) {
     if cpis.is_empty() {
         return (0, [0x00; 32]);
@@ -1903,6 +1861,24 @@ pub fn compute_callee_set_hash(
     };
 
     (unique as u8, hash)
+}
+
+pub fn compute_callee_set_hash(
+    cpis: &[CpiDescriptor],
+    fixed_account_count: usize,
+    batch_stride: usize,
+    accounts: &[AccountConstraint],
+    pubkeys: &[PubkeyRecord],
+    callee_hasher: Option<&dyn Fn(&[&[u8]]) -> [u8; 32]>,
+) -> (u8, [u8; 32]) {
+    compute_callee_set_hash_with(
+        cpis,
+        fixed_account_count,
+        batch_stride,
+        accounts,
+        pubkeys,
+        callee_hasher,
+    )
 }
 
 fn resolve_constraint_any(

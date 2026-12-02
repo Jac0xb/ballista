@@ -124,7 +124,9 @@ pub enum RunOrigin<'data> {
     Grant(&'data GrantOrigin<'data>),
 }
 
-const _: () = assert!(core::mem::size_of::<RunOrigin<'_>>() == 16);
+const _: () = {
+    assert!(core::mem::size_of::<RunOrigin<'_>>() == 16);
+};
 
 impl<'data> RunOrigin<'data> {
     #[inline(always)]
@@ -2819,36 +2821,34 @@ fn exec_signed_delta(w0: u32, regs: &mut Regs<'_, '_>) -> RunResult<()> {
     let (_, dst, after_reg, before_reg, mode) = unpack_r3(w0);
     match mode {
         DELTA_U64_TO_I64 => {
-            let diff = (regs.get_w64(after_reg)? as i128) - (regs.get_w64(before_reg)? as i128);
-            let narrowed = i64::try_from(diff).map_err(|_| BallistaError::ArithmeticOverflow)?;
+            let narrowed = ballista_common::math::signed_delta_u64_to_i64(
+                regs.get_w64(after_reg)?,
+                regs.get_w64(before_reg)?,
+            )
+            .map_err(math::map_math_error)?;
             regs.set_w64(dst, narrowed as u64)
         }
         DELTA_U64_TO_I128 => {
-            let diff = (regs.get_w64(after_reg)? as i128) - (regs.get_w64(before_reg)? as i128);
+            let diff = ballista_common::math::signed_delta_u64_to_i128(
+                regs.get_w64(after_reg)?,
+                regs.get_w64(before_reg)?,
+            );
             regs.set_w128(dst, diff as u128)
         }
         DELTA_I64_TO_I128 => {
-            let diff = ((regs.get_w64(after_reg)? as i64) as i128)
-                - ((regs.get_w64(before_reg)? as i64) as i128);
+            let diff = ballista_common::math::signed_delta_i64_to_i128(
+                regs.get_w64(after_reg)? as i64,
+                regs.get_w64(before_reg)? as i64,
+            );
             regs.set_w128(dst, diff as u128)
         }
         DELTA_U128_TO_I128 => {
-            let after = regs.get_w128(after_reg)?;
-            let before = regs.get_w128(before_reg)?;
-            let res = if after >= before {
-                let diff = after - before;
-                if diff > i128::MAX as u128 {
-                    return Err(BallistaError::ArithmeticOverflow.into());
-                }
-                diff
-            } else {
-                let diff = before - after;
-                if diff > (1u128 << 127) {
-                    return Err(BallistaError::ArithmeticOverflow.into());
-                }
-                diff.wrapping_neg()
-            };
-            regs.set_w128(dst, res)
+            let res = ballista_common::math::signed_delta_u128_to_i128(
+                regs.get_w128(after_reg)?,
+                regs.get_w128(before_reg)?,
+            )
+            .map_err(math::map_math_error)?;
+            regs.set_w128(dst, res as u128)
         }
         _ => Err(BallistaError::InvalidTemplateProgram.into()),
     }
@@ -3317,6 +3317,38 @@ fn exec_verify_merkle<'data>(
     regs.set_w64(dst_w64, u64::from(pubkey_eq(&h, &root)))
 }
 
+const _: () = {
+    assert!(MAX_PDA_SEEDS < pda::MAX_SEEDS);
+};
+
+struct PreimageSink<'a, const N: usize> {
+    buf: &'a mut [u8; N],
+    pos: usize,
+}
+
+impl<const N: usize> ByteSink for PreimageSink<'_, N> {
+    #[cfg_attr(feature = "spec-api", inline(never))]
+    #[cfg_attr(not(feature = "spec-api"), inline(always))]
+    fn push_bytes(&mut self, bytes: &[u8]) -> RunResult<()> {
+        let len = bytes.len();
+        if len > pda::MAX_SEED_LEN {
+            return Err(BallistaError::InvalidPdaDerivation.into());
+        }
+        let start = self.pos;
+        let end = start.wrapping_add(len);
+        if end > N - pda::PREIMAGE_SUFFIX_LEN {
+            return Err(BallistaError::InvalidPdaDerivation.into());
+        }
+        if let Some(dst) = self.buf.get_mut(start..end) {
+            dst.copy_from_slice(bytes);
+        } else {
+            return Err(BallistaError::InvalidPdaDerivation.into());
+        }
+        self.pos = end;
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn exec_pda<'data>(
@@ -3345,35 +3377,106 @@ fn exec_pda<'data>(
         .get(seg_start..seg_end)
         .ok_or(BallistaError::InvalidTemplateProgram)?;
 
-    let mut preimage = pda::Preimage::<{ pda::GENERAL_PREIMAGE_LEN }>::new();
-    let mut seed_buf = [0u8; MAX_PDA_SEED_LEN];
-    for seg in segments {
-        let seed_len = {
-            let mut sink = FixedSink::new(&mut seed_buf);
-            encode_segment(program, regs, return_bufs, seg, &mut sink)?;
-            sink.len
-        };
-        preimage
-            .push_seed(&seed_buf[..seed_len])
-            .ok_or(BallistaError::InvalidPdaDerivation)?;
-    }
-
-    let derived = if create_with_bump {
-        let bump = u8::try_from(regs.get_w64(bump_reg)?)
-            .map_err(|_| BallistaError::InvalidPdaDerivation)?;
-        preimage
-            .push_seed(&[bump])
-            .ok_or(BallistaError::InvalidPdaDerivation)?;
-        preimage
-            .create(program_account.address())
-            .ok_or(BallistaError::InvalidPdaDerivation)?
+    if seg_len <= 3 {
+        exec_pda_with::<{ pda::preimage_capacity(3 * 32) }>(
+            program,
+            program_account.address(),
+            segments,
+            create_with_bump,
+            dst_pk,
+            bump_reg,
+            regs,
+            return_bufs,
+        )
     } else {
-        let (addr, _) = preimage
-            .find(program_account.address())
-            .ok_or(BallistaError::InvalidPdaDerivation)?;
-        addr
+        exec_pda_large(
+            program,
+            program_account.address(),
+            segments,
+            create_with_bump,
+            dst_pk,
+            bump_reg,
+            regs,
+            return_bufs,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn exec_pda_large<'data>(
+    program: &ProgramView<'data>,
+    program_id: &Address,
+    segments: &[DataSegment],
+    create_with_bump: bool,
+    dst_pk: u8,
+    bump_reg: u8,
+    regs: &mut Regs<'_, 'data>,
+    return_bufs: &[Box<[u8]>],
+) -> RunResult<()> {
+    exec_pda_with::<{ pda::GENERAL_PREIMAGE_LEN }>(
+        program,
+        program_id,
+        segments,
+        create_with_bump,
+        dst_pk,
+        bump_reg,
+        regs,
+        return_bufs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn exec_pda_with<'data, const N: usize>(
+    program: &ProgramView<'data>,
+    program_id: &Address,
+    segments: &[DataSegment],
+    create_with_bump: bool,
+    dst_pk: u8,
+    bump_reg: u8,
+    regs: &mut Regs<'_, 'data>,
+    return_bufs: &[Box<[u8]>],
+) -> RunResult<()> {
+    let mut buf = [0u8; N];
+    let bump_at = {
+        let mut sink = PreimageSink {
+            buf: &mut buf,
+            pos: 0,
+        };
+        for seg in segments {
+            encode_segment(program, regs, return_bufs, seg, &mut sink)?;
+        }
+        sink.pos
     };
-    regs.set_pk(dst_pk, derived.to_bytes())
+
+    let bump = if create_with_bump {
+        u8::try_from(regs.get_w64(bump_reg)?).map_err(|_| BallistaError::InvalidPdaDerivation)?
+    } else {
+        u8::MAX
+    };
+    let end = bump_at.wrapping_add(pda::PREIMAGE_SUFFIX_LEN);
+    let Some(tail) = buf.get_mut(bump_at..end) else {
+        return Err(BallistaError::InvalidPdaDerivation.into());
+    };
+    tail[0] = bump;
+    tail[1..33].copy_from_slice(program_id.as_array());
+    tail[33..54].copy_from_slice(pda::PDA_MARKER);
+
+    let Some(preimage) = buf.get_mut(..end) else {
+        return Err(BallistaError::InvalidPdaDerivation.into());
+    };
+    let mut derived = [0u8; 32];
+    let ok = if create_with_bump {
+        pda::create_from_preimage(preimage, &mut derived)
+    } else {
+        pda::find_from_preimage(preimage, bump_at, &mut derived).is_some()
+    };
+    if !ok {
+        return Err(BallistaError::InvalidPdaDerivation.into());
+    }
+    regs.set_pk(dst_pk, derived)
 }
 
 #[cold]
@@ -3659,10 +3762,8 @@ fn invoke_cpi_build<'data, const VAULT_SIGNED: bool>(
         }
         let fixed_count = program.header.fixed_account_count();
         let stride = program.header.batch_stride();
-        let metas_spare = &mut scratch.metas.spare_capacity_mut()[..account_len];
-        let views_spare = &mut scratch.views.spare_capacity_mut()[..account_len];
         let mut has_vault_signer = false;
-        for (i, record) in records.iter().enumerate() {
+        for record in records {
             let (acct_idx, constraint_idx) = if (record.account & ITERATION_ACCOUNT_BIT) == 0 {
                 let idx = record.account as usize;
                 if idx >= fixed_count {
@@ -3714,20 +3815,15 @@ fn invoke_cpi_build<'data, const VAULT_SIGNED: bool>(
             {
                 return Err(BallistaError::StrictReadonlyViolation.into());
             }
-            metas_spare[i].write(InstructionAccount::new(
+            scratch.metas.push(InstructionAccount::new(
                 account.address(),
                 auth.is_writable,
                 auth.is_signer,
             ));
-            views_spare[i].write(account);
+            scratch.views.push(account);
         }
         if VAULT_SIGNED && !has_vault_signer {
             return Err(BallistaError::InvalidTemplateProgram.into());
-        }
-        // SAFETY: the loop initialized `0..account_len` in both empty `Vec`s.
-        unsafe {
-            scratch.metas.set_len(account_len);
-            scratch.views.set_len(account_len);
         }
 
         if let Some(group) = descriptor.account_group() {
@@ -4175,8 +4271,8 @@ fn loop_cache_plan(program: &ProgramView<'_>, body: &[[u8; 4]]) -> (Option<(usiz
     (Some((cpi_idx, is_vault)), invariant)
 }
 
-/// Destination for encoded segment bytes: `Vec<u8>` (CPI / SHA-256 / EMIT / SET_RETURN_DATA)
-/// or [`FixedSink`] (PDA seeds). Zero `OutputSink` LLVM workaround needed.
+/// Destination for encoded segment bytes (`Vec<u8>`, bounded PDA seed sink, or `FixedSink`).
+/// Zero `OutputSink` LLVM workaround needed.
 pub trait ByteSink {
     fn push_bytes(&mut self, bytes: &[u8]) -> RunResult<()>;
 }
@@ -4190,11 +4286,13 @@ impl ByteSink for Vec<u8> {
     }
 }
 
+#[cfg(feature = "spec-api")]
 pub struct FixedSink<'buffer> {
     buffer: &'buffer mut [u8],
     pub len: usize,
 }
 
+#[cfg(feature = "spec-api")]
 impl<'buffer> FixedSink<'buffer> {
     #[inline(always)]
     pub fn new(buffer: &'buffer mut [u8]) -> Self {
@@ -4202,6 +4300,7 @@ impl<'buffer> FixedSink<'buffer> {
     }
 }
 
+#[cfg(feature = "spec-api")]
 impl ByteSink for FixedSink<'_> {
     #[cfg_attr(feature = "spec-api", inline(never))]
     fn push_bytes(&mut self, bytes: &[u8]) -> RunResult<()> {

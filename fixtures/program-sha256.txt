@@ -1,4 +1,4 @@
 # SHA-256 of target/deploy/ballista.so as `pnpm build:program` builds it (cargo-build-sbf 4.1.0,
 # platform tools v1.54). Checked by scripts/program-hash.sh; change it only on purpose, with
 # scripts/program-hash.sh --update, in the commit that changes the binary.
-1932831ae723071488d8d3ce78e1ab86fa683310246850b6655a1727151579a5  ballista.so
+b27eaca81dc9a98b62056af08967ec368636a3b8094a9b04d57ef039be2b3b75  ballista.so

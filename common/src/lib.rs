@@ -4,5 +4,9 @@ extern crate alloc;
 
 pub mod instruction;
 #[forbid(unsafe_code)]
+pub mod guard;
+#[forbid(unsafe_code)]
 pub mod kernel;
+#[forbid(unsafe_code)]
+pub mod math;
 pub mod template;

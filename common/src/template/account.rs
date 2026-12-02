@@ -37,7 +37,9 @@ pub const CAP_VAULT_ELIGIBLE_REQUIREMENTS: u32 = CAP_IMMUTABLE
     | CAP_NO_SELF_REENTRY
     | CAP_NO_CLOCK_BRANCH
     | CAP_NO_UNSCANNED_GROUPS;
-const _: () = assert!(CAP_VAULT_ELIGIBLE_REQUIREMENTS == 0x085B);
+const _: () = {
+    assert!(CAP_VAULT_ELIGIBLE_REQUIREMENTS == 0x085B);
+};
 
 // Informational effect presence flags (bits 16..=26).
 pub const CAP_FORWARDS_UNSCANNED_GROUP: u32 = 1 << 16;
@@ -137,7 +139,9 @@ pub struct CapabilityManifest {
 }
 
 pub const CAPABILITY_MANIFEST_LEN: usize = size_of::<CapabilityManifest>();
-const _: () = assert!(CAPABILITY_MANIFEST_LEN == 48);
+const _: () = {
+    assert!(CAPABILITY_MANIFEST_LEN == 48);
+};
 
 impl CapabilityManifest {
     pub const ZERO: Self = Self {
@@ -217,7 +221,9 @@ pub struct TemplateAccountHeader {
 }
 
 pub const TEMPLATE_ACCOUNT_HEADER_LEN: usize = size_of::<TemplateAccountHeader>();
-const _: () = assert!(TEMPLATE_ACCOUNT_HEADER_LEN == 128);
+const _: () = {
+    assert!(TEMPLATE_ACCOUNT_HEADER_LEN == 128);
+};
 
 impl TemplateAccountHeader {
     pub fn new_uploading(
@@ -552,25 +558,27 @@ pub struct GrantAccountHeader {
 }
 
 pub const GRANT_ACCOUNT_HEADER_LEN: usize = size_of::<GrantAccountHeader>();
-const _: () = assert!(GRANT_ACCOUNT_HEADER_LEN == 200);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, discriminator) == 0);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, version) == 1);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, bump) == 2);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, vault_bump) == 3);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, flags) == 4);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, state_len) == 5);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, salt_le) == 6);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, grant_id_le) == 8);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, reserved0) == 10);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, owner) == 16);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, policy_template) == 48);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, template_payload_hash) == 80);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, delegate) == 112);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, bound_params_hash) == 144);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, max_runs_le) == 176);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, runs_used_le) == 180);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, expiry_ts_le) == 184);
-const _: () = assert!(core::mem::offset_of!(GrantAccountHeader, ready_slot_le) == 192);
+const _: () = {
+    assert!(GRANT_ACCOUNT_HEADER_LEN == 200);
+    assert!(core::mem::offset_of!(GrantAccountHeader, discriminator) == 0);
+    assert!(core::mem::offset_of!(GrantAccountHeader, version) == 1);
+    assert!(core::mem::offset_of!(GrantAccountHeader, bump) == 2);
+    assert!(core::mem::offset_of!(GrantAccountHeader, vault_bump) == 3);
+    assert!(core::mem::offset_of!(GrantAccountHeader, flags) == 4);
+    assert!(core::mem::offset_of!(GrantAccountHeader, state_len) == 5);
+    assert!(core::mem::offset_of!(GrantAccountHeader, salt_le) == 6);
+    assert!(core::mem::offset_of!(GrantAccountHeader, grant_id_le) == 8);
+    assert!(core::mem::offset_of!(GrantAccountHeader, reserved0) == 10);
+    assert!(core::mem::offset_of!(GrantAccountHeader, owner) == 16);
+    assert!(core::mem::offset_of!(GrantAccountHeader, policy_template) == 48);
+    assert!(core::mem::offset_of!(GrantAccountHeader, template_payload_hash) == 80);
+    assert!(core::mem::offset_of!(GrantAccountHeader, delegate) == 112);
+    assert!(core::mem::offset_of!(GrantAccountHeader, bound_params_hash) == 144);
+    assert!(core::mem::offset_of!(GrantAccountHeader, max_runs_le) == 176);
+    assert!(core::mem::offset_of!(GrantAccountHeader, runs_used_le) == 180);
+    assert!(core::mem::offset_of!(GrantAccountHeader, expiry_ts_le) == 184);
+    assert!(core::mem::offset_of!(GrantAccountHeader, ready_slot_le) == 192);
+};
 
 impl GrantAccountHeader {
     /// Constructs a canonical new `GrantAccountHeader` with `runs_used = 0`.
@@ -848,16 +856,18 @@ pub struct FeeConfigHeader {
 }
 
 pub const FEE_CONFIG_ACCOUNT_LEN: usize = size_of::<FeeConfigHeader>();
-const _: () = assert!(FEE_CONFIG_ACCOUNT_LEN == 88);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, discriminator) == 0);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, version) == 1);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, bump) == 2);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, flags) == 3);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, reserved0) == 4);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, authority) == 8);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, treasury) == 40);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, template_fee_lamports_le) == 72);
-const _: () = assert!(core::mem::offset_of!(FeeConfigHeader, grant_fee_lamports_le) == 80);
+const _: () = {
+    assert!(FEE_CONFIG_ACCOUNT_LEN == 88);
+    assert!(core::mem::offset_of!(FeeConfigHeader, discriminator) == 0);
+    assert!(core::mem::offset_of!(FeeConfigHeader, version) == 1);
+    assert!(core::mem::offset_of!(FeeConfigHeader, bump) == 2);
+    assert!(core::mem::offset_of!(FeeConfigHeader, flags) == 3);
+    assert!(core::mem::offset_of!(FeeConfigHeader, reserved0) == 4);
+    assert!(core::mem::offset_of!(FeeConfigHeader, authority) == 8);
+    assert!(core::mem::offset_of!(FeeConfigHeader, treasury) == 40);
+    assert!(core::mem::offset_of!(FeeConfigHeader, template_fee_lamports_le) == 72);
+    assert!(core::mem::offset_of!(FeeConfigHeader, grant_fee_lamports_le) == 80);
+};
 
 impl FeeConfigHeader {
     /// Constructs a canonical v1 [`FeeConfigHeader`].

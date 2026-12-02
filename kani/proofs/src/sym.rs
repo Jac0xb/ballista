@@ -123,6 +123,44 @@ impl Sym for i64 {
 }
 
 #[cfg(not(kani))]
+impl Sym for u128 {
+    #[inline]
+    fn any_host() -> Self {
+        match next_u64() & 15 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => u64::MAX as u128,
+            4 => (u64::MAX as u128) + 1,
+            5 => i128::MAX as u128,
+            6 => 1u128 << 127,
+            7 => u128::MAX - 1,
+            8 => u128::MAX,
+            _ => ((next_u64() as u128) << 64) | (next_u64() as u128),
+        }
+    }
+}
+
+#[cfg(not(kani))]
+impl Sym for i128 {
+    #[inline]
+    fn any_host() -> Self {
+        match next_u64() & 15 {
+            0 => 0,
+            1 => 1,
+            2 => -1,
+            3 => 2,
+            4 => -2,
+            5 => u64::MAX as i128,
+            6 => (u64::MAX as i128) + 1,
+            7 => i128::MIN,
+            8 => i128::MAX,
+            _ => (((next_u64() as u128) << 64) | (next_u64() as u128)) as i128,
+        }
+    }
+}
+
+#[cfg(not(kani))]
 impl Sym for usize {
     #[inline]
     fn any_host() -> Self {
@@ -157,6 +195,19 @@ pub fn any<T: Sym>() -> T {
     {
         T::any_host()
     }
+}
+
+/// Returns an unconstrained symbolic boolean under Kani, or a seeded test boolean on host.
+#[inline]
+pub fn any_bool() -> bool {
+    any::<bool>()
+}
+
+/// Returns an unconstrained symbolic fixed-size byte array `[u8; N]` under Kani, or a seeded
+/// test byte array on host.
+#[inline]
+pub fn any_bytes<const N: usize>() -> [u8; N] {
+    any::<[u8; N]>()
 }
 
 /// Returns a symbolic `usize` in `lo..=hi`.
@@ -241,6 +292,34 @@ pub fn windowed_u64(window: u32) -> u64 {
     let mid = any::<u64>() & mask;
     let top = any::<u64>() & mask;
     low | (mid << (32 - window / 2)) | (top << (64 - window))
+}
+
+/// A `u128` whose symbolic bits sit in four `window`-bit windows: low (`0..window`), straddling
+/// bit 64 (`64 - window/2..`), and top (`128 - window..128`), plus an optional low-mid window
+/// at bit 32. Keeps 128-bit multiplication/division proofs fast in CBMC while exercising 32-bit,
+/// 64-bit, and 128-bit limb boundaries and top-bit carries.
+#[inline]
+pub fn windowed_u128(window: u32) -> u128 {
+    let mask = (1u128 << window) - 1;
+    let w0 = (any::<u64>() as u128) & mask;
+    let w1 = (any::<u64>() as u128) & mask;
+    let w2 = (any::<u64>() as u128) & mask;
+    w0 | (w1 << (64 - window / 2)) | (w2 << (128 - window))
+}
+
+/// Loop-free 32-byte array equality (`4×u64` XOR) so harnesses with small `#[kani::unwind(N)]`
+/// never trigger CBMC's `<builtin-library-memcmp>` byte loop.
+#[inline(always)]
+pub const fn eq_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let w0 = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        ^ u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let w1 = u64::from_ne_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+        ^ u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let w2 = u64::from_ne_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]])
+        ^ u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    let w3 = u64::from_ne_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]])
+        ^ u64::from_ne_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+    (w0 | w1 | w2 | w3) == 0
 }
 
 /// Kani reachability check (`kani::cover!` under `cfg(kani)`, no-op on host).

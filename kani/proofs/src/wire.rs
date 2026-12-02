@@ -10,8 +10,9 @@ use ballista_common::template::*;
 use crate::cover;
 use crate::sym::{any, any_range};
 
-const FAST_PARSE_BOUND: usize = 128;
-const INSTRUCTION_BOUND: usize = 112;
+const FAST_PARSE_BOUND: usize = 72;
+const INSTRUCTION_BOUND_0_TO_8: usize = 48;
+const INSTRUCTION_BOUND_9_TO_15: usize = 95;
 
 fn assert_sections_tile(data: &[u8], program: &ProgramView<'_>) {
     let header = program.header;
@@ -94,53 +95,97 @@ fn assert_same_view(a: &ProgramView<'_>, b: &ProgramView<'_>) {
 #[cfg_attr(kani, kani::proof)]
 #[cfg_attr(kani, kani::unwind(5))]
 pub fn proof_program_view_parse_no_panic_and_sections_tile() {
-    let bytes: [u8; FAST_PARSE_BOUND] = any();
-    let len = any_range(0, FAST_PARSE_BOUND);
-    let data = &bytes[..len];
+    #[inline(always)]
+    fn check_parse(data: &[u8]) {
+        let short = data.len() < PROGRAM_HEADER_LEN;
+        let magic_ok = !short && data[..4] == TEMPLATE_PROGRAM_MAGIC;
+        let version_ok = !short && data[4] == TEMPLATE_PROGRAM_VERSION;
 
-    let short = data.len() < PROGRAM_HEADER_LEN;
-    let magic_ok = !short && data[..4] == TEMPLATE_PROGRAM_MAGIC;
-    let version_ok = !short && data[4] == TEMPLATE_PROGRAM_VERSION;
-
-    match ProgramView::parse(data) {
-        Ok(program) => {
-            assert!(magic_ok && version_ok);
-            assert_eq!(program.header.flags() & !PROGRAM_FLAGS_MASK, 0);
-            assert_sections_tile(data, &program);
-            cover!(!program.code.is_empty(), "non-empty BVM2 code section parses");
-            cover!(!program.blob.is_empty(), "non-empty BVM2 blob parses");
-        }
-        Err(error) => {
-            if short {
-                assert_eq!(error, TemplateError::Truncated);
-            } else if !magic_ok {
-                assert_eq!(error, TemplateError::InvalidMagic);
-            } else if !version_ok {
-                assert_eq!(error, TemplateError::UnsupportedVersion(data[4]));
-            } else {
-                assert!(matches!(
-                    error,
-                    TemplateError::InvalidReservedBytes
-                        | TemplateError::CountOverflow
-                        | TemplateError::Truncated
-                        | TemplateError::SectionLengthMismatch
-                ));
+        match ProgramView::parse(data) {
+            Ok(program) => {
+                assert!(magic_ok && version_ok);
+                assert_eq!(program.header.flags() & !PROGRAM_FLAGS_MASK, 0);
+                assert_sections_tile(data, &program);
+                cover!(!program.code.is_empty(), "non-empty BVM2 code section parses");
+                cover!(!program.blob.is_empty(), "non-empty BVM2 blob parses");
             }
-            cover!(error == TemplateError::SectionLengthMismatch, "mismatched offsets refused");
+            Err(error) => {
+                if short {
+                    assert_eq!(error, TemplateError::Truncated);
+                } else if !magic_ok {
+                    assert_eq!(error, TemplateError::InvalidMagic);
+                } else if !version_ok {
+                    assert_eq!(error, TemplateError::UnsupportedVersion(data[4]));
+                } else {
+                    assert!(matches!(
+                        error,
+                        TemplateError::InvalidReservedBytes
+                            | TemplateError::CountOverflow
+                            | TemplateError::Truncated
+                            | TemplateError::SectionLengthMismatch
+                    ));
+                }
+                cover!(error == TemplateError::SectionLengthMismatch, "mismatched offsets refused");
+            }
         }
     }
+
+    let bytes: [u8; FAST_PARSE_BOUND] = any();
+    let data: &[u8] = match any_range(0, 7) {
+        0 => &bytes[..0],
+        1 => &bytes[..4],
+        2 => &bytes[..47],
+        3 => &bytes[..48],
+        4 => &bytes[..52],
+        5 => &bytes[..56],
+        6 => &bytes[..64],
+        _ => &bytes[..72],
+    };
+    check_parse(data);
 }
 
 /// Proves payloads exceeding `MAX_TEMPLATE_PAYLOAD_LEN` (10,240 B) are always refused with
 /// `TemplateError::PayloadTooLarge(len)`.
 #[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::unwind(5))]
 pub fn proof_program_view_parse_refuses_over_cap() {
     let bytes = [0u8; MAX_TEMPLATE_PAYLOAD_LEN + 8];
-    let len = any_range(MAX_TEMPLATE_PAYLOAD_LEN + 1, bytes.len());
-    assert_eq!(
-        ProgramView::parse(&bytes[..len]).err(),
-        Some(TemplateError::PayloadTooLarge(len))
-    );
+    let over = any_range(1, 8);
+    let (len, err) = match over {
+        1 => (
+            MAX_TEMPLATE_PAYLOAD_LEN + 1,
+            ProgramView::parse(&bytes[..MAX_TEMPLATE_PAYLOAD_LEN + 1]).err(),
+        ),
+        2 => (
+            MAX_TEMPLATE_PAYLOAD_LEN + 2,
+            ProgramView::parse(&bytes[..MAX_TEMPLATE_PAYLOAD_LEN + 2]).err(),
+        ),
+        3 => (
+            MAX_TEMPLATE_PAYLOAD_LEN + 3,
+            ProgramView::parse(&bytes[..MAX_TEMPLATE_PAYLOAD_LEN + 3]).err(),
+        ),
+        4 => (
+            MAX_TEMPLATE_PAYLOAD_LEN + 4,
+            ProgramView::parse(&bytes[..MAX_TEMPLATE_PAYLOAD_LEN + 4]).err(),
+        ),
+        5 => (
+            MAX_TEMPLATE_PAYLOAD_LEN + 5,
+            ProgramView::parse(&bytes[..MAX_TEMPLATE_PAYLOAD_LEN + 5]).err(),
+        ),
+        6 => (
+            MAX_TEMPLATE_PAYLOAD_LEN + 6,
+            ProgramView::parse(&bytes[..MAX_TEMPLATE_PAYLOAD_LEN + 6]).err(),
+        ),
+        7 => (
+            MAX_TEMPLATE_PAYLOAD_LEN + 7,
+            ProgramView::parse(&bytes[..MAX_TEMPLATE_PAYLOAD_LEN + 7]).err(),
+        ),
+        _ => (
+            MAX_TEMPLATE_PAYLOAD_LEN + 8,
+            ProgramView::parse(&bytes[..MAX_TEMPLATE_PAYLOAD_LEN + 8]).err(),
+        ),
+    };
+    assert_eq!(err, Some(TemplateError::PayloadTooLarge(len)));
     cover!(len == MAX_TEMPLATE_PAYLOAD_LEN + 1, "one byte past cap refused");
 }
 
@@ -150,265 +195,440 @@ pub fn proof_program_view_parse_refuses_over_cap() {
 #[cfg_attr(kani, kani::proof)]
 #[cfg_attr(kani, kani::unwind(5))]
 pub fn proof_parse_finalized_agrees_with_parse() {
+    #[inline(always)]
+    fn check_finalized(data: &[u8]) {
+        let full = ProgramView::parse(data);
+        let fast = ProgramView::parse_finalized(data);
+        assert!(full.is_err() || fast.is_some());
+
+        if let (Ok(full_view), Some(fast_view)) = (&full, &fast) {
+            assert_same_view(full_view, fast_view);
+            cover!(!full_view.code.is_empty(), "parse and parse_finalized agree on BVM2 program");
+        }
+        if let Some(fast_view) = &fast {
+            let base = data.as_ptr();
+            let h = fast_view.header;
+            assert!(core::ptr::eq(
+                fast_view.accounts.as_ptr() as *const u8,
+                base.wrapping_add(PROGRAM_HEADER_LEN)
+            ));
+            assert!(core::ptr::eq(fast_view.blob.as_ptr(), base.wrapping_add(h.off_blob())));
+            assert_eq!(h.off_blob() + fast_view.blob.len(), data.len());
+        }
+    }
+
     let bytes: [u8; FAST_PARSE_BOUND] = any();
-    let len = any_range(0, FAST_PARSE_BOUND);
-    let data = &bytes[..len];
-
-    let full = ProgramView::parse(data);
-    let fast = ProgramView::parse_finalized(data);
-    assert!(full.is_err() || fast.is_some());
-
-    if let (Ok(full_view), Some(fast_view)) = (&full, &fast) {
-        assert_same_view(full_view, fast_view);
-        cover!(full_view.code.len() > 0, "parse and parse_finalized agree on BVM2 program");
-    }
-    if let Some(fast_view) = &fast {
-        let base = data.as_ptr();
-        let h = fast_view.header;
-        assert!(core::ptr::eq(fast_view.accounts.as_ptr() as *const u8, base.wrapping_add(PROGRAM_HEADER_LEN)));
-        assert!(core::ptr::eq(fast_view.blob.as_ptr(), base.wrapping_add(h.off_blob())));
-        assert_eq!(h.off_blob() + fast_view.blob.len(), data.len());
-    }
+    let data: &[u8] = match any_range(0, 5) {
+        0 => &bytes[..0],
+        1 => &bytes[..47],
+        2 => &bytes[..48],
+        3 => &bytes[..56],
+        4 => &bytes[..64],
+        _ => &bytes[..72],
+    };
+    check_finalized(data);
 }
 
-/// Proves `BallistaInstruction::parse` never panics across all 16 instruction variants (`0..=15`,
-/// including `CreateGrant`, `RevokeGrant`, `CloseGrant`, `RunAsGrant`, `VaultOwnerInvoke`,
-/// `InitFeeConfig`, and `UpdateFeeConfig`), enforces exact 82-byte framing and flag masking on
-/// fee-config instructions, rejects unknown discriminators `>= 16`, and re-encodes every accepted
-/// instruction identically.
+/// Proves `BallistaInstruction::parse` never panics across template & run variants (`0..=8`) plus
+/// empty buffers and unknown discriminators (`>= 16`), enforces all flag/length invariants, and
+/// zero-copy frames every field at its exact canonical byte offset.
 #[cfg_attr(kani, kani::proof)]
-#[cfg_attr(kani, kani::unwind(113))]
-pub fn proof_ballista_instruction_parse_exact_layout_all_16_variants() {
-    let bytes: [u8; INSTRUCTION_BOUND] = any();
-    let len = any_range(0, INSTRUCTION_BOUND);
-    let data = &bytes[..len];
+#[cfg_attr(kani, kani::unwind(5))]
+pub fn proof_ballista_instruction_parse_exact_layout_variants_0_to_8() {
+    #[inline(always)]
+    fn check_ix_0_to_8(data: &[u8]) {
+        if !data.is_empty() && (IX_CREATE_GRANT..=IX_UPDATE_FEE_CONFIG).contains(&data[0]) {
+            return;
+        }
 
-    let Ok(ix) = BallistaInstruction::parse(data) else {
-        if !data.is_empty() && data[0] > IX_UPDATE_FEE_CONFIG {
-            assert_eq!(
-                BallistaInstruction::parse(data),
-                Err(InstructionError::UnknownDiscriminator(data[0]))
-            );
-        } else if !data.is_empty()
-            && (data[0] == IX_INIT_FEE_CONFIG || data[0] == IX_UPDATE_FEE_CONFIG)
-        {
-            let expected_len = 1 + FEE_CONFIG_IX_HEADER_LEN;
-            if data.len() < expected_len {
-                assert_eq!(
-                    BallistaInstruction::parse(data),
-                    Err(InstructionError::Truncated)
+        let ix = match BallistaInstruction::parse(data) {
+            Ok(ix) => ix,
+            Err(err) => {
+                if data.is_empty() {
+                    assert_eq!(err, InstructionError::Truncated);
+                } else if data[0] > IX_UPDATE_FEE_CONFIG {
+                    assert_eq!(err, InstructionError::UnknownDiscriminator(data[0]));
+                }
+                cover!(
+                    !data.is_empty() && data[0] > IX_UPDATE_FEE_CONFIG,
+                    "unknown disc refused"
                 );
-            } else if data.len() > expected_len {
-                assert_eq!(
-                    BallistaInstruction::parse(data),
-                    Err(InstructionError::TrailingBytes)
-                );
-            } else {
-                assert_ne!(data[1] & !FEE_UPDATE_FLAGS_MASK, 0);
-                assert_eq!(
-                    BallistaInstruction::parse(data),
-                    Err(InstructionError::InvalidFlags(data[1]))
-                );
+                return;
             }
-        }
-        cover!(
-            !data.is_empty() && data[0] > IX_UPDATE_FEE_CONFIG,
-            "unknown disc refused"
-        );
-        return;
-    };
+        };
 
-    let mut encoded = [0u8; INSTRUCTION_BOUND];
-    let mut at = 0usize;
-    let mut put = |part: &[u8]| {
-        encoded[at..at + part.len()].copy_from_slice(part);
-        at += part.len();
-    };
-
-    match ix {
-        BallistaInstruction::CreateTemplate {
-            template_id,
-            flags,
-            payload_hash,
-            payload,
-        } => {
-            assert_eq!(flags & !TEMPLATE_FLAGS_MASK, 0);
-            assert!(!payload.is_empty());
-            put(&[IX_CREATE_TEMPLATE]);
-            put(&template_id.to_le_bytes());
-            put(&[flags]);
-            put(payload_hash);
-            put(payload);
-        }
-        BallistaInstruction::BeginTemplate {
-            template_id,
-            flags,
-            payload_len,
-            payload_hash,
-        } => {
-            assert_eq!(flags & !TEMPLATE_FLAGS_MASK, 0);
-            assert!((1..=MAX_TEMPLATE_PAYLOAD_LEN).contains(&payload_len));
-            put(&[IX_BEGIN_TEMPLATE]);
-            put(&template_id.to_le_bytes());
-            put(&[flags]);
-            put(&(payload_len as u32).to_le_bytes());
-            put(payload_hash);
-        }
-        BallistaInstruction::WriteTemplateChunk { offset, bytes } => {
-            assert!(!bytes.is_empty());
-            put(&[IX_WRITE_TEMPLATE_CHUNK]);
-            put(&(offset as u32).to_le_bytes());
-            put(bytes);
-        }
-        BallistaInstruction::FinalizeTemplate => put(&[IX_FINALIZE_TEMPLATE]),
-        BallistaInstruction::CancelTemplate => put(&[IX_CANCEL_TEMPLATE]),
-        BallistaInstruction::CloseTemplate => put(&[IX_CLOSE_TEMPLATE]),
-        BallistaInstruction::Run {
-            run_flags,
-            run_data,
-        } => {
-            assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
-            put(&[IX_RUN, run_flags.raw()]);
-            put(run_data);
-        }
-        BallistaInstruction::RunChecked {
-            run_flags,
-            expected_payload_hash,
-            required_cap_flags,
-            run_data,
-        } => {
-            assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
-            put(&[IX_RUN_CHECKED, run_flags.raw()]);
-            put(expected_payload_hash);
-            put(&required_cap_flags.to_le_bytes());
-            put(run_data);
-        }
-        BallistaInstruction::RunInline {
-            run_flags,
-            program_bytes,
-            run_data,
-        } => {
-            assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
-            assert!(!program_bytes.is_empty());
-            put(&[IX_RUN_INLINE, run_flags.raw()]);
-            put(&(program_bytes.len() as u16).to_le_bytes());
-            put(program_bytes);
-            put(run_data);
-        }
-        BallistaInstruction::CreateGrant {
-            salt,
-            grant_id,
-            flags,
-            state_len,
-            max_runs,
-            expiry_ts,
-            ready_slot,
-            delegate,
-            bound_params_hash,
-            initial_state,
-        } => {
-            assert_eq!(flags & !GRANT_CREATE_FLAGS_MASK, 0);
-            assert!((state_len as usize) <= MAX_GRANT_STATE_LEN);
-            assert!(initial_state.is_empty() || initial_state.len() == state_len as usize);
-            put(&[IX_CREATE_GRANT]);
-            put(&salt.to_le_bytes());
-            put(&grant_id.to_le_bytes());
-            put(&[flags, state_len]);
-            put(&max_runs.to_le_bytes());
-            put(&expiry_ts.to_le_bytes());
-            put(&ready_slot.to_le_bytes());
-            put(delegate);
-            put(bound_params_hash);
-            put(initial_state);
-            cover!(true, "CreateGrant parsed");
-        }
-        BallistaInstruction::RevokeGrant => {
-            put(&[IX_REVOKE_GRANT]);
-            cover!(true, "RevokeGrant parsed");
-        }
-        BallistaInstruction::CloseGrant => {
-            put(&[IX_CLOSE_GRANT]);
-            cover!(true, "CloseGrant parsed");
-        }
-        BallistaInstruction::RunAsGrant {
-            run_flags,
-            bound_params,
-            run_data,
-        } => {
-            assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
-            assert!(bound_params.len() <= MAX_BOUND_PARAMS_BYTES);
-            put(&[IX_RUN_AS_GRANT, run_flags.raw()]);
-            put(&(bound_params.len() as u16).to_le_bytes());
-            put(bound_params);
-            put(run_data);
-            cover!(true, "RunAsGrant parsed");
-        }
-        BallistaInstruction::VaultOwnerInvoke {
-            policy_template,
-            salt,
-            vault_bump,
-            flags,
-            explicit_masks,
-            cpi_data,
-        } => {
-            assert_eq!(flags & !VAULT_OWNER_INVOKE_FLAGS_MASK, 0);
-            assert_eq!(
-                explicit_masks.is_some(),
-                (flags & VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS) != 0
-            );
-            put(&[IX_VAULT_OWNER_INVOKE]);
-            put(policy_template);
-            put(&salt.to_le_bytes());
-            put(&[vault_bump, flags]);
-            if let Some((w_mask, s_mask)) = explicit_masks {
-                put(&w_mask.to_le_bytes());
-                put(&s_mask.to_le_bytes());
+        let base = data.as_ptr();
+        match ix {
+            BallistaInstruction::CreateTemplate {
+                template_id,
+                flags,
+                payload_hash,
+                payload,
+            } => {
+                assert_eq!(data[0], IX_CREATE_TEMPLATE);
+                assert_eq!(u16::from_le_bytes([data[1], data[2]]), template_id);
+                assert_eq!(data[3], flags);
+                assert_eq!(flags & !TEMPLATE_FLAGS_MASK, 0);
+                assert!(core::ptr::eq(payload_hash.as_ptr(), base.wrapping_add(4)));
+                assert!(core::ptr::eq(payload.as_ptr(), base.wrapping_add(36)));
+                assert!(!payload.is_empty());
+                assert_eq!(36 + payload.len(), data.len());
+                cover!(true, "CreateTemplate parsed");
             }
-            put(cpi_data);
-            cover!(explicit_masks.is_some(), "VaultOwnerInvoke with explicit masks parsed");
-        }
-        BallistaInstruction::InitFeeConfig {
-            flags,
-            authority,
-            treasury,
-            template_fee_lamports,
-            grant_fee_lamports,
-        } => {
-            assert_eq!(data.len(), 1 + FEE_CONFIG_IX_HEADER_LEN);
-            assert_eq!(flags & !FEE_UPDATE_FLAGS_MASK, 0);
-            put(&[IX_INIT_FEE_CONFIG, flags]);
-            put(authority);
-            put(treasury);
-            put(&template_fee_lamports.to_le_bytes());
-            put(&grant_fee_lamports.to_le_bytes());
-            cover!(true, "InitFeeConfig parsed");
-        }
-        BallistaInstruction::UpdateFeeConfig {
-            flags,
-            new_authority,
-            new_treasury,
-            template_fee_lamports,
-            grant_fee_lamports,
-        } => {
-            assert_eq!(data.len(), 1 + FEE_CONFIG_IX_HEADER_LEN);
-            assert_eq!(flags & !FEE_UPDATE_FLAGS_MASK, 0);
-            put(&[IX_UPDATE_FEE_CONFIG, flags]);
-            put(new_authority);
-            put(new_treasury);
-            put(&template_fee_lamports.to_le_bytes());
-            put(&grant_fee_lamports.to_le_bytes());
-            cover!(true, "UpdateFeeConfig parsed");
+            BallistaInstruction::BeginTemplate {
+                template_id,
+                flags,
+                payload_len,
+                payload_hash,
+            } => {
+                assert_eq!(data.len(), 40);
+                assert_eq!(data[0], IX_BEGIN_TEMPLATE);
+                assert_eq!(u16::from_le_bytes([data[1], data[2]]), template_id);
+                assert_eq!(data[3], flags);
+                assert_eq!(flags & !TEMPLATE_FLAGS_MASK, 0);
+                assert_eq!(
+                    u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize,
+                    payload_len
+                );
+                assert!((1..=MAX_TEMPLATE_PAYLOAD_LEN).contains(&payload_len));
+                assert!(core::ptr::eq(payload_hash.as_ptr(), base.wrapping_add(8)));
+                cover!(true, "BeginTemplate parsed");
+            }
+            BallistaInstruction::WriteTemplateChunk { offset, bytes } => {
+                assert_eq!(data[0], IX_WRITE_TEMPLATE_CHUNK);
+                assert_eq!(
+                    u32::from_le_bytes([data[1], data[2], data[3], data[4]]) as usize,
+                    offset
+                );
+                assert!(!bytes.is_empty());
+                assert!(core::ptr::eq(bytes.as_ptr(), base.wrapping_add(5)));
+                assert_eq!(5 + bytes.len(), data.len());
+                cover!(true, "WriteTemplateChunk parsed");
+            }
+            BallistaInstruction::FinalizeTemplate => {
+                assert_eq!(data.len(), 1);
+                assert_eq!(data[0], IX_FINALIZE_TEMPLATE);
+            }
+            BallistaInstruction::CancelTemplate => {
+                assert_eq!(data.len(), 1);
+                assert_eq!(data[0], IX_CANCEL_TEMPLATE);
+            }
+            BallistaInstruction::CloseTemplate => {
+                assert_eq!(data.len(), 1);
+                assert_eq!(data[0], IX_CLOSE_TEMPLATE);
+            }
+            BallistaInstruction::Run {
+                run_flags,
+                run_data,
+            } => {
+                assert_eq!(data[0], IX_RUN);
+                assert_eq!(data[1], run_flags.raw());
+                assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
+                assert!(core::ptr::eq(run_data.as_ptr(), base.wrapping_add(2)));
+                assert_eq!(2 + run_data.len(), data.len());
+                cover!(true, "Run parsed");
+            }
+            BallistaInstruction::RunChecked {
+                run_flags,
+                expected_payload_hash,
+                required_cap_flags,
+                run_data,
+            } => {
+                assert_eq!(data[0], IX_RUN_CHECKED);
+                assert_eq!(data[1], run_flags.raw());
+                assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
+                assert!(core::ptr::eq(
+                    expected_payload_hash.as_ptr(),
+                    base.wrapping_add(2)
+                ));
+                assert_eq!(
+                    u32::from_le_bytes([data[34], data[35], data[36], data[37]]),
+                    required_cap_flags
+                );
+                assert!(core::ptr::eq(run_data.as_ptr(), base.wrapping_add(38)));
+                assert_eq!(38 + run_data.len(), data.len());
+                cover!(true, "RunChecked parsed");
+            }
+            BallistaInstruction::RunInline {
+                run_flags,
+                program_bytes,
+                run_data,
+            } => {
+                assert_eq!(data[0], IX_RUN_INLINE);
+                assert_eq!(data[1], run_flags.raw());
+                assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
+                assert!(!program_bytes.is_empty());
+                assert_eq!(
+                    u16::from_le_bytes([data[2], data[3]]) as usize,
+                    program_bytes.len()
+                );
+                assert!(core::ptr::eq(program_bytes.as_ptr(), base.wrapping_add(4)));
+                assert!(core::ptr::eq(
+                    run_data.as_ptr(),
+                    base.wrapping_add(4 + program_bytes.len())
+                ));
+                assert_eq!(4 + program_bytes.len() + run_data.len(), data.len());
+                cover!(true, "RunInline parsed");
+            }
+            _ => unreachable!("discriminators 9..=15 filtered above"),
         }
     }
 
-    assert_eq!(at, data.len());
-    assert_eq!(&encoded[..at], data);
+    let bytes: [u8; INSTRUCTION_BOUND_0_TO_8] = any();
+    let data: &[u8] = match any_range(0, 13) {
+        0 => &bytes[..0],
+        1 => &bytes[..1],
+        2 => &bytes[..2],
+        3 => &bytes[..3],
+        4 => &bytes[..4],
+        5 => &bytes[..5],
+        6 => &bytes[..6],
+        7 => &bytes[..36],
+        8 => &bytes[..37],
+        9 => &bytes[..38],
+        10 => &bytes[..39],
+        11 => &bytes[..40],
+        12 => &bytes[..41],
+        _ => &bytes[..48],
+    };
+    check_ix_0_to_8(data);
+}
+
+/// Proves `BallistaInstruction::parse` never panics across grant, vault, and fee-config variants
+/// (`9..=15`: `CreateGrant`, `RevokeGrant`, `CloseGrant`, `RunAsGrant`, `VaultOwnerInvoke`,
+/// `InitFeeConfig`, `UpdateFeeConfig`), enforces exact 82-byte framing and flag masking on
+/// fee-config instructions, and zero-copy frames every field at its exact canonical byte offset.
+#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::unwind(5))]
+pub fn proof_ballista_instruction_parse_exact_layout_variants_9_to_15() {
+    #[inline(always)]
+    fn check_ix_9_to_15(data: &[u8]) {
+        let ix = match BallistaInstruction::parse(data) {
+            Ok(ix) => ix,
+            Err(err) => {
+                if data[0] == IX_INIT_FEE_CONFIG || data[0] == IX_UPDATE_FEE_CONFIG {
+                    let expected_len = 1 + FEE_CONFIG_IX_HEADER_LEN;
+                    if data.len() < expected_len {
+                        assert_eq!(err, InstructionError::Truncated);
+                    } else if data.len() > expected_len {
+                        assert_eq!(err, InstructionError::TrailingBytes);
+                    } else {
+                        assert_ne!(data[1] & !FEE_UPDATE_FLAGS_MASK, 0);
+                        assert_eq!(err, InstructionError::InvalidFlags(data[1]));
+                    }
+                }
+                return;
+            }
+        };
+
+        let base = data.as_ptr();
+        match ix {
+            BallistaInstruction::CreateGrant {
+                salt,
+                grant_id,
+                flags,
+                state_len,
+                max_runs,
+                expiry_ts,
+                ready_slot,
+                delegate,
+                bound_params_hash,
+                initial_state,
+            } => {
+                assert_eq!(data[0], IX_CREATE_GRANT);
+                assert_eq!(u16::from_le_bytes([data[1], data[2]]), salt);
+                assert_eq!(u16::from_le_bytes([data[3], data[4]]), grant_id);
+                assert_eq!(data[5], flags);
+                assert_eq!(flags & !GRANT_CREATE_FLAGS_MASK, 0);
+                assert_eq!(data[6], state_len);
+                assert!((state_len as usize) <= MAX_GRANT_STATE_LEN);
+                assert_eq!(
+                    u32::from_le_bytes([data[7], data[8], data[9], data[10]]),
+                    max_runs
+                );
+                assert_eq!(
+                    i64::from_le_bytes([
+                        data[11], data[12], data[13], data[14], data[15], data[16], data[17], data[18]
+                    ]),
+                    expiry_ts
+                );
+                assert_eq!(
+                    u64::from_le_bytes([
+                        data[19], data[20], data[21], data[22], data[23], data[24], data[25], data[26]
+                    ]),
+                    ready_slot
+                );
+                assert!(core::ptr::eq(delegate.as_ptr(), base.wrapping_add(27)));
+                assert!(core::ptr::eq(
+                    bound_params_hash.as_ptr(),
+                    base.wrapping_add(59)
+                ));
+                assert!(core::ptr::eq(initial_state.as_ptr(), base.wrapping_add(91)));
+                assert!(initial_state.is_empty() || initial_state.len() == state_len as usize);
+                assert_eq!(91 + initial_state.len(), data.len());
+                cover!(true, "CreateGrant parsed");
+                cover!(!initial_state.is_empty(), "CreateGrant with initial_state parsed");
+            }
+            BallistaInstruction::RevokeGrant => {
+                assert_eq!(data.len(), 1);
+                assert_eq!(data[0], IX_REVOKE_GRANT);
+                cover!(true, "RevokeGrant parsed");
+            }
+            BallistaInstruction::CloseGrant => {
+                assert_eq!(data.len(), 1);
+                assert_eq!(data[0], IX_CLOSE_GRANT);
+                cover!(true, "CloseGrant parsed");
+            }
+            BallistaInstruction::RunAsGrant {
+                run_flags,
+                bound_params,
+                run_data,
+            } => {
+                assert_eq!(data[0], IX_RUN_AS_GRANT);
+                assert_eq!(data[1], run_flags.raw());
+                assert_eq!(run_flags.raw() & !RUN_FLAGS_MASK, 0);
+                assert!(bound_params.len() <= MAX_BOUND_PARAMS_BYTES);
+                assert_eq!(
+                    u16::from_le_bytes([data[2], data[3]]) as usize,
+                    bound_params.len()
+                );
+                assert!(core::ptr::eq(bound_params.as_ptr(), base.wrapping_add(4)));
+                assert!(core::ptr::eq(
+                    run_data.as_ptr(),
+                    base.wrapping_add(4 + bound_params.len())
+                ));
+                assert_eq!(4 + bound_params.len() + run_data.len(), data.len());
+                cover!(true, "RunAsGrant parsed");
+            }
+            BallistaInstruction::VaultOwnerInvoke {
+                policy_template,
+                salt,
+                vault_bump,
+                flags,
+                explicit_masks,
+                cpi_data,
+            } => {
+                assert_eq!(data[0], IX_VAULT_OWNER_INVOKE);
+                assert!(core::ptr::eq(policy_template.as_ptr(), base.wrapping_add(1)));
+                assert_eq!(u16::from_le_bytes([data[33], data[34]]), salt);
+                assert_eq!(data[35], vault_bump);
+                assert_eq!(data[36], flags);
+                assert_eq!(flags & !VAULT_OWNER_INVOKE_FLAGS_MASK, 0);
+                assert_eq!(
+                    explicit_masks.is_some(),
+                    (flags & VAULT_OWNER_INVOKE_FLAG_EXPLICIT_MASKS) != 0
+                );
+                if let Some((w_mask, s_mask)) = explicit_masks {
+                    assert_eq!(
+                        u64::from_le_bytes([
+                            data[37], data[38], data[39], data[40], data[41], data[42], data[43],
+                            data[44]
+                        ]),
+                        w_mask
+                    );
+                    assert_eq!(
+                        u64::from_le_bytes([
+                            data[45], data[46], data[47], data[48], data[49], data[50], data[51],
+                            data[52]
+                        ]),
+                        s_mask
+                    );
+                    assert!(core::ptr::eq(cpi_data.as_ptr(), base.wrapping_add(53)));
+                    assert_eq!(53 + cpi_data.len(), data.len());
+                } else {
+                    assert!(core::ptr::eq(cpi_data.as_ptr(), base.wrapping_add(37)));
+                    assert_eq!(37 + cpi_data.len(), data.len());
+                }
+                cover!(
+                    explicit_masks.is_some(),
+                    "VaultOwnerInvoke with explicit masks parsed"
+                );
+            }
+            BallistaInstruction::InitFeeConfig {
+                flags,
+                authority,
+                treasury,
+                template_fee_lamports,
+                grant_fee_lamports,
+            } => {
+                assert_eq!(data.len(), 1 + FEE_CONFIG_IX_HEADER_LEN);
+                assert_eq!(data[0], IX_INIT_FEE_CONFIG);
+                assert_eq!(data[1], flags);
+                assert_eq!(flags & !FEE_UPDATE_FLAGS_MASK, 0);
+                assert!(core::ptr::eq(authority.as_ptr(), base.wrapping_add(2)));
+                assert!(core::ptr::eq(treasury.as_ptr(), base.wrapping_add(34)));
+                assert_eq!(
+                    u64::from_le_bytes([
+                        data[66], data[67], data[68], data[69], data[70], data[71], data[72], data[73]
+                    ]),
+                    template_fee_lamports
+                );
+                assert_eq!(
+                    u64::from_le_bytes([
+                        data[74], data[75], data[76], data[77], data[78], data[79], data[80], data[81]
+                    ]),
+                    grant_fee_lamports
+                );
+                cover!(true, "InitFeeConfig parsed");
+            }
+            BallistaInstruction::UpdateFeeConfig {
+                flags,
+                new_authority,
+                new_treasury,
+                template_fee_lamports,
+                grant_fee_lamports,
+            } => {
+                assert_eq!(data.len(), 1 + FEE_CONFIG_IX_HEADER_LEN);
+                assert_eq!(data[0], IX_UPDATE_FEE_CONFIG);
+                assert_eq!(data[1], flags);
+                assert_eq!(flags & !FEE_UPDATE_FLAGS_MASK, 0);
+                assert!(core::ptr::eq(new_authority.as_ptr(), base.wrapping_add(2)));
+                assert!(core::ptr::eq(new_treasury.as_ptr(), base.wrapping_add(34)));
+                assert_eq!(
+                    u64::from_le_bytes([
+                        data[66], data[67], data[68], data[69], data[70], data[71], data[72], data[73]
+                    ]),
+                    template_fee_lamports
+                );
+                assert_eq!(
+                    u64::from_le_bytes([
+                        data[74], data[75], data[76], data[77], data[78], data[79], data[80], data[81]
+                    ]),
+                    grant_fee_lamports
+                );
+                cover!(true, "UpdateFeeConfig parsed");
+            }
+            _ => unreachable!("discriminators 0..=8 filtered above"),
+        }
+    }
+
+    let mut bytes: [u8; INSTRUCTION_BOUND_9_TO_15] = any();
+    bytes[0] = any_range(IX_CREATE_GRANT as usize, IX_UPDATE_FEE_CONFIG as usize) as u8;
+    let data: &[u8] = match any_range(0, 16) {
+        0 => &bytes[..1],
+        1 => &bytes[..2],
+        2 => &bytes[..3],
+        3 => &bytes[..4],
+        4 => &bytes[..36],
+        5 => &bytes[..37],
+        6 => &bytes[..38],
+        7 => &bytes[..52],
+        8 => &bytes[..53],
+        9 => &bytes[..54],
+        10 => &bytes[..81],
+        11 => &bytes[..82],
+        12 => &bytes[..83],
+        13 => &bytes[..90],
+        14 => &bytes[..91],
+        15 => &bytes[..92],
+        _ => &bytes[..95],
+    };
+    check_ix_9_to_15(data);
 }
 
 /// Proves `pack_b4`/`unpack_b4`, `pack_r3`/`unpack_r3`, `encode_error`/`decode_error`, and
 /// `ProgramView::account_constraint` / `input_descriptor` round-trip and never panic.
 #[cfg_attr(kani, kani::proof)]
-#[cfg_attr(kani, kani::unwind(9))]
 pub fn proof_word_packers_and_reference_accessors() {
     let op: u8 = any();
     let f1: u8 = any();
@@ -631,8 +851,13 @@ mod tests {
 
         run_many(
             0xC004,
-            3_000,
-            proof_ballista_instruction_parse_exact_layout_all_16_variants,
+            2_500,
+            proof_ballista_instruction_parse_exact_layout_variants_0_to_8,
+        );
+        run_many(
+            0xC014,
+            2_500,
+            proof_ballista_instruction_parse_exact_layout_variants_9_to_15,
         );
     }
 

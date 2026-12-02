@@ -10,13 +10,17 @@ pub(crate) mod fee;
 #[cfg(feature = "spec-api")]
 pub mod fee;
 
+#[forbid(unsafe_code)]
 #[cfg(not(feature = "spec-api"))]
 pub(crate) mod grant;
+#[forbid(unsafe_code)]
 #[cfg(feature = "spec-api")]
 pub mod grant;
 
+#[forbid(unsafe_code)]
 #[cfg(not(feature = "spec-api"))]
 mod guard;
+#[forbid(unsafe_code)]
 #[cfg(feature = "spec-api")]
 pub mod guard;
 
@@ -25,13 +29,17 @@ mod introspect;
 #[cfg(feature = "spec-api")]
 pub mod introspect;
 
+#[forbid(unsafe_code)]
 #[cfg(not(feature = "spec-api"))]
 mod math;
+#[forbid(unsafe_code)]
 #[cfg(feature = "spec-api")]
 pub mod math;
 
+#[forbid(unsafe_code)]
 #[cfg(not(feature = "spec-api"))]
 mod trailer;
+#[forbid(unsafe_code)]
 #[cfg(feature = "spec-api")]
 pub mod trailer;
 

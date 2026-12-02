@@ -88,7 +88,9 @@ pub struct RunCheckedHeader {
 }
 
 pub const RUN_CHECKED_HEADER_LEN: usize = size_of::<RunCheckedHeader>();
-const _: () = assert!(RUN_CHECKED_HEADER_LEN == 37);
+const _: () = {
+    assert!(RUN_CHECKED_HEADER_LEN == 37);
+};
 
 impl RunCheckedHeader {
     pub const fn new(
@@ -119,7 +121,9 @@ pub struct RunInlineHeader {
 }
 
 pub const RUN_INLINE_HEADER_LEN: usize = size_of::<RunInlineHeader>();
-const _: () = assert!(RUN_INLINE_HEADER_LEN == 3);
+const _: () = {
+    assert!(RUN_INLINE_HEADER_LEN == 3);
+};
 
 impl RunInlineHeader {
     pub const fn new(run_flags: RunFlags, program_len: u16) -> Self {
@@ -152,16 +156,18 @@ pub struct CreateGrantHeader {
 }
 
 pub const CREATE_GRANT_HEADER_LEN: usize = size_of::<CreateGrantHeader>();
-const _: () = assert!(CREATE_GRANT_HEADER_LEN == 90);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, salt_le) == 0);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, grant_id_le) == 2);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, flags) == 4);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, state_len) == 5);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, max_runs_le) == 6);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, expiry_ts_le) == 10);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, ready_slot_le) == 18);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, delegate) == 26);
-const _: () = assert!(core::mem::offset_of!(CreateGrantHeader, bound_params_hash) == 58);
+const _: () = {
+    assert!(CREATE_GRANT_HEADER_LEN == 90);
+    assert!(core::mem::offset_of!(CreateGrantHeader, salt_le) == 0);
+    assert!(core::mem::offset_of!(CreateGrantHeader, grant_id_le) == 2);
+    assert!(core::mem::offset_of!(CreateGrantHeader, flags) == 4);
+    assert!(core::mem::offset_of!(CreateGrantHeader, state_len) == 5);
+    assert!(core::mem::offset_of!(CreateGrantHeader, max_runs_le) == 6);
+    assert!(core::mem::offset_of!(CreateGrantHeader, expiry_ts_le) == 10);
+    assert!(core::mem::offset_of!(CreateGrantHeader, ready_slot_le) == 18);
+    assert!(core::mem::offset_of!(CreateGrantHeader, delegate) == 26);
+    assert!(core::mem::offset_of!(CreateGrantHeader, bound_params_hash) == 58);
+};
 
 impl CreateGrantHeader {
     #[allow(clippy::too_many_arguments)]
@@ -217,7 +223,9 @@ pub struct RunAsGrantHeader {
 }
 
 pub const RUN_AS_GRANT_HEADER_LEN: usize = size_of::<RunAsGrantHeader>();
-const _: () = assert!(RUN_AS_GRANT_HEADER_LEN == 3);
+const _: () = {
+    assert!(RUN_AS_GRANT_HEADER_LEN == 3);
+};
 
 impl RunAsGrantHeader {
     pub const fn new(run_flags: RunFlags, bound_params_len: u16) -> Self {
@@ -245,11 +253,13 @@ pub struct VaultOwnerInvokeHeader {
 }
 
 pub const VAULT_OWNER_INVOKE_HEADER_LEN: usize = size_of::<VaultOwnerInvokeHeader>();
-const _: () = assert!(VAULT_OWNER_INVOKE_HEADER_LEN == 36);
-const _: () = assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, policy_template) == 0);
-const _: () = assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, salt_le) == 32);
-const _: () = assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, vault_bump) == 34);
-const _: () = assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, flags) == 35);
+const _: () = {
+    assert!(VAULT_OWNER_INVOKE_HEADER_LEN == 36);
+    assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, policy_template) == 0);
+    assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, salt_le) == 32);
+    assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, vault_bump) == 34);
+    assert!(core::mem::offset_of!(VaultOwnerInvokeHeader, flags) == 35);
+};
 
 impl VaultOwnerInvokeHeader {
     pub const fn new(policy_template: [u8; 32], salt: u16, vault_bump: u8, flags: u8) -> Self {
@@ -282,7 +292,9 @@ pub struct VaultOwnerInvokeMasks {
 }
 
 pub const VAULT_OWNER_INVOKE_MASKS_LEN: usize = size_of::<VaultOwnerInvokeMasks>();
-const _: () = assert!(VAULT_OWNER_INVOKE_MASKS_LEN == 16);
+const _: () = {
+    assert!(VAULT_OWNER_INVOKE_MASKS_LEN == 16);
+};
 
 impl VaultOwnerInvokeMasks {
     pub const fn new(writable_mask: u64, signer_mask: u64) -> Self {
@@ -316,12 +328,14 @@ pub struct FeeConfigIxHeader {
 }
 
 pub const FEE_CONFIG_IX_HEADER_LEN: usize = size_of::<FeeConfigIxHeader>();
-const _: () = assert!(FEE_CONFIG_IX_HEADER_LEN == 81);
-const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, flags) == 0);
-const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, authority) == 1);
-const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, treasury) == 33);
-const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, template_fee_lamports_le) == 65);
-const _: () = assert!(core::mem::offset_of!(FeeConfigIxHeader, grant_fee_lamports_le) == 73);
+const _: () = {
+    assert!(FEE_CONFIG_IX_HEADER_LEN == 81);
+    assert!(core::mem::offset_of!(FeeConfigIxHeader, flags) == 0);
+    assert!(core::mem::offset_of!(FeeConfigIxHeader, authority) == 1);
+    assert!(core::mem::offset_of!(FeeConfigIxHeader, treasury) == 33);
+    assert!(core::mem::offset_of!(FeeConfigIxHeader, template_fee_lamports_le) == 65);
+    assert!(core::mem::offset_of!(FeeConfigIxHeader, grant_fee_lamports_le) == 73);
+};
 
 impl FeeConfigIxHeader {
     pub const fn new(

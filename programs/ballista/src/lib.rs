@@ -22,21 +22,20 @@
 //! zero bytes for CPI buffers when `program.cpis.is_empty()`), and reuses them across all loops
 //! and invocations without any loop snapshot buffer.
 //!
-//! Complete `unsafe` inventory (release build, excluding `cu-profile`):
-//! 1. `utils/hash.rs`: `sol_sha256` syscall invocations (`sha256`, `sha256_pair`, `sha256_slices3`,
-//!    `sha256_slice_list`).
-//! 2. `utils/pda.rs`: `Preimage::push_seed` / `seal` writing into a bounds-checked `MaybeUninit`
-//!    seed buffer; `HashInput::off_curve` calling `sol_sha256` and `sol_curve_validate_point`.
-//! 3. `processor/introspect.rs`: `Instructions::new_unchecked` and `AccountView::borrow_unchecked`
-//!    on the address-verified read-only Instructions sysvar.
-//! 4. `processor/execute.rs`:
-//!    - `sol_log_64_`, `sol_log_data`, and `sol_get_return_data` syscalls;
-//!    - `AccountView::borrow_unchecked` in `OP_READ_ACCOUNT(BYTES)` strictly on accounts verified
+//! Complete `unsafe` inventory (release build, excluding `cu-profile` and `#[cfg(test)]` — 15 sites):
+//! 1. `utils/hash.rs` (4 SBF-only sites): `sol_sha256` syscall invocations (`sha256`,
+//!    `sha256_pair`, `sha256_slices3`, `sha256_slice_list`).
+//! 2. `utils/pda.rs` (1 SBF-only site): `search_off_curve` calling `sol_sha256` and
+//!    `sol_curve_validate_point` on an initialized safe `&mut [u8]` preimage (0 `unsafe` on host).
+//! 3. `processor/introspect.rs` (3 sites): `Instructions::new_unchecked` and
+//!    `AccountView::borrow_unchecked` on the address-verified read-only Instructions sysvar.
+//! 4. `processor/execute.rs` (7 sites):
+//!    - 4 SBF-only syscalls: `sol_log_64_`, `sol_log_data` (2 sites), and `sol_get_return_data`;
+//!    - 1 `AccountView::borrow_unchecked` in `OP_READ_ACCOUNT(BYTES)` strictly on accounts verified
 //!      as `ACCOUNT_STRICT_READONLY` (where `invoke_cpi_build`/`rebind_row_accounts` block all
 //!      writable CPI aliases) or non-writable accounts in zero-CPI templates;
-//!    - `Vec::set_len` after filling `spare_capacity_mut` with initialized CPI metas/views;
-//!    - `invoke_signed_unchecked` with `MaybeUninit<CpiAccount>` initialized for `0..count` inside
-//!      `invoke_bounded::<N>` (`&[]` for `OP_INVOKE`) and `invoke_bounded_signed::<N>`
+//!    - 2 `invoke_signed_unchecked` sites with `MaybeUninit<CpiAccount>` initialized for `0..count`
+//!      inside `invoke_bounded::<N>` (`&[]` for `OP_INVOKE`) and `invoke_bounded_signed::<N>`
 //!      (`&[vault_signer]` for `OP_INVOKE_VAULT_SIGNED` / `VaultOwnerInvoke`) after
 //!      `check_borrow_mut()` on every writable meta.
 //!

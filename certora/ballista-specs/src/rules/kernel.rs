@@ -795,8 +795,29 @@ pub fn rule_kernel_dutch_bounty_reaches_ramp_midpoint() {
     cvlr_satisfy!(b == Some(150));
 }
 
-/// Report-only probe (`run-blocked.conf`): full arbitrary symbolic `dur: u64` exercising `divlu`'s
-/// inner normalization correction loops.
+/// Normalized-divisor probe (`run-candidates.conf`, `INV-VM-02`): keeps `min_b`, `max_b`,
+/// `ready`, `dur`, and `slot` fully symbolic while fixing `dur >= (1u64 << 63)` so `divlu`'s
+/// normalization shift is statically `0`, eliminating symbolic shift blowup.
+#[rule]
+pub fn rule_kernel_dutch_bounty_divlu_normalized_divisor() {
+    let min_b: u64 = nondet();
+    let max_b: u64 = nondet();
+    cvlr_assume!(min_b <= max_b);
+    let ready: u64 = nondet();
+    let dur: u64 = nondet();
+    cvlr_assume!(dur >= (1u64 << 63));
+    let slot: u64 = nondet();
+    let Some(b) = compute_dutch_bounty(min_b, max_b, ready, dur, slot) else {
+        cvlr_assert!(false);
+        return;
+    };
+    cvlr_assert!(min_b <= b);
+    cvlr_assert!(b <= max_b);
+}
+
+/// Report-only probe (`run-blocked.conf`, `specs/INVARIANTS.md` `INV-VM-02`): full arbitrary
+/// symbolic `dur: u64` exercising `divlu`'s inner normalization correction loops across all shifts
+/// `0..=63` (tracked as an Unbounded Lean 4 / Aristotle Target).
 #[rule]
 pub fn rule_kernel_dutch_bounty_full_symbolic_divisor_divlu() {
     let min_b: u64 = nondet();
@@ -1235,6 +1256,42 @@ pub fn rule_kernel_fee_config_update_twin_unfreezes_frozen_config() {
     cvlr_assert!(res.is_ok());
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_authorize_creation_fee(
+    state: FeeConfigAccountState,
+    kind: FeeKind,
+    payer: &[u8; 32],
+    payer_is_writable: bool,
+    fee_config: &[u8; 32],
+    self_id: &[u8; 32],
+    forbidden: &[&[u8; 32]],
+    has_treasury: bool,
+    treasury: &[u8; 32],
+    treasury_owner: &[u8; 32],
+    treasury_writable: bool,
+) -> Result<FeePaymentDecision, FeeConfigError> {
+    let tr_opt = if has_treasury {
+        Some(TreasuryAccountInfo {
+            addr: treasury,
+            owner: treasury_owner,
+            is_writable: treasury_writable,
+        })
+    } else {
+        None
+    };
+    authorize_creation_fee(
+        state,
+        kind,
+        payer,
+        payer_is_writable,
+        fee_config,
+        self_id,
+        forbidden,
+        tr_opt,
+    )
+}
+
 /// Models full symbolic `Address` aliasing across `fee_config`, `treasury`, `payer`, `template`,
 /// `grant`, `vault`, and `self_program_id`; proves fail-closed `resolve_fee_config_state`,
 /// zero-bypass creation fee enforcement, treasury matching/writability/non-Ballista-owner/
@@ -1307,15 +1364,6 @@ pub fn rule_kernel_creation_fee_zero_bypass_and_treasury_guards() {
     let treasury_owner = nondet_pubkey();
     let treasury_writable: bool = nondet();
 
-    let tr_opt = if has_treasury {
-        Some(TreasuryAccountInfo {
-            addr: &treasury,
-            owner: &treasury_owner,
-            is_writable: treasury_writable,
-        })
-    } else {
-        None
-    };
     let forbidden_template = [&template];
     let forbidden_grant = [&template, &grant, &vault];
     let forbidden: &[&[u8; 32]] = if is_grant {
@@ -1324,7 +1372,7 @@ pub fn rule_kernel_creation_fee_zero_bypass_and_treasury_guards() {
         &forbidden_template
     };
 
-    let dec = authorize_creation_fee(
+    let dec = eval_authorize_creation_fee(
         state,
         kind,
         &payer,
@@ -1332,7 +1380,10 @@ pub fn rule_kernel_creation_fee_zero_bypass_and_treasury_guards() {
         &fee_config,
         &self_id,
         forbidden,
-        tr_opt,
+        has_treasury,
+        &treasury,
+        &treasury_owner,
+        treasury_writable,
     );
 
     match state {
@@ -1542,6 +1593,15 @@ mod tests {
         );
         assert_eq!(compute_dutch_bounty(100, 200, 50, 100, 100), Some(150));
         assert_eq!(compute_dutch_bounty(201, 200, 50, 100, 100), None);
+        // Normalized-divisor regime (`dur >= 1 << 63`, `shift == 0` in `divlu`).
+        assert_eq!(
+            compute_dutch_bounty(100, 300, 10, 1u64 << 63, 10 + (1u64 << 62)),
+            Some(200)
+        );
+        assert_eq!(
+            compute_dutch_bounty(100, 300, 10, u64::MAX, u64::MAX),
+            Some(299)
+        );
 
         // FeeConfig Refinements B & C host smoke checks.
         let fc = [0x55; 32];

@@ -22,6 +22,14 @@
 //!   `PostConditionTrailer::parse_for_accounts` (all 7 Lighthouse v2 kinds).
 //! - `rules::account_constraint`: `AccountConstraint` v2 (`ACCOUNT_VAULT_SIGNER`, 2-owner pins,
 //!   1..=8B discriminator pin, and `ACCOUNT_STRICT_READONLY` tx-wide writability tolerance).
+//! - `rules::fee_handlers`: Pinocchio handler rules for `ballista::processor::fee`
+//!   (`validate_init_fee_config_checked`, `update_fee_config_checked`, `prepare_creation_fee_checked`)
+//!   with true duplicate-account pointer aliasing.
+//! - `rules::grant_handlers`: Pinocchio handler rules for `ballista::processor::grant`
+//!   (`revoke_grant_checked`, `close_grant_checked`, `validate_vault_owner_invoke_checked`) with
+//!   exact lamport conservation, anti-self-alias, and escape-hatch liveness.
+//! - `rules::guard_trailer_math`: Pinocchio handler rules for `ballista::processor::{guard,trailer}`
+//!   and pure `ballista_common::math` (`mul_div_u64`, `pow10_*`, `signed_delta_*`).
 //! - `rules::util`: `pick!`, unconstrained symbolic addresses (`nondet_pubkey`), and word-width
 //!   pubkey equality helpers.
 

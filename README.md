@@ -142,7 +142,7 @@ Run these commands from the repository root after `pnpm install`.
 - `clients/js`, `clients/rust`: TypeScript (`@jac0xb/ballista`) and Rust (`ballista-sdk`) SDKs with runnable examples, Policy Vault helpers, fee-config builders, and compile-time protocol adapters.
 - `studio`: standalone visual editor with `Flow` and `Stack` views, plain-English signing previews, `GrantAccount` and `FeeConfig` decoding, and 16 built-in templates.
 - `tests/ballista`, `tests/protocols`: Mollusk SBF integration tests and LiteSVM protocol tests against mainnet snapshots.
-- `kani`, `certora`, `fuzz`, `fuzz-executor`: formal verification suites (23 Kani harnesses, 66 Certora CVLR rules; see [kani/README.md](kani/README.md) and [certora/README.md](certora/README.md)) and fuzzers.
+- `specs`, `kani`, `certora`, `fuzz`, `fuzz-executor`: canonical 39-invariant formal specification ([specs/INVARIANTS.md](specs/INVARIANTS.md)), formal verification suites (52 host-verified Kani CBMC harnesses, 92 Certora CVLR rules, 38 formal-spec security mutants; see [kani/README.md](kani/README.md) and [certora/README.md](certora/README.md)), and fuzzers.
 - `benches`: compute-unit benchmarks ([benches/compute_units.md](benches/compute_units.md)) and engineering changelog ([benches/CHANGELOG.md](benches/CHANGELOG.md)).
 - `docs`: source of [ballista.sh](https://ballista.sh/).
 

@@ -1,9 +1,15 @@
-//! Caller-attached Lighthouse v2 post-condition trailer wire format and zero-copy parser.
+//! Caller-attached Lighthouse v2 post-condition trailer wire format, zero-copy parser, and
+//! pure pre-snapshot / post-condition evaluation logic (`INV-TRAILER-01..05`).
+
+#![forbid(unsafe_code)]
 
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::{MAX_POST_CONDITIONS, MAX_TRAILER_BYTES};
+use super::{
+    MAX_POST_CONDITIONS, MAX_TRAILER_BYTES, SYSTEM_PROGRAM_ADDRESS, TOKEN_2022_PROGRAM_ADDRESS,
+    TOKEN_PROGRAM_ADDRESS,
+};
 
 /// Maximum byte length for [`PC_ACCOUNT_DATA_EQ`] expected slices.
 pub const MAX_POST_CONDITION_DATA_EQ_LEN: usize = 64;
@@ -450,6 +456,177 @@ impl fmt::Display for PostConditionError {
 
 impl core::error::Error for PostConditionError {}
 
+/// Pre-execution snapshot captured for a single Lighthouse v2 [`PostCondition`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrailerSnapshot {
+    None,
+    U64(u64),
+    Hash([u8; 32]),
+}
+
+/// Pure account metadata and byte-slice view consumed by [`capture_pre_snapshot`] and
+/// [`evaluate_post_condition`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountSnapshotInput<'a> {
+    pub lamports: u64,
+    pub owner: &'a [u8; 32],
+    pub data: &'a [u8],
+}
+
+/// Fast 4×`u64` constant-size pubkey equality without `bcmp` calls or `unsafe`.
+#[inline(always)]
+fn pubkey_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let w0 = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        ^ u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let w1 = u64::from_ne_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+        ^ u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let w2 = u64::from_ne_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]])
+        ^ u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    let w3 = u64::from_ne_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]])
+        ^ u64::from_ne_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+    (w0 | w1 | w2 | w3) == 0
+}
+
+/// Returns `true` iff `owner` is SPL Token or SPL Token-2022.
+#[inline(always)]
+pub fn is_spl_token_owner(owner: &[u8; 32]) -> bool {
+    pubkey_eq(owner, &TOKEN_PROGRAM_ADDRESS) || pubkey_eq(owner, &TOKEN_2022_PROGRAM_ADDRESS)
+}
+
+/// Reads the little-endian `u64` token amount at bytes `64..72` of a valid SPL Token or
+/// Token-2022 account (`data.len() >= 165`).
+#[inline(always)]
+pub fn read_spl_token_amount(owner: &[u8; 32], data: &[u8]) -> Option<u64> {
+    if !is_spl_token_owner(owner) || data.len() < 165 {
+        return None;
+    }
+    let slice: &[u8; 8] = data.get(64..72)?.try_into().ok()?;
+    Some(u64::from_le_bytes(*slice))
+}
+
+/// Returns the three authority-bearing slices of an SPL Token / Token-2022 account (`len >= 165`):
+/// `owner` (`32..64`), `delegate + state` (`72..109`), and `delegated_amount + close_authority`
+/// (`121..165`).
+#[inline(always)]
+pub fn token_authority_slices<'a>(
+    owner: &[u8; 32],
+    data: &'a [u8],
+) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
+    if !is_spl_token_owner(owner) || data.len() < 165 {
+        return None;
+    }
+    Some((&data[32..64], &data[72..109], &data[121..165]))
+}
+
+/// Captures the pre-execution snapshot for one [`PostCondition`] against `acct` (`INV-TRAILER-02..04`).
+///
+/// - `TokenMinDelta` snapshots `U64(0)` if `acct.data.is_empty()` and `acct.owner == SYSTEM_PROGRAM_ADDRESS`
+///   (supporting ATAs created during execution); otherwise requires a valid SPL Token / Token-2022 account.
+/// - `TokenMaxDebit` always requires a valid SPL Token / Token-2022 account.
+/// - `TokenAuthorityUnchanged` hashes [`token_authority_slices`] through `hash3`.
+#[inline(always)]
+pub fn capture_pre_snapshot<F>(
+    cond: PostCondition<'_>,
+    acct: AccountSnapshotInput<'_>,
+    hash3: F,
+) -> Result<TrailerSnapshot, ()>
+where
+    F: FnOnce(&[u8], &[u8], &[u8]) -> [u8; 32],
+{
+    match cond {
+        PostCondition::SolMinDelta { .. } | PostCondition::SolMaxDebit { .. } => {
+            Ok(TrailerSnapshot::U64(acct.lamports))
+        }
+        PostCondition::TokenMinDelta { .. } => {
+            let amount = if acct.data.is_empty() && pubkey_eq(acct.owner, &SYSTEM_PROGRAM_ADDRESS) {
+                0
+            } else {
+                read_spl_token_amount(acct.owner, acct.data).ok_or(())?
+            };
+            Ok(TrailerSnapshot::U64(amount))
+        }
+        PostCondition::TokenMaxDebit { .. } => {
+            let amount = read_spl_token_amount(acct.owner, acct.data).ok_or(())?;
+            Ok(TrailerSnapshot::U64(amount))
+        }
+        PostCondition::TokenAuthorityUnchanged { .. } => {
+            let (a, b, c) = token_authority_slices(acct.owner, acct.data).ok_or(())?;
+            Ok(TrailerSnapshot::Hash(hash3(a, b, c)))
+        }
+        PostCondition::AccountOwnerIs { .. } | PostCondition::AccountDataEq { .. } => {
+            Ok(TrailerSnapshot::None)
+        }
+    }
+}
+
+/// Evaluates one [`PostCondition`] against its captured pre-snapshot and post-execution account
+/// state (`INV-TRAILER-02..04`).
+#[inline(always)]
+pub fn evaluate_post_condition<F>(
+    cond: PostCondition<'_>,
+    pre: TrailerSnapshot,
+    post: AccountSnapshotInput<'_>,
+    hash3: F,
+) -> bool
+where
+    F: FnOnce(&[u8], &[u8], &[u8]) -> [u8; 32],
+{
+    match cond {
+        PostCondition::SolMinDelta { min_delta, .. } => {
+            let TrailerSnapshot::U64(pre_val) = pre else {
+                return false;
+            };
+            (post.lamports as i128) - (pre_val as i128) >= (min_delta as i128)
+        }
+        PostCondition::SolMaxDebit { max_debit, .. } => {
+            let TrailerSnapshot::U64(pre_val) = pre else {
+                return false;
+            };
+            pre_val.saturating_sub(post.lamports) <= max_debit
+        }
+        PostCondition::TokenMinDelta { min_delta, .. } => {
+            let TrailerSnapshot::U64(pre_val) = pre else {
+                return false;
+            };
+            let Some(post_val) = read_spl_token_amount(post.owner, post.data) else {
+                return false;
+            };
+            (post_val as i128) - (pre_val as i128) >= (min_delta as i128)
+        }
+        PostCondition::TokenMaxDebit { max_debit, .. } => {
+            let TrailerSnapshot::U64(pre_val) = pre else {
+                return false;
+            };
+            let Some(post_val) = read_spl_token_amount(post.owner, post.data) else {
+                return false;
+            };
+            pre_val.saturating_sub(post_val) <= max_debit
+        }
+        PostCondition::TokenAuthorityUnchanged { .. } => {
+            let TrailerSnapshot::Hash(pre_hash) = pre else {
+                return false;
+            };
+            let Some((a, b, c)) = token_authority_slices(post.owner, post.data) else {
+                return false;
+            };
+            let post_hash = hash3(a, b, c);
+            pubkey_eq(&post_hash, &pre_hash)
+        }
+        PostCondition::AccountOwnerIs { expected_owner, .. } => {
+            pubkey_eq(post.owner, expected_owner)
+        }
+        PostCondition::AccountDataEq {
+            offset, expected, ..
+        } => {
+            let start = usize::from(offset);
+            start
+                .checked_add(expected.len())
+                .and_then(|end| post.data.get(start..end))
+                == Some(expected)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +724,179 @@ mod tests {
             PostConditionTrailer::parse(&huge).unwrap_err(),
             PostConditionError::TooLong(MAX_TRAILER_BYTES + 1)
         );
+    }
+
+    #[test]
+    fn pure_snapshot_and_evaluation_cover_all_seven_variants() {
+        let hash3 = |a: &[u8], b: &[u8], c: &[u8]| -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (i, &byte) in a.iter().chain(b.iter()).chain(c.iter()).enumerate() {
+                out[i % 32] = out[i % 32].wrapping_add(byte).rotate_left(1);
+            }
+            out
+        };
+        let mut tok_pre = [0u8; 165];
+        tok_pre[32..64].copy_from_slice(&[0x11; 32]);
+        tok_pre[64..72].copy_from_slice(&500u64.to_le_bytes());
+
+        // SolMinDelta & SolMaxDebit overflow-free boundaries.
+        let sol_pre = AccountSnapshotInput {
+            lamports: u64::MAX,
+            owner: &SYSTEM_PROGRAM_ADDRESS,
+            data: &[],
+        };
+        let sol_post = AccountSnapshotInput {
+            lamports: 0,
+            owner: &SYSTEM_PROGRAM_ADDRESS,
+            data: &[],
+        };
+        let snap = capture_pre_snapshot(
+            PostCondition::SolMinDelta {
+                account_index: 0,
+                min_delta: i64::MIN,
+            },
+            sol_pre,
+            hash3,
+        )
+        .unwrap();
+        assert!(!evaluate_post_condition(
+            PostCondition::SolMinDelta {
+                account_index: 0,
+                min_delta: i64::MIN,
+            },
+            snap,
+            sol_post,
+            hash3,
+        ));
+        assert!(evaluate_post_condition(
+            PostCondition::SolMaxDebit {
+                account_index: 0,
+                max_debit: u64::MAX,
+            },
+            snap,
+            sol_post,
+            hash3,
+        ));
+        assert!(!evaluate_post_condition(
+            PostCondition::SolMaxDebit {
+                account_index: 0,
+                max_debit: u64::MAX - 1,
+            },
+            snap,
+            sol_post,
+            hash3,
+        ));
+
+        // TokenMinDelta accepts empty System pre-account -> 0; TokenMaxDebit rejects it.
+        let empty_sys = AccountSnapshotInput {
+            lamports: 0,
+            owner: &SYSTEM_PROGRAM_ADDRESS,
+            data: &[],
+        };
+        assert_eq!(
+            capture_pre_snapshot(
+                PostCondition::TokenMinDelta {
+                    account_index: 0,
+                    min_delta: 500,
+                },
+                empty_sys,
+                hash3,
+            ),
+            Ok(TrailerSnapshot::U64(0))
+        );
+        assert_eq!(
+            capture_pre_snapshot(
+                PostCondition::TokenMaxDebit {
+                    account_index: 0,
+                    max_debit: 10,
+                },
+                empty_sys,
+                hash3,
+            ),
+            Err(())
+        );
+        let tok_in = AccountSnapshotInput {
+            lamports: 0,
+            owner: &TOKEN_PROGRAM_ADDRESS,
+            data: &tok_pre,
+        };
+        assert!(evaluate_post_condition(
+            PostCondition::TokenMinDelta {
+                account_index: 0,
+                min_delta: 500,
+            },
+            TrailerSnapshot::U64(0),
+            tok_in,
+            hash3,
+        ));
+
+        // TokenAuthorityUnchanged ignores amount (64..72), catches close_authority (129..165).
+        let auth_snap = capture_pre_snapshot(
+            PostCondition::TokenAuthorityUnchanged { account_index: 0 },
+            tok_in,
+            hash3,
+        )
+        .unwrap();
+        let mut tok_amt_changed = tok_pre;
+        tok_amt_changed[64..72].copy_from_slice(&999u64.to_le_bytes());
+        assert!(evaluate_post_condition(
+            PostCondition::TokenAuthorityUnchanged { account_index: 0 },
+            auth_snap,
+            AccountSnapshotInput {
+                lamports: 0,
+                owner: &TOKEN_2022_PROGRAM_ADDRESS,
+                data: &tok_amt_changed,
+            },
+            hash3,
+        ));
+        let mut tok_close_changed = tok_amt_changed;
+        tok_close_changed[129] = 1;
+        assert!(!evaluate_post_condition(
+            PostCondition::TokenAuthorityUnchanged { account_index: 0 },
+            auth_snap,
+            AccountSnapshotInput {
+                lamports: 0,
+                owner: &TOKEN_2022_PROGRAM_ADDRESS,
+                data: &tok_close_changed,
+            },
+            hash3,
+        ));
+
+        // AccountOwnerIs & AccountDataEq including OOB offset.
+        let expected_owner = [0x42; 32];
+        let acct_data = AccountSnapshotInput {
+            lamports: 0,
+            owner: &expected_owner,
+            data: &[1, 2, 3, 4],
+        };
+        assert!(evaluate_post_condition(
+            PostCondition::AccountOwnerIs {
+                account_index: 0,
+                expected_owner: &expected_owner,
+            },
+            TrailerSnapshot::None,
+            acct_data,
+            hash3,
+        ));
+        assert!(evaluate_post_condition(
+            PostCondition::AccountDataEq {
+                account_index: 0,
+                offset: 1,
+                expected: &[2, 3],
+            },
+            TrailerSnapshot::None,
+            acct_data,
+            hash3,
+        ));
+        assert!(!evaluate_post_condition(
+            PostCondition::AccountDataEq {
+                account_index: 0,
+                offset: u16::MAX,
+                expected: &[2, 3],
+            },
+            TrailerSnapshot::None,
+            acct_data,
+            hash3,
+        ));
     }
 }

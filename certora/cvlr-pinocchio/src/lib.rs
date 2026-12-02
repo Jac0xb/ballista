@@ -127,6 +127,31 @@ pub fn nondet_account_view<const DATA: usize>() -> AccountView {
     AccountSlot::<DATA>::nondet().view()
 }
 
+/// Returns a view aliasing `existing` (exact same `RuntimeAccount` memory: shared
+/// `borrow_state`, `lamports`, `owner`, `data`) or a fresh nondeterministic slot.
+pub fn maybe_alias_slot<const DATA: usize>(existing: &mut AccountSlot<DATA>) -> AccountView {
+    if nondet::<bool>() {
+        existing.view()
+    } else {
+        AccountSlot::<DATA>::nondet().view()
+    }
+}
+
+/// Returns a view aliasing `a`, aliasing `b`, or a fresh nondeterministic slot.
+pub fn maybe_alias_any_2<const DATA: usize>(
+    a: &mut AccountSlot<DATA>,
+    b: &mut AccountSlot<DATA>,
+) -> AccountView {
+    let choice: u8 = nondet();
+    if choice == 0 {
+        a.view()
+    } else if choice == 1 {
+        b.view()
+    } else {
+        AccountSlot::<DATA>::nondet().view()
+    }
+}
+
 /// `N` independent nondeterministic account views, on the heap.
 pub fn nondet_account_views<const N: usize, const DATA: usize>() -> &'static mut [AccountView; N] {
     let views = alloc_mut_ref_havoced::<[AccountView; N]>();
@@ -180,5 +205,38 @@ mod tests {
         let many = nondet_account_views::<3, 8>();
         assert_eq!(many.len(), 3);
         assert!(many.iter().all(|view| view.data_len() <= 8));
+    }
+
+    #[test]
+    fn aliased_views_share_runtime_account_memory_and_borrow_state() {
+        let a = AccountSlot::<16>::nondet();
+        a.header.lamports = 100;
+        a.header.data_len = 8;
+        a.data[0] = 0xAA;
+
+        let b = AccountSlot::<16>::nondet();
+        b.header.lamports = 200;
+
+        // Direct duplicate views over the same `AccountSlot` share memory & borrow state.
+        let mut v1 = a.view();
+        let mut v2 = a.view();
+        v1.set_lamports(777);
+        assert_eq!(v2.lamports(), 777);
+        {
+            let mut m = v1.try_borrow_mut().expect("first mut borrow succeeds");
+            m[0] = 0x55;
+            assert!(
+                v2.try_borrow_mut().is_err(),
+                "aliased view must observe active mutable borrow"
+            );
+        }
+        assert_eq!(v2.try_borrow().expect("borrow after drop")[0], 0x55);
+
+        // Under `--features rt`, `maybe_alias_slot` chooses fresh (`nondet::<bool>() == false`),
+        // and `maybe_alias_any_2` chooses `a` (`nondet::<u8>() == 0`).
+        let fresh = maybe_alias_slot(a);
+        assert_eq!(fresh.lamports(), 0);
+        let aliased = maybe_alias_any_2(a, b);
+        assert_eq!(aliased.lamports(), 777);
     }
 }

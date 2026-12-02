@@ -20,15 +20,21 @@ rt = ["cvlr/rt", "cvlr-pinocchio/rt"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
 
 [dependencies]
+ballista = { workspace = true }
 ballista-common = { workspace = true }
 cvlr = { workspace = true }
 cvlr-pinocchio = { workspace = true }
+pinocchio = { workspace = true }
+pinocchio-system = { workspace = true }
 
 [package.metadata.certora]
 sources = [
     "Cargo.toml",
     "src/**/*.rs",
+    "../ballista-lib/Cargo.toml",
     "../cvlr-pinocchio/src/**/*.rs",
+    "../../programs/ballista/Cargo.toml",
+    "../../programs/ballista/src/**/*.rs",
     "../../common/src/**/*.rs",
 ]
 solana_inlining = ["envs/cvlr_inlining.txt"]

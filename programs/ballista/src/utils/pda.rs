@@ -13,7 +13,6 @@
 //! The preimage is one contiguous buffer hashed as a single slice. A slice costs at least 10 units
 //! however short it is, so hashing the seeds, bump, program id and marker separately would cost
 //! more than their bytes do. Only the bump byte changes between attempts.
-use core::mem::MaybeUninit;
 
 pub use ballista_common::template::{
     FEE_CONFIG_SEED, GRANT_SEED, TEMPLATE_SEED, VAULT_SEED,
@@ -38,74 +37,87 @@ pub const fn preimage_capacity(seed_bytes: usize) -> usize {
 }
 
 /// The bytes a derivation hashes, built in place: the seeds, then (for a search) the bump, then
-/// the program id and marker. The buffer is never zeroed; every byte hashed is written first.
+/// the program id and marker.
 pub struct Preimage<const N: usize> {
-    bytes: MaybeUninit<[u8; N]>,
+    bytes: [u8; N],
     /// Seed bytes written so far. `push_seed` keeps `seeds_len + PREIMAGE_SUFFIX_LEN <= N`.
     seeds_len: usize,
     seed_count: usize,
 }
 
 impl<const N: usize> Preimage<N> {
-    const FITS_SUFFIX: () = assert!(N >= PREIMAGE_SUFFIX_LEN);
+    const FITS_SUFFIX: () = {
+        assert!(N >= PREIMAGE_SUFFIX_LEN);
+    };
 
     #[inline(always)]
     pub fn new() -> Self {
         let () = Self::FITS_SUFFIX;
         Self {
-            bytes: MaybeUninit::uninit(),
+            bytes: [0u8; N],
             seeds_len: 0,
             seed_count: 0,
         }
     }
 
-    #[inline(always)]
-    fn base(&mut self) -> *mut u8 {
-        self.bytes.as_mut_ptr().cast()
-    }
-
     /// Appends one seed, or returns `None` when `create_program_address` would refuse it: longer
     /// than `MAX_SEED_LEN`, or past `MAX_SEEDS`. Also `None` if the buffer is too small.
-    ///
-    /// Offsets here and in `seal` are bounded by `N`, so they add without overflow checks, which
-    /// the release profile would otherwise emit for each sum.
     #[inline(always)]
     pub fn push_seed(&mut self, seed: &[u8]) -> Option<()> {
         let len = seed.len();
-        if len > MAX_SEED_LEN
-            || self.seed_count >= MAX_SEEDS
-            || self.seeds_len.wrapping_add(len) > N - PREIMAGE_SUFFIX_LEN
-        {
+        let start = self.seeds_len;
+        let end = start.wrapping_add(len);
+        if len > MAX_SEED_LEN || self.seed_count >= MAX_SEEDS || end > N - PREIMAGE_SUFFIX_LEN {
             return None;
         }
-        // SAFETY: the checks above keep the write inside the buffer, and a borrowed seed cannot
-        // overlap a buffer this value owns. Addresses (32 bytes) and bumps (1 byte) are copied at a
-        // fixed size, which avoids a `sol_memcpy_` call; any other length goes through one.
-        unsafe {
-            let at = self.base().add(self.seeds_len);
-            if len == MAX_SEED_LEN {
-                at.cast::<[u8; MAX_SEED_LEN]>()
-                    .write_unaligned(seed.as_ptr().cast::<[u8; MAX_SEED_LEN]>().read_unaligned());
-            } else if len == 1 {
-                at.write(*seed.as_ptr());
-            } else {
-                core::ptr::copy_nonoverlapping(seed.as_ptr(), at, len);
-            }
+        if len == MAX_SEED_LEN {
+            // Fixed-size 32-byte copy so LLVM emits 4×u64 stores without `sol_memcpy_`.
+            self.bytes
+                .get_mut(start..end)?
+                .copy_from_slice(&seed[..MAX_SEED_LEN]);
+        } else if len == 1 {
+            *self.bytes.get_mut(start)? = seed[0];
+        } else if len > 0 {
+            self.bytes.get_mut(start..end)?.copy_from_slice(seed);
         }
-        self.seeds_len = self.seeds_len.wrapping_add(len);
+        self.seeds_len = end;
         self.seed_count = self.seed_count.wrapping_add(1);
         Some(())
+    }
+
+    /// `Address::create_program_address(seeds, program_id)` writing directly into `digest`.
+    /// Returns `true` iff the derived address lies off the curve.
+    #[inline(always)]
+    pub fn create_into(&mut self, program_id: &Address, digest: &mut [u8; 32]) -> bool {
+        let Some(len) = self.seal(self.seeds_len, program_id) else {
+            return false;
+        };
+        let Some(preimage) = self.bytes.get_mut(..len) else {
+            return false;
+        };
+        search_off_curve(preimage, None, digest).is_some()
     }
 
     /// `Address::create_program_address(seeds, program_id)` for the seeds pushed so far, the bump
     /// among them: the address, or `None` when the digest lies on the curve.
     #[inline(always)]
     pub fn create(&mut self, program_id: &Address) -> Option<Address> {
-        let len = self.seal(self.seeds_len, program_id);
-        let input = HashInput::new(self.base(), len);
         let mut digest = [0u8; 32];
-        // SAFETY: the seeds, program id and marker fill the first `len` bytes.
-        unsafe { input.off_curve(&mut digest) }.then(|| Address::new_from_array(digest))
+        self.create_into(program_id, &mut digest)
+            .then(|| Address::new_from_array(digest))
+    }
+
+    /// `Address::try_find_program_address(seeds, program_id)` writing directly into `digest`.
+    /// Returns `Some(bump)` for the first bump from `255` down to `1` whose address is off-curve.
+    #[inline(always)]
+    pub fn find_into(&mut self, program_id: &Address, digest: &mut [u8; 32]) -> Option<u8> {
+        if self.seed_count >= MAX_SEEDS {
+            return None;
+        }
+        let bump_at = self.seeds_len;
+        let len = self.seal(bump_at.wrapping_add(1), program_id)?;
+        let preimage = self.bytes.get_mut(..len)?;
+        search_off_curve(preimage, Some(bump_at), digest)
     }
 
     /// `Address::try_find_program_address(seeds, program_id)` for the seeds pushed so far: the
@@ -113,46 +125,20 @@ impl<const N: usize> Preimage<N> {
     /// never tries 0, and finds nothing when the bump would be a seventeenth seed.
     #[inline(always)]
     pub fn find(&mut self, program_id: &Address) -> Option<(Address, u8)> {
-        if self.seed_count >= MAX_SEEDS {
-            return None;
-        }
-        let bump_at = self.seeds_len;
-        let len = self.seal(bump_at.wrapping_add(1), program_id);
-        let base = self.base();
-        let input = HashInput::new(base, len);
         let mut digest = [0u8; 32];
-        let mut bump = u8::MAX as u64;
-        loop {
-            // SAFETY: `bump_at < len <= N`. Once the bump is written the seeds, bump, program id
-            // and marker fill the first `len` bytes.
-            let off_curve = unsafe {
-                base.add(bump_at).write(bump as u8);
-                input.off_curve(&mut digest)
-            };
-            if off_curve {
-                return Some((Address::new_from_array(digest), bump as u8));
-            }
-            bump -= 1;
-            if bump == 0 {
-                return None;
-            }
-        }
+        let bump = self.find_into(program_id, &mut digest)?;
+        Some((Address::new_from_array(digest), bump))
     }
 
     /// Writes the program id and marker at `at`, which is at most `seeds_len + 1`, and returns
     /// where they end: the preimage's length.
     #[inline(always)]
-    fn seal(&mut self, at: usize, program_id: &Address) -> usize {
-        // SAFETY: `at + 53 <= seeds_len + PREIMAGE_SUFFIX_LEN <= N`.
-        unsafe {
-            let id = self.base().add(at);
-            id.cast::<[u8; 32]>()
-                .write_unaligned(*program_id.as_array());
-            id.add(32)
-                .cast::<[u8; PDA_MARKER.len()]>()
-                .write_unaligned(*PDA_MARKER);
-        }
-        at.wrapping_add(32 + PDA_MARKER.len())
+    fn seal(&mut self, at: usize, program_id: &Address) -> Option<usize> {
+        let end = at.wrapping_add(32 + PDA_MARKER.len());
+        let tail = self.bytes.get_mut(at..end)?;
+        tail[..32].copy_from_slice(program_id.as_array());
+        tail[32..].copy_from_slice(PDA_MARKER);
+        Some(end)
     }
 }
 
@@ -162,48 +148,106 @@ impl<const N: usize> Default for Preimage<N> {
     }
 }
 
-/// A preimage as `sol_sha256` reads its input: a list of `(pointer, length)` slices, here one.
-/// Built once per derivation, so a search only rewrites the bump byte between attempts.
-#[repr(C)]
-struct HashInput {
-    ptr: *const u8,
-    len: u64,
+/// Runs `create_program_address` over an already-assembled `seeds || program_id || PDA_MARKER`
+/// preimage buffer, writing the digest into `digest` and returning `true` iff it lies off the
+/// curve.
+#[inline(always)]
+pub fn create_from_preimage(preimage: &mut [u8], digest: &mut [u8; 32]) -> bool {
+    search_off_curve(preimage, None, digest).is_some()
 }
 
-impl HashInput {
-    #[inline(always)]
-    fn new(ptr: *const u8, len: usize) -> Self {
-        Self {
-            ptr,
-            len: len as u64,
+/// Runs `try_find_program_address` over an already-assembled
+/// `seeds || bump_slot || program_id || PDA_MARKER` preimage buffer (`bump_at` indexing
+/// `bump_slot`), searching `255` down to `1` and writing the off-curve digest into `digest`.
+#[inline(always)]
+pub fn find_from_preimage(
+    preimage: &mut [u8],
+    bump_at: usize,
+    digest: &mut [u8; 32],
+) -> Option<u8> {
+    search_off_curve(preimage, Some(bump_at), digest)
+}
+
+/// Single SBF syscall boundary (`INV-UNSAFE-01`) shared by `create` and `find`.
+///
+/// When `bump_at` is `None`, hashes `preimage` once and returns `Some(0)` if the digest is off the
+/// curve. When `bump_at` is `Some(idx)`, searches `bump` from `255` down to `1`, updating
+/// `preimage[idx]` in place while keeping the `sol_sha256` slice descriptor invariant on the stack.
+#[inline(always)]
+fn search_off_curve(
+    preimage: &mut [u8],
+    bump_at: Option<usize>,
+    digest: &mut [u8; 32],
+) -> Option<u8> {
+    if let Some(idx) = bump_at {
+        if idx >= preimage.len() {
+            return None;
         }
     }
-
-    /// One attempt: hashes the preimage into `digest` and reports whether the digest is off the
-    /// curve, which is what makes it a program address.
-    ///
-    /// # Safety
-    ///
-    /// The `len` bytes at `ptr` must be initialized.
-    #[inline(always)]
-    unsafe fn off_curve(&self, digest: &mut [u8; 32]) -> bool {
-        #[cfg(target_os = "solana")]
-        {
-            /// `solana-curve25519`'s id for Edwards points.
-            const CURVE25519_EDWARDS: u64 = 0;
-            pinocchio::syscalls::sol_sha256((self as *const Self).cast(), 1, digest.as_mut_ptr());
-            // Zero means the bytes decompress to a curve point.
-            pinocchio::syscalls::sol_curve_validate_point(
-                CURVE25519_EDWARDS,
-                digest.as_ptr(),
-                core::ptr::null_mut(),
-            ) != 0
+    #[cfg(target_os = "solana")]
+    {
+        /// A preimage as `sol_sha256` reads its input: a single `(pointer, length)` slice.
+        #[repr(C)]
+        struct HashInput {
+            ptr: *const u8,
+            len: u64,
         }
-        #[cfg(not(target_os = "solana"))]
-        {
-            let preimage = core::slice::from_raw_parts(self.ptr, self.len as usize);
-            *digest = solana_sha256_hasher::hashv(&[preimage]).to_bytes();
-            !solana_address::bytes_are_curve_point(digest)
+        /// `solana-curve25519`'s id for Edwards points.
+        const CURVE25519_EDWARDS: u64 = 0;
+        let input = HashInput {
+            ptr: preimage.as_mut_ptr().cast_const(),
+            len: preimage.len() as u64,
+        };
+        let mut bump = u8::MAX as u64;
+        loop {
+            if let Some(idx) = bump_at {
+                preimage[idx] = bump as u8;
+            }
+            // SAFETY: `input` describes the live initialized slice `preimage` (`preimage.len()`
+            // bytes), and `digest` is a valid writable 32-byte array.
+            let off_curve = unsafe {
+                pinocchio::syscalls::sol_sha256(
+                    (&input as *const HashInput).cast(),
+                    1,
+                    digest.as_mut_ptr(),
+                );
+                // Zero means the bytes decompress to a curve point.
+                pinocchio::syscalls::sol_curve_validate_point(
+                    CURVE25519_EDWARDS,
+                    digest.as_ptr(),
+                    core::ptr::null_mut(),
+                ) != 0
+            };
+            if off_curve {
+                return Some(bump as u8);
+            }
+            if bump_at.is_none() {
+                return None;
+            }
+            bump -= 1;
+            if bump == 0 {
+                return None;
+            }
+        }
+    }
+    #[cfg(not(target_os = "solana"))]
+    {
+        let mut bump = u8::MAX as u64;
+        loop {
+            if let Some(idx) = bump_at {
+                preimage[idx] = bump as u8;
+            }
+            *digest = solana_sha256_hasher::hashv(&[&*preimage]).to_bytes();
+            if !solana_address::bytes_are_curve_point(&*digest) {
+                return Some(bump as u8);
+            }
+            if bump_at.is_none() {
+                return None;
+            }
+            bump -= 1;
+            if bump == 0 {
+                return None;
+            }
         }
     }
 }
@@ -232,30 +276,59 @@ pub fn create_program_address(seeds: &[&[u8]], program_id: &Address) -> Option<A
     preimage.create(program_id)
 }
 
-/// Seed bytes of a template PDA: the tag, the creator, and the little-endian id.
-const TEMPLATE_PREIMAGE_LEN: usize = preimage_capacity(TEMPLATE_SEED.len() + 32 + 2);
-/// Seed bytes of a `PolicyVault` PDA (including explicit bump byte for `create_vault_address`):
-/// `["vault", owner[32], policy_template[32], salt_le[2], bump[1]]`.
-const VAULT_PREIMAGE_LEN: usize = preimage_capacity(VAULT_SEED.len() + 32 + 32 + 2 + 1);
-/// Seed bytes of a `GrantAccount` PDA (including explicit bump byte for `create_grant_address`):
-/// `["grant", vault_pda[32], grant_id_le[2], bump[1]]`.
-const GRANT_PREIMAGE_LEN: usize = preimage_capacity(GRANT_SEED.len() + 32 + 2 + 1);
-/// Seed bytes of the singleton `FeeConfig` PDA (including explicit bump byte for
-/// `create_fee_config_address`): `["fee_config", bump[1]]`.
-const FEE_CONFIG_PREIMAGE_LEN: usize = preimage_capacity(FEE_CONFIG_SEED.len() + 1);
-/// Seed bytes of the BPF Loader Upgradeable v3 `ProgramData` PDA: `[crate::ID[32], bump[1]]`.
-const PROGRAM_DATA_PREIMAGE_LEN: usize = preimage_capacity(32 + 1);
+const TEMPLATE_SEED_BYTES: &[u8; 8] = b"template";
+const VAULT_SEED_BYTES: &[u8; 5] = b"vault";
+const GRANT_SEED_BYTES: &[u8; 5] = b"grant";
+const FEE_CONFIG_SEED_BYTES: &[u8; 10] = b"fee_config";
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = {
+    assert!(bytes_eq(TEMPLATE_SEED, TEMPLATE_SEED_BYTES));
+    assert!(bytes_eq(VAULT_SEED, VAULT_SEED_BYTES));
+    assert!(bytes_eq(GRANT_SEED, GRANT_SEED_BYTES));
+    assert!(bytes_eq(FEE_CONFIG_SEED, FEE_CONFIG_SEED_BYTES));
+};
+
+#[inline(always)]
+fn find_in_buf<const N: usize>(buf: &mut [u8; N], bump_at: usize) -> Option<(Address, u8)> {
+    let mut digest = [0u8; 32];
+    let bump = search_off_curve(buf, Some(bump_at), &mut digest)?;
+    Some((Address::new_from_array(digest), bump))
+}
+
+#[inline(always)]
+fn create_in_buf<const N: usize>(buf: &mut [u8; N]) -> Option<Address> {
+    let mut digest = [0u8; 32];
+    search_off_curve(buf, None, &mut digest).map(|_| Address::new_from_array(digest))
+}
 
 /// The template PDA and its canonical bump, matching `Address::try_find_program_address` for
 /// `["template", creator, id]`. Returns `None` if no bump in `1..=255` lies off the curve
 /// (never panics).
 #[inline(never)]
 pub fn get_template_address(creator: &Address, id: u16) -> Option<(Address, u8)> {
-    let mut preimage = Preimage::<TEMPLATE_PREIMAGE_LEN>::new();
-    preimage.push_seed(TEMPLATE_SEED)?;
-    preimage.push_seed(creator.as_ref())?;
-    preimage.push_seed(&id.to_le_bytes())?;
-    preimage.find(&crate::ID)
+    const LEN: usize = 8 + 32 + 2 + PREIMAGE_SUFFIX_LEN;
+    let mut buf = [0u8; LEN];
+    buf[0..8].copy_from_slice(TEMPLATE_SEED_BYTES);
+    buf[8..40].copy_from_slice(creator.as_array());
+    buf[40..42].copy_from_slice(&id.to_le_bytes());
+    buf[42] = u8::MAX;
+    buf[43..75].copy_from_slice(crate::ID.as_array());
+    buf[75..96].copy_from_slice(PDA_MARKER);
+    find_in_buf(&mut buf, 42)
 }
 
 /// The `PolicyVault` PDA and its canonical bump, matching `Address::try_find_program_address` for
@@ -267,12 +340,16 @@ pub fn get_vault_address(
     policy_template: &[u8; 32],
     salt: u16,
 ) -> Option<(Address, u8)> {
-    let mut preimage = Preimage::<VAULT_PREIMAGE_LEN>::new();
-    preimage.push_seed(VAULT_SEED)?;
-    preimage.push_seed(owner)?;
-    preimage.push_seed(policy_template)?;
-    preimage.push_seed(&salt.to_le_bytes())?;
-    preimage.find(&crate::ID)
+    const LEN: usize = 5 + 32 + 32 + 2 + PREIMAGE_SUFFIX_LEN;
+    let mut buf = [0u8; LEN];
+    buf[0..5].copy_from_slice(VAULT_SEED_BYTES);
+    buf[5..37].copy_from_slice(owner);
+    buf[37..69].copy_from_slice(policy_template);
+    buf[69..71].copy_from_slice(&salt.to_le_bytes());
+    buf[71] = u8::MAX;
+    buf[72..104].copy_from_slice(crate::ID.as_array());
+    buf[104..125].copy_from_slice(PDA_MARKER);
+    find_in_buf(&mut buf, 71)
 }
 
 /// Derives a `PolicyVault` PDA with an explicit `bump`, matching `Address::create_program_address`
@@ -284,36 +361,46 @@ pub fn create_vault_address(
     salt: u16,
     bump: u8,
 ) -> Option<Address> {
-    let mut preimage = Preimage::<VAULT_PREIMAGE_LEN>::new();
-    preimage.push_seed(VAULT_SEED)?;
-    preimage.push_seed(owner)?;
-    preimage.push_seed(policy_template)?;
-    preimage.push_seed(&salt.to_le_bytes())?;
-    preimage.push_seed(&[bump])?;
-    preimage.create(&crate::ID)
+    const LEN: usize = 5 + 32 + 32 + 2 + PREIMAGE_SUFFIX_LEN;
+    let mut buf = [0u8; LEN];
+    buf[0..5].copy_from_slice(VAULT_SEED_BYTES);
+    buf[5..37].copy_from_slice(owner);
+    buf[37..69].copy_from_slice(policy_template);
+    buf[69..71].copy_from_slice(&salt.to_le_bytes());
+    buf[71] = bump;
+    buf[72..104].copy_from_slice(crate::ID.as_array());
+    buf[104..125].copy_from_slice(PDA_MARKER);
+    create_in_buf(&mut buf)
 }
 
 /// The `GrantAccount` PDA and its canonical bump, matching `Address::try_find_program_address` for
 /// `["grant", vault_pda, grant_id_le]`. Returns `None` if no bump in `1..=255` lies off the curve.
 #[inline(never)]
 pub fn get_grant_address(vault: &[u8; 32], grant_id: u16) -> Option<(Address, u8)> {
-    let mut preimage = Preimage::<GRANT_PREIMAGE_LEN>::new();
-    preimage.push_seed(GRANT_SEED)?;
-    preimage.push_seed(vault)?;
-    preimage.push_seed(&grant_id.to_le_bytes())?;
-    preimage.find(&crate::ID)
+    const LEN: usize = 5 + 32 + 2 + PREIMAGE_SUFFIX_LEN;
+    let mut buf = [0u8; LEN];
+    buf[0..5].copy_from_slice(GRANT_SEED_BYTES);
+    buf[5..37].copy_from_slice(vault);
+    buf[37..39].copy_from_slice(&grant_id.to_le_bytes());
+    buf[39] = u8::MAX;
+    buf[40..72].copy_from_slice(crate::ID.as_array());
+    buf[72..93].copy_from_slice(PDA_MARKER);
+    find_in_buf(&mut buf, 39)
 }
 
 /// Derives a `GrantAccount` PDA with an explicit `bump`, matching `Address::create_program_address`
 /// for `["grant", vault_pda, grant_id_le, &[bump]]`. Returns `None` when on-curve.
 #[inline(never)]
 pub fn create_grant_address(vault: &[u8; 32], grant_id: u16, bump: u8) -> Option<Address> {
-    let mut preimage = Preimage::<GRANT_PREIMAGE_LEN>::new();
-    preimage.push_seed(GRANT_SEED)?;
-    preimage.push_seed(vault)?;
-    preimage.push_seed(&grant_id.to_le_bytes())?;
-    preimage.push_seed(&[bump])?;
-    preimage.create(&crate::ID)
+    const LEN: usize = 5 + 32 + 2 + PREIMAGE_SUFFIX_LEN;
+    let mut buf = [0u8; LEN];
+    buf[0..5].copy_from_slice(GRANT_SEED_BYTES);
+    buf[5..37].copy_from_slice(vault);
+    buf[37..39].copy_from_slice(&grant_id.to_le_bytes());
+    buf[39] = bump;
+    buf[40..72].copy_from_slice(crate::ID.as_array());
+    buf[72..93].copy_from_slice(PDA_MARKER);
+    create_in_buf(&mut buf)
 }
 
 /// The singleton `FeeConfig` PDA and its canonical bump, matching
@@ -321,19 +408,26 @@ pub fn create_grant_address(vault: &[u8; 32], grant_id: u16, bump: u8) -> Option
 /// `1..=255` lies off the curve (never panics).
 #[inline(never)]
 pub fn get_fee_config_address() -> Option<(Address, u8)> {
-    let mut preimage = Preimage::<FEE_CONFIG_PREIMAGE_LEN>::new();
-    preimage.push_seed(FEE_CONFIG_SEED)?;
-    preimage.find(&crate::ID)
+    const LEN: usize = 10 + PREIMAGE_SUFFIX_LEN;
+    let mut buf = [0u8; LEN];
+    buf[0..10].copy_from_slice(FEE_CONFIG_SEED_BYTES);
+    buf[10] = u8::MAX;
+    buf[11..43].copy_from_slice(crate::ID.as_array());
+    buf[43..64].copy_from_slice(PDA_MARKER);
+    find_in_buf(&mut buf, 10)
 }
 
 /// Derives the singleton `FeeConfig` PDA with an explicit `bump`, matching
 /// `Address::create_program_address` for `["fee_config", &[bump]]`. Returns `None` when on-curve.
 #[inline(never)]
 pub fn create_fee_config_address(bump: u8) -> Option<Address> {
-    let mut preimage = Preimage::<FEE_CONFIG_PREIMAGE_LEN>::new();
-    preimage.push_seed(FEE_CONFIG_SEED)?;
-    preimage.push_seed(&[bump])?;
-    preimage.create(&crate::ID)
+    const LEN: usize = 10 + PREIMAGE_SUFFIX_LEN;
+    let mut buf = [0u8; LEN];
+    buf[0..10].copy_from_slice(FEE_CONFIG_SEED_BYTES);
+    buf[10] = bump;
+    buf[11..43].copy_from_slice(crate::ID.as_array());
+    buf[43..64].copy_from_slice(PDA_MARKER);
+    create_in_buf(&mut buf)
 }
 
 /// The BPF Loader Upgradeable v3 `ProgramData` PDA and its canonical bump for this program,
@@ -341,10 +435,13 @@ pub fn create_fee_config_address(bump: u8) -> Option<Address> {
 /// `BPFLoaderUpgradeab1e11111111111111111111111`.
 #[inline(never)]
 pub fn get_program_data_address() -> Option<(Address, u8)> {
-    let loader_id = Address::new_from_array(BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS);
-    let mut preimage = Preimage::<PROGRAM_DATA_PREIMAGE_LEN>::new();
-    preimage.push_seed(crate::ID.as_ref())?;
-    preimage.find(&loader_id)
+    const LEN: usize = 32 + PREIMAGE_SUFFIX_LEN;
+    let mut buf = [0u8; LEN];
+    buf[0..32].copy_from_slice(crate::ID.as_array());
+    buf[32] = u8::MAX;
+    buf[33..65].copy_from_slice(&BPF_LOADER_UPGRADEABLE_PROGRAM_ADDRESS);
+    buf[65..86].copy_from_slice(PDA_MARKER);
+    find_in_buf(&mut buf, 32)
 }
 
 /// Alias for [`get_vault_address`].

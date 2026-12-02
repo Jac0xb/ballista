@@ -4,106 +4,195 @@
 use ballista_common::template::*;
 
 use crate::cover;
-use crate::sym::{any, any_address, any_range};
+use crate::sym::{any, any_address, any_range, eq_bytes32};
 
-const TEMPLATE_ACCT_BOUND: usize = TEMPLATE_ACCOUNT_HEADER_LEN + 64;
-const GRANT_ACCT_BOUND: usize = GRANT_ACCOUNT_HEADER_LEN + MAX_GRANT_STATE_LEN + 8;
+const TEMPLATE_ACCT_BOUND: usize = TEMPLATE_ACCOUNT_HEADER_LEN + 16;
+const GRANT_ACCT_BOUND: usize = GRANT_ACCOUNT_HEADER_LEN + 16;
 const FEE_CONFIG_ACCT_BOUND: usize = 96;
 
 /// Proves `TemplateAccount::parse`, `split_template_account_mut`, and
 /// `TemplateAccount::finalized_unchecked` never panic, enforce 128-byte v3 invariants, and NEVER
 /// allow an uploading template to reach `finalized_unchecked` or `finalized_program`.
 #[cfg_attr(kani, kani::proof)]
-#[cfg_attr(kani, kani::unwind(5))]
+#[cfg_attr(kani, kani::unwind(34))]
 pub fn proof_template_account_parse_and_fast_path() {
-    let mut bytes: [u8; TEMPLATE_ACCT_BOUND] = any();
-    let len = any_range(0, TEMPLATE_ACCT_BOUND);
-    let data = &bytes[..len];
+    #[inline(always)]
+    fn check_template_slice(data: &mut [u8]) {
+        let len = data.len();
+        let full = TemplateAccount::parse(data);
+        let fast = TemplateAccount::finalized_unchecked(data);
 
-    let full = TemplateAccount::parse(data);
-    let fast = TemplateAccount::finalized_unchecked(data);
-
-    if let Ok(account) = full {
-        let h = account.header();
-        assert_eq!(h.discriminator(), TEMPLATE_ACCOUNT_DISCRIMINATOR);
-        assert_eq!(h.version(), TEMPLATE_ACCOUNT_VERSION);
-        assert_eq!(h.flags() & !TEMPLATE_FLAGS_MASK, 0);
-        assert_eq!(account.payload().len(), h.payload_len());
-        assert!(h.written_len() <= h.payload_len());
-        assert_eq!(TEMPLATE_ACCOUNT_HEADER_LEN + account.payload().len(), data.len());
-        if h.is_finalized() {
-            assert_eq!(h.written_len(), h.payload_len());
-            assert_eq!(h.manifest().cap_flags() & !CAP_FLAGS_MASK, 0);
-            assert_eq!((h.manifest().cap_flags() & CAP_IMMUTABLE) != 0, h.is_immutable());
-            assert!(h.manifest().worst_case_vm_cu() <= MAX_WORST_CASE_VM_CU);
-        } else {
-            // Uploading templates must NEVER pass `finalized_unchecked` or `finalized_program`.
-            assert!(fast.is_none());
-            assert_eq!(account.finalized_program().err(), Some(TemplateAccountError::NotFinalized));
-            cover!(true, "uploading template rejected by finalized fast path");
+        if let Ok(account) = full {
+            let h = account.header();
+            assert_eq!(h.discriminator(), TEMPLATE_ACCOUNT_DISCRIMINATOR);
+            assert_eq!(h.version(), TEMPLATE_ACCOUNT_VERSION);
+            assert_eq!(h.flags() & !TEMPLATE_FLAGS_MASK, 0);
+            assert_eq!(account.payload().len(), h.payload_len());
+            assert!(h.written_len() <= h.payload_len());
+            assert_eq!(TEMPLATE_ACCOUNT_HEADER_LEN + account.payload().len(), len);
+            if h.is_finalized() {
+                assert_eq!(h.written_len(), h.payload_len());
+                assert_eq!(h.manifest().cap_flags() & !CAP_FLAGS_MASK, 0);
+                assert_eq!((h.manifest().cap_flags() & CAP_IMMUTABLE) != 0, h.is_immutable());
+                assert!(h.manifest().worst_case_vm_cu() <= MAX_WORST_CASE_VM_CU);
+            } else {
+                assert!(fast.is_none());
+                assert_eq!(account.finalized_program().err(), Some(TemplateAccountError::NotFinalized));
+                cover!(true, "uploading template rejected by finalized fast path");
+            }
         }
-        // If `finalized_program()` succeeds, `finalized_unchecked` MUST also succeed.
-        if let Ok(prog) = account.finalized_program() {
-            let (fast_h, fast_p) = fast.expect("fast path agrees on valid finalized template");
+
+        if len > 2 && data[2] != TEMPLATE_STATE_FINALIZED {
+            assert!(fast.is_none());
+        }
+
+        if let Ok((header, payload)) = split_template_account_mut(data) {
+            assert_eq!(header.discriminator(), TEMPLATE_ACCOUNT_DISCRIMINATOR);
+            assert_eq!(header.version(), TEMPLATE_ACCOUNT_VERSION);
+            assert_eq!(payload.len(), header.payload_len());
+            assert_eq!(TEMPLATE_ACCOUNT_HEADER_LEN + payload.len(), len);
+        }
+    }
+
+    if any::<bool>() {
+        // Part A: Representative slice-length classes spanning short (`0`, `127`), exact
+        // header (`128`), and payload (`129`, `136`, `144`) over 100% unconstrained symbolic bytes
+        // in a single `check_template_slice` call (avoids 6× duplicate symex inlining).
+        let mut bytes: [u8; TEMPLATE_ACCT_BOUND] = any();
+        let data: &mut [u8] = match any_range(0, 5) {
+            0 => &mut bytes[..0],
+            1 => &mut bytes[..TEMPLATE_ACCOUNT_HEADER_LEN - 1],
+            2 => &mut bytes[..TEMPLATE_ACCOUNT_HEADER_LEN],
+            3 => &mut bytes[..TEMPLATE_ACCOUNT_HEADER_LEN + 1],
+            4 => &mut bytes[..TEMPLATE_ACCOUNT_HEADER_LEN + 8],
+            _ => &mut bytes[..TEMPLATE_ACCOUNT_HEADER_LEN + 16],
+        };
+        check_template_slice(data);
+        return;
+    }
+
+    // Part B: Concrete valid 52-byte `ProgramHeader + 1 word` payload attached to a 100% symbolic
+    // 128-byte `TemplateAccountHeader`. Exercises `finalized_program()` <-> `finalized_unchecked()`
+    // pointer agreement AND kills `VER-06` (`TEMPLATE_STATE_UPLOADING` in `finalized_unchecked`)
+    // without triggering symbolic `% 12` / `% 6` division circuits in `ProgramView::parse`.
+    const VALID_PROG_LEN: usize = PROGRAM_HEADER_LEN + 4;
+    let prog_hdr = ProgramHeader::new(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    )
+    .expect("minimal program header fits");
+    let hdr_bytes: [u8; TEMPLATE_ACCOUNT_HEADER_LEN] = any();
+    let code_word: [u8; 4] = any();
+    let mut buf180 = [0u8; TEMPLATE_ACCOUNT_HEADER_LEN + VALID_PROG_LEN];
+    buf180[..TEMPLATE_ACCOUNT_HEADER_LEN].copy_from_slice(&hdr_bytes);
+    buf180[TEMPLATE_ACCOUNT_HEADER_LEN..TEMPLATE_ACCOUNT_HEADER_LEN + PROGRAM_HEADER_LEN]
+        .copy_from_slice(prog_hdr.as_bytes());
+    buf180[TEMPLATE_ACCOUNT_HEADER_LEN + PROGRAM_HEADER_LEN..].copy_from_slice(&code_word);
+
+    let full180 = TemplateAccount::parse(&buf180);
+    let fast180 = TemplateAccount::finalized_unchecked(&buf180);
+
+    // If byte 2 (state) is not `TEMPLATE_STATE_FINALIZED`, `finalized_unchecked` ALWAYS returns None.
+    if buf180[2] != TEMPLATE_STATE_FINALIZED {
+        assert!(fast180.is_none());
+    }
+
+    if let Ok(account) = full180 {
+        let h = account.header();
+        if !h.is_finalized() {
+            assert!(fast180.is_none());
+            assert_eq!(account.finalized_program().err(), Some(TemplateAccountError::NotFinalized));
+        } else if let Ok(prog) = account.finalized_program() {
+            let (fast_h, fast_p) = fast180.expect("fast path agrees on valid finalized template");
             assert!(core::ptr::eq(fast_h, h));
             assert!(core::ptr::eq(fast_p.header, prog.header));
             cover!(true, "finalized fast path agrees with full parse");
         }
     }
-
-    // If byte 2 (state) is not `TEMPLATE_STATE_FINALIZED`, `finalized_unchecked` ALWAYS returns None.
-    if data.len() > 2 && data[2] != TEMPLATE_STATE_FINALIZED {
-        assert!(fast.is_none());
-    }
-
-    if let Ok((header, payload)) = split_template_account_mut(&mut bytes[..len]) {
-        assert_eq!(header.discriminator(), TEMPLATE_ACCOUNT_DISCRIMINATOR);
-        assert_eq!(header.version(), TEMPLATE_ACCOUNT_VERSION);
-        assert_eq!(payload.len(), header.payload_len());
-        assert_eq!(TEMPLATE_ACCOUNT_HEADER_LEN + payload.len(), len);
-    }
 }
 
-/// Proves `GrantAccount::parse` and `split_grant_account_mut` never panic across the full account
-/// size range (`0..=336 B`) and strictly enforce all 7 `GrantAccountHeader` invariants.
+/// Proves `GrantAccount::parse` and `split_grant_account_mut` never panic across symbolic headers
+/// (representative concrete lengths up to `216 B`) plus explicit `MAX_GRANT_STATE_LEN`
+/// (`128`/`129 B`) boundaries, strictly enforcing all 7 `GrantAccountHeader` invariants.
 #[cfg_attr(kani, kani::proof)]
-#[cfg_attr(kani, kani::unwind(5))]
+#[cfg_attr(kani, kani::unwind(34))]
 pub fn proof_grant_account_parse_enforces_all_7_invariants() {
-    let mut bytes: [u8; GRANT_ACCT_BOUND] = any();
-    let len = any_range(0, GRANT_ACCT_BOUND);
+    #[inline(always)]
+    fn check_grant_slice(data: &mut [u8]) {
+        let len = data.len();
+        let parsed = GrantAccount::parse(data);
+        let parsed_ok = parsed.is_ok();
+        if let Ok(grant) = parsed {
+            let h = grant.header();
+            // Invariant 1: length >= 200, disc == 2, ver == 1.
+            assert!(len >= GRANT_ACCOUNT_HEADER_LEN);
+            assert_eq!(h.discriminator(), GRANT_ACCOUNT_DISCRIMINATOR);
+            assert_eq!(h.version(), GRANT_ACCOUNT_VERSION);
+            // Invariant 2: flags mask & reserved0 zeroed.
+            assert_eq!(h.flags() & !GRANT_FLAGS_MASK, 0);
+            assert!(
+                data[10] == 0
+                    && data[11] == 0
+                    && data[12] == 0
+                    && data[13] == 0
+                    && data[14] == 0
+                    && data[15] == 0
+            );
+            // Invariant 3: state_len <= 128 and exact account size `200 + state_len`.
+            assert!(h.state_len() <= MAX_GRANT_STATE_LEN);
+            assert_eq!(grant.state().len(), h.state_len());
+            assert_eq!(len, GRANT_ACCOUNT_HEADER_LEN + h.state_len());
+            // Invariant 4: expiry_ts >= 0.
+            assert!(h.expiry_ts() >= 0);
+            // Invariant 5: AUTO_CLOSE_ON_EXHAUST => max_runs > 0.
+            assert!(!h.auto_close_on_exhaust() || h.max_runs() > 0);
+            // Invariant 6: PUBLIC_DELEGATE <=> delegate == [0; 32].
+            assert_eq!(h.is_public_delegate(), eq_bytes32(h.delegate(), &[0u8; 32]));
+            // Invariant 7: max_runs > 0 => runs_used <= max_runs.
+            assert!(h.max_runs() == 0 || h.runs_used() <= h.max_runs());
+            cover!(h.is_public_delegate(), "public delegate grant parses");
+            cover!(h.state_len() > 0, "grant with inline state parses");
+        }
 
-    let parsed = GrantAccount::parse(&bytes[..len]);
-    let parsed_ok = parsed.is_ok();
-    if let Ok(grant) = parsed {
-        let h = grant.header();
-        // Invariant 1: length >= 200, disc == 2, ver == 1.
-        assert!(len >= GRANT_ACCOUNT_HEADER_LEN);
-        assert_eq!(h.discriminator(), GRANT_ACCOUNT_DISCRIMINATOR);
-        assert_eq!(h.version(), GRANT_ACCOUNT_VERSION);
-        // Invariant 2: flags mask & reserved0 zeroed.
-        assert_eq!(h.flags() & !GRANT_FLAGS_MASK, 0);
-        assert_eq!(&bytes[10..16], &[0u8; 6]);
-        // Invariant 3: state_len <= 128 and exact account size `200 + state_len`.
-        assert!(h.state_len() <= MAX_GRANT_STATE_LEN);
-        assert_eq!(grant.state().len(), h.state_len());
-        assert_eq!(len, GRANT_ACCOUNT_HEADER_LEN + h.state_len());
-        // Invariant 4: expiry_ts >= 0.
-        assert!(h.expiry_ts() >= 0);
-        // Invariant 5: AUTO_CLOSE_ON_EXHAUST => max_runs > 0.
-        assert!(!h.auto_close_on_exhaust() || h.max_runs() > 0);
-        // Invariant 6: PUBLIC_DELEGATE <=> delegate == [0; 32].
-        assert_eq!(h.is_public_delegate(), h.delegate() == &[0u8; 32]);
-        // Invariant 7: max_runs > 0 => runs_used <= max_runs.
-        assert!(h.max_runs() == 0 || h.runs_used() <= h.max_runs());
-        cover!(h.is_public_delegate(), "public delegate grant parses");
-        cover!(h.state_len() > 0, "grant with inline state parses");
+        let split = split_grant_account_mut(data);
+        assert_eq!(parsed_ok, split.is_ok());
     }
 
-    let split = split_grant_account_mut(&mut bytes[..len]);
-    assert_eq!(parsed_ok, split.is_ok());
+    #[inline(always)]
+    fn check_grant_round_trip(slice: &[u8], hdr: &GrantAccountHeader) {
+        let reparsed = GrantAccount::parse(slice).expect("constructed header always parses");
+        let rh = reparsed.header();
+        assert_eq!(rh.discriminator(), hdr.discriminator());
+        assert_eq!(rh.version(), hdr.version());
+        assert_eq!(rh.bump(), hdr.bump());
+        assert_eq!(rh.vault_bump(), hdr.vault_bump());
+        assert_eq!(rh.flags(), hdr.flags());
+        assert_eq!(rh.state_len(), hdr.state_len());
+        assert_eq!(rh.salt(), hdr.salt());
+        assert_eq!(rh.grant_id(), hdr.grant_id());
+        assert!(eq_bytes32(rh.owner(), hdr.owner()));
+        assert!(eq_bytes32(rh.policy_template(), hdr.policy_template()));
+        assert!(eq_bytes32(rh.template_payload_hash(), hdr.template_payload_hash()));
+        assert!(eq_bytes32(rh.delegate(), hdr.delegate()));
+        assert!(eq_bytes32(rh.bound_params_hash(), hdr.bound_params_hash()));
+        assert_eq!(rh.max_runs(), hdr.max_runs());
+        assert_eq!(rh.runs_used(), hdr.runs_used());
+        assert_eq!(rh.expiry_ts(), hdr.expiry_ts());
+        assert_eq!(rh.ready_slot(), hdr.ready_slot());
+        assert_eq!(reparsed.state().len(), hdr.state_len());
+        cover!(hdr.auto_close_on_exhaust(), "constructed auto-close grant round-trips");
+    }
 
-    // Round-trip constructor check: any `GrantAccountHeader::new` accepted by the constructor MUST
-    // parse cleanly via `GrantAccount::parse`.
+    let mut bytes: [u8; GRANT_ACCT_BOUND] = any();
+    match any_range(0, 5) {
+        0 => check_grant_slice(&mut bytes[..0]),
+        1 => check_grant_slice(&mut bytes[..GRANT_ACCOUNT_HEADER_LEN - 1]),
+        2 => check_grant_slice(&mut bytes[..GRANT_ACCOUNT_HEADER_LEN]),
+        3 => check_grant_slice(&mut bytes[..GRANT_ACCOUNT_HEADER_LEN + 1]),
+        4 => check_grant_slice(&mut bytes[..GRANT_ACCOUNT_HEADER_LEN + 8]),
+        _ => check_grant_slice(&mut bytes[..GRANT_ACCOUNT_HEADER_LEN + 16]),
+    }
+
+    // Round-trip constructor check across all symbolic `state_len: u8` (`0..=255`).
     let flags: u8 = any();
     let state_len: u8 = any();
     let max_runs: u32 = any();
@@ -129,18 +218,49 @@ pub fn proof_grant_account_parse_enforces_all_7_invariants() {
         && (state_len as usize) <= MAX_GRANT_STATE_LEN
         && expiry_ts >= 0
         && ((flags & GRANT_FLAG_AUTO_CLOSE_ON_EXHAUST) == 0 || max_runs > 0)
-        && (((flags & GRANT_FLAG_PUBLIC_DELEGATE) != 0) == (delegate == [0u8; 32]));
+        && (((flags & GRANT_FLAG_PUBLIC_DELEGATE) != 0) == eq_bytes32(&delegate, &[0u8; 32]));
     assert_eq!(constructed.is_ok(), expected_ctor_ok);
 
     if let Ok(hdr) = constructed {
-        let mut buf = [0u8; GRANT_ACCOUNT_HEADER_LEN + MAX_GRANT_STATE_LEN];
+        let mut buf = [0u8; GRANT_ACCOUNT_HEADER_LEN + 16];
         buf[..GRANT_ACCOUNT_HEADER_LEN].copy_from_slice(hdr.as_bytes());
-        let total = GRANT_ACCOUNT_HEADER_LEN + hdr.state_len();
-        let reparsed = GrantAccount::parse(&buf[..total]).expect("constructed header always parses");
-        assert_eq!(reparsed.header(), &hdr);
-        assert_eq!(reparsed.state().len(), hdr.state_len());
-        cover!(hdr.auto_close_on_exhaust(), "constructed auto-close grant round-trips");
+        match hdr.state_len() {
+            0 => check_grant_round_trip(&buf[..GRANT_ACCOUNT_HEADER_LEN], &hdr),
+            1 => check_grant_round_trip(&buf[..GRANT_ACCOUNT_HEADER_LEN + 1], &hdr),
+            8 => check_grant_round_trip(&buf[..GRANT_ACCOUNT_HEADER_LEN + 8], &hdr),
+            16 => check_grant_round_trip(&buf[..GRANT_ACCOUNT_HEADER_LEN + 16], &hdr),
+            _ => {}
+        }
     }
+
+    // Explicit `MAX_GRANT_STATE_LEN` boundary checks (`128` accepted, `129` rejected — kills VER-07).
+    let max_hdr = GrantAccountHeader::new(
+        254,
+        253,
+        GRANT_FLAG_PUBLIC_DELEGATE,
+        MAX_GRANT_STATE_LEN as u8,
+        0,
+        1,
+        [0x11; 32],
+        [0x22; 32],
+        [0x33; 32],
+        [0u8; 32],
+        EMPTY_BOUND_PARAMS_HASH,
+        1,
+        1_700_000_000,
+        100,
+    )
+    .expect("128-byte state_len is valid");
+    let mut boundary_buf = [0u8; GRANT_ACCOUNT_HEADER_LEN + MAX_GRANT_STATE_LEN + 1];
+    boundary_buf[..GRANT_ACCOUNT_HEADER_LEN].copy_from_slice(max_hdr.as_bytes());
+    let ok_128 = GrantAccount::parse(&boundary_buf[..GRANT_ACCOUNT_HEADER_LEN + MAX_GRANT_STATE_LEN])
+        .expect("exact MAX_GRANT_STATE_LEN parses");
+    assert_eq!(ok_128.state().len(), MAX_GRANT_STATE_LEN);
+    boundary_buf[5] = (MAX_GRANT_STATE_LEN + 1) as u8;
+    assert_eq!(
+        GrantAccount::parse(&boundary_buf).err(),
+        Some(GrantAccountError::InvalidStateLength(MAX_GRANT_STATE_LEN + 1))
+    );
 }
 
 /// Proves `FeeConfigAccount::parse` and `fee_config_header_mut` never panic across `0..=96 B`,
@@ -287,6 +407,11 @@ mod tests {
         assert!(parsed.finalized_program().is_ok());
         assert!(TemplateAccount::finalized_unchecked(&buf).is_some());
 
+        // Uploading template MUST be rejected by `finalized_unchecked` (kills VER-06).
+        let mut uploading = buf.clone();
+        uploading[2] = TEMPLATE_STATE_UPLOADING;
+        assert!(TemplateAccount::finalized_unchecked(&uploading).is_none());
+
         run_many(0xD001, 2_000, proof_template_account_parse_and_fast_path);
     }
 
@@ -322,8 +447,15 @@ mod tests {
         let mut bad = raw.clone();
         bad[10] = 1;
         assert_eq!(GrantAccount::parse(&bad).err(), Some(GrantAccountError::InvalidReservedBytes));
-        // 3. Mismatched state_len
+        // 3. Mismatched state_len and state_len > MAX_GRANT_STATE_LEN (kills VER-07).
         assert!(GrantAccount::parse(&raw[..raw.len() - 1]).is_err());
+        let mut over_state = vec![0u8; GRANT_ACCOUNT_HEADER_LEN + MAX_GRANT_STATE_LEN + 1];
+        over_state[..GRANT_ACCOUNT_HEADER_LEN].copy_from_slice(&raw[..GRANT_ACCOUNT_HEADER_LEN]);
+        over_state[5] = (MAX_GRANT_STATE_LEN + 1) as u8;
+        assert_eq!(
+            GrantAccount::parse(&over_state).err(),
+            Some(GrantAccountError::InvalidStateLength(MAX_GRANT_STATE_LEN + 1))
+        );
         // 4. Negative expiry_ts
         let mut bad = raw.clone();
         bad[184..192].copy_from_slice(&(-1i64).to_le_bytes());

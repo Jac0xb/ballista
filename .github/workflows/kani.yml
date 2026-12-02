@@ -46,7 +46,7 @@ jobs:
         run: cargo test --offline --manifest-path kani/Cargo.toml
 
   cbmc-proofs:
-    name: CBMC proofs (${{ matrix.shard }}, Kani ${{ env.KANI_VERSION }})
+    name: CBMC proofs (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
